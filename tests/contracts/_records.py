@@ -88,6 +88,7 @@ SESSION_RECORD_DEFAULTS: dict[str, Any] = {
     "prompt_cache_clock": None,
     "project_id": None,
     "fork_after_row_id": None,
+    "project_pinned_at": None,  # fork carry "pin in project" (c5d207fc69)
 }
 
 
