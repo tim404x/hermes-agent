@@ -53,7 +53,7 @@ from ._store.sessions import (
     list_sessions_rich, patch_session_model_config, promote_to_session_reset, publish_session_git_metadata,
     reopen_session, resolve_session_id, retire_undrained_queue_rows, search_sessions, session_count,
     session_count_by_source, session_count_ge, session_lifecycle_statuses, session_unread, set_session_archived,
-    set_session_hidden, set_session_pinned, set_session_read, set_session_yolo, touch_session_activity,
+    set_session_hidden, set_session_pinned, set_session_project_pinned, set_session_read, set_session_yolo, touch_session_activity,
     unarchive_recoverable_session, update_session_cwd, update_session_meta, update_session_model,
     update_session_runtime_lock, update_session_tool_names, update_system_prompt,
 )
@@ -235,6 +235,7 @@ def session_record(row: Mapping[str, Any]) -> SessionRecord:
             and fid >= 0
             else None
         ),
+        project_pinned_at=row.get("project_pinned_at"),
     )
 
 
@@ -663,6 +664,11 @@ class SQLiteSessionRepository:
         holder = self._store.holder()
         with refusals(holder, session_id):
             return bool(set_session_hidden(holder, session_id, hidden))
+
+    def set_project_pinned(self, session_id: SessionId, pinned: bool) -> bool:
+        holder = self._store.holder()
+        with refusals(holder, session_id):
+            return bool(set_session_project_pinned(holder, session_id, pinned))
 
     def set_read(self, session_id: SessionId, read: bool = True) -> bool:
         holder = self._store.holder()
