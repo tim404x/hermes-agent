@@ -223,6 +223,9 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
         ('35 2026-12-26T12:00Z feat/gateway-turn-started-at', (('+', 'turn_started_at', 'last_activity_provenance'),)),
         # Durable compressor compaction count (#146153), restored when a compressor binds to a resumed session.
         ('36 2026-12-28T12:00Z fix/compression-count-durable', (('+', 'compression_count', 'compression_overload_streak'),)),
+        # Fork carry (tim404x, "pin in project", c5d207fc69): the pin time, NULL = unpinned. Fork-only:
+        # when upstream ships its own 37, renumber this one to the end, never reorder upstream's.
+        ('37 2026-09-03T23:21Z fork/1f1dde8220', (('+', 'project_pinned_at', 'project_id'),)),
         ),
     ),
     "messages": _TableHistory(
