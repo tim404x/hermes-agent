@@ -219,6 +219,9 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
         ('33 2026-11-15T12:00Z feat/prompt-cache-clock', (('+', 'prompt_cache_clock', 'transcript_revision'),)),
         # Explicit tri-state project membership (NULL=infer, ""=detached, "<id>"=assigned).
         ('34 2026-12-02T22:00Z fix/project-membership-sync', (('+', 'project_id', 'prompt_cache_clock'),)),
+        # Fork carry (tim404x, "pin in project", c5d207fc69): the pin time, NULL = unpinned. Fork-only:
+        # when upstream ships its own 35, renumber this one to the end, never reorder upstream's.
+        ('35 2026-09-03T23:21Z fork/1f1dde8220', (('+', 'project_pinned_at', 'project_id'),)),
         ),
     ),
     "messages": _TableHistory(
