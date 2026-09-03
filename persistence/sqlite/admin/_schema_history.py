@@ -221,6 +221,9 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
         ('34 2026-12-02T22:00Z fix/project-membership-sync', (('+', 'project_id', 'prompt_cache_clock'),)),
         # Start of the running turn (NULL while idle).
         ('35 2026-12-26T12:00Z feat/gateway-turn-started-at', (('+', 'turn_started_at', 'last_activity_provenance'),)),
+        # Fork carry (tim404x, "pin in project", c5d207fc69): the pin time, NULL = unpinned. Fork-only:
+        # when upstream ships its own 36, renumber this one to the end, never reorder upstream's.
+        ('36 2026-09-03T23:21Z fork/1f1dde8220', (('+', 'project_pinned_at', 'project_id'),)),
         ),
     ),
     "messages": _TableHistory(
