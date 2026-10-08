@@ -17064,7 +17064,8 @@
         "enum": [
           "queued",
           "redirected",
-          "rejected"
+          "rejected",
+          "duplicate"
         ],
         "title": "CorrectionStatus",
         "type": "string"
@@ -33239,7 +33240,6 @@
         "type": "object"
       },
       "ProfileCreateReceipt": {
-        "additionalProperties": false,
         "description": "What ``hermes profile create`` prints about a new profile, read on the machine (and in the\nprofile scope) that made it: built after a local create, or sent by the gateway that made it\n(``profiles.create`` with ``report``). The contract uses this type itself; a stdlib dataclass, so a\nlocal create never loads pydantic. A client treats a receipt missing a field, or with a wrong type,\nas an unknown outcome.",
         "properties": {
           "path": {
@@ -36919,6 +36919,18 @@
             "default": null,
             "title": "Title Preview"
           },
+          "client_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Message Id"
+          },
           "truncate_before_user_ordinal": {
             "anyOf": [
               {
@@ -37131,6 +37143,18 @@
             ],
             "default": null,
             "title": "Forwarded"
+          },
+          "running": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Running"
           }
         },
         "title": "PromptSubmitResult",
@@ -37141,7 +37165,8 @@
           "streaming",
           "queued",
           "steered",
-          "redirected"
+          "redirected",
+          "duplicate"
         ],
         "title": "PromptSubmitStatus",
         "type": "string"
@@ -41518,6 +41543,18 @@
             ],
             "default": null,
             "title": "Attachments"
+          },
+          "client_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Message Id"
           }
         },
         "required": [
@@ -41536,6 +41573,18 @@
           "text": {
             "title": "Text",
             "type": "string"
+          },
+          "running": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Running"
           }
         },
         "required": [
