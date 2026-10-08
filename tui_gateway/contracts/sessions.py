@@ -661,6 +661,7 @@ class CorrectionStatus(WireEnum):
     queued = "queued"
     redirected = "redirected"
     rejected = "rejected"
+    duplicate = "duplicate"  # this client_message_id was already accepted; nothing new runs
 
 
 class SessionCorrectionParams(SessionParams):
@@ -668,11 +669,14 @@ class SessionCorrectionParams(SessionParams):
     voice_aside: VoiceAside | None = None
     # ``session.steer`` only: staged media ``[{path, mime}]``, the ``prompt.submit`` attachment shape.
     attachments: list[dict[str, str]] | None = None
+    # The send action's id, shared with prompt.submit (see PromptSubmitParams.client_message_id).
+    client_message_id: str | None = None
 
 
 class SessionCorrectionResult(Result):
     status: CorrectionStatus
     text: str
+    running: bool | None = None  # with ``duplicate``: whether the session is running right now
 
 
 method("session.steer", params=SessionCorrectionParams, result=SessionCorrectionResult,
