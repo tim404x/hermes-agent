@@ -3198,6 +3198,7 @@ export interface PromptSubmitParams {
   voice_aside?: VoiceAside | null
   title_preview?: string | null
   reply_to?: Record<string, unknown> | null
+  client_message_id?: string | null
   truncate_before_user_ordinal?: number | null
   truncate_before_row_id?: number | null
   truncate_before_message_id?: string | null
@@ -3221,8 +3222,9 @@ export interface PromptSubmitResult {
   turn_isolation?: boolean | null
   admission_id?: string | null
   forwarded?: boolean | null
+  running?: boolean | null
 }
-export type PromptSubmitStatus = 'streaming' | 'queued' | 'steered' | 'redirected' | 'cancelled'
+export type PromptSubmitStatus = 'streaming' | 'queued' | 'steered' | 'redirected' | 'cancelled' | 'duplicate'
 export interface ClipboardPasteParams {
   session_id: string
   profile?: string | null
@@ -4180,12 +4182,14 @@ export interface SessionCorrectionParams {
   text: string
   voice_aside?: VoiceAside | null
   attachments?: Record<string, string>[] | null
+  client_message_id?: string | null
 }
 export interface SessionCorrectionResult {
   status: CorrectionStatus
   text: string
+  running?: boolean | null
 }
-export type CorrectionStatus = 'queued' | 'redirected' | 'rejected'
+export type CorrectionStatus = 'queued' | 'redirected' | 'rejected' | 'duplicate'
 export interface SpawnTreeSaveParams {
   profile?: string | null
   subagents: Record<string, unknown>[]
