@@ -18361,7 +18361,8 @@
         "enum": [
           "queued",
           "redirected",
-          "rejected"
+          "rejected",
+          "duplicate"
         ],
         "title": "CorrectionStatus",
         "type": "string"
@@ -39519,6 +39520,18 @@
             "default": null,
             "title": "Reply To"
           },
+          "client_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Message Id"
+          },
           "truncate_before_user_ordinal": {
             "anyOf": [
               {
@@ -39731,6 +39744,18 @@
             ],
             "default": null,
             "title": "Forwarded"
+          },
+          "running": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Running"
           }
         },
         "title": "PromptSubmitResult",
@@ -39742,7 +39767,8 @@
           "queued",
           "steered",
           "redirected",
-          "cancelled"
+          "cancelled",
+          "duplicate"
         ],
         "title": "PromptSubmitStatus",
         "type": "string"
@@ -44640,6 +44666,18 @@
             ],
             "default": null,
             "title": "Attachments"
+          },
+          "client_message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Client Message Id"
           }
         },
         "required": [
@@ -44658,6 +44696,18 @@
           "text": {
             "title": "Text",
             "type": "string"
+          },
+          "running": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Running"
           }
         },
         "required": [
