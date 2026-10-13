@@ -45,7 +45,9 @@ def message_agent_tool_schema() -> dict:
                 "then follow its process(action=\"wait\") instruction first. COMPOSE the message yourself "
                 "(lead with the point and the concrete ask); never paste the user's words verbatim or share "
                 "private 1:1 content. Targets: a roster name ('researcher'), '<peer>/<agent>' or '<peer>' for "
-                "a peer gateway, '<handle>@<connection>' when a handle exists on several machines."
+                "a peer gateway, '<handle>@<connection>' when a handle exists on several machines. "
+                "If the teammate is mid-turn, the message opens in a side window titled `topic` "
+                "instead of waiting on their main chat."
             ),
             "parameters": {
                 "type": "object",
@@ -78,6 +80,13 @@ def message_agent_tool_schema() -> dict:
                     "cancel": {
                         "type": "string",
                         "description": "A delivery_id from your own ack: withdraw that queued request or stop the turn it started.",
+                    },
+                    "topic": {
+                        "type": "string",
+                        "description": (
+                            "Short window title used if the teammate is busy "
+                            "(e.g. 'micro1 | Pricing + Volume'). Optional."
+                        ),
                     },
                 },
                 "required": ["target"],
@@ -147,10 +156,12 @@ def _wants_reply(value: Any) -> bool:
 
 
 def message_agent_tool(target: str = "", message: str = "", task_id: Optional[str] = None, agent: Any = None,
-                       expects_reply: Any = True, cancel: str = "", constraints: str = "", expecting: str = "") -> str:
+                       expects_reply: Any = True, cancel: str = "", constraints: str = "", expecting: str = "",
+                       topic: str = "") -> str:
     """Deliver ``message`` to ``target``'s Bot Chat (several comma-separated targets fan out),
     or withdraw the caller's own request ``cancel``. Returns a JSON ack/error.
-    ``agent`` is the calling AIAgent — used for the Bot Chat gate and sender identity."""
+    ``agent`` is the calling AIAgent — used for the Bot Chat gate and sender identity.
+    A busy local teammate gets it in a side window titled ``topic`` instead."""
     home = _agent_home(agent)
     try:
         from bots.roster_probe import (
@@ -172,8 +183,10 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
     root, me = _hermes_root(Path(home)), _self_profile_name(Path(home))
     roster_homes = dict(_roster(root))
     peers = _peers(root)
+    display = _display_name(me, roster_homes.get(me, Path(home)), list(roster_homes))
     sender = Sender(home=home, root=root, me=me, roster_homes=roster_homes, peers=peers,
-                    teammates=[_handle(n, list(roster_homes)) for n in roster_homes if n != me], task_id=task_id, agent=agent)
+                    teammates=[_handle(n, list(roster_homes)) for n in roster_homes if n != me], task_id=task_id, agent=agent,
+                    topic=str(topic or ""), display=display, message=str(message or ""))
     if str(cancel or "").strip():
         from bots.dm_coordination import cancel_own_delivery
 
