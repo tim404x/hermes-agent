@@ -38,7 +38,7 @@ def message_agent_tool_schema() -> dict:
             "description": (
                 "Send a message to ANOTHER agent (teammate) on this install, a registered peer gateway, or "
                 "another connected machine. FIRE-AND-FORGET: it validates the target against the live roster, "
-                "delivers into that agent's Bot Chat with your attribution prefixed, and returns a dispatch "
+                "delivers to that agent with your attribution prefixed, and returns a dispatch "
                 "ack at once (status queued + delivery_id: a hand-off, not a receipt). It never returns the "
                 "reply: finish your turn; the completion notification wakes you with the outcome (its "
                 "`outcome` line says who answered or why not) — unless the ack says reply_delivery=\"poll\": "
@@ -46,8 +46,8 @@ def message_agent_tool_schema() -> dict:
                 "(lead with the point and the concrete ask); never paste the user's words verbatim or share "
                 "private 1:1 content. Targets: a roster name ('researcher'), '<peer>/<agent>' or '<peer>' for "
                 "a peer gateway, '<handle>@<connection>' when a handle exists on several machines. "
-                "If the teammate is mid-turn, the message opens in a side window titled `topic` "
-                "instead of waiting on their main chat."
+                "The message usually opens in a side window (a tab under that teammate) titled `topic`; "
+                "reuse the same topic to keep one conversation in one tab."
             ),
             "parameters": {
                 "type": "object",
