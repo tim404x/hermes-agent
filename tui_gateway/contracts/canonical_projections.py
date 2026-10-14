@@ -74,6 +74,9 @@ class CanonicalBotDeliverParams(Params):
     author: dict[str, JsonValue] | None = None
     notification_category: str | None = None
     presentation: str | None = None  # 'notice': a producer's (cron's) delivery; none: a person's words
+    # The target chat when it is not the Bot Chat: a dedicated cron chat the receiving profile
+    # allows (``cron.bot_chat_title`` or a job's ``bot_chat_title``). The door refuses any other.
+    title: str | None = None
 
 
 class CanonicalBotCancelParams(Params):
