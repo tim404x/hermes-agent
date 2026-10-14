@@ -38,8 +38,8 @@ from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_o
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
 from cron.jobs_model_pin import _main_model_pin
 from cron.jobs_normalize import (
-    _normalize_base_url, _normalize_context_from, _normalize_enabled_toolsets, _normalize_failure_deliver,
-    _normalize_job_optional_text, drop_default_mark_on_tool_edit,
+    _normalize_base_url, _normalize_bot_chat_title, _normalize_context_from, _normalize_enabled_toolsets,
+    _normalize_failure_deliver, _normalize_job_optional_text, drop_default_mark_on_tool_edit,
 )
 from cron import jobs_time
 from cron.scheduler_ownership import _claim_owner_is_dead
@@ -1734,6 +1734,7 @@ _CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "jitter_seconds": jobs_time.normalize_jitter_seconds,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    "bot_chat_title": _normalize_bot_chat_title,
 }
 _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
@@ -1750,6 +1751,7 @@ _UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "jitter_seconds": jobs_time.normalize_jitter_seconds,
     "catch_up": _normalize_catch_up,
     "wrap_response": normalize_wrap_response,
+    "bot_chat_title": _normalize_bot_chat_title,
 }
 
 
@@ -1809,6 +1811,7 @@ def create_job(
     _paused_draft: Optional[dict[str, str]] = None,
     approve: Optional[Callable[[dict[str, Any]], None]] = None,
     owner_plugin: Optional[str] = None,
+    bot_chat_title: Optional[str] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1824,7 +1827,9 @@ def create_job(
     (0 = never catch up). jitter_seconds: each cron slot starts a fixed 0..N seconds late
     (None/0 = on time; one-shots and manual runs are exact). wrap_response: None inherits
     cron.wrap_response, a bool overrides it. approve(job): sees the finished, validated record outside
-    the store lock; it may move next_run_at, raising saves nothing."""
+    the store lock; it may move next_run_at, raising saves nothing.
+    bot_chat_title: the titled chat a ``bot-chat`` delivery lands in, overriding
+    ``cron.bot_chat_title`` ("Bot Chat" = the canonical main chat)."""
     validate_pause_options(paused, paused_reason)
     parsed_schedule = parse_schedule(schedule, timezone=jobs_time.normalize_timezone(timezone))
     # 0/negative repeat -> None (forever); string forms coerce via the chokepoint shared with update
@@ -1907,7 +1912,7 @@ def create_job(
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("jitter_seconds", f["jitter_seconds"]), ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
-        ("paused_draft", _paused_draft), ("owner_plugin", owner_plugin),
+        ("paused_draft", _paused_draft), ("owner_plugin", owner_plugin), ("bot_chat_title", f["bot_chat_title"]),
     ):
         if value is not None:
             job[key] = value

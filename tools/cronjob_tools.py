@@ -784,7 +784,7 @@ def _action_create(a: dict[str, Any]) -> str:
             timezone=_normalize_optional_job_value(a["timezone"]),
             grace_minutes=a["grace_minutes"],
             jitter_seconds=a["jitter_seconds"],
-            pinned=bool(a["pinned"]),
+            bot_chat_title=a["bot_chat_title"], pinned=bool(a["pinned"]),
             failure_deliver=_resolve_cron_context_deliver(_normalize_deliver_param(a["failure_deliver"])),
             catch_up=a["catch_up"], wrap_response=_wrap_response_override(a["wrap_response"]),
             # A model-initiated create asks inside create_job, once the record is final and valid.
@@ -974,6 +974,9 @@ def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[st
     if a["interpreter"] is not None:
         # CLI-only lane like reasoning_effort; update_job trims, empty string clears.
         updates["interpreter"] = a["interpreter"]
+    if a["bot_chat_title"] is not None:
+        # CLI-only lane too (which chat a bot-chat delivery lands in); empty string clears.
+        updates["bot_chat_title"] = a["bot_chat_title"]
     # Re-validate the EFFECTIVE provider/base_url on EVERY update: a job persisted before
     # this guard may hold an unsafe pair, and editing an unrelated field must not leave it
     # schedulable. Merging this update over the stored job lets an operator remediate.
@@ -1214,6 +1217,7 @@ def cronjob(
     jitter_seconds: Optional[int | str] = None,
     approve: bool = False,
     raw_args: Optional[dict[str, Any]] = None,
+    bot_chat_title: Optional[str] = None,
     *, _owner_plugin: str | None = None,
 ) -> str:
     """Unified cron job management tool. ``approve`` (model-tool dispatch only) shows a model-initiated
