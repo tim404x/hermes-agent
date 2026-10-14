@@ -47,7 +47,9 @@ def message_agent_tool_schema() -> dict:
                 "private 1:1 content. Targets: a roster name ('researcher'), '<peer>/<agent>' or '<peer>' for "
                 "a peer gateway, '<handle>@<connection>' when a handle exists on several machines. "
                 "The message usually opens in a side window (a tab under that teammate) titled `topic`; "
-                "reuse the same topic to keep one conversation in one tab."
+                "reuse the same topic to keep one conversation in one tab. "
+                "Set route='main' only when the user explicitly told you, in this turn, to put it in the "
+                "teammate's MAIN chat (e.g. 'handoff to Neo in main chat')."
             ),
             "parameters": {
                 "type": "object",
@@ -84,8 +86,18 @@ def message_agent_tool_schema() -> dict:
                     "topic": {
                         "type": "string",
                         "description": (
-                            "Short window title used if the teammate is busy "
-                            "(e.g. 'micro1 | Pricing + Volume'). Optional."
+                            "Short tab title for this conversation (e.g. 'micro1 | Pricing + Volume'); "
+                            "the same topic continues in the same tab. Optional."
+                        ),
+                    },
+                    "route": {
+                        "type": "string",
+                        "enum": ["main"],
+                        "description": (
+                            "'main' delivers THIS message into the local teammate's main Bot Chat instead "
+                            "of a side window. Use it ONLY when the user explicitly asked, in this turn, for "
+                            "the teammate's main chat; otherwise omit it. Without that ask the message is "
+                            "still delivered, on the normal route, and the ack says why."
                         ),
                     },
                 },
@@ -157,7 +169,7 @@ def _wants_reply(value: Any) -> bool:
 
 def message_agent_tool(target: str = "", message: str = "", task_id: Optional[str] = None, agent: Any = None,
                        expects_reply: Any = True, cancel: str = "", constraints: str = "", expecting: str = "",
-                       topic: str = "") -> str:
+                       topic: str = "", route: str = "") -> str:
     """Deliver ``message`` to ``target``'s Bot Chat (several comma-separated targets fan out),
     or withdraw the caller's own request ``cancel``. Returns a JSON ack/error.
     ``agent`` is the calling AIAgent — used for the Bot Chat gate and sender identity.
@@ -198,6 +210,15 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
     if len(body) > MESSAGE_MAX_CHARS:
         return _err(f"message too long ({len(body)} chars > {MESSAGE_MAX_CHARS}). "
                     "Send the essentials; share large content as a file path instead.")
+
+    from dataclasses import replace
+    from bots.dm_delivery import ROUTE_OVERRIDE_MAIN, _main_route_override
+
+    want_route = str(route or "").strip().lower()
+    if want_route not in ("", ROUTE_OVERRIDE_MAIN):
+        return _err(f"route must be '{ROUTE_OVERRIDE_MAIN}' or omitted, not {route!r}. Nothing was sent.")
+    route_override, route_note = _main_route_override(want_route, agent)
+    sender = replace(sender, route_override=route_override, route_note=route_note)
 
     from bots.dm_coordination import split_targets
 
