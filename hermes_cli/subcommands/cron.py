@@ -124,6 +124,9 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_create.add_argument("--jitter-seconds", dest="jitter_seconds",
         help="Start each cron slot a fixed 0..N seconds late (max 3600), so jobs sharing a "
             "schedule don't all fire at once. Never early; one-shots and manual runs are exact.")
+    cron_create.add_argument("--bot-chat-title", dest="bot_chat_title",
+        help="For a bot-chat delivery: the titled chat the output lands in, overriding "
+            "cron.bot_chat_title for this job. \"Bot Chat\" = the bot's main chat. Omit to follow config.")
     cron_create.add_argument(
         "--continuity", dest="continuity", action="store_const", const=True, default=None,
         help="Each run wakes up with the job's own previous output injected "
@@ -204,6 +207,9 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
             "Pass empty string to restore the computed window.")
     cron_edit.add_argument("--jitter-seconds", dest="jitter_seconds",
         help="Fixed late start of 0..N seconds (max 3600) for each cron slot. 0 clears.")
+    cron_edit.add_argument("--bot-chat-title", dest="bot_chat_title",
+        help="For a bot-chat delivery: the titled chat the output lands in (\"Bot Chat\" = the "
+            "bot's main chat). Pass empty string to clear and follow cron.bot_chat_title.")
 
     # lifecycle actions
     cron_pause = cron_subparsers.add_parser("pause", help="Pause a scheduled job")
