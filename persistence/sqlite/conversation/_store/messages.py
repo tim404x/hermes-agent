@@ -1385,6 +1385,7 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
     ``include_ancestors``: also load the compression lineage (root → tip, branch sessions exempt),
     mirroring ``get_messages_as_conversation(include_ancestors=True)`` — after a compression rotation
     the full transcript spans parent sessions, not just the child continuation (#51058)."""
+    # Multi-segment display pages route through lineage_display_page in transcript_paging._read_lineage_page.
     from persistence.sqlite.conversation._store.transcript_paging import get_messages_page
 
     rows, _has_more, _next_cursor = get_messages_page(
