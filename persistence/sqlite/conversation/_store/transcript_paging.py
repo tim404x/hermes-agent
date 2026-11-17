@@ -82,36 +82,43 @@ def _read_lineage_page(
     extra_whole_tool_names: frozenset[str],
     omit_tool_outputs: bool,
 ) -> tuple[list[Any], bool, Optional[TranscriptCursor]]:
-    tail_page = None if omit_tool_outputs else read_lineage_tail_page(
-        holder, session_ids, display=display, active_clause=active_clause,
-        limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
-    )
-    if tail_page is not None:
-        selected, first_ids, sort_positions = tail_page
-        has_more = True
-    else:
-        sql = _lineage_rows_sql("*", session_ids, active_clause)
-        fetched = _display_set(holder, sql, session_ids) if display else holder._read_all(sql, session_ids)
-        first_ids, sort_positions = {}, {}
-        deduped = _dedupe_display_generations(
-            holder, fetched, drop_removed=display, drop_model_only=display,
-            first_ids=first_ids, sort_positions=sort_positions,
-        )
-        if omit_tool_outputs:
-            deduped = [row for row in deduped if not is_plain_tool_output(row)]
-        selected, has_more = slice_lineage_rows(
-            deduped, first_ids, sort_positions,
+    sql = _lineage_rows_sql("*", session_ids, active_clause)
+    selected = None
+    has_more = False
+    next_cursor: Optional[TranscriptCursor] = None
+    if display and limit is not None and not with_pagination and before_cursor is None and not omit_tool_outputs:
+        # A page of a long lineage: the kept projection, not every row's body again.
+        from persistence.sqlite.conversation._store.lineage_page import lineage_display_page
+        selected = lineage_display_page(holder, sql, session_ids, limit=limit, offset=offset, latest=latest)
+    if selected is None:
+        tail_page = None if omit_tool_outputs else read_lineage_tail_page(
+            holder, session_ids, display=display, active_clause=active_clause,
             limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
         )
-    next_cursor: Optional[TranscriptCursor] = None
-    if with_pagination and latest and has_more and selected:
-        oldest_id = int(selected[0]["id"])
-        next_cursor = TranscriptCursor.for_lineage(
-            position=int(sort_positions.get(oldest_id, oldest_id)),
-            durable_id=MessageId(int(first_ids.get(oldest_id, oldest_id))),
-            view=view,
-            lineage_root=SessionId(session_ids[0]),
-        )
+        if tail_page is not None:
+            selected, first_ids, sort_positions = tail_page
+            has_more = True
+        else:
+            fetched = _display_set(holder, sql, session_ids) if display else holder._read_all(sql, session_ids)
+            first_ids, sort_positions = {}, {}
+            deduped = _dedupe_display_generations(
+                holder, fetched, drop_removed=display, drop_model_only=display,
+                first_ids=first_ids, sort_positions=sort_positions,
+            )
+            if omit_tool_outputs:
+                deduped = [row for row in deduped if not is_plain_tool_output(row)]
+            selected, has_more = slice_lineage_rows(
+                deduped, first_ids, sort_positions,
+                limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
+            )
+        if with_pagination and latest and has_more and selected:
+            oldest_id = int(selected[0]["id"])
+            next_cursor = TranscriptCursor.for_lineage(
+                position=int(sort_positions.get(oldest_id, oldest_id)),
+                durable_id=MessageId(int(first_ids.get(oldest_id, oldest_id))),
+                view=view,
+                lineage_root=SessionId(session_ids[0]),
+            )
     if tool_preview_chars is not None and selected:
         from persistence.sqlite.conversation._store.uid_projection import with_timestamp
         stamps = {r["id"]: r["timestamp"] for r in selected}
