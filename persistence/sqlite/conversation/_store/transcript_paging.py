@@ -115,25 +115,32 @@ def _read_lineage_page(
     extra_whole_tool_names: frozenset[str],
 ) -> tuple[list[Any], bool, Optional[TranscriptCursor]]:
     sql = _lineage_rows_sql("*", session_ids, active_clause)
-    fetched = _display_set(holder, sql, session_ids) if display else holder._read_all(sql, session_ids)
-    first_ids: dict[int, int] = {}
-    sort_positions: dict[int, int] = {}
-    deduped = _dedupe_display_generations(
-        holder, fetched, drop_removed=display, first_ids=first_ids, sort_positions=sort_positions,
-    )
-    selected, has_more = _slice_lineage_rows(
-        deduped, first_ids, sort_positions,
-        limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
-    )
+    selected = None
+    has_more = False
     next_cursor: Optional[TranscriptCursor] = None
-    if with_pagination and latest and has_more and selected:
-        oldest_id = int(selected[0]["id"])
-        next_cursor = TranscriptCursor.for_lineage(
-            position=int(sort_positions.get(oldest_id, oldest_id)),
-            durable_id=MessageId(int(first_ids.get(oldest_id, oldest_id))),
-            view=view,
-            lineage_root=SessionId(session_ids[0]),
+    if display and limit is not None and not with_pagination and before_cursor is None:
+        # A page of a long lineage: the kept projection, not every row's body again.
+        from persistence.sqlite.conversation._store.lineage_page import lineage_display_page
+        selected = lineage_display_page(holder, sql, session_ids, limit=limit, offset=offset, latest=latest)
+    if selected is None:
+        fetched = _display_set(holder, sql, session_ids) if display else holder._read_all(sql, session_ids)
+        first_ids: dict[int, int] = {}
+        sort_positions: dict[int, int] = {}
+        deduped = _dedupe_display_generations(
+            holder, fetched, drop_removed=display, first_ids=first_ids, sort_positions=sort_positions,
         )
+        selected, has_more = _slice_lineage_rows(
+            deduped, first_ids, sort_positions,
+            limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
+        )
+        if with_pagination and latest and has_more and selected:
+            oldest_id = int(selected[0]["id"])
+            next_cursor = TranscriptCursor.for_lineage(
+                position=int(sort_positions.get(oldest_id, oldest_id)),
+                durable_id=MessageId(int(first_ids.get(oldest_id, oldest_id))),
+                view=view,
+                lineage_root=SessionId(session_ids[0]),
+            )
     if tool_preview_chars is not None and selected:
         selected_ids = [int(r["id"]) for r in selected]
         selected = holder._read_retrying_ioerr(lambda conn: fetch_rows_by_ids_with_preview(
