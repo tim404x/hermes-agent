@@ -1394,9 +1394,15 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
     if len(session_ids) > 1:
         display = include_compacted and not include_inactive
         sql = _lineage_rows_sql("*", session_ids, active_clause)
-        rows = _dedupe_display_generations(holder, _display_set(holder, sql, session_ids) if display
-                                           else holder._read_all(sql, session_ids), drop_removed=display)
-        rows = rows[::-1][offset:][:limit][::-1] if latest else rows[offset:][:limit]
+        rows = None
+        if display and limit is not None:
+            # A page of a long lineage: the kept projection, not every row's body again.
+            from persistence.sqlite.conversation._store.lineage_page import lineage_display_page
+            rows = lineage_display_page(holder, sql, session_ids, limit=limit, offset=offset, latest=latest)
+        if rows is None:
+            rows = _dedupe_display_generations(holder, _display_set(holder, sql, session_ids) if display
+                                               else holder._read_all(sql, session_ids), drop_removed=display)
+            rows = rows[::-1][offset:][:limit][::-1] if latest else rows[offset:][:limit]
         if tool_preview_chars is not None and rows:
             selected_ids = [int(r["id"]) for r in rows]
             rows = holder._read_retrying_ioerr(lambda conn: fetch_rows_by_ids_with_preview(
