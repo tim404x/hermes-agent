@@ -36,7 +36,7 @@ import anyio
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
-from hermes_cli.session_listing import subagent_listing_scope
+from hermes_cli.session_listing import subagent_listing_scope, with_internal_listing_excludes
 from hermes_cli.web_deps import late
 from hermes_cli.config import get_process_hermes_home
 from hermes_cli.isolated_scope import scope_to_launch_profile
@@ -759,10 +759,13 @@ def _profiles_sessions_payload(
         if use_profile_cache:
             db_path, profile_fp = _profile_entry_fingerprint(name, home)
             if db_path is not None and db_path.exists():
-                subagent_scope = subagent_listing_scope(
+                include_sub, excl_sub = subagent_listing_scope(
                     home, source=source_filter, sources=sources_filter,
                     exclude_sources=exclude_sources_filter)
-                include_sub, excl_sub = subagent_scope
+                if not exclude_sources_filter:
+                    excl_sub = with_internal_listing_excludes(
+                        excl_sub, source=source_filter, sources=sources_filter)
+                subagent_scope = (include_sub, excl_sub)
                 cache_key = (
                     f"sess:{db_path}", (managed_fp, profile_fp), limit, offset, min_messages,
                     archived, order, source or "", sources or "", exclude_sources or "",
@@ -777,11 +780,15 @@ def _profiles_sessions_payload(
                     continue
 
         def _read(store, name=name, home=home, cache_key=cache_key, subagent_scope=subagent_scope):
-            include_subagents, exclude = (
-                subagent_scope if subagent_scope is not None
-                else subagent_listing_scope(
+            if subagent_scope is not None:
+                include_subagents, exclude = subagent_scope
+            else:
+                include_subagents, exclude = subagent_listing_scope(
                     home, source=source_filter, sources=sources_filter,
-                    exclude_sources=exclude_sources_filter))
+                    exclude_sources=exclude_sources_filter)
+                if not exclude_sources_filter:
+                    exclude = with_internal_listing_excludes(
+                        exclude, source=source_filter, sources=sources_filter)
             scoped = {**filters, "exclude_sources": exclude, "include_subagents": include_subagents}
             rows = _session_rows(
                 store, limit=None if row_filter.active else per_profile, offset=0,
@@ -890,6 +897,8 @@ def _sidebar_sessions_payload(
         source, exclude = slice_scope[key]
         # Only recents takes subagent runs (sessions.show_subagents); cron/messaging keep shape.
         include_subagents, exclude = recents_subagents if key == "recents" else (False, exclude)
+        if key != "cron" and not slice_scope[key][1]:
+            exclude = with_internal_listing_excludes(exclude)
         # include_pinned: a pinned conversation must reach the sidebar even when it has aged
         # past the window, or its Pinned row renders empty.
         return _session_rows(
