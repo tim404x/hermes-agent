@@ -222,7 +222,7 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
     home = _agent_home(agent)
     try:
         from bots.roster_probe import (
-            BOT_CHAT_TITLE, NO_REPLY_MARKER, _display_name, _handle, _hermes_root, _peers,
+            BOT_CHAT_TITLE, MAIN_CHAT_MARKER, NO_REPLY_MARKER, _display_name, _handle, _hermes_root, _peers,
             _profile_name as _self_profile_name, _roster, is_bot_mode_managed,
         )
 
@@ -266,6 +266,10 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
     if want_route not in ("", ROUTE_OVERRIDE_MAIN):
         return _err(f"route must be '{ROUTE_OVERRIDE_MAIN}' or omitted, not {route!r}. Nothing was sent.")
     route_override, route_note = _main_route_override(want_route, agent)
+    if route_override == ROUTE_OVERRIDE_MAIN and len(body) + len(MAIN_CHAT_MARKER) + 1 > MESSAGE_MAX_CHARS:
+        # The main-chat marker rides inside the receiver's attribution headroom: keep the total bound.
+        return _err(f"message too long for route='main' ({len(body)} chars > "
+                    f"{MESSAGE_MAX_CHARS - len(MAIN_CHAT_MARKER) - 1}). Send the essentials; nothing was sent.")
     sender = replace(sender, route_override=route_override, route_note=route_note)
 
     from bots.dm_coordination import split_targets
