@@ -161,7 +161,7 @@ def probe(base, source):
             found = notes()
             assert len(found) == 1 and noted() == [], found
             assert found[0][0] == 'process_complete', found
-            assert str(found[0][1]).startswith('Background Process Finished: '), found
+            assert str(found[0][1]).endswith(' finished') and '/' not in str(found[0][1]), found
             assert len(set(pids)) == 3 and epochs == sorted(set(epochs))
             print(json.dumps({'pids': pids, 'epochs': epochs, 'ledger': rows(),
                               'model_inputs': texts, 'lost_producer_ack': True}))
