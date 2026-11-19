@@ -6,6 +6,7 @@ import re
 from contextlib import contextmanager
 from functools import partial
 from itertools import takewhile
+from session_rules.preview_text import display_preview_text
 from session_rules.turns import (
     HOOK_WAKE_PREFIX, STEER_DISPLAY_KIND, describe_skill_invocation, flatten_message_text, project_compaction_message_for_display,
     steer_display_text, steer_marker_text, user_originated_turn_view,
@@ -68,7 +69,12 @@ def _prompt_text(content, display_kind, summary, display_metadata, api_content=N
 
 
 def _prompt_preview(db, content, display_kind, summary, display_metadata):
-    text = " ".join(_prompt_text(content, display_kind, summary, display_metadata).split())
+    text = _prompt_text(content, display_kind, summary, display_metadata)
+    if not text:
+        return ""
+    text = display_preview_text(text)
+    if not text:
+        return ""
     return text if len(text) <= 120 else text[:119].rstrip() + "…"
 
 
