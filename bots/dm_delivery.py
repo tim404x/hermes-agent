@@ -306,6 +306,7 @@ def _deliver_local(profile: str, profile_home: Path, content: str, *, author: di
 
     delivery = dict(author=author, roster=roster, task_id=task_id, agent=agent, wake=wake)
     if route_override == ROUTE_MAIN:
+        content = mark_main_chat(content)
         ack = json.loads(_start_delivery([_hermes_cli(), "-p", profile], content, f"@{_handle(profile, roster)}",
                                          stdin_file=False, profile_home=profile_home, author=author,
                                          task_id=task_id, agent=agent, wake=wake))
@@ -334,6 +335,25 @@ def _deliver_local(profile: str, profile_home: Path, content: str, *, author: di
     return _start_delivery([_hermes_cli(), "-p", profile], content, f"@{_handle(profile, roster)}",
                            stdin_file=False, profile_home=profile_home, author=author, task_id=task_id, agent=agent,
                            wake=wake)
+
+
+# The attribution ``message_agent_tool`` prefixes ("Message from 🤖 <name> (@<handle>): ").
+_ATTRIBUTION_RE = re.compile(r"Message from [^\n]*?\(@[^)\s]+\): ")
+
+
+def mark_main_chat(content: str) -> str:
+    """``content`` with ``MAIN_CHAT_MARKER`` after its attribution and any notify-only marker: the
+    receiving bot answers the user who asked for the main chat, and the Desktop shows that answer
+    unfolded. A delivery without the attribution is returned unchanged."""
+    from tools.bot_mode_probe import MAIN_CHAT_MARKER, NO_REPLY_MARKER
+
+    match = _ATTRIBUTION_RE.match(content)
+    if match is None or MAIN_CHAT_MARKER in content:
+        return content
+    head, rest = match.group(0), content[match.end():]
+    if rest.startswith(NO_REPLY_MARKER):
+        head, rest = head + NO_REPLY_MARKER + " ", rest[len(NO_REPLY_MARKER):].lstrip(" ")
+    return f"{head}{MAIN_CHAT_MARKER} {rest}"
 
 
 def _with_route_note(raw_ack: str, note: str) -> str:
