@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from contextlib import contextmanager
 from itertools import takewhile
+from session_rules.preview_text import display_preview_text
 from session_rules.turns import (
     STEER_DISPLAY_KIND, flatten_message_text, project_compaction_message_for_display, steer_marker_text,
     user_originated_turn_view,
@@ -57,8 +58,10 @@ def _prompt_preview(db, content, display_kind, summary, display_metadata):
             for part in content if isinstance(part, (str, dict)))
     if not isinstance(content, str):
         return ""
-    text = " ".join(content.split())
-    if not text or _SYNTHETIC_PROMPT.match(text):
+    if _SYNTHETIC_PROMPT.match(content):
+        return ""
+    text = display_preview_text(content)
+    if not text:
         return ""
     return text if len(text) <= 120 else text[:119].rstrip() + "…"
 
