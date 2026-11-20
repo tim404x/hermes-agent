@@ -153,6 +153,29 @@ def job_has_monitor(job: dict) -> bool:
     return bool(_field(job, "monitor_script") or _field(job, "monitor_url"))
 
 
+@dataclass
+class MonitorPeek:
+    """One read-only monitor evaluation (``peek_monitor``): nothing is persisted."""
+
+    ok: bool
+    unchanged: bool = False
+    first_run: bool = False
+    output_hash: Optional[str] = None
+    error: Optional[str] = None
+
+
+def peek_monitor(job: dict) -> MonitorPeek:
+    """Compare the source output with the stored hash without updating the hash or snapshot."""
+    ok, output = _run_monitor_source(job)
+    if not ok:
+        return MonitorPeek(ok=False, error=output)
+    new_hash = hash_monitor_output(output)
+    raw_state = job.get("monitor_state")
+    last_hash = raw_state.get("last_output_hash") if isinstance(raw_state, dict) else None
+    return MonitorPeek(ok=True, unchanged=last_hash is not None and new_hash == last_hash,
+                       first_run=last_hash is None, output_hash=new_hash)
+
+
 def check_monitor(job: dict, *, commit: bool = True) -> MonitorOutcome:
     """Run the monitor source and decide whether the agent should run.
 
