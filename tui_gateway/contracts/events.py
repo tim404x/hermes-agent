@@ -365,6 +365,9 @@ class MessageCompletePayload(Payload):
     #: ``display.runtime_footer`` of this reply. ``text`` ends with it (blank line before it); the reply's
     #: stored row keeps it as ``display_metadata.runtime_footer``, so a viewer that draws it itself strips it.
     runtime_footer: str | None = None
+    #: The turn chose silence where it may (a machinery wake, the Bot Chat): it shows nothing, so a
+    #: client raises no completion toast, sound or unread mark for it either.
+    silent: bool | None = None
 
 
 event("message.complete", MessageCompletePayload, doc="The turn ended: final text, usage and outcome.")
