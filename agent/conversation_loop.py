@@ -348,6 +348,11 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
         append_message(messages, {"role": "assistant", "content": visible} if visible else hidden_interrupt_placeholder_row())
     # Transcript shows the user's own words; the provider replays the scaffolded form.
     row = {"role": "user", "content": text, "api_content": correction}
+    # A steer upgraded to a redirect (display.steer_cancels_model_call) carries the steer marker:
+    # keep the steer row's display kind so renderers and the alternation repair treat it as one.
+    from agent.prompt_builder import STEER_DISPLAY_KIND, STEER_MARKER_OPEN
+    if text.startswith(STEER_MARKER_OPEN):
+        row["display_kind"] = STEER_DISPLAY_KIND
     from agent.interrupt_control import stage_redirect_row
     from agent.voice_turn_route import flag_spoken_redirect
     staged_row = flag_spoken_redirect(agent, row)
