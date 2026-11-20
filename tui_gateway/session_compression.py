@@ -8,6 +8,8 @@ import contextlib
 import logging
 from typing import TYPE_CHECKING, Any
 
+from utils import is_truthy_value
+
 from .method_ctx import bind_module
 
 if TYPE_CHECKING:
@@ -174,6 +176,18 @@ def _sync_plugin_engine_live_config(agent: Any, cfg: dict, engine: Any, threshol
     agent._config_context_length = new_ctx
 
 
+def _apply_live_prepare_ahead(cc: ContextCompressor, compression: dict) -> None:
+    """Keep prepared work while enabled; discard it when the setting is disabled or removed."""
+    want = is_truthy_value(compression.get("prepare_ahead"), default=False)
+    current = getattr(cc, "prepared_compaction", None)
+    if want and current is None:
+        from agent.prepared_compaction import PreparedCompaction
+        cc.prepared_compaction = PreparedCompaction()
+    elif not want and current is not None:
+        current.discard("prepare_ahead turned off")
+        cc.prepared_compaction = None
+
+
 def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
     """Update a live session's compressor in place from config.yaml. Every adopted key has UNSET semantics:
     a removed key restores the normalized default (or model-derived value) through the construction
@@ -212,6 +226,7 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
         return
     cc.apply_config(**_live_compressor_knobs(agent, compression, thresholds))
     _sync_live_context_length_pin(agent, cfg, cc)
+    _apply_live_prepare_ahead(cc, compression)
 
 
 def _live_compressor_knobs(agent: Any, compression: dict, thresholds: dict[str, float]) -> dict[str, Any]:
