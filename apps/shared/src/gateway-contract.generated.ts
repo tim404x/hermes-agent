@@ -6966,6 +6966,7 @@ export interface MessageCompletePayload {
   unsaved?: string | null
   silent?: boolean | null
   runtime_footer?: string | null
+  silent?: boolean | null
 }
 /** ``prompt_turn._result_status``. */
 export type TurnStatus = 'complete' | 'error' | 'interrupted'

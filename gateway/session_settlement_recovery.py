@@ -120,6 +120,8 @@ def completion_payload(row, settled, response, captured):
         if isinstance(captured_result.get('last_reasoning'), str) and captured_result['last_reasoning'].strip():
             complete['reasoning'] = captured_result['last_reasoning'].strip()
         _add_runtime_footer(complete, captured_result)
+        if captured_result.get('silent') is True and complete['status'] == 'complete':
+            complete['silent'] = True
     if complete.get('text') and complete['text'] == captured_result.get('stored_notice'):
         # The chat already holds this line as its own row; as the turn's reply it would show twice.
         complete['text'] = complete['content'] = ''
