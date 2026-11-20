@@ -968,7 +968,8 @@ def _is_untyped_scaffold_notice(message) -> bool:
 
 
 def _project_for_display(messages: list, *, home=None, inline_images: bool = True, bot_brief=None,
-                         silence_ok_session: bool = False, opener: Optional[dict] = None) -> list:
+                         silence_ok_session: bool = False, opener: Optional[dict] = None,
+                         image_refs: bool = False, replay_fields: bool = True) -> list:
     """Replace compaction summaries with their display-only projection and hide untyped
     gateway-scaffold notices.
 
@@ -1005,6 +1006,7 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
             return message
 
     from session_rules.voice_transcripts import without_voice_transcript
+    from hermes_cli.session_page_lean import lean_page_message
 
     projected_messages = []
     for message in messages:
@@ -1013,6 +1015,10 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
         # original parts are still available.
         sent = (typed_ask_view(project_compaction_message_for_display(message))
                 if message.get("role") == "user" else None)
+        # Opt-in lean page (the Desktop): no inline copy of a referenced image, no replay blobs.
+        message = lean_page_message(message, image_refs=image_refs, replay_fields=replay_fields)
+        if sent is not None:
+            sent = lean_page_message(sent, image_refs=image_refs, replay_fields=replay_fields)
         if coerce is not None:
             message = coerce(message)
             sent = None if sent is None else coerce(sent)
@@ -1214,6 +1220,7 @@ async def get_session_messages(
     include_compacted: bool = Query(False), inline_images: bool = Query(True),
     tool_preview_chars: _ToolPreviewChars = None,
     before_cursor: Optional[str] = None, omit_tool_outputs: bool = False,
+    image_refs: bool = Query(False), replay_fields: bool = Query(True),
     request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
@@ -1268,7 +1275,8 @@ async def get_session_messages(
         _queue_display_index_heal(request, profile, *heal)
     projected_messages = await _on_transcript_pool(
         _project_for_display, messages, home=_history_profile_home(profile),
-        inline_images=inline_images, bot_brief=brief, silence_ok_session=bot_chat, opener=opener)
+        inline_images=inline_images, bot_brief=brief, silence_ok_session=bot_chat, opener=opener,
+        image_refs=image_refs, replay_fields=replay_fields)
     pagination = {
         "limit": _limit,
         "offset": offset,
@@ -1341,6 +1349,7 @@ async def get_session_messages_around(
     session_id: str, row_id: int = Query(..., ge=1), profile: Optional[str] = None,
     limit: int = Query(120, ge=1, le=120),
     tool_preview_chars: _ToolPreviewChars = None,
+    image_refs: bool = Query(False), replay_fields: bool = Query(True),
 ):
     """Bounded display page starting at a timeline prompt; no intervening payloads."""
     owner = _serving_profile(profile)
@@ -1361,7 +1370,8 @@ async def get_session_messages_around(
     result = await _on_transcript_pool(_with_db, profile, _read, read_only=True)
     brief = result.pop("bot_brief", None)
     result["messages"] = await _on_transcript_pool(
-        _project_for_display, result["messages"], home=_history_profile_home(profile), bot_brief=brief)
+        _project_for_display, result["messages"], home=_history_profile_home(profile), bot_brief=brief,
+        image_refs=image_refs, replay_fields=replay_fields)
     return result
 
 
