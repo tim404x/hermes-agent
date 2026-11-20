@@ -147,7 +147,11 @@ class _FakeStore:
         page = PromptPage(messages=(_WireRow(row),), row_id=1, limit=120, returned=1, offset=0, total=1,
                           has_older=False, has_newer=False)
         transcript_page = TranscriptPage(rows=(_WireRow(row),), has_more=False, next_cursor=None)
-        self.sessions = SimpleNamespace(resolve_id=lambda sid: sid, get=lambda sid: SimpleNamespace(profile_name=None))
+        self.sessions = SimpleNamespace(
+            resolve_id=lambda sid: sid,
+            get=lambda sid: SimpleNamespace(profile_name=None),
+            get_title=lambda sid: None,
+        )
         self.bindings = SimpleNamespace(binding_marks=lambda sid: SimpleNamespace(policy=False))
         self.lineage = SimpleNamespace(resolve_resume_target=lambda sid: sid)
         self.messages = SimpleNamespace(read_transcript=lambda *args, **kwargs: (_WireRow(row),),
