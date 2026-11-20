@@ -26711,6 +26711,18 @@
             ],
             "default": null,
             "title": "Unsaved"
+          },
+          "silent": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Silent"
           }
         },
         "title": "MessageCompletePayload",
