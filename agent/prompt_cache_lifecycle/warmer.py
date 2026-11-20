@@ -1153,25 +1153,29 @@ def cache_touch_snapshot(agent: Any) -> tuple[Any, Optional[float]]:
 
 
 _SESSION_TOTALS_LOCK_GUARD = threading.Lock()
+_SESSION_TOTALS_FALLBACK = threading.RLock()  # an agent that takes no attribute: one shared lock, still exclusive
+_RLOCK_TYPE = type(threading.RLock())
 
 
 def session_totals_lock(agent: Any) -> Any:
     """Stable per-agent ``threading.RLock`` held by ``reset_session_state``, the prompt-cache
     warmer, and every concurrent session-totals writer (keep-alives, MoA advisor callbacks,
-    response accounting). Identity is preserved before and after warmer creation."""
+    finishing subagent batches, response accounting). Identity is preserved before and after warmer creation."""
     lock = getattr(agent, "_session_totals_lock", None)
+    if isinstance(lock, _RLOCK_TYPE):
+        return lock
     if lock is None:
         warmer = getattr(agent, "_prompt_cache_warmer", None)
         if warmer is not None:
             return warmer._lock
-        with _SESSION_TOTALS_LOCK_GUARD:
-            lock = getattr(agent, "_session_totals_lock", None)
-            if lock is None:
-                lock = threading.RLock()
-                try:
-                    agent._session_totals_lock = lock
-                except (AttributeError, TypeError):
-                    return lock
+    with _SESSION_TOTALS_LOCK_GUARD:
+        lock = getattr(agent, "_session_totals_lock", None)
+        if not isinstance(lock, _RLOCK_TYPE):
+            lock = threading.RLock()
+            try:
+                agent._session_totals_lock = lock
+            except (AttributeError, TypeError):
+                return _SESSION_TOTALS_FALLBACK
     return lock
 
 
