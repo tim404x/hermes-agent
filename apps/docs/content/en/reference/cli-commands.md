@@ -1996,6 +1996,7 @@ Subcommands:
 | `set-journal-mode <wal\|delete>` | Convert `state.db` (or another store with `--db`) between WAL and DELETE journal modes offline; every Hermes process must be stopped. |
 | `clean-markers` | Permanently clear stale tool-call marker content left in sessions from older versions. A timestamped `state.db` backup is taken first (`--no-backup` skips it); `--dry-run` reports the affected row count. |
 | `retitle-skills` | Regenerate titles for sessions opened with a `/skill`, using what the user actually typed; lists changes unless `--apply` is passed. |
+| `open-tab <session-id> [--title T] [--by BOT]` | Show a chat as a Desktop task tab under this profile's Bot (the side-window stamp `message_agent` writes); `--title` also sets the tab label, `--by` records the Bot that opened it. The chat's routing is unchanged. See [Sessions → Open a Chat as a Desktop Task Tab](../user-guide/sessions.md#open-a-chat-as-a-desktop-task-tab). |
 
 ## `hermes insights`
 
