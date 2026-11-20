@@ -89,6 +89,7 @@ SESSION_RECORD_DEFAULTS: dict[str, Any] = {
     "project_id": None,
     "fork_after_row_id": None,
     "project_pinned_at": None,  # fork carry "pin in project" (c5d207fc69)
+    "side_window_json": None,  # fork carry "bot-mode side windows"
 }
 
 
