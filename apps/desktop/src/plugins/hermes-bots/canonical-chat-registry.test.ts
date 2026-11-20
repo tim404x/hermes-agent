@@ -347,10 +347,58 @@ describe('a failed lookup fails CLOSED — never "no chat exists"', () => {
 
     const { openBotCanonicalChat } = await loadModule()
 
+    // Paint-first (bot-switch-speed) + upstream #130980: the roster's live Bot Chat
+    // opens immediately at its tip while the registry probe confirms it, and never mints.
     await expect(openBotCanonicalChat(bot)).resolves.toEqual({ openedId: 'forever-tip', registryId: 'forever-chat' })
     expect(hostMock.openSession).toHaveBeenCalledWith('forever-tip', expect.objectContaining({ profile: 'ops' }))
+    expect(hostMock.openSession.mock.calls.map(([id]) => id)).toEqual(['forever-tip'])
     expect(calls.some(call => call.method === 'session.create')).toBe(false)
     expect(calls.find(call => call.method === 'session.info')?.params).toEqual({ session_id: 'forever-chat' })
+  })
+
+  it('rejects without minting when neither the registry nor the roster row opens', async () => {
+    hostMock.openSession.mockRejectedValue(new Error('backend restarting'))
+
+    const calls = respondWith(method => {
+      if (method === 'session.list') {
+        return { sessions: [] }
+      }
+
+      if (method === 'session.info') {
+        throw new Error('backend restarting')
+      }
+
+      throw new Error(`must not call ${method}`)
+    })
+
+    const bot = { canonical_session: { id: 'forever-chat' }, name: 'ops' } as RosterRow
+    const { openBotCanonicalChat } = await loadModule()
+
+    await expect(openBotCanonicalChat(bot)).rejects.toThrow(/Could not confirm ops's Bot Chat registry/)
+    expect(calls.some(call => call.method === 'session.create')).toBe(false)
+  })
+
+  it('keeps registry-first for a new-tab open', async () => {
+    const calls = respondWith(method => {
+      if (method === 'session.list') {
+        return { sessions: [] }
+      }
+
+      if (method === 'session.info') {
+        throw new Error('backend restarting')
+      }
+
+      return {}
+    })
+
+    const bot = { canonical_session: { id: 'forever-chat' }, name: 'ops' } as RosterRow
+    const { openBotCanonicalChat } = await loadModule()
+
+    await expect(openBotCanonicalChat(bot, { intent: 'tab' })).rejects.toThrow(
+      /Could not confirm ops's Bot Chat registry/
+    )
+    expect(calls.some(call => call.method === 'session.create')).toBe(false)
+    expect(hostMock.openSession).not.toHaveBeenCalled()
   })
 
   it('refuses to mint when the roster-id probe itself throws', async () => {
@@ -373,8 +421,11 @@ describe('a failed lookup fails CLOSED — never "no chat exists"', () => {
     const bot = { canonical_session: { id: 'forever-chat' }, name: 'ops' } as RosterRow
     const { openBotCanonicalChat } = await loadModule()
 
-    await expect(openBotCanonicalChat(bot)).rejects.toThrow(/Could not confirm ops's Bot Chat registry/)
+    // Paint-first: the roster's own row opened, so a probe that throws keeps
+    // it on screen instead of reporting a failure over it. Still no mint.
+    await expect(openBotCanonicalChat(bot)).resolves.toEqual({ openedId: 'forever-chat', registryId: 'forever-chat' })
     expect(calls.some(call => call.method === 'session.create')).toBe(false)
+    expect(hostMock.openSession.mock.calls.map(([id]) => id)).toEqual(['forever-chat'])
   })
 })
 
