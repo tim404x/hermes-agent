@@ -2437,13 +2437,19 @@ def run_job(
         owner_execution = None
     from cron.scheduler_authority import job_executes_in_gateway, run_canonical_job
     if job_executes_in_gateway(job) and owner_execution is None:
+        _admission = None
         if not job.get("no_agent"):
-            from cron.monitor_preadmit import preadmit_monitor_gate
-            _unchanged = preadmit_monitor_gate(job, extra_prompt=extra_prompt, cancel_event=cancel_event)
+            from cron.monitor_preadmit import preadmit_monitor_decision
+            _unchanged, _admission = preadmit_monitor_decision(
+                job, extra_prompt=extra_prompt, cancel_event=cancel_event)
             if _unchanged is not None:
                 return _unchanged
-        return run_canonical_job(job, extra_prompt=extra_prompt, cancel_event=cancel_event,
-                                 execution_id=execution_id)
+        try:
+            return run_canonical_job(job, extra_prompt=extra_prompt, cancel_event=cancel_event,
+                                     execution_id=execution_id)
+        finally:
+            if _admission is not None:
+                _admission.after()
     job_id = job["id"]
     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
 
