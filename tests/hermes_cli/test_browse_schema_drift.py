@@ -218,6 +218,7 @@ def _drop_session_column(path, column):
         # SQLite refuses DROP COLUMN while an index references it; a pre-column store has neither.
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
         omit_session_list_revision(conn)
+        conn.execute("DROP INDEX IF EXISTS idx_sessions_pinned")
         conn.execute(f"ALTER TABLE sessions DROP COLUMN {column}")
         conn.commit()
 
