@@ -513,6 +513,7 @@ class _Resume:
 
     inline_images = True  # class default so a ``__new__``-built ctx (tests) projects the full form
     persistence = None  # the storage handle beside ``db``, released by the handler unless handed on
+    found = None  # the stored row ``_resume_locate`` resolved (its title says Bot Chat)
 
     def __init__(self, rid, params: dict, target: str) -> None:
         self.rid, self.params, self.target = rid, params, target
@@ -574,8 +575,10 @@ class _Resume:
         return _resume_child_history(self.persistence, self.target, repair=repair)
 
     def messages(self, display: list) -> list:
+        from tools.bot_mode_probe import BOT_CHAT_TITLE
         return [] if self.omit_messages else _history_to_messages(
-            display, profile_home=self.profile_home, image_urls=self.inline_images)
+            display, profile_home=self.profile_home, image_urls=self.inline_images,
+            silence_ok_session=((self.found or {}).get("title") or "").strip() == BOT_CHAT_TITLE)
 
     def read_history(self) -> tuple:
         """One lineage SELECT, two projections: model-fed copy alternation-repaired (healed once
@@ -1888,7 +1891,8 @@ def _(rid, params: dict, session: dict) -> dict:
                         row_session, ConversationRequest(include_lineage=True, include_row_ids=True))]
                 with contextlib.suppress(Exception):
                     fork_after_row_id = (rec := persistence.sessions.get(row_session)) and rec.fork_after_row_id
-    payload = {"count": len(history), "messages": _history_to_messages(history, profile_home=session.get("profile_home"))}
+    payload = {"count": len(history), "messages": _history_to_messages(
+        history, profile_home=session.get("profile_home"), silence_ok_session=_is_bot_mode_session(session))}
     return _ok(rid, {**payload, **({"fork_after_row_id": fork_after_row_id} if fork_after_row_id is not None else {})})
 
 @_session_method("session.undo", live=True)
