@@ -17,6 +17,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from agent.ack_first import consume_ack_first_note
 from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.wire_projection import project_tool_calls
@@ -1179,9 +1180,9 @@ def _merge_gateway_notes(
 ) -> str:
     """Must-deliver per-turn notes ride the user-message injection channel (one-shot) so the
     ephemeral system prompt stays byte-stable: the spoken-turn note, the gateway's staged notes, plugin go-live notices no
-    tool result carried, then the surface-switch correction. Multimodal (list) content can't take the
-    string sidecar — append a durable text part instead, except the memory note, which must not become
-    the user's text (``_stamp_multimodal_memory_note``)."""
+    tool result carried, then surface, skills, cron, and memory updates, with the ack-first ask last.
+    Multimodal turns carry these notes as a durable text part except for the memory note, which stays
+    in the API sidecar (``_stamp_multimodal_memory_note``)."""
     forward_lsp_verdicts(agent)  # late LSP verdicts on last turn's edits ride the plugin-notice queue
     _gw_turn_content = (
         messages[current_turn_user_idx].get("content")
@@ -1193,7 +1194,8 @@ def _merge_gateway_notes(
         part for part in (spoken_note, consume_gateway_turn_context_notes(agent), pop_plugin_notices(agent),
                           consume_surface_switch_note(agent), consume_skills_index_note(agent),
                           consume_cron_session_notes(agent, turn_start_session_id),
-                          "" if isinstance(_gw_turn_content, list) else _pop_turn_note(agent, "_memory_note")) if part
+                          "" if isinstance(_gw_turn_content, list) else _pop_turn_note(agent, "_memory_note"),
+                          consume_ack_first_note(agent)) if part
     )
     if not _turn_notes:
         return plugin_user_context
