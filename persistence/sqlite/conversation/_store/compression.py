@@ -333,9 +333,16 @@ def _publish_child_session_row(holder: StoreHolder, conn, parent, *, parent_sess
                    system_prompt_hash, tool_names,
                    parent_session_id, cwd, git_branch, git_repo_root,
                    profile_name, user_id, session_key, chat_id, chat_type,
-                   thread_id, display_name, origin_json, pinned, started_at,
+                   thread_id, display_name, origin_json, side_window_json, pinned, started_at,
                    archived, auto_archived, project_id, turn_started_at
-                ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                ) VALUES (
+                    ?, ?, ?, ?, ?, NULL,
+                    ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?
+                )""",
         (
             child_session_id, source, created_source, model, json.dumps(model_config) if model_config else None,
             system_prompt_hash, parent["tool_names"], parent_session_id, cwd or parent["cwd"], parent["git_branch"],
@@ -343,6 +350,8 @@ def _publish_child_session_row(holder: StoreHolder, conn, parent, *, parent_sess
             profile_name or parent["profile_name"] or _own_profile_name(holder),
             parent["user_id"], parent["session_key"], parent["chat_id"], parent["chat_type"],
             parent["thread_id"], parent["display_name"], parent["origin_json"],
+            # The side-window stamp follows the window across compression; a branch or reset is its own chat.
+            parent["side_window_json"] if continuation else None,
             # The pin is lineage-wide (set_session_pinned); a segment published after it joins it.
             int(parent["pinned"] or 0) if continuation else 0, time.time(),
             # Inherit the lineage's archive state so a manually archived chat stays uniformly
@@ -415,7 +424,7 @@ def _publish_compression_child_on_conn(
     parent = conn.execute(
         """SELECT ended_at, end_reason, cwd, git_branch, git_repo_root,
                       user_id, session_key, chat_id, chat_type,
-                      thread_id, display_name, origin_json, profile_name, tool_names,
+                      thread_id, display_name, origin_json, side_window_json, profile_name, tool_names,
                       archived, auto_archived, pinned, model_config, created_source,
                       project_id, turn_started_at
                FROM sessions WHERE id = ?""",
@@ -650,7 +659,7 @@ def increment_compression_overload_streak(holder: StoreHolder, session_id: str) 
     return holder._execute_write(_do)
 
 
-def _session_turn_lease_key_on_conn(holder: StoreHolder, conn, session_id: str) -> str:
+def _session_turn_lease_key_on_conn(holder: ReadHolder, conn, session_id: str) -> str:
     """Walk compression parents on ``conn`` to the conversation lease key. Must share
     the connection of the lease INSERT/UPDATE/DELETE: a failed lookup must not yield a
     child id the write then persists. Markers bind to ``parent_session_id``. Lock
@@ -753,6 +762,12 @@ def _is_compression_child_row(holder: ReadHolder, child: dict[str, Any]) -> bool
         return False
     parent = get_session(holder, parent_id)
     return bool(parent and parent.get("end_reason") == "compression")
+
+
+def get_compression_lineage_root(holder: ReadHolder, session_id: str) -> str:
+    """Return the oldest compression ancestor without crossing a fork or reset."""
+    with holder._read_ctx() as conn:
+        return _session_turn_lease_key_on_conn(holder, conn, session_id)
 
 
 def get_compression_lineage(holder: ReadHolder, session_id: str) -> list[str]:
