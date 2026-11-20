@@ -23,6 +23,7 @@ from agent.subagents.child_run import (
 )
 from agent.subagents.config import _get_max_async_children
 from agent.subagents.live_log import show_transcript_paths
+from tools.delegate_tool_launch_waves import wait_for_launch_wave
 from agent.subagents.progress import (
     SUBAGENT_FAILURE_STATUSES, _print_completion_line, _quiet, _safe_progress, describe_subagent_failure,
     format_batch_tag,
@@ -154,7 +155,6 @@ def _release_unstarted_child(parent_agent: Any, child: Any, why: str, *, admissi
     _detach_child(parent_agent, child)
     _close_child(child, "Failed to close a subagent that never started")
 
-
 def _release_refused_child(batch: _Batch, child: Any, why: str, *, admission_failed: bool = False) -> None:
     """Release a child whose dispatch was refused. The scheduler refunds an automatic continue's refusal against
     its still-claimed row, so a hand-back must not clear that claim first; a recorded stop still ends it."""
@@ -162,12 +162,22 @@ def _release_refused_child(batch: _Batch, child: Any, why: str, *, admission_fai
         child._delegate_claim = None
     _release_unstarted_child(batch.parent_agent, child, why, admission_failed=admission_failed)
 
-def _run_gated(batch: _Batch, gate: Any, honor_parent_interrupt: bool, i: int, task: dict[str, Any],
+def _run_paced(batch: _Batch, run: Any, honor_parent_interrupt: bool, i: int, task: dict[str, Any],
                child: Any) -> dict[str, Any]:
-    """``batch.run_child`` behind the prompt-cache warm-up gate; a child stopped while it waited never starts.
+    """``run`` once the child's launch wave opens (delegation.launch_wave_size); a child stopped while it
+    waited never starts. A detached (background) unit ignores the parent's turn interrupt, as in ``_run_gated``."""
+    if wait_for_launch_wave(child, batch.parent_agent if honor_parent_interrupt else None):
+        return run(i, task, child)
+    why = "Stopped while waiting for its launch wave"
+    _release_unstarted_child(batch.parent_agent, child, why)
+    return _fabricated_entry(i, "interrupted", why, child)
+
+def _run_gated(batch: _Batch, gate: Any, honor_parent_interrupt: bool, run: Any, i: int, task: dict[str, Any],
+               child: Any) -> dict[str, Any]:
+    """``run`` behind the prompt-cache warm-up gate; a child stopped while it waited never starts.
     A detached (background) unit ignores the parent's turn interrupt, so only the child's own stop skips it."""
     parent = batch.parent_agent if honor_parent_interrupt else None
-    entry = gate.run(child, lambda: batch.run_child(i, task, child), parent=parent)
+    entry = gate.run(child, lambda: run(i, task, child), parent=parent)
     if entry is not None:
         return entry
     why = "Stopped while waiting for the batch's shared prompt cache"
@@ -228,7 +238,9 @@ def _run_children_parallel(batch: _Batch, results: list, *, honor_parent_interru
         from agent.subagents.config import _get_prefix_stagger_seconds
         from agent.subagents.prefix_gate import PrefixCacheGate
         gate = PrefixCacheGate.for_children(batch.children, _get_prefix_stagger_seconds())
-        run = batch.run_child if gate is None else partial(_run_gated, batch, gate, honor_parent_interrupt)
+        run = partial(_run_paced, batch, batch.run_child, honor_parent_interrupt)
+        if gate is not None:  # outermost: a cache follower takes no slot while it waits for its leader
+            run = partial(_run_gated, batch, gate, honor_parent_interrupt, run)
         futures = {executor.submit(contextvars.copy_context().run, run, i, t, child): i for i, t, child in batch.children}
         pending = set(futures)
         while pending:
@@ -260,7 +272,8 @@ def _execute_and_aggregate(batch: _Batch, *, honor_parent_interrupt: bool = True
         batch = replace(batch, live_paths=[])
     results: list = []
     if len(batch.children) == 1:
-        results.append(batch.run_child(*batch.children[0]))
+        run_one = partial(_run_paced, batch, batch.run_child, honor_parent_interrupt)
+        results.append(run_one(*batch.children[0]))
         # A one-child unit has no join to wait on, but everything after the child returns — host-owned finalize,
         # transcript, manifest, then the durable write — is still owner-lifetime: record before any of it (#116000).
         _record_finished_child(batch, results[-1], honor_parent_interrupt)
