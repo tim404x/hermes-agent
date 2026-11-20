@@ -568,4 +568,5 @@ def apply_retry_restarts(
     # Counting every mid-turn correction for the whole turn ended healthy interactive
     # turns on the (max_retries + 1)th message (#128000).
     restart_count = 0
+    agent._steer_cancels_since_response = 0  # debounced steer cancels (interrupt_control)
     return _verdict("fallthrough")

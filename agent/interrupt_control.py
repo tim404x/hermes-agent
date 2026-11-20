@@ -157,6 +157,34 @@ def _ic_codex_method(agent, name: str):
     return method if callable(method) else None
 
 
+_MAX_STEER_CANCELS_PER_RESPONSE = 2
+
+
+def _restore_redirected_steer_parts(agent, parts) -> None:
+    """A redirect that carried steers was dropped (stop / clear / turn-end settle) before the loop
+    applied it: put the steers back at the front of the buffer, unsettled, so the existing drains,
+    turn-end settlement, and hard-stop wipe treat them exactly as if the timer had never fired
+    (no loss, ``withdraw_steer`` still works). Lock order when called under ``_pending_redirect_lock``:
+    ``_pending_redirect_lock -> _pending_steer_lock``."""
+    if not parts:
+        return
+    with _ic_lock(agent, "_pending_steer_lock"):
+        for ticket, _ in parts:
+            if ticket is not None:
+                _steer_fates(agent).pop(ticket, None)
+        _set_steer_parts(agent, list(parts) + _steer_parts(agent))
+
+
+def _cancel_steer_cancel_timer(agent) -> None:
+    """Cancel and invalidate any armed steer-cancel debounce timer (leaf lock ``_steer_cancel_lock``)."""
+    with _ic_lock(agent, "_steer_cancel_lock"):
+        agent._steer_cancel_gen = int(vars(agent).get("_steer_cancel_gen") or 0) + 1
+        timer = vars(agent).pop("_steer_cancel_timer", None)
+        agent._steer_cancel_first_at = None
+    if timer is not None:
+        timer.cancel()
+
+
 def _steer_cancel_eligible(agent) -> bool:
     """A steer may cancel the request only while a model request is in flight, no tool is running
     and the response has not started a tool call (``_model_streaming_tool_call``, set by
@@ -165,6 +193,14 @@ def _steer_cancel_eligible(agent) -> bool:
     if _ic_codex_method(agent, "request_steer") is not None:
         return False
     if getattr(agent, "_executing_tools", False) or getattr(agent, "_model_streaming_tool_call", False):
+        return False
+    # Subagents get steers fanned out from the gateway; only the top-level turn cancels for them.
+    if int(getattr(agent, "_delegate_depth", 0) or 0) > 0:
+        return False
+    # Each cancel is a refunding redirect restart; apply_retry_restarts ends the turn after
+    # max_retries restarts without a response. Two steer cancels per response leave room for an
+    # explicit redirect; later steers wait for the normal drains.
+    if int(vars(agent).get("_steer_cancels_since_response") or 0) >= _MAX_STEER_CANCELS_PER_RESPONSE:
         return False
     active = getattr(agent, "_model_request_active", None)
     return active is not None and active.is_set()
@@ -200,12 +236,17 @@ def _ic_signal_tool_workers(agent, active: bool, **kw) -> None:
 
 
 def _reset_interrupt_flags(agent, *, preserve_redirect: bool) -> None:
-    """Clear the published interrupt state (caller holds ``_pending_redirect_lock``)."""
+    """Clear the published interrupt state (caller holds ``_pending_redirect_lock``).
+    Restores any unapplied redirect-buffered steers atomically under the canonical
+    ``_pending_redirect_lock -> _pending_steer_lock`` lock order."""
     agent._interrupt_requested = False
     agent._interrupt_message = agent._tool_interrupt_reason = None
     getattr(agent, "_hard_interrupt_requested", threading.Event()).clear()
     if not preserve_redirect:
         agent._pending_redirect = None
+        dropped_steer_parts = vars(agent).pop("_pending_redirect_steer_parts", None)
+        vars(agent).pop("_pending_redirect_steer_only", None)
+        _restore_redirected_steer_parts(agent, dropped_steer_parts)
 
 
 def _clear_interrupt_signals(agent) -> None:
@@ -302,6 +343,12 @@ class InterruptControlMixin:
                 _fence(), when_in_flight=False, failure_log="Compression hard-cancel fence admission failed"
             )
             self._pending_redirect = None
+            _dropped_steer_parts = vars(self).pop("_pending_redirect_steer_parts", None)
+            vars(self).pop("_pending_redirect_steer_only", None)
+            # Atomic restoration under canonical lock order (_pending_redirect_lock -> _pending_steer_lock)
+            # so a concurrent _settle_turn_end_steer() or withdraw_steer() cannot see the steers vanish.
+            _restore_redirected_steer_parts(self, _dropped_steer_parts)
+            _cancel_steer_cancel_timer(self)
 
         # Codex watches a private interrupt event rather than Hermes' per-thread flag.
         _request_interrupt = _ic_codex_method(self, "request_interrupt")
@@ -357,28 +404,38 @@ class InterruptControlMixin:
             if preserve_redirect and not _ic_slot(self, "_pending_redirect_lock", "_pending_redirect"):
                 return False
             _reset_interrupt_flags(self, preserve_redirect=preserve_redirect)
+            if hard_cancel:
+                # Hard stop only (see docstring). The comment that used to run unconditionally here
+                # claimed a hard interrupt supersedes the steer — but nothing gated this wipe on
+                # hard_cancel, so a soft clear dropped a live user message with no trace.
+                # Run inside _pending_redirect_lock (canonical order redirect -> steer) so restored
+                # redirect steers and buffered steers drop atomically.
+                _drop_pending_steers(self)
+            if not preserve_redirect:
+                _cancel_steer_cancel_timer(self)
         _clear_interrupt_signals(self)
-        if hard_cancel:
-            # Hard stop only (see docstring). The comment that used to run unconditionally here
-            # claimed a hard interrupt supersedes the steer — but nothing gated this wipe on
-            # hard_cancel, so a soft clear dropped a live user message with no trace.
-            _drop_pending_steers(self)
         return True
 
     def _settle_turn_end_steer(self) -> Optional[str]:
-        """Turn end: read the user's Stop, take the leftover steer and clear the interrupt as ONE step under
-        the lock ``interrupt()`` publishes with. A Stop published first drops the steer (ticketed ones stay
-        withdrawable); one arriving during the step waits and then stays set instead of being cleared with
-        the steer already handed back. Any other interrupt hands back the ticketless steers and keeps
-        ticketed transfers buffered for their owner's ``withdraw_steer``."""
+        """Turn end: read the user's Stop, restore any unapplied redirect-buffered steers, take the
+        leftover steer and clear the interrupt as ONE step under the lock ``interrupt()`` publishes
+        with (canonical lock order ``redirect -> steer``). A Stop published first drops every steer
+        (ticketed ones stay withdrawable); one arriving during the step waits and then stays set
+        instead of being cleared with the steer already handed back. Any other interrupt hands back
+        the ticketless steers and keeps ticketed transfers buffered for their owner's
+        ``withdraw_steer``."""
         with _ic_lock(self, "_pending_redirect_lock"):
             user_stop = is_user_stop(self)
+            dropped_steer_parts = vars(self).pop("_pending_redirect_steer_parts", None)
+            vars(self).pop("_pending_redirect_steer_only", None)
+            _restore_redirected_steer_parts(self, dropped_steer_parts)
             leftover = None if user_stop else self._drain_leftover_steer()
             _reset_interrupt_flags(self, preserve_redirect=False)
             # Inside the lock: a later Stop re-signals the tool threads only after this clear.
             _clear_interrupt_signals(self)
             if user_stop:
                 _drop_pending_steers(self)
+            _cancel_steer_cancel_timer(self)
         return leftover
 
     def steer(self, text: str, *, ticket=None) -> bool:
@@ -442,21 +499,30 @@ class InterruptControlMixin:
             self._steer_cancel_first_at = None
         if not _steer_cancel_eligible(self):
             return False
-        # Lock order steer -> redirect (no path takes them the other way round): the buffer is emptied
-        # only when the redirect was accepted, so a drain can never see the text twice or not at all.
-        with _ic_lock(self, "_pending_steer_lock"):
-            parts = _steer_parts(self)
-            if not parts:
+        # Canonical lock order redirect -> steer (matches _settle_turn_end_steer, interrupt, and
+        # clear_interrupt so concurrent Stop/finalization and debounce can never AB-BA deadlock).
+        # The buffer is emptied only when the redirect is accepted under both locks, and the
+        # redirect remembers the parts so any stop/clear/settlement that drops it restores them
+        # atomically (_restore_redirected_steer_parts). Sockets are aborted after both locks release.
+        with _ic_lock(self, "_pending_redirect_lock"):
+            with _ic_lock(self, "_steer_cancel_lock"):
+                if gen != vars(self).get("_steer_cancel_gen"):
+                    return False  # invalidated by Stop, clear, settlement, or a newer steer
+            if not _steer_cancel_eligible(self):
                 return False
-            from agent.prompt_builder import format_steer_marker
-
-            joined = "\n".join(part_text for _, part_text in parts)
-            if not self._redirect_model_request(format_steer_marker(joined).lstrip()):
-                return False
-            _set_steer_parts(self, [])
-            for ticket, _ in parts:
-                if ticket is not None:
-                    _steer_fates(self)[ticket] = True
+            with _ic_lock(self, "_pending_steer_lock"):
+                parts = _steer_parts(self)
+                if not parts:
+                    return False
+                joined = "\n".join(part_text for _, part_text in parts)
+                if not self._accept_redirect_locked(joined, steer_parts=parts):
+                    return False
+                _set_steer_parts(self, [])
+                for ticket, _ in parts:
+                    if ticket is not None:
+                        _steer_fates(self)[ticket] = True
+                self._steer_cancels_since_response = int(vars(self).get("_steer_cancels_since_response") or 0) + 1
+        self._signal_redirect()
         logger.info(
             "Steer upgraded to redirect: cancelled the in-flight model request to deliver %d message(s)",
             len(parts),
@@ -507,21 +573,46 @@ class InterruptControlMixin:
     def _redirect_model_request(self, cleaned: str) -> bool:
         """Cancel only the in-flight model request and queue ``cleaned`` as the correction the loop
         rebuilds with; False when no model request is in flight (or a hard stop is pending)."""
-        _model_active = getattr(self, "_model_request_active", None)
-        with _ic_lock(self, "_pending_redirect_lock"):
-            if _model_active is None or not _model_active.is_set():
-                return False  # response completed before we got the lock: surface queues a new turn
-            existing = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
-            if self._interrupt_requested and not existing:
-                return False
-            self._pending_redirect = (
-                f"{existing}\n\n[Additional user correction]\n{cleaned}" if existing else cleaned
-            )
-            self._interrupt_requested = True
-            self._interrupt_message = None
-            self._turn_user_intervened = True
+        if not self._accept_redirect(cleaned):
+            return False
+        self._signal_redirect()
+        return True
 
-        # Interrupt only the model request — no fan-out to tool workers / child agents as interrupt() does.
+    def _accept_redirect_locked(self, cleaned: str, *, steer_parts=None) -> bool:
+        """Queue ``cleaned`` as the pending correction if a model request is in flight (caller
+        holds ``_pending_redirect_lock``). ``steer_parts``: the steers this redirect carries
+        (debounced steer cancel); remembered so a stop/clear/settlement that drops the redirect
+        can put them back, and so a redirect made only of steers is delivered as a steer row."""
+        _model_active = getattr(self, "_model_request_active", None)
+        if _model_active is None or not _model_active.is_set():
+            return False  # response completed before we got the lock: surface queues a new turn
+        existing = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
+        if self._interrupt_requested and not existing:
+            return False
+        self._pending_redirect = (
+            f"{existing}\n\n[Additional user correction]\n{cleaned}" if existing else cleaned
+        )
+        if steer_parts:
+            self._pending_redirect_steer_parts = (
+                list(vars(self).get("_pending_redirect_steer_parts") or []) + list(steer_parts)
+            )
+        # A steer row only when every text in the redirect came from steers.
+        self._pending_redirect_steer_only = bool(steer_parts) and (
+            not existing or bool(vars(self).get("_pending_redirect_steer_only"))
+        )
+        self._interrupt_requested = True
+        self._interrupt_message = None
+        self._turn_user_intervened = True
+        return True
+
+    def _accept_redirect(self, cleaned: str, *, steer_parts=None) -> bool:
+        """Queue ``cleaned`` as the pending correction if a model request is in flight (under the
+        redirect lock)."""
+        with _ic_lock(self, "_pending_redirect_lock"):
+            return self._accept_redirect_locked(cleaned, steer_parts=steer_parts)
+
+    def _signal_redirect(self) -> None:
+        """Interrupt only the model request: no fan-out to tool workers / child agents as interrupt() does."""
         _execution_thread_id = getattr(self, "_execution_thread_id", None)
         if _execution_thread_id is not None:
             _set_interrupt(True, _execution_thread_id)
@@ -529,7 +620,6 @@ class InterruptControlMixin:
         else:
             self._interrupt_thread_signal_pending = True
         _ic_abort_active_request(self, "redirect_abort", "Failed to abort request for redirect")
-        return True
 
     def _has_pending_redirect(self) -> bool:
         """Return whether an active-turn redirect is waiting to be applied."""
@@ -541,6 +631,9 @@ class InterruptControlMixin:
         with _ic_lock(self, "_pending_redirect_lock"):
             text = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
             self._pending_redirect = None
+            vars(self).pop("_pending_redirect_steer_parts", None)
+            # Read once by _apply_active_turn_redirect: deliver as a steer row.
+            self._applied_redirect_steer_only = bool(vars(self).pop("_pending_redirect_steer_only", False) and text)
         return text
 
     def _drain_pending_steer(self) -> Optional[str]:
