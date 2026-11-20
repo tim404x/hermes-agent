@@ -334,6 +334,9 @@ class MessageCompletePayload(Payload):
     #: The session store did not take this turn's reply (``storage_errors.classify_persistence_error``
     #: cause, e.g. ``disk``); ``warning`` says so. A viewer offers no resume for it.
     unsaved: str | None = None
+    #: The turn chose silence where it may (a machinery wake, the Bot Chat): it shows nothing, so a
+    #: client raises no completion toast, sound or unread mark for it either.
+    silent: bool | None = None
 
 
 event("message.complete", MessageCompletePayload, doc="The turn ended: final text, usage and outcome.")
