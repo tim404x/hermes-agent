@@ -316,6 +316,16 @@ def _undeclared_error(provider: DelegationProvider, index: int, names: list[str]
             f"{listed}; if this session's delegate_task tool offers {listed}, {fix}.")
 
 
+def _inherited_effort(parent_agent: Any, config: Mapping[str, Any]) -> str:
+    """The level a child runs at when its route sets no ``reasoning_effort``, as the provider reads it
+    (``task["inherited_effort"]``): a level name, ``"none"`` when thinking is off, ``""`` for the provider default."""
+    from tools.delegate_tool_config import _child_reasoning
+    reasoning = _child_reasoning(parent_agent, dict(config), None)
+    if not isinstance(reasoning, dict):
+        return ""
+    return "none" if reasoning.get("enabled") is False else str(reasoning.get("effort") or "").strip().lower()
+
+
 def route_context() -> RouteContext:
     """The delegating turn's :class:`RouteContext`, read in the process running the turn."""
     from agent.session_source import session_source_for, turn_daybreak_surface
@@ -336,7 +346,7 @@ def _takes_context(provider: DelegationProvider) -> bool:
 
 def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]], index: int,
                task: Mapping[str, Any], config: Mapping[str, Any],
-               context: Optional[RouteContext]) -> dict[str, Any]:
+               context: Optional[RouteContext], inherited_effort: str = "") -> dict[str, Any]:
     undeclared = sorted(name for name, value in task.items()
                         if value is not None and name not in declared and name not in RESERVED_TASK_PARAMETERS)
     if undeclared:
@@ -346,7 +356,8 @@ def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]]
         error = _param_error(index, name, value, declared[name])
         if error:
             raise DelegationRouteError(error)
-    payload = {"goal": task.get("goal"), "context": task.get("context"), "index": index, **params}
+    payload = {"goal": task.get("goal"), "context": task.get("context"), "index": index,
+               "inherited_effort": inherited_effort, **params}
     try:
         route_task = cast("Callable[..., dict[str, Any]]", provider.route_task)  # ``context`` only when declared
         routed = route_task(payload, config) if context is None else route_task(payload, config, context=context)
@@ -373,11 +384,12 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
         return [], str(exc)
     declared = _declared_parameters(provider, config)
     context = route_context() if _takes_context(provider) else None
+    inherited_effort = _inherited_effort(parent_agent, config)
     cache: dict[str, TaskRoute] = {}
     routes: list[TaskRoute] = []
     for i, task in enumerate(task_list):
         try:
-            route = _route_one(provider, declared, i, task, config, context)
+            route = _route_one(provider, declared, i, task, config, context, inherited_effort)
             _check_backend_effort(i, route, config)
             request = {name: task[name] for name in declared if task.get(name) is not None}
             task_route = _route_to_task_route(route, parent_agent, cache, config, provider.name)
