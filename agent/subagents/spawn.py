@@ -610,6 +610,17 @@ def _oneshot_spawn_budget(parent_agent: Any, requested: int) -> Optional[str]:
     return None
 
 
+def _child_fanout_error(n_tasks: int) -> Optional[str]:
+    """Refusal for a SUBAGENT's batch over delegation.max_children_per_child (the depth-2 fan-out bound)."""
+    from tools.delegate_tool_config import _get_max_children_per_child
+    cap = _get_max_children_per_child()
+    if not cap or n_tasks <= cap:
+        return None
+    return (f"Too many tasks for a subagent: {n_tasks} provided, but delegation.max_children_per_child is {cap}. "
+            f"Send at most {cap} tasks per delegate_task call (later calls can take the rest) or do the small "
+            "ones yourself.")
+
+
 def delegate_task(
     goal: Optional[str] = None, context: Optional[str] = None, tasks: Optional[list[dict[str, Any]]] = None,
     max_iterations: Optional[int] = None, role: Optional[str] = None, background: Optional[bool] = None,
@@ -668,6 +679,8 @@ def delegate_task(
         )
     max_children = _get_max_concurrent_children()
     task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
+    if not err and depth > 0:
+        err = _child_fanout_error(len(task_list))
     if not err:
         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
     if not err:
