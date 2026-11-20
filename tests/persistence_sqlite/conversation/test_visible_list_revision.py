@@ -20,7 +20,7 @@ from persistence_assembly import open_persistence_reader
 from tests.persistence_sqlite.conftest import store_for
 
 VISIBLE = SessionQuery(exclude_sources=(*INTERNAL_LISTING_SOURCES, "cron"))
-TRIGGER_SQL_DIGEST_V1 = "e944a2fccd5f4fb5"
+TRIGGER_SQL_DIGEST_V1 = "26fe10be4fd0e166"
 
 
 @pytest.fixture(autouse=True)
@@ -406,7 +406,8 @@ def _paren_depth(sql: str) -> int:
 
 
 def test_the_generated_ddl_nesting_is_bounded_and_does_not_grow_with_the_hop_count(monkeypatch):
-    # Portable guard: runs where no old SQLite is installed (CI).
+    # Portable guard: runs where no old SQLite is installed (CI). Paren depth is a proxy for parser-stack use (on
+    # 3.45.1 a nested subquery level costs far more stack than a plain paren); the hop-count check is the sharp part.
     from persistence.sqlite._schema_ddl import DEFERRED_INDEX_SQL
 
     assert _paren_depth(list_revision.VISIBLE_LIST_REVISION_SQL) <= _PAREN_DEPTH_BOUND
@@ -564,9 +565,12 @@ def test_dropping_them_first_lets_a_column_drop_through(store, scope_a):
     # drop_visible_list_triggers first, as _rebuild_table does (SQLite refuses the DROP COLUMN otherwise).
     with _db(scope_a) as conn:
         conn.isolation_level = None
-        with pytest.raises(sqlite3.OperationalError):
-            conn.execute("ALTER TABLE sessions DROP COLUMN end_reason")
         conn.execute("BEGIN IMMEDIATE")
+        # Upstream's idx_sessions_model_config_key_live also references end_reason; drop it inside the
+        # rolled-back transaction so this check isolates the visible-list triggers specifically.
+        conn.execute("DROP INDEX IF EXISTS idx_sessions_model_config_key_live")
+        with pytest.raises(sqlite3.OperationalError, match="visible_list_rev"):
+            conn.execute("ALTER TABLE sessions DROP COLUMN end_reason")
         assert set(list_revision.drop_visible_list_triggers(conn.cursor(), "sessions")) == set(
             list_revision.TRIGGER_NAMES)
         conn.execute("ALTER TABLE sessions DROP COLUMN end_reason")
