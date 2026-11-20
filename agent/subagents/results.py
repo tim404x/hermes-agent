@@ -525,12 +525,14 @@ def _child_tree_spend(child) -> dict[str, float]:
     return {**{key: _number(getattr(child, attr, 0)) + _number(below.get(key)) for key, attr in _TREE_COUNTERS},
             "cost_usd": float(_number(getattr(child, "session_estimated_cost_usd", 0.0)))}
 
-def _rollup_tree_usage(children, parent_agent) -> dict[str, float]:
+def _rollup_tree_usage(children, parent_agent, children_cost: float = 0.0) -> dict[str, float]:
     """This call's delegation-tree spend (the children and everything below them), folded into the parent's
-    ``delegation_tree_usage`` so it reaches the grandparent in turn. A child that reports again adds only what it
-    spent since its last report, and a subagent counts once per session by its durable id, so an
-    action=continue rebuild of the same subagent is not a new one. Children built in an earlier session of the
-    parent report their spend here but never fold into the current session's totals."""
+    ``delegation_tree_usage`` so it reaches the grandparent in turn, with ``children_cost`` folded into the
+    parent's session cost. A child that reports again adds only what it spent since its last report, and a
+    subagent counts once per session by its durable id, so an action=continue rebuild of the same subagent is not
+    a new one. Children built in an earlier session of the parent report their spend here but never fold into the
+    current session's totals: the epoch check and every fold run under the parent's session accounting lock,
+    which ``reset_session_state`` holds too, so a /new either precedes the check or waits for the fold."""
     children = [child for child in children if child is not None]
     usage = {"subagents": 0, **{key: 0 for key, _ in _TREE_COUNTERS}, "cost_usd": 0.0}
     ids: set = set()
@@ -551,6 +553,7 @@ def _rollup_tree_usage(children, parent_agent) -> dict[str, float]:
         usage["subagents"] = len(ids - known)
         if _from_older_session(children, parent_agent):
             return usage
+        _rollup_children_cost(parent_agent, children_cost)
         total = getattr(parent_agent, "delegation_tree_usage", None)
         total = total if isinstance(total, dict) else {}
         parent_agent.delegation_tree_usage = {key: round(_number(total.get(key)) + value, 6) if key == "cost_usd"
