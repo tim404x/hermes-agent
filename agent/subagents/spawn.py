@@ -68,7 +68,7 @@ from agent.subagents.toolsets import (
 )
 from agent.subagents.results import (
     _apply_summary_budget, _build_child_preserving_parent_tools, _run_child_lifecycle, _summarize_tool_arguments,
-    session_reset_epoch,
+    _session_epoch, session_reset_epoch,
 )
 from tools.registry import tool_error
 
@@ -430,6 +430,9 @@ def _build_child_agent(
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
     child._progress_identity_ref = child_session_ref
     child._delegate_context = context  # rides the first user turn, not the system prompt
+    # The parent session it was built in: a background child finishing after /new keeps its spend out of the
+    # new session's totals (delegate_tool_results._from_older_session).
+    child._delegate_parent_epoch = _session_epoch(parent_agent)
     _apply_child_compression_cap(child, delegation_cfg)
     # A late background reply folds its cache miss into the chat it was spawned for, not a later session.
     bind_child_root(child, parent_agent)
