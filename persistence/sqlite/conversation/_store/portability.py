@@ -210,8 +210,11 @@ def _get_session_rich_rows_batch(
         return result
     # Same read-your-writes guarantee as list_sessions_rich.
     holder.flush_token_counts()
+    from persistence.sqlite.conversation._store.side_windows import compact_session_cols
+    # A store on the previous schema (read-only, never migrated) has no side_window_json column yet.
+    cols = compact_session_cols(holder, _compact_session_cols(holder.db_path.parent)) if compact_rows else "s.*"
     query = _rich_select(
-        _compact_session_cols(holder.db_path.parent) if compact_rows else "s.*", f"s.id IN ({','.join('?' for _ in ids)})",
+        cols, f"s.id IN ({','.join('?' for _ in ids)})",
         prompt_select=None if compact_rows else f", {_PROMPT_RESOLVED_SQL}",
         include_preview=include_preview,
     )
