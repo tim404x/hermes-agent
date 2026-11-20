@@ -54,14 +54,20 @@ def retire_local_receipts(conn, session_ids):
     targets = set(session_ids)
     if not targets:
         return
-    # Covering partial index scan (idx_state_meta_local_policy_target) avoids reading
-    # tens-of-KB receipt blobs into Python and calling json.loads() on every row.
-    target_expr = local_policy_target_expr('value')
-    gone = [key for (key,) in conn.execute(
-        f"SELECT key FROM state_meta WHERE key GLOB {LOCAL_POLICY_GLOB_LITERAL} "
-        f"AND {target_expr} IN (SELECT value FROM json_each(?))",
-        (json.dumps(sorted(targets)),),
-    )]
+    # Prefix scans (GLOB uses the key index), not one LIKE per id: a prune retires thousands.
+    from persistence.sqlite.conversation._store.receipt_scan_memo import enabled, receipt_projections
+    if enabled():
+        # apexfix: memoized retire_prunable receipt scan. Read-only use: this runs after the caller's
+        # own writes, so moved receipts are parsed fresh but never remembered.
+        gone = [key for key, (_ids, _derived, target) in receipt_projections(conn, remember=False)
+                if target in targets]
+    else:
+        target_expr = local_policy_target_expr('value')
+        gone = [key for (key,) in conn.execute(
+            f"SELECT key FROM state_meta WHERE key GLOB {LOCAL_POLICY_GLOB_LITERAL} "
+            f"AND {target_expr} IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(targets)),),
+        )]
     gone += [key for key, value in conn.execute('SELECT key,value FROM state_meta WHERE key GLOB ?',
                                                 (API_DECLARED_PREFIX + '*',)) if value in targets]
     gone += [API_BINDING_PREFIX + sid for sid in targets]
