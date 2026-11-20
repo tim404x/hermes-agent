@@ -950,6 +950,12 @@ class ProjectsChangedPayload(OpenPayload):
 event("cron.changed", ChangeSignalPayload, doc="cron/jobs.json moved; refetch the cron list.")
 event("sessions.changed", SessionsChangedPayload,
       doc="state.db moved; names affected profile(s) and changed chat ids (empty {} = legacy full refresh).")
+event("sessions.activity", ChangeSignalPayload,
+      doc="Only the message/tool counters of a turn running in this backend moved (its stream already carries "
+          "them); nothing to refetch.")
+event("jobs.changed", ChangeSignalPayload,
+      doc="A row only workers write moved (one-shot runs, kanban/tool workers and the delegate runs they start); "
+          "no session window lists or watches it. Floored at 15 s.")
 event("platforms.changed", ChangeSignalPayload, doc="gateway_state.json moved; refetch platform status.")
 event("projects.changed", ProjectsChangedPayload,
       doc="projects.db moved; names affected profile(s) (empty {} = legacy full refresh).")

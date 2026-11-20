@@ -451,19 +451,21 @@ def _db_identity(db_path: Path):
     return info.st_dev, info.st_ino
 
 
-def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: None):
-    """``read(db_path, mtime)``, cached behind the DB's identity and DB/WAL mtime so a watch pass stays stat-only
-    until another process commits or replaces the file. ``read`` returns ``(signature, is_fallback)``. A failed
-    read after a good answer keeps it and leaves the cached stamp stale so the next pass re-reads (answer ->
-    fallback -> answer would broadcast twice); otherwise the answer is ``fallback(mtime)``."""
+def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: None, salt=None):
+    """``read(db_path, mtime)``, cached behind the DB/WAL mtime so a watch pass stays stat-only until another
+    process commits. ``read`` returns ``(signature, is_fallback)``. A failed read after a good answer keeps it and
+    leaves the cached mtime stale so the next pass re-reads (answer -> fallback -> answer would broadcast twice);
+    otherwise the answer is ``fallback(mtime)``. A ``salt`` (anything else the answer depends on) joins the cache key:
+    when it moves the store is read again although nothing committed."""
     identity = _db_identity(db_path)
     mtime = _newest_mtime_ns((db_path, db_path.with_name(f"{db_path.name}-wal")))
     cache_key = str(db_path)
     cached = cache.get(cache_key)
-    if cached is not None and cached[0] == (identity, mtime):
+    key = (identity, mtime) if salt is None else (identity, mtime, salt)
+    if cached is not None and cached[0] == key:
         return cached[1]
     if identity is None:
-        cache[cache_key] = ((identity, mtime), None, True)
+        cache[cache_key] = (key, None, True)
         return None
     # Judge the tick before reading: a same-tick commit may be absent from the
     # read's snapshot even if the timestamp has settled by the time it returns.
@@ -474,39 +476,58 @@ def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: 
         if cached is not None and not cached[2]:
             return cached[1]
         signature, is_fallback = fallback(mtime), True
-    cache[cache_key] = ((identity, settled), signature, is_fallback)
+    cache[cache_key] = ((identity, settled) if salt is None else (identity, settled, salt), signature, is_fallback)
     return signature
 
 
-def _session_rows_sig(db_path: Path, mtime):
+def _running_session_ids() -> frozenset:
+    """Stored ids of the sessions whose turn runs in THIS process right now. Their appends reach every window
+    attached to them over the turn's own stream, so their counter moves need no list refresh (``sessions.activity``);
+    a turn starting or ending moves the row between the two counter digests, which ``sessions.changed`` signs."""
+    with _sessions_lock:
+        live = list(_sessions.items())
+    ids = set()
+    for sid, session in live:
+        with contextlib.suppress(Exception):  # health: allow BLE001 -- a half-built session must not stop the watcher
+            if session.get("running") and (key := _session_lookup_key(session, fallback=sid)):
+                ids.add(str(key))
+    return frozenset(ids)
+
+
+def _session_rows_sig(db_path: Path, mtime, *, include_subagents=False, running_ids=frozenset()):
+    """``session_change_digests`` of one store: its listed rows (what a human session list can show) apart from
+    the rows only workers write (one-shot runs, kanban workers, tool integrations and the delegate runs they start;
+    a chat's delegate runs while that profile's ``sessions.show_subagents`` is off are watched), counters apart from
+    structure (tui_gateway/change_watcher.py ``_CHANGE_WATCHES``)."""
     from persistence_assembly import open_persistence_reader
 
     with open_persistence_reader(db_path) as persistence:
-        revision = persistence.maintenance.session_projection_revision(busy_timeout_s=0.05)
-        if revision is not None:
-            # A revision counts commits, not content: a restored or swapped-in store can tie it, so the
-            # file's identity is part of what it means.
-            return ("revision", _db_identity(db_path), revision), False
-        projection = persistence.maintenance.session_projection_digest(busy_timeout_s=0.05)
-    if projection is None:
+        digests = persistence.maintenance.session_change_digests(
+            include_subagents=include_subagents, running_ids=sorted(running_ids), busy_timeout_s=0.05)
+    if digests is None:
         # A state.db without a readable sessions table (foreign schema, legacy or transient file): keep
         # the old mtime contract so any move still wakes the sidebar instead of silently never broadcasting.
         return (_MTIME_FALLBACK, mtime), True
-    return projection, False
+    return digests, False
 
 
-def _session_db_content_sig(db_path: Path):
-    """Identify changes to the session projection, excluding unrelated writes.
+def _session_db_content_sig(db_path: Path, include_subagents=False, running_ids=frozenset()):
+    """Digest list/transcript-relevant session rows, excluding unrelated tables.
 
     ``gateway_heartbeats`` shares state.db and writes every minute. Using the
     database mtime directly therefore emits sessions.changed while no session
-    changed (#98005). Cache behind the DB/WAL mtime, then inspect only the
-    sessions columns that drive Desktop projections. Legacy stores safely use
-    the subset of columns they have. A failed read after a good digest keeps it:
-    digest -> mtime -> digest would broadcast twice.
+    changed (#98005). Cache behind the DB/WAL mtime (and what the split depends on), then
+    inspect only the sessions columns that drive Desktop projections. Legacy
+    stores safely use the subset of columns they have. A failed read after a
+    good digest keeps it: digest -> mtime -> digest would broadcast twice.
+    The answer is a ``SessionChangeDigests``, or ``(_MTIME_FALLBACK, mtime)``.
     """
+    from functools import partial
+
     return _db_content_sig(
-        db_path, _sessions_db_sig_cache, _session_rows_sig, fallback=lambda mtime: (_MTIME_FALLBACK, mtime))
+        db_path, _sessions_db_sig_cache,
+        partial(_session_rows_sig, include_subagents=include_subagents, running_ids=running_ids),
+        fallback=lambda mtime: (_MTIME_FALLBACK, mtime), salt=(running_ids, include_subagents))
 
 
 # Filesystem timestamps come from a coarse clock (~4 ms ticks; whole seconds on some filesystems) and
@@ -595,26 +616,68 @@ def _reset_change_notice_state() -> None:
     _watched_homes_cache = None
 
 
+# The watch pass in progress (``_broadcast_watched_changes``) and the store digests it already read: the three session
+# events sign the same per-store read, so a pass reads each store at most once (a store that committed in the last
+# 2 s is re-read every pass: utils.RACY_MTIME_WINDOW_NS).
+_watch_pass: list = [None]
+_watch_pass_seq = itertools.count(1)
+_session_store_sigs_memo: dict = {}
+
+
+def _session_store_sigs() -> dict[str, tuple[Path | None, tuple[int, int] | None, Any]]:
+    """One ``(location, db_identity, _session_db_content_sig)`` per watched profile store, once per watch pass."""
+    pass_id = _watch_pass[0]
+    if pass_id is not None and _session_store_sigs_memo.get("pass") == pass_id:
+        return _session_store_sigs_memo["sigs"]
+    from hermes_cli.session_listing import show_subagent_sessions
+    from persistence_assembly import profile_scope, store_location
+    running = _running_session_ids()
+    sigs: dict[str, tuple[Path | None, tuple[int, int] | None, Any]] = {}
+    for profile, root in _watched_profile_homes().items():
+        location = store_location(profile_scope(home=root))
+        db_identity = None if location is None else _db_identity(location)
+        content_sig = (
+            None if location is None
+            else _session_db_content_sig(location, show_subagent_sessions(root), running)
+        )
+        sigs[profile] = (location, db_identity, content_sig)
+    if pass_id is not None:
+        _session_store_sigs_memo.update({"pass": pass_id, "sigs": sigs})
+    return sigs
+
+
+def _session_sig_part(signature, part: str):
+    """``part`` of one store's digests; a fallback (mtime) signature is the ``listed`` part only."""
+    from persistence.housekeeping.maintenance import SessionChangeDigests
+    if isinstance(signature, SessionChangeDigests):
+        if part == "listed":
+            return signature.fields, signature.listed, signature.counts, signature.running_counts
+        return getattr(signature, part)
+    return signature if part == "listed" else None
+
+
 def _sessions_sig():
-    """Per-profile session-table signatures across the active and served profile stores.
+    """``sessions.changed``: per-profile signatures for what a human session list shows, across the active and served profile stores.
 
     Messaging-gateway turns and cron runs are written by other processes that
     never touch this gateway's transports, so their session rows are the shared
     change signal. Hashing only those rows avoids false Desktop refreshes from
-    unrelated state.db writes such as gateway heartbeats.
+    unrelated state.db writes such as gateway heartbeats. Rows only workers write (one-shot
+    runs, kanban and tool workers and their delegate runs: ~80% of row moves on a busy host)
+    sign ``jobs.changed`` instead. Floors (``_sessions_changed_floor``): a structural move
+    2 s; counter moves from any other writer (a Telegram turn, a phone call, a cron delivery
+    into a tab: how a window learns about them), a chat's hidden delegate runs and a turn
+    here starting or ending 10 s; the counters of a turn running here (its attached windows
+    get the stream; ``sessions.activity`` carries them at 2 s) 30 s, for every other window.
     """
-    from persistence_assembly import profile_scope, store_location
     from tui_gateway.change_notice_log import ProfileSessionSig
 
     sigs: dict[str, ProfileSessionSig] = {}
-    for profile, root in _watched_profile_homes().items():
-        location = store_location(profile_scope(home=root))
-        db_identity = None if location is None else _db_identity(location)
-        content_sig = None if location is None else _session_db_content_sig(location)
+    for profile, (location, db_identity, content_sig) in _session_store_sigs().items():
         sigs[profile] = ProfileSessionSig(
             db_path=location,
             db_identity=db_identity,
-            sig=content_sig,
+            sig=_session_sig_part(content_sig, "listed"),
         )
     return sigs
 
@@ -647,6 +710,20 @@ def _sessions_changed_payload(before: dict, after: dict) -> dict | None:
             curr.fingerprints = {}
             continue
         delta = diff_profile_sessions(profile, prev, curr, _change_notice_log)
+        if delta is None and (
+            prev is not None and curr is not None
+            and isinstance(prev.sig, tuple) and len(prev.sig) == 4
+            and isinstance(curr.sig, tuple) and len(curr.sig) == 4
+            and prev.sig[2:] != curr.sig[2:]
+        ):
+            # A turn starting or ending in this process shifts a row between ``counts`` and
+            # ``running_counts`` without changing any SQLite column; still broadcast a light delta.
+            delta = {
+                "profile": profile,
+                "seq": _change_notice_log.next_sessions_seq(profile),
+                "full_refresh": False,
+                "tree_changed": False,
+            }
         if delta is not None:
             changes.append(delta)
     if not changes:
@@ -659,6 +736,16 @@ def _sessions_changed_payload(before: dict, after: dict) -> dict | None:
     if all(entry["full_refresh"] for entry in changes):
         payload["full_refresh"] = True
     return payload
+
+
+def _sessions_activity_sig():
+    """``sessions.activity``: message/tool counters of listed rows whose turn runs in this process."""
+    return tuple(_session_sig_part(sig, "running_counts") for _, _, sig in _session_store_sigs().values())
+
+
+def _jobs_sig():
+    """``jobs.changed``: rows no human session list shows (workers, one-shot runs, hidden delegate runs)."""
+    return tuple(_session_sig_part(sig, "internal") for _, _, sig in _session_store_sigs().values())
 
 
 def _projects_sig():
@@ -911,7 +998,13 @@ def _new_scope_moved_since_publish(scope, sig) -> bool:
 _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]] = {
     "pet.changed": (2.0, _pet_sig, _pet_changed_payload),
     "cron.changed": (1.0, lambda: _home_mtime_ns("cron", "jobs.json"), dict),
-    "sessions.changed": (0.5, _sessions_sig, dict, _sessions_changed_payload),
+    # Checked once a second: the split digests cost ~2-3x the old single digest in SQLite (GIL released), and a
+    # store that committed in the last 2 s is re-read every check; the 2 s floor bounds latency anyway.
+    "sessions.changed": (1.0, _sessions_sig, dict, _sessions_changed_payload),
+    # The same store reads (one per pass, cached behind each store's mtime), split: counter moves of turns running
+    # here, and the rows only workers write. Neither makes a window re-pull its lists.
+    "sessions.activity": (1.0, _sessions_activity_sig, dict),
+    "jobs.changed": (1.0, _jobs_sig, dict),
     # Projects created/switched by CLI or agent tooling write projects.db without any
     # state.db movement, so sessions.changed never fires and the desktop Projects
     # sidebar goes stale until a manual refresh (#56757).
@@ -928,7 +1021,43 @@ _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]]
 # state.db moves on every append of a streaming turn and gateway_state.json on
 # in-flight bookkeeping; the floor coalesces bursts to one broadcast per window,
 # trailing edge included (a floored change keeps its old signature, re-fires later).
-_CHANGE_BROADCAST_FLOOR_S = {"sessions.changed": 2.0, "platforms.changed": 5.0, "groups.changed": 1.0}
+_CHANGE_BROADCAST_FLOOR_S = {"sessions.changed": 2.0, "sessions.activity": 2.0, "jobs.changed": 15.0,
+                             "platforms.changed": 5.0, "groups.changed": 1.0}
+
+# sessions.changed when ONLY counters moved (another process appending to a listed row: a Telegram or CLI turn,
+# a cron delivery into a tab), a chat's hidden delegate run moved or a turn here started/ended: coalesced to one per
+# window, the cadence the Desktop re-pulls its lists at anyway (use-background-sync.ts SESSIONS_LIST_TICK_GAP_MS).
+# Only the counters of turns running here (their attached windows get the stream): one per 30 s, so a window NOT
+# attached (a second window, the webapp, the phone) still sees a long turn's count and order move. A structural move
+# (a row added, removed, renamed, ended, pinned, archived, read, its first message) keeps the 2 s floor.
+_SESSIONS_COUNTERS_FLOOR_S = 10.0
+_SESSIONS_RUNNING_COUNTERS_FLOOR_S = 30.0
+
+
+def _sessions_changed_floor(before, after) -> float:
+    """The floor for a ``sessions.changed`` move from ``before`` to ``after`` (per-profile
+    ``ProfileSessionSig`` dicts whose ``.sig`` is ``(fields, listed, counts, running_counts)``
+    or a fallback signature, which is structural; tuples also accepted)."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        if before.keys() != after.keys():
+            return _CHANGE_BROADCAST_FLOOR_S["sessions.changed"]
+        b_sigs = tuple(before[k].sig for k in sorted(before))
+        a_sigs = tuple(after[k].sig for k in sorted(after))
+    else:
+        b_sigs = before or ()
+        a_sigs = after or ()
+    def part(signature, index):
+        return tuple(store[index] if isinstance(store, tuple) and len(store) == 4 else store
+                     for store in signature)
+    if len(b_sigs) != len(a_sigs) or part(b_sigs, 1) != part(a_sigs, 1):
+        return _CHANGE_BROADCAST_FLOOR_S["sessions.changed"]
+    if part(b_sigs, 2) != part(a_sigs, 2):
+        return _SESSIONS_COUNTERS_FLOOR_S
+    return _SESSIONS_RUNNING_COUNTERS_FLOOR_S
+
+
+# event -> fn(signature at the last broadcast, current signature) -> floor, where the floor depends on what moved.
+_CHANGE_BROADCAST_FLOOR_FN = {"sessions.changed": _sessions_changed_floor}
 
 # Duty-cycle guard + idle backoff for live monotonic polls (#163930, #165447). A slow signature
 # probe (e.g. walking many profile skill trees) must rest at least ``elapsed * factor`` (capped at
@@ -993,7 +1122,8 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
     if sig == _change_sigs[event]:
         _finish(changed=False)
         return
-    floor = _CHANGE_BROADCAST_FLOOR_S.get(event, 0.0)
+    floor_fn = _CHANGE_BROADCAST_FLOOR_FN.get(event)
+    floor = floor_fn(_change_sigs[event], sig) if floor_fn else _CHANGE_BROADCAST_FLOOR_S.get(event, 0.0)
     if floor and finished - _change_broadcast_at.get(event, -floor) < floor:
         _finish(changed=True)
         return  # floored: old signature stays so it re-fires when the window opens
@@ -1021,14 +1151,19 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
     First sighting seeds silently so a gateway boot never fires a refresh storm. *now* pins the
     clock for the whole pass (same due/backoff rules as the live ``time.monotonic()`` loop)."""
     clock = time.monotonic if now is None else (lambda: now)
-    for event, (interval, sig_fn, payload_fn, *diff_slot) in _CHANGE_WATCHES.items():
-        check_now = clock()
-        due_interval = _due_watch_interval(event, interval)
-        if check_now - _change_checked_at.get(event, -due_interval) < due_interval:
-            continue
-        _process_watch_event(
-            event, interval, sig_fn, payload_fn, diff_slot[0] if diff_slot else None, clock=clock,
-        )
+    _watch_pass[0] = next(_watch_pass_seq)
+    try:
+        for event, (interval, sig_fn, payload_fn, *diff_slot) in _CHANGE_WATCHES.items():
+            check_now = clock()
+            due_interval = _due_watch_interval(event, interval)
+            if check_now - _change_checked_at.get(event, -due_interval) < due_interval:
+                continue
+            _process_watch_event(
+                event, interval, sig_fn, payload_fn, diff_slot[0] if diff_slot else None, clock=clock,
+            )
+    finally:
+        _watch_pass[0] = None
+        _session_store_sigs_memo.clear()
     with contextlib.suppress(Exception):  # health: allow BLE001 -- a failed poll must never end the watcher thread
         _push_approval_mode_changes()
 
