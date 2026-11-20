@@ -100,6 +100,15 @@ def message_agent_tool_schema() -> dict:
                             "still delivered, on the normal route, and the ack says why."
                         ),
                     },
+                    "new_tab": {
+                        "type": "boolean",
+                        "description": (
+                            "true: open a task tab under YOURSELF (target 'me' or your own name) and run "
+                            "`message` there as your own brief, in the background; `topic` is the tab title "
+                            "and the same topic continues that tab. Not for teammates: a message to them "
+                            "already opens in a tab under them."
+                        ),
+                    },
                 },
                 "required": ["target"],
             },
@@ -213,9 +222,14 @@ def _wants_reply(value: Any) -> bool:
     return str(value).strip().lower() not in ("false", "0", "no")
 
 
+def _flag(value: Any) -> bool:
+    """An opt-in boolean as models send it (``new_tab``): true, or its string spelling."""
+    return str(value).strip().lower() in ("true", "1", "yes")
+
+
 def message_agent_tool(target: str = "", message: str = "", task_id: Optional[str] = None, agent: Any = None,
                        expects_reply: Any = True, cancel: str = "", constraints: str = "", expecting: str = "",
-                       topic: str = "", route: str = "") -> str:
+                       topic: str = "", route: str = "", new_tab: Any = False) -> str:
     """Deliver ``message`` to ``target``'s Bot Chat (several comma-separated targets fan out),
     or withdraw the caller's own request ``cancel``. Returns a JSON ack/error.
     ``agent`` is the calling AIAgent — used for the Bot Chat gate and sender identity.
@@ -261,11 +275,16 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
                     "Send the essentials; share large content as a file path instead.")
 
     from dataclasses import replace
-    from bots.dm_delivery import ROUTE_OVERRIDE_MAIN, _main_route_override
+    from bots.dm_delivery import ROUTE_OVERRIDE_MAIN, _main_route_override, _open_self_tab
 
     want_route = str(route or "").strip().lower()
     if want_route not in ("", ROUTE_OVERRIDE_MAIN):
         return _err(f"route must be '{ROUTE_OVERRIDE_MAIN}' or omitted, not {route!r}. Nothing was sent.")
+    if _flag(new_tab):
+        if want_route:
+            return _err("route='main' does not apply to new_tab: a task tab is never your main chat. "
+                        "Nothing was opened.")
+        return _open_self_tab(sender, str(target or ""), body, reply=_wants_reply(expects_reply))
     route_override, route_note = _main_route_override(want_route, agent)
     if route_override == ROUTE_OVERRIDE_MAIN and len(body) + len(MAIN_CHAT_MARKER) + 1 > MESSAGE_MAX_CHARS:
         # The main-chat marker rides inside the receiver's attribution headroom: keep the total bound.
