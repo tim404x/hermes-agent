@@ -21,10 +21,11 @@ from agent.subagents.background import (
 )
 from agent.subagents.child_run import (
     _attach_child, _close_child, _detach_child, _fabricated_entry, _register_child, _signal_child_stop,
+    release_unstarted_child,
 )
 from agent.subagents.config import _get_max_async_children
 from agent.subagents.live_log import show_transcript_paths
-from tools.delegate_tool_launch_waves import wait_for_launch_wave
+from tools.delegate_tool_launch_waves import run_child_start
 from agent.subagents.progress import (
     SUBAGENT_FAILURE_STATUSES, _print_completion_line, _quiet, _safe_progress, describe_subagent_failure,
     format_batch_tag,
@@ -165,13 +166,15 @@ def _release_refused_child(batch: _Batch, child: Any, why: str, *, admission_fai
 
 def _run_paced(batch: _Batch, run: Any, honor_parent_interrupt: bool, i: int, task: dict[str, Any],
                child: Any) -> dict[str, Any]:
-    """``run`` once the child's launch wave opens (delegation.launch_wave_size); a child stopped while it
-    waited never starts. A detached (background) unit ignores the parent's turn interrupt, as in ``_run_gated``."""
-    if wait_for_launch_wave(child, batch.parent_agent if honor_parent_interrupt else None):
-        return run(i, task, child)
-    why = "Stopped while waiting for its launch wave"
-    _release_unstarted_child(batch.parent_agent, child, why)
-    return _fabricated_entry(i, "interrupted", why, child)
+    """``run`` through the common child-start boundary (``run_child_start``: the subagent fan-out cap,
+    then the launch wave); a child refused or stopped while it waited never starts. A detached (background) unit
+    ignores the parent's turn interrupt, as in ``_run_gated``."""
+    def refuse(refusal) -> dict[str, Any]:
+        _release_unstarted_child(batch.parent_agent, child, refusal.reason)
+        return _fabricated_entry(i, refusal.status, refusal.reason, child)
+
+    return run_child_start(child, batch.parent_agent, lambda: run(i, task, child), refuse,
+                           honor_parent_interrupt=honor_parent_interrupt)
 
 def _run_gated(batch: _Batch, gate: Any, honor_parent_interrupt: bool, run: Any, i: int, task: dict[str, Any],
                child: Any) -> dict[str, Any]:
