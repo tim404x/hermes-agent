@@ -30,6 +30,7 @@ __all__ = [
     "SESSIONS_LIST_REVISION_TRIGGERS",
     "SESSION_CHANGE_JOURNAL",
     "SESSION_CHANGE_JOURNAL_ROWS",
+    "SESSION_COUNTER_FIELDS",
     "SESSION_PLACEMENT_FIELDS",
     "SESSION_PROJECTION_FIELDS",
     "ExportedMessage",
@@ -41,6 +42,7 @@ __all__ = [
     "PruneCriteria",
     "PruneReclaimEstimate",
     "PruneResult",
+    "SessionChangeDigests",
     "SessionChangeWindow",
     "SessionExport",
     "SessionExportRow",
@@ -174,6 +176,36 @@ class SessionChangeWindow:
     overflow: bool
     revision: Optional[int] = None
     touched: Optional[frozenset[str]] = None
+
+
+#: The projected counters every appended message moves: ``session_change_digests`` keeps them out of ``listed`` (only
+#: ``message_count``'s zero / non-zero edge stays there) and signs them on their own.
+SESSION_COUNTER_FIELDS: tuple[str, ...] = ("message_count", "tool_call_count")
+
+
+@dataclass(frozen=True, slots=True)
+class SessionChangeDigests:
+    """``session_change_digests``' answer: 16-byte digests over one store's ``sessions`` rows, split the way a client
+    lists them (tui_gateway/change_watcher.py signs ``sessions.changed`` / ``sessions.activity`` / ``jobs.changed``).
+
+    A *listed* row is one a human session list can show: its ``source`` is not one of ``INTERNAL_LISTING_SOURCES`` and
+    it is not a delegate run (``source`` ``subagent``, or a child whose ``model_config`` carries ``_delegate_from``)
+    unless ``include_subagents``. A *watched* row is a hidden delegate run (not listed, own source not internal) whose
+    delegate chain starts at a row with a non-internal source (a chat's subagent): no list shows it, but a window can
+    watch its transcript. Every other row is *internal* (worker rows, and delegate chains a worker started). Digests are
+    only ever compared with the same store's previous answer (row order is the store's own)."""
+
+    #: The ``SESSION_PROJECTION_FIELDS`` the store has.
+    fields: tuple[str, ...]
+    #: Listed rows: every projected column but the counters, plus whether ``message_count`` is above zero.
+    listed: bytes
+    #: Listed rows outside ``running_ids``: ``id`` and the counters; and watched rows: every projected column.
+    counts: bytes
+    #: Listed rows inside ``running_ids``: ``id`` and the counters.
+    running_counts: bytes
+    #: Internal rows: every projected column.
+    internal: bytes
+
 
 #: One exported transcript row: the stored row ``MessageRepository.read_transcript`` serves; ``as_wire_row()`` is its exported wire dict.
 ExportedMessage = TranscriptRow
@@ -505,6 +537,18 @@ class SessionMaintenance(Protocol):
 
     def session_change_window(self, *, max_rows: int, named_ids: Collection[str] = (), since_revision: Optional[int] = None, max_outside: int, busy_timeout_s: float = 0.05) -> Optional[SessionChangeWindow]:
         """One read, in one snapshot, of what the change watcher diffs (tui_gateway/change_notice_log.py): fingerprints over the ``SESSION_PROJECTION_FIELDS`` the store has, of every session, or, when there are more than ``max_rows``, of the newest ``max_rows`` by ``COALESCE(last_activity_at, started_at)`` then ``started_at``, both descending. With overflow, ``touched`` is read for ``(since_revision, revision]`` and ``outside`` fingerprints the sessions of ``named_ids`` and ``touched`` not in the window (None when more than ``max_outside`` of those ids are not in it). A negative ``max_rows`` or ``max_outside`` raises ``ValueError``. A backend that keeps no change journal answers ``revision`` and ``touched`` None, so its caller full-refreshes a store over ``max_rows`` on every change. None when the store has no ``sessions`` table with an ``id`` column, or overflows without both activity columns. Contention past ``busy_timeout_s`` on the verb's reads raises ``StoreContention``; opening the handle waits the handle's own patience (``open_persistence_reader(..., patience_s=...)``)."""
+        ...
+
+    def session_change_digests(
+        self, *, include_subagents: bool = False, running_ids: Sequence[str] = (), busy_timeout_s: float = 0.05,
+    ) -> Optional[SessionChangeDigests]:
+        """:class:`SessionChangeDigests` over every ``sessions`` row, in one read. A heartbeat (``last_activity_at`` and
+        the other unprojected columns) moves nothing; a counter-only change to a listed row moves ``counts`` (or
+        ``running_counts`` when its id is in ``running_ids``) and leaves ``listed`` alone unless ``message_count``
+        crosses zero; any other projected change to a listed row, a listed row added or removed, moves ``listed``; any
+        projected change to a watched row moves ``counts`` only, and to an internal row ``internal`` only. A store without some of the columns signs the
+        ones it has (no ``source``: every row is listed). None when the store has no sessions table. Contention past
+        ``busy_timeout_s`` raises ``StoreContention``."""
         ...
 
     def retained_tree_is_live(self, worktree_path: str, *, pending_only: bool = False) -> bool:
