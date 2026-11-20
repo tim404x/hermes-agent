@@ -2397,8 +2397,20 @@ def run_job(
         owner_execution = None
     from cron.scheduler_authority import job_executes_in_gateway
     from cron.scheduler_pregate import owner_prepared, pregate_and_submit
-    if job_executes_in_gateway(job) and owner_execution is None:  # gates first: a suppressed tick admits nothing
-        return pregate_and_submit(job, extra_prompt=extra_prompt, cancel_event=cancel_event, execution_id=execution_id)
+    if job_executes_in_gateway(job) and owner_execution is None:
+        _admission = None
+        if not job.get("no_agent"):
+            from cron.monitor_preadmit import preadmit_monitor_decision
+            _unchanged, _admission = preadmit_monitor_decision(
+                job, extra_prompt=extra_prompt, cancel_event=cancel_event)
+            if _unchanged is not None:
+                return _unchanged
+        try:
+            return pregate_and_submit(
+                job, extra_prompt=extra_prompt, cancel_event=cancel_event, execution_id=execution_id)
+        finally:
+            if _admission is not None:
+                _admission.after()
     job_id = job["id"]
     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
 
