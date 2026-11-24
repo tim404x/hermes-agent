@@ -243,14 +243,21 @@ class SQLiteAdmissionRepository:
             return store.steer_evidence(self._store.holder(), admission_id=admission_id)
 
     def latest_admission(self, *, session_id: str, payload_marker: str,
-                         accept: Callable[[Mapping[str, Any]], bool] | None = None) -> AdmissionRecord | None:
+                         accept: Callable[[Mapping[str, Any]], bool] | None = None,
+                         match: Callable[[AdmissionRecord], bool] | None = None) -> AdmissionRecord | None:
         with refused():
             return _record(store.latest_session_admission(self._store.holder(), session_id=session_id,
-                                                          payload_marker=payload_marker, accept=accept))
+                                                          payload_marker=payload_marker, accept=accept,
+                                                          match=None if match is None else lambda row: match(_record(row))))
 
     def admitting(self, *, session_id: str, identity: str) -> AdmissionRecord | None:
         with refused():
             return _record(owner.admitting(self._store.holder(), session_id=session_id, identity=identity))
+
+    def mentioning(self, *, session_id: str, value: str) -> list[AdmissionRecord]:
+        with refused():
+            rows = store.session_admissions_mentioning(self._store.holder(), session_id=session_id, value=value)
+        return [_record(row) for row in rows]
 
     def settled_result(self, *, admission_id: str, epoch: int | None = None,
                        generation: int | None = None) -> AdmissionResult | None:
