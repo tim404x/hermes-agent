@@ -3,7 +3,6 @@
 Reuse the private native route envelope and FIFO, retaining nonhuman turn semantics.
 A producer ACK means committed input, not successful inference or outbound delivery.
 """
-import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -50,28 +49,35 @@ def producer_identity(runner, event):
     return encode_completion_identity(identity)
 
 
-def completion_admission(runner, event, *, route=None):
+async def completion_admission(runner, event, *, route=None):
+    """Look up a lost producer ACK without occupying the gateway's socket/liveness loop."""
     from gateway.session_authorities import active_authority
     authority = active_authority(runner)
     if authority is None:
         return None
-    from gateway.session_detached import route_entry
-    entry = route_entry(authority, str(route or event.get('session_key') or ''))
+    route = str(route or event.get('session_key') or '')
+    store = authority_persistence(authority).aio
+    entry = await runner.async_session_store.lookup_by_session_key(route)
     if entry is None:
-        return None
-    row = authority_persistence(authority).admissions.admitting(
-        session_id=_route_owner(authority, entry), identity=producer_identity(runner, event))
+        # This key already names the logical owner. Verify the live pin on the loop; a
+        # read of the ledger need not synthesize a routing entry or mutate owner hints.
+        from gateway.session_detached import detached_live
+        found = detached_live(authority, route)
+        if found is None:
+            return None
+        owner = found[0].session_id
+    elif entry.origin is not None and entry.origin.platform == Platform.LOCAL:
+        owner = entry.origin.chat_id
+    else:
+        owner = await store.lineage.lineage_root(entry.session_id)
+    identity = producer_identity(runner, event)
+    # Even when no row is returned, SQLite must inspect the route's payloads. Use the
+    # store's own executor, not the owner loop or the default executor used by resume.
+    row = await store.admissions.admitting(session_id=owner, identity=identity)
     if row is None:
         return None
     from gateway.session_authority import admission_row
     return admission_row(row)
-
-
-async def committed_completion(runner, event, **route):
-    """``completion_admission`` on a worker thread: it resolves the route through the store and searches the
-    owner's producer admissions, which on a cold disk takes as long as the disk does. The profile scope is
-    context-local and rides the hop, as for the tick's own lookup (``_process_completed``)."""
-    return await asyncio.to_thread(completion_admission, runner, event, **route)
 
 
 async def deliver_heartbeat(runner, event):
