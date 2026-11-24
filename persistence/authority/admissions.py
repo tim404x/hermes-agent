@@ -48,6 +48,7 @@ __all__ = [
     "TurnBoundary",
     "UnheldMedia",
     "merged_wait",
+    "payload_holds_string",
     "raise_gate",
     "steer_replayed",
     "wait_values",
@@ -227,6 +228,24 @@ def check_return_batch(members: Iterable[str], batch: Mapping[str, int | None] |
     """``return_claim``'s ``batch`` must name exactly the execution's other ``members``, else ``invalid_params``."""
     if set(members) != set(batch or {}):
         raise AuthorityRefusal("invalid_params", field="batch")
+
+
+def payload_holds_string(value: Any, text: str) -> bool:
+    """Whether decoded JSON ``value`` holds the string ``text`` as an object key or a string value, at any depth
+    (the predicate of :meth:`AdmissionRepository.mentioning`)."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if item == text:
+                return True
+        elif isinstance(item, dict):
+            if text in item:
+                return True
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
 
 
 def raise_gate(gate: AdmissionGate) -> None:
@@ -475,8 +494,13 @@ class AdmissionRepository(Protocol):
         """The delivery evidence a transfer that reached the claim's agent and then ended ``interrupted`` settled with (``settle``/``mark_unknown`` take it as the truthy ``transfers`` value; a bare ``True`` is ``unknown``): ``consumed`` when a model response came back from a request carrying it, ``needs_confirmation`` when it was sent and none came back. ``None`` for any other admission. It never changes the outcome."""
         ...
 
-    def latest_admission(self, *, session_id: str, payload_marker: str) -> AdmissionRecord | None:
-        """The session's newest row by ``seq``, of any status, whose decoded payload holds the top-level key ``payload_marker``; ``None`` when no row does."""
+    def latest_admission(self, *, session_id: str, payload_marker: str,
+                         match: Callable[[AdmissionRecord], bool] | None = None) -> AdmissionRecord | None:
+        """The session's newest row by ``seq``, of any status, whose decoded payload holds the top-level key ``payload_marker`` (and, when given, for which ``match(record)`` is true); ``None`` when no row does. The read stops at that row: older history is never decoded."""
+        ...
+
+    def mentioning(self, *, session_id: str, value: str) -> list[AdmissionRecord]:
+        """The session's rows in ``seq`` order, of any status, whose decoded payload holds the string ``value`` as an object key or a string value at any depth (:func:`payload_holds_string`). A store may find them without decoding the rest of the session's history."""
         ...
 
     def settled_result(self, *, admission_id: str, epoch: int | None = None, generation: int | None = None) -> AdmissionResult | None:
