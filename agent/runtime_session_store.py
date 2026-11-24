@@ -34,6 +34,28 @@ _RECOVERY_REDIAL_PAUSE_S = 1.0
 
 _worker_process = False
 
+# A journaled ``worker.persist`` whose owner link drops (an owner loop stall past the receipt wait,
+# a reset socket, a restarting owner) is sent again, unchanged, on a fresh connection for this long,
+# measured from the first loss until any answer. The owner replays a committed sequence's stored
+# result (same payload digest), so the resend can never apply an operation twice. Past the budget
+# the journal entry stays pending and the store fails closed, as before. Same wait as the Kanban
+# worker client's owner wait (kanban_worker_client.OWNER_WAIT_S), well inside a 300 s turn lease.
+RECONNECT_BUDGET_S = 180.0
+# Owner answers that say only that its store could not take the write right now (the in-process
+# writer mutex past its patience, a busy database): the same sequence is sent again, on the same
+# connection, under the same budget. Every other owner answer is final.
+RETRYABLE_OWNER_REASONS = frozenset({'storage_unavailable'})
+# How long one call waits for the owner's reply on an open connection before the link counts as lost.
+RECEIPT_WAIT_S = 20.0
+# A resend after a lost link can reach the owner while the original send is still running there; a
+# refusal of that resend is confirmed once, after this pause, before it is final (the confirmation
+# replays the original's receipt if the original committed).
+REFUSAL_CONFIRM_DELAY_S = 1.0
+# Turn-lease grants and renewals carry a ttl: their retries end within half of it, so a grant that
+# arrives late (or a replayed receipt) still leaves at least half the lease, never a stale truth.
+LEASE_OPERATIONS = frozenset({'turn.acquire', 'turn.renew'})
+_MESSAGE_TOO_BIG = 1009  # a reply over the frame limit fails again on every redial
+
 
 def is_worker_process():
     """A successful self-registration makes this interpreter compute-only.
@@ -125,6 +147,16 @@ class WorkerOwnerUnreachable(WorkerOwnerUnavailable):
 # transcript with no error anywhere. The owner cannot detect that gap, so the
 # store must refuse to continue instead.
 _CAPACITY_RELEASABLE = frozenset({'compression.archive'})
+
+
+class WorkerLinkLost(WorkerPersistenceError):
+    """The owner connection failed: the dial, the send or the reply never completed (the original
+    transport error is ``__cause__``). Once sent, the call's outcome is unknown; only a caller that
+    holds a durable, replayable identity for it (the outbox journal's sequence) may send it again."""
+
+
+class WorkerOwnerRefusal(WorkerPersistenceError):
+    """The owner answered the call with an error; its reason is the message."""
 
 
 def _caller_summary(limit=8):
@@ -231,6 +263,10 @@ class WorkerRPC:
             self.endpoint = discovery.endpoint
         elif discovery.state == 'starting':
             raise WorkerOwnerStarting('owner_unavailable')
+        elif (discovery.state, discovery.reason_code) == ('inaccessible', 'control_timeout') and self.endpoint:
+            # The owner this worker already talks to did not answer its control socket in time: its
+            # loop is stalled, not gone. A lost link the journal may wait out.
+            raise WorkerLinkLost('owner_unresponsive')
         elif discovery.state != 'draining' or self.endpoint is None:
             raise WorkerOwnerUnavailable('owner_unavailable')
         from hermes_cli.gateway_runtime import control_home_for
@@ -309,13 +345,23 @@ class WorkerRPC:
                 response = link.receive(_worker_rpc_patience_s())
             except (WorkerOwnerChanged, WorkerOwnerUnreachable):
                 raise  # No request was sent; a link stamped with a stale attachment is replaced by the next dial.
+            except WorkerPersistenceError:
+                # A lost link already classified (no owner to dial), or this worker's own refusal
+                # before anything was sent (a self-RPC to its owner).
+                self._drop()
+                raise
+            except Exception as exc:
+                # Outcome unknown once sent: surface the loss and never resend here; the next call
+                # redials, and only a caller with a replayable identity (the journal) sends it again.
+                self._drop()
+                if _MESSAGE_TOO_BIG in {getattr(getattr(exc, side, None), 'code', None) for side in ('rcvd', 'sent')}:
+                    raise WorkerPersistenceError('receipt_too_large') from exc
+                raise WorkerLinkLost(str(exc) or type(exc).__name__) from exc
             except BaseException:
-                # Outcome unknown once sent: surface the error and never resend here; the next call
-                # redials. Only the store resends, and only a journal entry (an exact-retry receipt).
                 self._drop()
                 raise
             if 'error' in response:
-                raise WorkerPersistenceError(response['error'].get('message', 'persistence_failed'))
+                raise WorkerOwnerRefusal(response['error'].get('message', 'persistence_failed'))
             if method in ('worker.register', 'worker.adopt') and params.get('pid') == os.getpid():
                 global _worker_process
                 _worker_process = True
@@ -539,7 +585,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     entry = self.journal['pending'][0]
                     if self._unsupported_dispatch(entry['operation'], entry['payload']):
                         raise WorkerPersistenceError('unsupported_producer')
-                    result = self._send_entry(entry)
+                    result = self._persist(entry)
                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
                     candidate = self._compression_receipt_journal(candidate, result)
                     self._save(candidate)
@@ -567,43 +613,75 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self._failure_retryable = False
             return results
 
-    def _send_entry(self, entry):
-        """``worker.persist`` for one journal entry, resent while the owner stays silent.
-
-        A receipt timeout leaves the outcome unknown (the owner may have committed it), which is
-        exactly what the owner's exact-retry receipt resolves: the same scope, sequence and payload
-        return the stored result instead of writing twice. So a stalled owner is redialled and sent the
-        same entry while ``RECEIPT_RECOVERY_S`` (counted from the first attempt) still has room for
-        another attempt as long as the slowest unanswered one; otherwise the failure stands (and
-        sticks). That is a forecast, not a deadline: an attempt in flight is never cut short, so one
-        slower than every earlier one can finish past the window, holding the store lock the
-        turn-lease renewal needs until it does. After a receipt timeout, a redial that fails with a
-        refused, reset or missing socket, a timeout, a closed connection or a discovery that finds no
-        ready owner (discovery reports its own permission and trust failures that way too) is treated
-        as the same stall and retried after a short pause while the window allows. An owner refusal,
-        a PermissionError or TLS error raised by the redial itself, and any other error are final.
-        """
-        started, slowest = time.monotonic(), None  # slowest: the longest attempt the owner left unanswered
-        replay_end = None  # this entry's one absolute deadline, fixed once (never renewed per replay)
+    def _persist(self, entry):
+        """Send one journal entry until the owner answers it. A lost link (or an owner whose store
+        is only busy) is not an answer: the identical entry, same sequence and payload, goes again on
+        a fresh connection with backoff, and the owner's receipt replay returns the stored result if
+        the earlier send had committed. After a receipt timeout on an owner connection that answers
+        ``receipt.status``, a write still committing is waited for up to a payload-sized flight
+        deadline, followed by a single fixed replay window (``RECEIPT_RECOVERY_S``). Owner refusals
+        end it (a resend's refusal after a lost link once confirmed, ``REFUSAL_CONFIRM_DELAY_S``); so
+        does the budget of answerless retries (``RECONNECT_BUDGET_S``, at most half a lease's ttl for
+        ``LEASE_OPERATIONS``), leaving the entry pending (fail closed)."""
+        from agent.retry_utils import jittered_backoff
+        budget = RECONNECT_BUDGET_S
+        payload = entry.get('payload') if isinstance(entry.get('payload'), dict) else {}
+        if entry.get('operation') in LEASE_OPERATIONS and isinstance(payload.get('ttl_seconds'), (int, float)):
+            budget = min(budget, payload['ttl_seconds'] / 2)
+        started, slowest = time.monotonic(), None
+        replay_end = None  # this entry's one absolute deadline after a receipt timeout, fixed once
+        lost_at, attempt, confirmed = None, 0, False
         while True:
-            attempt = time.monotonic()
+            attempt_started = time.monotonic()
             try:
                 return self.rpc('worker.persist', **self.scope, **entry)
+            except (WorkerLinkLost, WorkerOwnerRefusal) as exc:
+                is_timeout = isinstance(getattr(exc, '__cause__', None), WorkerReceiptTimeout)
+                if is_timeout and replay_end is None:
+                    flight_end = started + self._flight_budget_s(entry)
+                    if self._wait_while_in_flight(entry, flight_end):
+                        # The owner finished applying it: the resend below is the exact replay that
+                        # answers with the stored receipt. ONE fresh replay window, fixed now as an
+                        # absolute deadline for this entry and never renewed by a later replay.
+                        replay_end = min(time.monotonic(), flight_end) + RECEIPT_RECOVERY_S
+                        if time.monotonic() >= replay_end:
+                            raise  # resumed past the deadline (a late status reply): no replay starts
+                        continue
+                pause = 0.0
+                if isinstance(exc, WorkerOwnerRefusal) and str(exc) not in RETRYABLE_OWNER_REASONS:
+                    if lost_at is None or confirmed:
+                        raise
+                    # This resend may have raced the original, still running in the owner when the
+                    # link dropped: ask once more, after it, before taking the refusal as final.
+                    confirmed, pause = True, REFUSAL_CONFIRM_DELAY_S
+                now = time.monotonic()
+                lost_at = now if lost_at is None else lost_at
+                left = budget - (now - lost_at)
+                if replay_end is not None:
+                    left = min(left, replay_end - now)
+                if left <= 0:
+                    logger.warning('worker.persist %s (sequence %s): owner unanswered for %.0fs, giving up: %s',
+                                   entry.get('operation'), entry.get('sequence'), now - lost_at, exc)
+                    raise
+                attempt += 1
+                delay = min(max(pause, jittered_backoff(attempt, base_delay=0.5, max_delay=15.0, jitter_ratio=0.5)),
+                            left)
+                logger.warning('worker.persist %s (sequence %s) got no answer (%s: %s); sending it again in '
+                               '%.1fs (%.0fs of reconnect budget left)', entry.get('operation'),
+                               entry.get('sequence'), type(exc).__name__, exc, delay, left)
+                time.sleep(delay)
             except Exception as exc:  # health: allow BLE001 -- re-raised unless it is the owner's silence
                 if isinstance(exc, WorkerReceiptTimeout):
-                    slowest = max(slowest or 0.0, time.monotonic() - attempt)
+                    slowest = max(slowest or 0.0, time.monotonic() - attempt_started)
                     if replay_end is None:
                         flight_end = started + self._flight_budget_s(entry)
                         if self._wait_while_in_flight(entry, flight_end):
-                            # The owner finished applying it: the resend below is the exact replay that
-                            # answers with the stored receipt. ONE fresh replay window, fixed now as an
-                            # absolute deadline for this entry and never renewed by a later replay.
                             replay_end = min(time.monotonic(), flight_end) + RECEIPT_RECOVERY_S
                             if time.monotonic() >= replay_end:
-                                raise  # resumed past the deadline (a late status reply): no replay starts
+                                raise
                             slowest = None
                             continue
-                        replay_end = started + RECEIPT_RECOVERY_S  # no flight wait: the usual window
+                        replay_end = started + RECEIPT_RECOVERY_S
                 elif slowest is None or not self._owner_unreachable(exc):
                     raise
                 if replay_end is None:
