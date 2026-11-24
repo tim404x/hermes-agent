@@ -6,7 +6,7 @@ import json
 import sqlite3
 from typing import Any, Callable, Mapping, Sequence
 
-from persistence.authority.admissions import AdmissionRecord, AdmissionResult, AdmissionWait, SteerEvidence, wait_view
+from persistence.authority.admissions import AdmissionRecord, AdmissionResult, AdmissionWait, SteerEvidence, payload_holds_string, wait_view
 from persistence.core.canonical import canonical_json
 from persistence.core.errors import AuthorityRefusal, PermanentStoreError
 from session_rules.api_payloads import compacted_api_payload
@@ -90,16 +90,21 @@ class AdmissionReadsMixin:
     def steer_evidence(self, *, admission_id: str) -> SteerEvidence | None:
         return self._committed()["meta"].get(rows._evidence_key(admission_id))
 
-    def latest_admission(self, *, session_id: str, payload_marker: str, accept: Callable[[Mapping[str, Any]], bool] | None = None) -> AdmissionRecord | None:
+    def latest_admission(self, *, session_id: str, payload_marker: str, accept: Callable[[Mapping[str, Any]], bool] | None = None,
+                         match: Callable[[AdmissionRecord], bool] | None = None) -> AdmissionRecord | None:
         selected = rows.session_rows(self._committed(), session_id)
         row = next((r for r in reversed(selected) if isinstance(r["payload"], dict) and payload_marker in r["payload"]
-                    and (accept is None or accept(r["payload"]))), None)
+                    and (accept is None or accept(r["payload"])) and (match is None or match(rows.record(r)))), None)
         return rows.record(row) if row is not None else None
 
     def admitting(self, *, session_id: str, identity: str) -> AdmissionRecord | None:
         selected = rows.session_rows(self._committed(), session_id)
         row = next((r for r in selected if r["principal_id"].startswith("automation:") and admits_identity(r["payload"], identity)), None)
         return rows.record(row) if row is not None else None
+
+    def mentioning(self, *, session_id: str, value: str) -> list[AdmissionRecord]:
+        selected = rows.session_rows(self._committed(), session_id)
+        return [rows.record(r) for r in selected if payload_holds_string(r["payload"], value)]
 
     def settled_result(self, *, admission_id: str, epoch: int | None = None, generation: int | None = None) -> AdmissionResult | None:
         if (epoch is None) != (generation is None):
