@@ -795,8 +795,12 @@ def _run_after_agent_ready(
         _emit("error", sid, {"message": (
             "Turn cancelled before the agent was ready" if cancelled
             else "Session no longer running before the agent was ready")})
-        if _settle_unstarted_turn(sid, session, claim) and cancelled:  # ty: ignore[unresolved-reference]  # server globals
-            _drain_after_stop(rid, sid, session)
+        settled = _settle_unstarted_turn(sid, session, claim)  # ty: ignore[unresolved-reference]  # server globals
+        # The idle state must reach the client too: a busy flag set by the cancelled submit is otherwise never
+        # cleared (no message.complete follows), and every later request looks blocked behind it.
+        _emit("session.info", sid, _session_info(session.get("agent"), session))
+        if settled and cancelled:
+            _drain_after_cancelled_build(rid, sid, session)
         return
     _run_prompt_submit(
         rid, sid, session, text, display_kind=display_kind, display_metadata=display_metadata,
@@ -804,6 +808,42 @@ def _run_after_agent_ready(
         user_prompt=True,
         goal_reply=None if display_kind or turn_author or hosted_terminal_callback else text,
         person_turn=hosted_terminal_callback is None and turn_author is None)
+
+
+def _drain_after_cancelled_build(rid, sid, session) -> None:
+    """Run the prompt queued behind a turn that was cancelled while the agent was still building.
+
+    Live voice supersedes a request with a NEW one: the client interrupts the busy turn, then submits. On a
+    fresh chat the first turn is usually still waiting for the cold agent build (20 s+ on a loaded box), so
+    the interrupt lands in the build wait, the new submit sees ``running`` and is queued behind it, and the
+    cancelled thread used to return without draining: the newer request never ran, and the iPhone app said
+    "The previous request hasn't stopped yet" for every later one (25 Nov 2026). The user's newest message
+    is the one that must run, so wait for the build it needs (bounded like any first turn) and drain it.
+    A submit that arrives meanwhile starts its own turn; the drain then finds ``running`` and leaves the
+    queue to that turn's own post-turn drain."""
+    with session["history_lock"]:
+        if not session.get("queued_prompt"):
+            return
+    unready_error = None
+    if session.get("agent") is None and (ready := session.get("agent_ready")) is not None:
+        if session.get("lazy"):
+            _start_agent_build(sid, session)  # ty: ignore[unresolved-reference]  # server globals; once: a no-op if started
+        if not ready.wait(timeout=(cap := _agent_build_wait_cap())):  # ty: ignore[unresolved-reference]  # server globals
+            unready_error = _agent_init_timeout_message(cap)  # ty: ignore[unresolved-reference]  # server globals
+    with _sessions_lock:  # ty: ignore[unresolved-reference]  # server globals
+        if _sessions.get(sid) is not session:  # ty: ignore[unresolved-reference]  # server globals
+            return  # closed or replaced while it waited
+    if unready_error is None and session.get("agent_error"):
+        unready_error = str(session.get("agent_error"))
+    with session["history_lock"]:
+        # The interrupt that cancelled the build turn purged the queue BEFORE these prompts were queued, so
+        # they are newer than the Stop; their turn must not inherit its cancel latch.
+        if not session.get("running"):
+            session["_turn_cancel_requested"] = False
+    if unready_error is not None:
+        _drain_queued_prompt(rid, sid, session, unready_error=unready_error)  # ty: ignore[unresolved-reference]  # server globals
+    else:
+        _drain_queued_prompt(rid, sid, session)  # ty: ignore[unresolved-reference]  # server globals
 
 
 _TRUNCATION_PARAMS = (
