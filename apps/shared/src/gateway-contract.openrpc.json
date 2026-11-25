@@ -12644,6 +12644,30 @@
             ],
             "default": null,
             "title": "Origin"
+          },
+          "hops": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Hops"
+          },
+          "tab_depth": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tab Depth"
           }
         },
         "title": "CanonicalTurnAuthor",
