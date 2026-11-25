@@ -1712,13 +1712,21 @@ def _kanban_config() -> dict:
     return section if isinstance(section, dict) else {}
 
 
+def configured_max_in_progress(kanban_cfg: Optional[dict] = None) -> Optional[int]:
+    """Read the positive global cap from the supplied snapshot or the current config."""
+    cfg = _kanban_config() if kanban_cfg is None else kanban_cfg
+    if not isinstance(cfg, Mapping):
+        return None
+    return _positive_int(cfg.get("max_in_progress"), 0) or None
+
+
 def resolve_dispatch_caps(max_spawn: Optional[int] = None) -> dict:
     """Configured ``dispatch_once`` caps (``None`` = uncapped) for every manual entry point (#143222)."""
     cfg = _kanban_config()  # explicit max_spawn (--max / ?max=) replaces kanban.max_spawn only
     if max_spawn is None and type(raw_spawn := cfg.get("max_spawn")) is int:
         max_spawn = raw_spawn  # 0 pauses spawning, as the gateway reads it; a bool is a typo, not a cap
     return {"max_spawn": max_spawn,
-            "max_in_progress": resolve_max_in_progress(_positive_int(cfg.get("max_in_progress"), 0) or None),
+            "max_in_progress": resolve_max_in_progress(configured_max_in_progress(cfg)),
             "max_in_progress_per_profile": _positive_int(cfg.get("max_in_progress_per_profile"), 0) or None,
             "default_assignee": a.strip() or None if isinstance(a := cfg.get("default_assignee"), str) else None}
 
@@ -2622,9 +2630,9 @@ def run_daemon(
 
     Calls :func:`dispatch_once` every ``interval`` seconds; exits cleanly on
     SIGINT / SIGTERM so it is systemd-friendly. ``stop_event`` and ``on_tick``
-    are test hooks. Each tick resolves every ``kanban.*`` cap exactly like
-    the gateway dispatcher and ``hermes kanban dispatch`` — the standalone
-    daemon must not be the one uncapped entry point.
+    are test hooks. Each tick resolves all dispatch caps, as do the gateway
+    dispatcher and ``hermes kanban dispatch``. A positive configured
+    ``kanban.max_in_progress`` overrides the memory-derived default.
     """
     import threading
 
