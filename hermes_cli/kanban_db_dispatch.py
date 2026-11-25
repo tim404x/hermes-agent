@@ -2587,11 +2587,8 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # cgroup before startup; otherwise restarting the service kills the worker
     # that is performing the handoff.
     cmd = _restart_safe_worker_argv(task, cmd)
-<<<<<<< HEAD
     from gateway.systemd_scope import systemd_user_bus_env
     env = systemd_user_bus_env(env)
-=======
->>>>>>> f481cf7dbae (Isolate Kanban execution in a claim-fenced worker service (#43))
     log_f = _open_worker_log(task, board)
     try:
         proc = subprocess.Popen(
