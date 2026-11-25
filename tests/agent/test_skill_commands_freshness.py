@@ -62,12 +62,18 @@ def test_a_skill_installed_under_an_existing_category_subdir_is_served(tmp_path)
         _make_skill(training, "new-nested")
         assert set(get_skill_commands()) == {"/existing", "/new-nested"}
         # A skill's own support dirs are not walked: editing references/ is not an install.
-        before = sc_mod._skill_dirs_signature()
-        (training / "existing" / "references").mkdir()
-        (training / "existing" / "references" / "deep").mkdir()
-        after = sc_mod._skill_dirs_signature()
-        assert [row for _root, walk in after[0] for row in walk if "references" in row[0]] == []
-        assert before != after  # the skill dir itself gained a child name
+        before_refs = sc_mod._skill_dirs_signature()
+        refs = training / "existing" / "references"
+        refs.mkdir()
+        after_refs = sc_mod._skill_dirs_signature()
+        assert after_refs is not None
+        assert [row for _root, walk in after_refs[0] for row in walk if "references" in row[0]] == []
+        assert before_refs != after_refs  # the skill dir itself gained a child name
+        (refs / "deep").mkdir()
+        (refs / "deep" / "note.md").write_text("hi", encoding="utf-8")
+        assert sc_mod._skill_dirs_signature() == after_refs
+        _make_skill(training, "another-nested")
+        assert sc_mod._skill_dirs_signature() != after_refs
 
 
 def test_only_an_unreadable_skill_root_keeps_the_published_map():
