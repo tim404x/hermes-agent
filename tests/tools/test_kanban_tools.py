@@ -759,6 +759,8 @@ def test_create_happy_path(worker_env):
         "title": "child task",
         "assignee": "peer",
         "parents": [worker_env],
+        "resource_class": "gpu",
+        "write_scopes": ["trained/models"],
     })
     d = json.loads(out)
     assert d["ok"] is True
@@ -772,6 +774,7 @@ def test_create_happy_path(worker_env):
         child = kb.get_task(conn, d["task_id"])
         assert child.title == "child task"
         assert child.assignee == "peer"
+        assert (child.resource_class, child.write_scopes) == ("gpu", ["trained/models"])
     finally:
         conn.close()
 
