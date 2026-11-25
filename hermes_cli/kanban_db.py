@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_admission import claims as admission
+from hermes_cli.kanban_db_graph import _parents_satisfied, unsatisfied_parents
 from hermes_cli.kanban_admission.declarations import _normalize_task_skills, _validate_model_override
 from hermes_cli.kanban_constants import (
     DEFAULT_CLAIM_TTL_SECONDS,
@@ -1968,6 +1969,12 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     return "ready"
 
 
+def release_due_scheduled(conn: sqlite3.Connection, now: Optional[int] = None) -> int:
+    """Wake due scheduled tasks without promoting unrelated tasks."""
+    with write_txn(conn):
+        return wake_due_scheduled(conn, int(time.time()) if now is None else now)
+
+
 def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
     """Wake due ``scheduled`` parks, then promote ``todo``/``blocked`` tasks whose
     parents are all done/archived; returns the count. Opens its own IMMEDIATE
@@ -2031,30 +2038,6 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
 
 
 # --- Claim / complete / block ---
-
-def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Return whether every direct parent is terminal for dependency gating."""
-    return conn.execute(
-        "SELECT 1 FROM task_links l "
-        "JOIN tasks p ON p.id = l.parent_id "
-        "WHERE l.child_id = ? "
-        "AND p.status NOT IN ('done', 'archived') LIMIT 1", (task_id,),
-    ).fetchone() is None
-
-
-def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, str]]:
-    """``(parent_id, status)`` for every direct parent :func:`_parents_satisfied`
-    still counts as open (``done`` / ``archived`` release the child), in id
-    order, so a refusal or a board view can name the blockers instead of the
-    caller guessing. Read-only."""
-    rows = conn.execute(
-        "SELECT p.id, p.status FROM task_links l "
-        "JOIN tasks p ON p.id = l.parent_id "
-        "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') "
-        "ORDER BY p.id", (task_id,),
-    ).fetchall()
-    return [(row["id"], row["status"]) for row in rows]
-
 
 def _admit_task(conn, task_id, source, *, claim=False, expect_assignee=None):
     return admission.admit(conn, task_id, source, home=kanban_home(),
@@ -2126,7 +2109,13 @@ def claim_task(
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
+    from hermes_cli.kanban_worker_plane import previous_run, previous_unit_may_run
+    previous = previous_run(conn, task_id)
+    if previous_unit_may_run(conn, task_id, previous):
+        return None
     with write_txn(conn):
+        if previous != previous_run(conn, task_id):
+            return None
         if restore_loop_triage(conn, task_id, "ready"):
             return None
         # Single enforcement point: never ready -> running with an undone
@@ -2164,7 +2153,13 @@ def claim_review_task(
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
+    from hermes_cli.kanban_worker_plane import previous_run, previous_unit_may_run
+    previous = previous_run(conn, task_id)
+    if previous_unit_may_run(conn, task_id, previous):
+        return None
     with write_txn(conn):
+        if previous != previous_run(conn, task_id):
+            return None
         if restore_loop_triage(conn, task_id, "review"):
             return None
         if not _parents_satisfied(conn, task_id):
@@ -2316,13 +2311,15 @@ def release_stale_claims(
         # observable progress — reclaim even if the PID is alive (logic loop).
         heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = _row_get(row, "worker_started_at")
-        if (host_local and row["worker_pid"] and _worker_alive(row["worker_pid"], started_at)
+        if (host_local and row["worker_pid"]
+                and _worker_alive_for_run(conn, row["id"], row["worker_pid"], started_at)
                 and not heartbeat_stale):
             _extend_live_stale_claim(conn, row, now)
             continue
 
         termination = _terminate_reclaimed_worker(
             row["worker_pid"], row["claim_lock"], signal_fn=signal_fn, started_at=started_at,
+            conn=conn, task_id=row["id"],
         )
         # A live worker of ours must keep its claim (else a duplicate spawns beside it).
         if _worker_survived_termination(termination):
@@ -2440,14 +2437,19 @@ def reclaim_task(
         return False
     prev_lock = row["claim_lock"]
     termination = _terminate_reclaimed_worker(
-        row["worker_pid"], prev_lock, signal_fn=signal_fn, started_at=row["worker_started_at"])
+        row["worker_pid"], prev_lock, signal_fn=signal_fn, started_at=row["worker_started_at"],
+        conn=conn, task_id=task_id,
+    )
+    if termination.get('isolated') and not termination['terminated']:
+        return False
     with write_txn(conn):
         retry_status = _retry_status_for_run(conn, task_id)
         cur = conn.execute(
             "UPDATE tasks SET status = ?, claim_lock = NULL, "
             "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
             "WHERE id = ? AND status IN ('running', 'ready', 'blocked') "
-            "AND claim_lock IS ?", (retry_status, task_id, prev_lock),
+            "AND claim_lock IS ? AND worker_pid IS ? AND worker_started_at IS ?",
+            (retry_status, task_id, prev_lock, row['worker_pid'], row['worker_started_at']),
         )
         if cur.rowcount != 1:
             return False
@@ -3461,6 +3463,34 @@ def bulk_move_refusal(conn: sqlite3.Connection, task_id: str, status: str) -> Op
     return HELD_REASON if is_loop_parked(conn, task_id) else None
 
 
+def untriage_task(
+    conn: sqlite3.Connection, task_id: str, *, assignee: Optional[str] = None,
+    allow_loop_parked: bool = False,
+) -> bool:
+    """Release a triage task, respecting its parents and any loop-breaker hold."""
+    from hermes_cli.kanban_triage.hold import release_loop_park
+
+    with write_txn(conn):
+        if _task_status(conn, task_id) != "triage":
+            return False
+        held = is_loop_parked(conn, task_id)
+        if held and not allow_loop_parked:
+            return False
+        status = _landing_status_after_parents(conn, task_id)
+        if held and status == "ready" and _resume_status_from_events(conn, task_id) == "review":
+            if _admit_task(conn, task_id, "triage"):
+                return False
+            status = "review"
+        conn.execute(
+            "UPDATE tasks SET status = ?, assignee = COALESCE(?, assignee) "
+            "WHERE id = ? AND status = 'triage'", (status, _canonical_assignee(assignee), task_id),
+        )
+        if held:
+            release_loop_park(conn, task_id)
+        _append_event(conn, task_id, "untriaged", {"status": status})
+        return True
+
+
 def unblock_task(conn: sqlite3.Connection, task_id: str, *, allow_loop_parked: bool = False) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
     when that is where it left off), closing any leaked run first. A card the loop
@@ -3563,12 +3593,12 @@ def invalidate_descendants_for_parent_reopen(
     action), the opposite of :func:`reopen_review_task`.
 
     Returns ``{"invalidated": [{id, prior_status, new_status, resume_status}],
-    "terminations": [(worker_pid, claim_lock, worker_started_at)]}``.
+    "terminations": [(worker_pid, claim_lock, worker_started_at, task_id, run_id)]}``.
     """
     caller_owns_txn = bool(conn.in_transaction)
     now = int(time.time())
     invalidated: list[dict[str, Any]] = []
-    terminations: list[tuple[Optional[int], Optional[str], Optional[int]]] = []
+    terminations = []
     with write_txn(conn, allow_nested=True):
         rows = conn.execute(
             """
@@ -3596,7 +3626,7 @@ def invalidate_descendants_for_parent_reopen(
                 resume_status = "review"
             elif previous_status == "running":
                 resume_status = _retry_status_for_run(conn, row["id"], row["current_run_id"])
-                terminations.append((row["worker_pid"], row["claim_lock"], row["worker_started_at"]))
+                terminations.append((row['worker_pid'], row['claim_lock'], row['worker_started_at'], row['id'], row['current_run_id']))
                 run_id = _end_run(
                     conn, row["id"], outcome="reclaimed", status="todo",
                     summary=f"ancestor {task_id} reopened",
@@ -3637,8 +3667,8 @@ def invalidate_descendants_for_parent_reopen(
     if not caller_owns_txn:
         # Standalone: committed above, audit trail durable, safe to kill now.
         # Composed calls leave this to the caller post-commit.
-        for pid, claim_lock, started_at in terminations:
-            _terminate_reclaimed_worker(pid, claim_lock, started_at=started_at)
+        for pid, claim_lock, started_at, child_id, run_id in terminations:
+            _terminate_reclaimed_worker(pid, claim_lock, started_at=started_at, conn=conn, task_id=child_id, run_id=run_id)
     return {"invalidated": invalidated, "terminations": terminations}
 
 
@@ -3679,7 +3709,10 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
         )
         _append_event(conn, task_id, "archived", None, run_id=run_id)
     if was_running:
-        termination = _terminate_reclaimed_worker(prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
+        termination = _terminate_reclaimed_worker(
+            prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started,
+            conn=conn, task_id=task_id, run_id=run_id,
+        )
         with write_txn(conn):
             _append_event(conn, task_id, "archive_worker_termination", termination, run_id=run_id)
     # ``archived`` parents no longer block children; promote them now.
@@ -4023,6 +4056,7 @@ from hermes_cli.kanban_db_dispatch import (
     _record_task_failure,
     _terminate_reclaimed_worker,
     _worker_alive,
+    _worker_alive_for_run,
     _worker_survived_termination,
     _worker_terminal_timeout_env,
 )
