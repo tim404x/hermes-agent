@@ -5,6 +5,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import closing
 from typing import Any, MutableMapping, Optional
 from session_rules.checkpoints import newest_checkpoint_carrier as _newest_checkpoint_carrier, without_checkpoints
 from session_rules.tool_call_uids import tool_call_uid_map
@@ -1690,30 +1691,46 @@ def _lineage_row(holder: ReadHolder, session_id: str) -> Optional[dict[str, Any]
 
 
 def _resume_lineage_ids(holder: ReadHolder, session_id: str, *, display: bool = False) -> list[str]:
-    """Verified compression lineage (root to tip) shared by display resume and its size guard.
-    Unlike the raw parent walker, stop at branch, delegate, tool, reset and API fork boundaries.
-    *display*: a read that only shows messages also crosses an overflow reset (``is_overflow_reset``)."""
+    """Verified compression lineage, root to tip. Only display reads cross verified overflow resets.
+    Read at most 100 candidates tip-first in one query; stop decoding rows at a fork boundary."""
     if not session_id:
         return [session_id]
     holder.flush_for_read()
-    current = _lineage_row(holder, session_id)
-    if not current or _is_explicit_fork_child_row(holder, current):
-        return [session_id]
-    chain = [session_id]
-    # Mirror _is_compression_child_row using the parent row we already need for the next hop.
-    while len(chain) < 100:  # defensive bound, same as _session_lineage_root_to_tip
-        parent_id = current["parent_session_id"]
-        if not parent_id or parent_id in chain:
-            break
-        parent = _lineage_row(holder, parent_id)
-        if not parent:
-            break
-        continues = parent["end_reason"] == "compression" and not _is_explicit_fork_child_row(holder, current, include_reset=True)
-        if not continues and not (display and is_overflow_reset(holder, current, parent)):
-            break
-        chain.append(parent_id)
-        current = parent
-    return list(reversed(chain))
+    sql = """
+        WITH RECURSIVE ancestors AS (
+            SELECT id, parent_session_id, end_reason, source, chat_id, model_config, 0 AS depth FROM sessions WHERE id = ?
+            UNION ALL
+            SELECT parent.id, parent.parent_session_id, parent.end_reason, parent.source, parent.chat_id,
+                   parent.model_config, child.depth + 1
+            FROM ancestors AS child JOIN sessions AS parent ON parent.id = child.parent_session_id
+            WHERE child.depth = 0 OR child.end_reason = 'compression' OR ?
+            LIMIT 100
+        )
+        SELECT id, parent_session_id, end_reason, source, chat_id, model_config FROM ancestors ORDER BY depth"""
+
+    def walk(conn):
+        chain = [session_id]
+        with closing(conn.execute(sql, (session_id, display))) as rows:
+            row = next(rows, None)
+            if row is None:
+                return chain
+            current = dict(row)
+            while current["parent_session_id"] and current["parent_session_id"] not in chain:
+                fork = _is_explicit_fork_child_row(holder, current, include_reset=True)
+                if fork and (not display or _is_explicit_fork_child_row(holder, current)):
+                    break
+                row = next(rows, None)
+                if row is None:
+                    break
+                parent = dict(row)
+                continues = not fork and parent["end_reason"] == "compression"
+                if not continues and not (display and is_overflow_reset(holder, current, parent)):
+                    break
+                chain.append(parent["id"])
+                current = parent
+        return list(reversed(chain))
+
+    return holder._read_retrying_ioerr(walk)
 
 
 def _resume_count_scope(holder: StoreHolder, session_id: str, tip_only: bool) -> tuple[list[str], str]:
