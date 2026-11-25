@@ -719,12 +719,13 @@ def _kb_receipt_key(slug: str, sub_ident: dict) -> tuple:
     return (slug, sub_ident["task_id"], sub_ident["platform"], sub_ident["chat_id"], sub_ident["thread_id"])
 
 
-def _kb_poll_sub(_kb, conn, slug: str, sub: dict, delivery: dict | None = None) -> list:
+def _kb_poll_sub(_kb, conn, slug: str, sub: dict, delivery: dict | None = None, on_text=None) -> list:
     """Format one subscription's unseen events as texts. Without ``delivery`` the range is claimed here and now (the
     direct ``_collect_kanban_notifications`` path). With it the TUI poller owns the cursor: a busy chat leaves it
     untouched (the next poll still sees the events), and ``delivery["subs"]`` carries each subscription's ordered
     events so split diagnostic/visible batches advance only the contiguous prefix a turn actually took."""
     from hermes_cli import kanban_db_notify as _kbn
+    from hermes_cli import kanban_result_receipts as _kbrr
     from gateway.kanban_watchers_notifier import diagnostic_event
     from gateway.warning_notifications import DiagnosticText, render_notification
     sub_ident = _kb_sub_ident(sub)
@@ -733,7 +734,9 @@ def _kb_poll_sub(_kb, conn, slug: str, sub: dict, delivery: dict | None = None) 
     if delivery is None:
         _old, end, events = _kbn.claim_unseen_events_for_sub(conn, kinds=_KANBAN_NOTIFY_KINDS, **sub_ident)
     else:
-        end, events = _kbn.unseen_events_for_sub(conn, kinds=_KANBAN_NOTIFY_KINDS, **sub_ident)
+        end, events = _kbn.unseen_events_for_sub(
+            conn, kinds=_KANBAN_NOTIFY_KINDS, include_due_receipts=True, **sub_ident,
+        )
     if not events:
         return []
     task = _kb.get_task(conn, sub["task_id"])
@@ -741,24 +744,45 @@ def _kb_poll_sub(_kb, conn, slug: str, sub: dict, delivery: dict | None = None) 
     texts = []
     entries = []
     for ev in events:
+        cid = (
+            str(ev.payload.get("completion_id") or "")
+            if ev.kind == "completed" and isinstance(ev.payload, dict)
+            else ""
+        )
+        signatures = None
+        needs_receipt_ack = bool(cid)
+        if needs_receipt_ack:
+            try:
+                signatures = _kbrr.verified_delivery_paths(conn, sub["task_id"], ev)
+            except _kbrr.CorruptResultReceiptError as exc:
+                _kbrr.record_outbox_delivery_failure(conn, [cid], error=str(exc), **sub_ident)
+                continue
         text = _format_kanban_event_text(sub, task, ev, slug)
         if not text:
             entries.append((ev.id, None))
             continue
         diagnostic = diagnostic_event(ev)
-        if delivery is not None and ev.id > sub.get("last_ping_event_id", 0):
-            render_notification(lambda: _emit("status.update", delivery["sid"], {"kind": "process", "text": text}),
-                                platform="tui", diagnostic=diagnostic)
-            _kbn.record_notify_ping(conn, event_id=ev.id, **sub_ident)
+        if delivery is not None and (ev.id > sub.get("last_ping_event_id", 0) or bool(cid)):
+            accepted_ping = True
+            def _emit_ping():
+                nonlocal accepted_ping
+                accepted_ping = _emit("status.update", delivery["sid"], {"kind": "process", "text": text}) is not False
+            render_notification(_emit_ping, platform="tui", diagnostic=diagnostic)
+            if accepted_ping:
+                if cid:
+                    _kbrr.mark_outbox_delivered(conn, [cid], verified_stats=signatures, **sub_ident)
+                _kbn.record_notify_ping(conn, event_id=ev.id, **sub_ident)
         item = DiagnosticText(text) if diagnostic else text
         texts.append(item)
+        if on_text is not None and on_text(item) and cid:
+            _kbrr.mark_outbox_delivered(conn, [cid], verified_stats=signatures, **sub_ident)
         entries.append((ev.id, item))
     # Unsubscribe only on archive: ``done`` is reversible in review/controller flows, so keeping the sub lets a later
     # reopen notify the same session. The advanced cursor prevents replay.
     if delivery is None:
         if archived:
             with contextlib.suppress(Exception):
-                _kbn.remove_notify_sub(conn, **sub_ident)
+                _kbn.remove_notify_sub(conn, only_if_settled=True, **sub_ident)
         return texts
     if not delivery["ready"]:
         delivery.setdefault("deferred_boards", set()).add(slug)
@@ -780,7 +804,7 @@ def _kb_advance_boards(items: list, uncommitted: dict | None = None) -> None:
             with contextlib.closing(_kbc.connect(board=slug)) as conn:
                 _kbn.advance_notify_cursor(conn, new_cursor=end, **sub_ident)
                 if archived:
-                    _kbn.remove_notify_sub(conn, **sub_ident)
+                    _kbn.remove_notify_sub(conn, only_if_settled=True, **sub_ident)
             if uncommitted is not None:
                 uncommitted.pop(key, None)
         except Exception as exc:  # health: allow BLE001 -- a board that cannot record the delivery must retry the
@@ -828,7 +852,7 @@ def _kb_rotated_keys(session: dict, session_key: str) -> tuple:
 
 def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclaimed: list | None = None,
                    delivery: dict | None = None, rotated: tuple = (),
-                   unreclaimed_rotated: list | None = None) -> list:
+                   unreclaimed_rotated: list | None = None, on_text=None) -> list:
     """Poll this session's unseen events on one board, delivering the texts of a range it may take. One poller per
     live session: the board is not opened writable unless it has a subscription owned by this exact session (a failed
     read-only probe — locked/corrupt DB — falls through so delivery is preserved). A board whose stray-subscription
@@ -863,15 +887,16 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
         for sub in subs:
             if (sub.get("platform") or "").lower() != "tui" or sub.get("chat_id") != session_key:
                 continue
-            texts.extend(_kb_poll_sub(_kb, conn, slug, sub, delivery))
+            texts.extend(_kb_poll_sub(_kb, conn, slug, sub, delivery, on_text=on_text))
     return texts
 
 
-def _collect_kanban_notifications(session: dict, delivery: dict | None = None) -> list:
+def _collect_kanban_notifications(session: dict, delivery: dict | None = None, *, on_text=None) -> list:
     """Unseen terminal kanban events for this session's ``platform="tui"`` subscriptions (``kanban_create``
     auto-subscribes with ``chat_id=HERMES_SESSION_KEY``; no "tui" messaging adapter exists, so this poller is the
     delivery path). Without ``delivery`` this claims the range like the gateway notifier: exactly-once even if a
     gateway polls the same DB. With it the caller decides when the cursor moves (see ``_kb_poll_sub``).
+    Receipt events are leased; only an accepted presentation acknowledges them.
 
     See #59890.
     """
@@ -902,7 +927,7 @@ def _collect_kanban_notifications(session: dict, delivery: dict | None = None) -
     texts = [t for slug in unique.values()
              for t in _kb_poll_board(
                  _kb, slug, session_key, stray, unreclaimed, delivery,
-                 rotated=rotated, unreclaimed_rotated=unreclaimed_rotated,
+                 rotated=rotated, unreclaimed_rotated=unreclaimed_rotated, on_text=on_text,
              )]
     if stray and not unreclaimed:
         session["_kanban_stray_keys"] = ()  # every board is clean; stop probing
