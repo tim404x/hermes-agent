@@ -1317,6 +1317,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Max parallel children per batch AND concurrent background units (async beyond it runs sync). Floor 1.
         "max_concurrent_children": 10,
         "prefix_stagger_seconds": 0, "launch_wave_size": 0, "launch_wave_seconds": 10, "max_children_per_child": 0,  # prefix: max s a cache group waits for its 1st child's 1st chunk; waves = child starts per window, per-child = a subagent's batch cap; 0 = off
+        # Most subagents RUNNING as threads of one process (the gateway serves every profile's turns on one GIL),
+        # every parent, profile and depth counted; over it a child waits for a slot (launch order; a parent blocked
+        # on its own children lends its slot), at most in_process_wait_seconds (0 = until one frees), then is
+        # refused. 0 = no cap. tools/delegate_tool_process_slots.py.
+        "max_in_process_children": 10, "in_process_wait_seconds": 1800,
         # Return one message per call unless each task (or group) should wake the orchestrator separately.
         "independent_completions": False,
         "gateway_mode": "auto",  # gateway: inline (join in the turn) | background | auto = inline where interim msgs are off
