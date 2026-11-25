@@ -347,10 +347,11 @@ def _scratch_workspace(conn: sqlite3.Connection, task_id: str) -> Optional[Path]
 
 def _anchor_relative_artifacts(
     conn: sqlite3.Connection, task_id: str, metadata: Optional[dict], caller_cwd: Optional[str] = None,
+    *, reports: Optional[list[str]] = None,
 ) -> Optional[dict]:
     """``metadata`` with relative ``artifacts`` made absolute under the task's own workspace, whatever
-    directory the completing process runs in. An entry that leaves the workspace (``..``, a symlink)
-    stays as declared, so staging and the notifier refuse it; URLs are not paths.
+    directory the completing process runs in. Never rebase refused names against the gateway cwd.
+    Only manual, never-run completion may collect diagnostics rather than stage them.
 
     ``caller_cwd`` is the folder the worker stands in, when the entry point knows it. Inside the
     workspace, a file that exists only relative to it is the one meant. If the workspace root holds a
@@ -358,8 +359,12 @@ def _anchor_relative_artifacts(
     if not isinstance(metadata, dict):
         return metadata
     declared = metadata.get("artifacts")
-    row = conn.execute("SELECT workspace_path FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    if not isinstance(declared, (list, tuple)) or not row or not row["workspace_path"]:
+    if not isinstance(declared, (list, tuple)) or not declared:
+        return metadata
+    row = conn.execute("SELECT workspace_path, workspace_kind, assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if not row or not row["workspace_path"]:
+        if any(not Path(name).expanduser().is_absolute() for name in _kb._cleaned_artifact_paths(metadata)):
+            raise _kb.ArtifactPreservationError("relative artifact requires a task workspace")
         return metadata
     workspace = Path(row["workspace_path"]).expanduser()
     root = workspace.resolve()
@@ -378,9 +383,25 @@ def _anchor_relative_artifacts(
                 raise _kb.ArtifactPreservationError(
                     f"{item!r} could be either of two files: {' or '.join(map(str, files.values()))}. "
                     "List the full path of the one you mean")
-            if inside:
-                chosen = next(iter(files.values()), inside[0])
-                item, key = str(chosen), chosen.resolve()
+            if not inside:
+                if reports is None or path.is_absolute():
+                    raise _kb.ArtifactPreservationError(f"artifact outside task workspace: {item}")
+                if item not in reports:
+                    reports.append(item)
+                continue
+            chosen = next(iter(files.values()), inside[0])
+            # Legacy manual close of an unassigned, never-run kept card may
+            # mention one absent relative file. It is a notice, not an output.
+            if (reports is not None and row["workspace_kind"] == "dir" and not row["assignee"]
+                    and len(declared) == 1 and not path.is_absolute() and not files):
+                try:
+                    chosen.lstat()
+                except FileNotFoundError:
+                    reports.append(str(chosen))
+                    continue
+            if not files:
+                raise _kb.ArtifactPreservationError(f"declared artifact is unavailable or not a regular file: {chosen}")
+            item, key = str(chosen), chosen.resolve()
         anchored.setdefault(key, item)
     return {**metadata, "artifacts": list(anchored.values())}
 
