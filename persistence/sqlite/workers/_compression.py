@@ -125,6 +125,9 @@ class _ReceiptView:
     def _read_ctx(self, *, reopen: bool = True, pooled_only: bool = False) -> AbstractContextManager[sqlite3.Connection]:
         return nullcontext(self.conn)
 
+    def _read_retrying_ioerr(self, read):
+        return read(self.conn)
+
     def _read_one(self, sql, params=()):
         return self.conn.execute(sql, params).fetchone()
 
