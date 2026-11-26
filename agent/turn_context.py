@@ -50,6 +50,7 @@ from agent.compaction.context_accounting import anchored_context_tokens, bind_im
 from tools.connectors.data_use import record_data_use
 from agent.turn_author import parse_turn_author
 from agent.turn_identity_projection import request_context_row
+from agent.turn_empty_response import NoticeWork
 from agent.turn_surface_tools import bind_turn_tools, request_tools
 
 logger = logging.getLogger(__name__)
@@ -1647,6 +1648,7 @@ def build_turn_context(
     _bot_chain_turn_start(agent, turn_author, persist_user_display_kind, persist_user_message or user_message)
     # Set every turn so a cached agent never carries a wake turn's kind into the human turn after it.
     agent._turn_display_kind = persist_user_display_kind
+    agent._notice_work = NoticeWork.for_turn(persist_user_display_kind, persist_user_display_metadata)
 
     # Tag log records on this thread with the session ID for ``hermes logs``; bind the
     # skill write-origin ContextVar; restore the primary runtime after a fallback turn.
