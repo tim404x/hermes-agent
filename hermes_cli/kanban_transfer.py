@@ -283,6 +283,8 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
             ).fetchall()
         ]
         conn.execute("UPDATE tasks SET workspace_path = NULL, branch_name = NULL")
+        for pending in conn.execute(kb._PENDING_LIVE_EVENTS_SQL).fetchall():
+            kb._append_event(conn, pending["task_id"], "workspace_cleanup_retried", {"result": "unmanaged"})
         if parked:
             conn.execute(f"UPDATE tasks SET status = 'triage' WHERE id IN ({_placeholders(parked)})", parked)
             warnings.append(
