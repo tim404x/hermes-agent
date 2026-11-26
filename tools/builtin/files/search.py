@@ -535,6 +535,14 @@ class PreviewMatch(SearchMatch):
     dots: tuple[str, str] = field(default=("", ""), repr=False, compare=False)  # what marks the cuts in *content*
     is_context: bool = field(default=False, repr=False, compare=False)  # a neighbour of a match, not one itself
 
+    def set_head(self, line: str) -> None:
+        end = "..." if len(line) > _PREVIEW_CHARS else ""
+        cut = _PREVIEW_CHARS - len(end)
+        self.content = line[:cut] + end
+        self.after = line[cut:cut + CONTEXT_CHARS]
+        self.before = ""
+        self.dots = ("", end)
+
     def seal(self, hide: Hide) -> None:
         """Leave out the part of a secret a cut of *content* went through."""
         if self.before or self.after:
@@ -573,10 +581,10 @@ def _match_window(segment: str, half: int, span: int) -> Optional[tuple[str, tup
 
 def _preview_row(path: str, line_number: int, text: str, is_context: bool = False) -> PreviewMatch:
     """A result row holding the start of its line, its end marked when it is cut."""
-    end = "..." if len(text) > _PREVIEW_CHARS else ""
-    cut = _PREVIEW_CHARS - len(end)
-    return PreviewMatch(path=path, line_number=line_number, content=text[:cut] + end,
-                        after=text[cut:cut + CONTEXT_CHARS], dots=("", end), is_context=is_context)
+    match = PreviewMatch.from_line(path, line_number, text)
+    match.is_context = is_context
+    match.set_head(text)
+    return match
 
 
 def _parse_search_output(result, output_mode: str, limit: int, offset: int,

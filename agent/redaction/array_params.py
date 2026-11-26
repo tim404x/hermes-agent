@@ -14,7 +14,7 @@ _KEY_RE = re.compile(r"(?:&(?:[Aa][Mm][Pp]|#0*38|#[Xx]0*26);|[?#&])([A-Za-z0-9_.
 _VALUE_RE = re.compile(r"[^#&;\s\"'<>]*(?:'[A-Za-z0-9_~+%\-][^#&;\s\"'<>]*)*+")
 
 
-def mask_array_params(text: str, is_sensitive: Callable[[str], bool]) -> str:
+def mask_array_params(text: str, is_sensitive: Callable[[str, str], bool]) -> str:
     """Replace the value of each array parameter whose key ``is_sensitive`` with ``***``.
 
     A public parameter's value is not consumed: it can be a URL with a credential of its own. The
@@ -24,7 +24,7 @@ def mask_array_params(text: str, is_sensitive: Callable[[str], bool]) -> str:
     while key := _KEY_RE.search(text, pos):
         end = key.end()
         parts.append(text[pos:end])
-        if is_sensitive(key.group(1)) and (value := _VALUE_RE.match(text, end)):
+        if (value := _VALUE_RE.match(text, end)) and is_sensitive(key.group(1), value.group()):
             parts.append("***")
             end = value.end()
         pos = end
