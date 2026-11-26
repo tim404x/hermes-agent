@@ -521,6 +521,12 @@ class PreviewMatch(SearchMatch):
     after: str = field(default="", repr=False, compare=False)
     dots: tuple[str, str] = field(default=("", ""), repr=False, compare=False)  # what marks the cuts in *content*
 
+    def set_head(self, line: str) -> None:
+        self.content = line[:_PREVIEW_CHARS]
+        self.after = line[_PREVIEW_CHARS:_PREVIEW_CHARS + CONTEXT_CHARS]
+        self.before = ""
+        self.dots = ("", "")
+
     def seal(self, hide: Hide) -> None:
         """Leave out the part of a secret a cut of *content* went through."""
         if self.before or self.after:
@@ -625,17 +631,17 @@ def _parse_search_output(result, output_mode: str, limit: int, offset: int,
             continue
         m = _MATCH_LINE_RE.match(line)
         if m:
-            matches.append(PreviewMatch(
-                path=(m.group(1) or '') + m.group(2), line_number=int(m.group(3)), content=m.group(4)[:_PREVIEW_CHARS],
-                after=m.group(4)[_PREVIEW_CHARS:_PREVIEW_CHARS + CONTEXT_CHARS],
-            ))
+            match = PreviewMatch.from_line((m[1] or '') + m[2], int(m[3]), m[4])
+            match.set_head(match.content)
+            matches.append(match)
             continue
         # Context lines only when requested, to avoid false positives on dashy paths.
         if context > 0:
             parsed = _parse_search_context_line(line)
             if parsed:
-                matches.append(PreviewMatch(path=parsed[0], line_number=parsed[1], content=parsed[2][:_PREVIEW_CHARS],
-                                           after=parsed[2][_PREVIEW_CHARS:_PREVIEW_CHARS + CONTEXT_CHARS]))
+                match = PreviewMatch.from_line(*parsed)
+                match.set_head(match.content)
+                matches.append(match)
     total = len(matches)
     return SearchResult(
         matches=matches[offset:offset + limit], total_count=total,

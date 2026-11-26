@@ -1062,6 +1062,7 @@ class ShellFileOperations(FileOperations):
         return PageResult(
             _cut_lines=cut_lines,
             content=numbered, total_lines=total_lines,
+            _raw_page="\n".join(data["lines"]) + ("\n" if data["lines"][-1:] == [""] else ""),
             file_size=file_size, truncated=truncated, hint=" ".join(hint_parts),
             truncated_lines=True if truncated_lines else None)
 
@@ -1439,7 +1440,7 @@ class ShellFileOperations(FileOperations):
         cut_lines: dict[int, str] = {}
         numbered, truncated_lines = self._numbered_page(read_output, offset, cut_lines)
         return PageResult(
-            _cut_lines=cut_lines,
+            _cut_lines=cut_lines, _raw_page=read_output,
             content=numbered, total_lines=total_lines,
             file_size=file_size, truncated=truncated, hint=hint,
             truncated_lines=True if truncated_lines else None)
