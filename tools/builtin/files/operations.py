@@ -1021,6 +1021,7 @@ class ShellFileOperations(FileOperations):
         numbered, truncated_lines = self._number_lines(page_lines, offset)
         return ReadResult(
             content=numbered, total_lines=total_lines,
+            _raw_page="\n".join(data["lines"]) + ("\n" if data["lines"][-1:] == [""] else ""),
             file_size=file_size, truncated=truncated, hint=" ".join(hint_parts),
             truncated_lines=True if truncated_lines else None)
 
@@ -1364,7 +1365,7 @@ class ShellFileOperations(FileOperations):
                     f"{total_lines}."))
         numbered, truncated_lines = self._numbered_page(read_output, offset)
         return ReadResult(
-            content=numbered, total_lines=total_lines,
+            content=numbered, _raw_page=read_output, total_lines=total_lines,
             file_size=file_size, truncated=truncated, hint=hint,
             truncated_lines=True if truncated_lines else None)
 
