@@ -1657,12 +1657,13 @@ def _with_job(
 
 def _complete_job_record(job: dict[str, Any]) -> None:
     """Retire *job* in place as a terminal completion (record kept for `cronjob list`)."""
+    job.pop("paused_for_execution", None)
     job.update(enabled=False, state="completed", next_run_at=None)
 
 
 def _activate_job_record(job: dict[str, Any]) -> None:
     """Clear pause markers in place so *job* is runnable again."""
-    job.update(enabled=True, state="scheduled", paused_at=None, paused_reason=None)
+    job.update(enabled=True, state="scheduled", paused_at=None, paused_reason=None, paused_for_execution=None)
     job.pop(SKIP_MISSED_ON_RESUME, None)
 
 
@@ -1691,7 +1692,32 @@ def _resumed_next_run(job: dict[str, Any]) -> Optional[str]:
     return compute_next_run(job["schedule"], timezone=job.get("timezone"))
 
 
-def hold_for_unknown(job_id: str, reason: str) -> Optional[dict[str, Any]]:
+def unknown_fire_pauses(job: dict) -> bool:
+    """Only known recurring schedules keep firing by default after an unknown outcome."""
+    return bool(job.get("pause_on_unknown")) or (job.get("schedule") or {}).get("kind") not in ("cron", "interval")
+
+
+def settle_unknown_fire(job_id: str, execution_id: str, reason: str, *, lift_pause=None,
+                        recovered_claim=None, ladder_rung=False):
+    """Hold a one-shot or opted-in job; otherwise book the fire without re-executing it.
+
+    next_run_at stays as booked: the natural next slot from the claim or the
+    provisional mark's booking, never "now". No retry rung or quota hold is planned and
+    failure_streak is unchanged. An operator pause is never adopted or lifted:
+    _lift_recovery_pause only lifts the exact pause recorded for this fire.
+    """
+    job = get_job(job_id)
+    if job is None:
+        return "missing", None
+    if unknown_fire_pauses(job):
+        return "held", None if lift_pause else hold_for_unknown(job_id, reason, execution_id=execution_id)
+    booked = mark_job_run(job_id, False, error=reason, status="unknown",
+                          execution_id=execution_id, lift_pause=lift_pause, recovered_claim=recovered_claim,
+                          ladder_rung=ladder_rung, keep_next_run=True)
+    return ("booked" if booked else "refused"), None
+
+
+def hold_for_unknown(job_id: str, reason: str, *, execution_id: Optional[str] = None) -> Optional[dict[str, Any]]:
     """Pause *job_id* for a fire whose outcome is unknown, unless it is already paused: one locked
     check-and-pause, so receipt recovery can never adopt (and later lift) an operator's pause or
     another fire's. The paused record, or None when nothing was paused."""
@@ -1699,7 +1725,9 @@ def hold_for_unknown(job_id: str, reason: str) -> Optional[dict[str, Any]]:
         job = get_job(job_id)
         if job is None or job.get("state") == "paused" or job.get("paused_at"):
             return None
-        return pause_job(job_id, reason=reason)
+        if is_terminal_job(job) and not _is_recoverable_error_job(job):
+            return None
+        return pause_job(job_id, reason=reason, execution_id=execution_id)
 
 
 def _lift_recovery_pause(job: dict[str, Any], pause: Any) -> bool:
@@ -1714,6 +1742,7 @@ def _lift_recovery_pause(job: dict[str, Any], pause: Any) -> bool:
     recompute to the resume) takes its next instant, and a one-shot with nothing left to fire stays
     paused for the operator."""
     if not (isinstance(pause, dict) and job.get("state") == "paused"
+            and (not pause.get("execution_id") or job.get("paused_for_execution") == pause["execution_id"])
             and (job.get("paused_at"), job.get("paused_reason")) == (pause.get("paused_at"), pause.get("reason"))):
         return False
     schedule = job.get("schedule") or {}
@@ -2229,7 +2258,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
 
 
 def pause_job(job_id: str, reason: Optional[str] = None, *,
-              skip_missed: bool = False) -> Optional[dict[str, Any]]:
+              skip_missed: bool = False, execution_id: Optional[str] = None) -> Optional[dict[str, Any]]:
     """Pause a job without deleting it. Accepts a job ID or name.
 
     ``skip_missed`` (a transfer's copy, whose occurrences belong to the computer it came from):
@@ -2251,6 +2280,7 @@ def pause_job(job_id: str, reason: Optional[str] = None, *,
         "state": "paused",
         "paused_at": _hermes_now().isoformat(),
         "paused_reason": reason,
+        "paused_for_execution": execution_id,
         **({SKIP_MISSED_ON_RESUME: True} if skip_missed else {}),
     })
 
@@ -2276,15 +2306,11 @@ def resume_job(job_id: str) -> Optional[dict[str, Any]]:
         raise ValueError(
             f"Cannot resume: one-shot time {run_at} is in the past "
             f"(grace window: {0 if skip_missed else ONESHOT_GRACE_SECONDS}s) and will never fire.")
-    return update_job(job["id"], {
-        "enabled": True,
-        "state": "scheduled",
-        "paused_at": None,
-        "paused_reason": None,
-        "next_run_at": next_run_at,
-        **({SKIP_MISSED_ON_RESUME: None, SKIP_MISSED_RESUMED_AT: _hermes_now().isoformat()}
-           if skip_missed else {}),
-    })
+    updates = {"next_run_at": next_run_at}
+    _activate_job_record(updates)
+    if skip_missed:
+        updates.update({SKIP_MISSED_ON_RESUME: None, SKIP_MISSED_RESUMED_AT: _hermes_now().isoformat()})
+    return update_job(job["id"], updates)
 
 
 def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dict[str, Any]]:
@@ -2300,18 +2326,17 @@ def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dic
             f"Create a new occurrence with 'hermes cron resume {name} "
             "--run-now' or '--at <ISO-8601>'.")
     manual_run_at = _hermes_now().isoformat()
-    return update_job(job["id"], {
-        "enabled": True,
-        "state": "scheduled",
-        "paused_at": None,
-        "paused_reason": None,
+    updates = {
         "next_run_at": manual_run_at,
         # Run-now intent, so cron expression/TZ repair guards don't treat it as stale state; the
         # overwritten slot comes back at claim time (an extra fire, cron/extra_fire.py).
         "manual_run_at": manual_run_at, extra_fire.RESTORE_KEY: extra_fire.restore_target(job),
         "manual_run_prompt": (extra_prompt or None),
-        **({SKIP_MISSED_ON_RESUME: None} if job.get(SKIP_MISSED_ON_RESUME) else {}),
-    })
+    }
+    _activate_job_record(updates)
+    if job.get(SKIP_MISSED_ON_RESUME):
+        updates[SKIP_MISSED_ON_RESUME] = None
+    return update_job(job["id"], updates)
 
 
 def _claim_is_live(claim: Any, now: datetime, ttl_seconds: float) -> bool:
@@ -2484,7 +2509,8 @@ def _record_run_outcome(
     elif not cancelled:
         # Consecutive agent-failure streak; delivery failures do NOT count
         # (scheduler._failure_streak_nudge).
-        job["failure_streak"] = int(job.get("failure_streak") or 0) + 1
+        if status != "unknown":
+            job["failure_streak"] = int(job.get("failure_streak") or 0) + 1
         # Sticky last-failure stamp (#118354): the next success resets last_status and
         # failure_streak, erasing the only job-level trace that a run ever failed, so a monitor
         # sampling jobs.json sees a permanently green job. last_failure survives success (latest
@@ -2569,6 +2595,7 @@ def mark_job_run(
     provisional: bool = False,
     lift_pause: Optional[dict[str, Any]] = None,
     recovered_claim: Optional[dict[str, Any]] = None,
+    keep_next_run: bool = False,
 ) -> bool:
     """Mark a job as run: update last_run_at/last_status, bump completed, recompute next_run_at,
     and retire the record as a terminal completion when the repeat limit is reached. A manual run
@@ -2607,6 +2634,9 @@ def mark_job_run(
     stored claim held by anyone else, or a queued run-now, belongs to a newer fire: its claim,
     markers, slot and schedule stay; if a fire acquired after this one is already booked (claim
     ``seq`` vs ``booked_fire_seq``) this outcome is historical (``cron/jobs_newer_fire.py``).
+
+    ``keep_next_run``: on a plain nonterminal booking, keep the slot already advanced by the
+    claim instead of advancing again from recovery time. An elapsed slot stays due for catch-up.
     """
     from cron import jobs_newer_fire, jobs_provisional
 
@@ -2673,7 +2703,10 @@ def mark_job_run(
             if extra:  # a manual run: repeat budget and pending occurrence untouched
                 extra_fire.settle(job, now)
             else:
+                next_run = job.get("next_run_at")
                 _advance_after_run(job, now, ladder_rung=ladder_rung)
+                if keep_next_run and next_run is not None and not is_terminal_job(job):
+                    job["next_run_at"] = next_run
             jobs_newer_fire.note_booked(job, recovered_claim or booked_claim)
         if newer_pending and not replacing:
             jobs_newer_fire.note_booked(job, recovered_claim)
