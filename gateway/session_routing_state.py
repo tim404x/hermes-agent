@@ -45,19 +45,27 @@ class RoutingIndexState:
     entries: dict[str, SessionEntry] = field(default_factory=dict)
     unparsed_routes: dict[str, dict[str, Any]] = field(default_factory=dict)  # platform not registered yet
     loaded: bool = False
-    routing_db_loaded: bool = False
+    routing_db_loaded: bool | None = None
     routing_fallback_baseline: Optional[dict[str, Any]] = None  # a fallback-only load, until reconciled
     reconcile_in_progress: bool = False
     retired_during_load: set[str] = field(default_factory=set)
     rows_pending: set[str] = field(default_factory=set)  # routed ids whose state.db row is not live yet
     session_owner_hints: dict[str, str] = field(default_factory=dict)  # proven ids not yet in ``entries``
     routing_generation: int = 0  # one counter for fast AND full saves: they are totally ordered
+    last_unreconciled_generation: int = 0
     last_full_snapshot_generation: int = 0
     db_replace_floor: int = 0
     key_revisions: dict[str, int] = field(default_factory=dict)
     key_persistence_fences: dict[str, tuple[int, str]] = field(default_factory=dict)
+    entry_snapshots: dict[str, tuple[dict[str, Any], str, dict[str, Any]]] = field(default_factory=dict)
     persisted_routing_generation: int = 0  # ``save_lock`` from here down
     fast_persisted_entries: dict[str, tuple[int, str]] = field(default_factory=dict)
+    routing_baseline: dict[str, Any] = field(default_factory=dict)
+    routing_original: dict[str, str] = field(default_factory=dict)
+    routing_repairs: dict[str, str] = field(default_factory=dict)
+    pending_routing_edits: dict[str, Any] = field(default_factory=dict)
+    mirror_owner: str | None = None
+    recovered_fallback: Optional[tuple[int, dict[str, Any]]] = None
     routing_db_sync_pending: bool = False
     routing_db_retry_at: float = 0.0
 
@@ -78,6 +86,8 @@ class RoutingIndexState:
 
     def next_generation_locked(self) -> int:
         self.routing_generation += 1
+        if self.routing_db_loaded is False:
+            self.last_unreconciled_generation = self.routing_generation
         return self.routing_generation
 
     def next_full_snapshot_generation_locked(self) -> int:
@@ -160,7 +170,8 @@ class SessionStoreHost:
     _entries = _StateField[dict[str, "SessionEntry"]]()
     _unparsed_routes = _StateField[dict[str, dict[str, Any]]]()
     _loaded = _StateField[bool]()
-    _routing_db_loaded = _StateField[bool]()
+    _routing_db_loaded = _StateField[bool | None]()
+    _persisted_routing_generation = _StateField[int]()
     _rows_pending = _StateField[set[str]]()
     _session_owner_hints = _StateField[dict[str, str]]()
 
