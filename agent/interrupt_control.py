@@ -847,6 +847,8 @@ class InterruptControlMixin:
                 accepted = bool(_native_steer(cleaned))
                 if accepted:
                     self._turn_user_intervened = self._turn_user_steered = True
+                    self._turn_steer_delivered = True
+                    self._notice_work = None
                     return True
             except Exception as exc:
                 from agent.transports.codex_app_server import CodexAppServerTransportError
