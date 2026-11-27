@@ -25,9 +25,15 @@ def _kanban_config() -> dict:
     try:
         from hermes_cli.config import load_config
         cfg = load_config()
-        return (cfg.get("kanban", {}) if isinstance(cfg, dict) else {}) or {}
+        section = cfg.get('kanban') if isinstance(cfg, dict) else None
+        return section if isinstance(section, dict) else {}
     except Exception:
         return {}
+
+
+def _failure_limit(args, config: dict) -> int:
+    override = getattr(args, 'failure_limit', None)
+    return override if override is not None else kbd._positive_int(config.get('failure_limit'), kbd.DEFAULT_FAILURE_LIMIT)
 
 
 def _poll_loop(interval: float, tick) -> int:
@@ -65,7 +71,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         res = kbd.dispatch_once(
             conn,
             dry_run=args.dry_run,
-            failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
+            failure_limit=_failure_limit(args, _kanban_config()),
             **caps,
         )
     if getattr(args, "json", False):
@@ -239,7 +245,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         kbd.run_daemon(
             interval=args.interval,
             max_spawn=args.max,
-            failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
+            failure_limit=_failure_limit(args, _kanban_config()),
             on_tick=_on_tick,
         )
     finally:
