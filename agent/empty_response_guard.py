@@ -15,9 +15,9 @@ Two independent guards, both failing OPEN to legacy behaviour:
    model may behave differently). Mixed evidence or any generated tokens keep
    the full retry budget.
 
-2. **Large-prompt retry budget** — when a single empty attempt sent at least
+2. **Large-prompt retry budget** — once recorded empty attempts send at least
    ``LARGE_PROMPT_TOKENS`` input tokens, the empty-retry budget for this streak
-   drops from 3 to 1. Missing usage leaves the budget untouched. Token counts,
+   drops from 3 to 1 until the streak resets. Missing usage adds nothing. Token counts,
    not dollars: unpriced and subscription routes have no usable price.
 
 ``agent.empty_response_guard.enabled: false`` in ``config.yaml`` (resolved once at agent
@@ -44,6 +44,7 @@ DEFAULT_GUARD_ENABLED = True
 # site (turn start, compaction, tool success, fallback activation) is honoured.
 _ATTEMPTS_ATTR = "_empty_attempt_history"
 _STREAK_TOKENS_ATTR = "_empty_streak_input_tokens"
+_STREAK_REDUCED_BUDGET_ATTR = "_empty_streak_reduced_budget"
 _ENABLED_ATTR = "_empty_guard_enabled"
 
 
@@ -134,6 +135,7 @@ def record_empty_attempt(
     attempts = _attempts(agent)
     if getattr(agent, "_empty_content_retries", 0) == 0:
         attempts.clear()
+        setattr(agent, _STREAK_REDUCED_BUDGET_ATTR, False)
         setattr(agent, _STREAK_TOKENS_ATTR, 0)
 
     usage_present, zero_output = _zero_output(agent, response)
@@ -148,7 +150,10 @@ def record_empty_attempt(
         )
     )
 
-    setattr(agent, _STREAK_TOKENS_ATTR, streak_input_tokens(agent) + _attempt_input_tokens(agent, response))
+    total = streak_input_tokens(agent) + _attempt_input_tokens(agent, response)
+    setattr(agent, _STREAK_TOKENS_ATTR, total)
+    if total >= LARGE_PROMPT_TOKENS:
+        setattr(agent, _STREAK_REDUCED_BUDGET_ATTR, True)
 
 
 def deterministic_empty(agent: Any) -> bool:
@@ -174,8 +179,11 @@ def deterministic_empty(agent: Any) -> bool:
 
 
 def empty_retry_budget(agent: Any, response: Any) -> int:
-    """Empty-retry budget for the current streak (3, or 1 when a single attempt sent a large prompt)."""
-    if guard_enabled(agent) and _attempt_input_tokens(agent, response) >= LARGE_PROMPT_TOKENS:
+    """A standalone check is read-only; only recorded attempts latch the budget."""
+    if guard_enabled(agent) and (
+        getattr(agent, _STREAK_REDUCED_BUDGET_ATTR, False) is True
+        or _attempt_input_tokens(agent, response) >= LARGE_PROMPT_TOKENS
+    ):
         return REDUCED_EMPTY_RETRY_BUDGET
     return DEFAULT_EMPTY_RETRY_BUDGET
 

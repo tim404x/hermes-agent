@@ -1648,7 +1648,13 @@ def build_turn_context(
     _bot_chain_turn_start(agent, turn_author, persist_user_display_kind, persist_user_message or user_message)
     # Set every turn so a cached agent never carries a wake turn's kind into the human turn after it.
     agent._turn_display_kind = persist_user_display_kind
-    agent._notice_work = NoticeWork.for_turn(persist_user_display_kind, persist_user_display_metadata)
+    from session_rules.display_kinds import PRESENTATION_KEY, USER_PRESENTATION
+    # API prompts share the notification kind with plugin wakes, but have a waiting caller.
+    notice_meta = persist_user_display_metadata or {}
+    if getattr(agent, "platform", None) == "api_server" and notice_meta.get(PRESENTATION_KEY) == USER_PRESENTATION:
+        notice_meta = {**notice_meta, "reply_expected": True}
+    agent._turn_reply_expected = notice_meta.get("reply_expected") is True
+    agent._notice_work = NoticeWork.for_turn(persist_user_display_kind, notice_meta)
 
     # Tag log records on this thread with the session ID for ``hermes logs``; bind the
     # skill write-origin ContextVar; restore the primary runtime after a fallback turn.
