@@ -46,7 +46,7 @@ from persistence.sqlite._state.guard import (
 from persistence.sqlite._state import readpool as _readpool
 from persistence.sqlite._state.readpool import (
     _READ_POOL_MAX, _fd_headroom_ok, _proc_fd_targets, _read_budget_for,
-    note_read_pool_exhausted,
+    note_read_pool_exhausted, reserved_preparation_reader,
 )
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
@@ -718,21 +718,25 @@ class StoreHolder:
         return None
 
     @overload
-    def _read_ctx(self, *, reopen: bool = True, pooled_only: Literal[False] = False) -> AbstractContextManager[sqlite3.Connection]: ...
+    def _read_ctx(self, *, reopen: bool = True, pooled_only: Literal[False] = False,
+                  fresh: bool = False) -> AbstractContextManager[sqlite3.Connection]: ...
 
     @overload
-    def _read_ctx(self, *, reopen: bool = True, pooled_only: Literal[True]) -> AbstractContextManager[Optional[sqlite3.Connection]]: ...
+    def _read_ctx(self, *, reopen: bool = True, pooled_only: Literal[True],
+                  fresh: bool = False) -> AbstractContextManager[Optional[sqlite3.Connection]]: ...
 
-    def _read_ctx(self, *, reopen: bool = True, pooled_only: bool = False) -> AbstractContextManager[Optional[sqlite3.Connection]]:
+    def _read_ctx(self, *, reopen: bool = True, pooled_only: bool = False,
+                  fresh: bool = False) -> AbstractContextManager[Optional[sqlite3.Connection]]:
         """Yield a connection for read-only statements: a pooled read-only
         connection with NO lock under WAL; otherwise (non-WAL, open failure,
         ceiling reached) the writer connection under self._lock — deliberate
-        degradation: slower beats EMFILE, which the supervisor cannot see.
+        single-connection serialization rather than dropping a query.
         ``reopen=False``: a read after ``close()`` raises instead of reopening the
         writer (an optional reader must not hold a home that is being deleted). Inside this thread's
         ``transcript_read_snapshot``: its connection, so every read there sees one generation.
-        ``pooled_only``: None instead of the writer connection when no pooled reader is available."""
-        return self._read_ctx_gen(reopen=reopen, pooled_only=pooled_only)
+        ``pooled_only``: None instead of the writer connection when no pooled reader is available.
+        ``fresh``: a write preparing an optimistic commit must not reuse an outer transcript snapshot."""
+        return self._read_ctx_gen(reopen=reopen, pooled_only=pooled_only, fresh=fresh)
 
     def _release_thread_read_conn(self) -> None:
         depth = getattr(self._thread_read_conn, "depth", 0) - 1
@@ -761,9 +765,10 @@ class StoreHolder:
             self._close_read_conn(conn)
 
     @contextmanager
-    def _read_ctx_gen(self, *, reopen: bool = True, pooled_only: bool = False) -> Generator[Optional[sqlite3.Connection], None, None]:
+    def _read_ctx_gen(self, *, reopen: bool = True, pooled_only: bool = False,
+                      fresh: bool = False) -> Generator[Optional[sqlite3.Connection], None, None]:
         check_storage_io("read")
-        pinned = self._pinned_read_conn()
+        pinned = None if fresh else self._pinned_read_conn()
         if pinned is not None:
             yield pinned
             return
@@ -823,6 +828,22 @@ class StoreHolder:
                         conn.execute(f"PRAGMA busy_timeout={int(previous_ms)}")
             finally:
                 self._writer_owner = None
+
+    @contextmanager
+    def independent_read_connection(self) -> Generator[sqlite3.Connection, None, None]:
+        """For optimistic write preparation: never an outer snapshot or the locked writer. In
+        rollback-journal mode (or with a closed pool), lease a short-lived budgeted reader instead."""
+        with self._read_ctx(fresh=True, pooled_only=True) as conn:
+            if conn is not None:
+                yield conn
+                return
+        with reserved_preparation_reader(self._WRITE_PATIENCE_S):
+            conn = self._connect_read_only(timeout=_READ_BUSY_TIMEOUT_S)
+            try:
+                apply_database_pragmas(conn, db_label="state.db")
+                yield conn
+            finally:
+                self._close_conn_logged(conn, 'write preparation reader')
 
     @contextmanager
     def _read_ctx_with_timeout(self, busy_timeout_s: float) -> Generator[sqlite3.Connection, None, None]:

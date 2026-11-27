@@ -6,11 +6,16 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import logging
 import json
 import threading
+from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
+from uuid import uuid4
+from persistence.core.errors import DeclarativeDrift, PersistenceError, StoreContention
 from utils import atomic_json_write
 
 if TYPE_CHECKING:
@@ -113,6 +118,51 @@ def _apply_to_held_row(data: dict, mutate) -> Optional[dict]:
     return _with_platform({**data, **entry.to_dict()}, data["origin"]["platform"])
 
 
+@dataclass(frozen=True)
+class _Mirror:
+    digest: str
+    owner: str | None
+    entries: dict
+    pending: dict
+    allow_missing: bool
+
+
+class _RoutingJournalError(RuntimeError):
+    """A durable fallback cannot safely be replayed or replaced."""
+
+
+def _read_mirror(directory, scope):
+    try:
+        raw = (directory / 'sessions.json').read_bytes()
+    except FileNotFoundError:
+        return None
+    data = json.loads(raw.decode('utf-8-sig'))
+    if not isinstance(data, dict):
+        raise ValueError('expected a routing mirror object')
+    journal = data.get('_routing_journal', {})
+    if not isinstance(journal, dict):
+        raise _RoutingJournalError('invalid routing journal')
+    pending = journal.get('edits', {}) if journal.get('scope') == scope else {}
+    if not isinstance(pending, dict) or not all(not key.startswith('_') and isinstance(pair, list) and len(pair) == 2
+            and all(value is None or isinstance(value, str) for value in pair) for key, pair in pending.items()):
+        raise _RoutingJournalError('invalid pending routing edits')
+    return _Mirror(hashlib.sha256(raw).hexdigest(), data.get('_routing_db'),
+                   {key: value for key, value in data.items() if not key.startswith('_') and isinstance(value, dict)},
+                   pending, not journal.get('primary') or bool(data.get('_routing_db')))
+
+
+def _mirror_projection(rows, backup):
+    entries = {}
+    for key, text in rows.items():
+        try:
+            entry = json.loads(text)
+        except (ValueError, TypeError):
+            entry = backup.get(key)
+        if isinstance(entry, dict):
+            entries[key] = entry
+    return entries
+
+
 class SessionPersistenceMixin:
     """SessionStore storage plumbing: storage interface handle resolution and routing-index load/save."""
 
@@ -171,20 +221,32 @@ class SessionPersistenceMixin:
         store.routing.fence_retired_routes(session_ids, namespace=namespace, expiring=expiring)
 
     def strip_retired_mirror_routes(self, session_ids=None) -> None:
-        """Drop from an existing sessions.json every route a routing save now skips as retired
-        (``route_retired``, the check ``replace_gateway_routing_entries`` applies), only those naming
-        *session_ids* when given. Runs whatever ``write_sessions_json`` says and never creates the
-        file: the mirror is derived, and a retired route left in it would come back through the
-        next start's legacy import once a prune's fence ages out."""
+        """Prevent an existing mirror from replaying retired routes after their fences expire.
+        With writes disabled, consume a legacy import in SQLite without modifying the backup."""
         store = self._routing_persistence
         sessions_file = self.sessions_dir / "sessions.json"
         if store is None or not sessions_file.exists():
             return
         targets = None if session_ids is None else set(session_ids)
         with self._lazy("_save_lock", threading.Lock):  # never interleaves with a full save's write
+            if not getattr(self, '_write_sessions_json', True):
+                mirror = _read_mirror(self.sessions_dir, self._routing_scope())
+                if mirror:
+                    self._reconcile_mirror(store.routing, {}, mirror)
+                return
             with open(sessions_file, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             if not isinstance(data, dict):
+                return
+            if '_routing_journal' in data:
+                mirror = _read_mirror(self.sessions_dir, self._routing_scope())
+                rows = store.routing.load_routing_entries(routing_scope=self._routing_scope(), fresh=True)
+                self._reconcile_mirror(store.routing, rows, mirror)
+                rows = store.routing.load_routing_entries(routing_scope=self._routing_scope(), fresh=True)
+                _, owner = store.routing.save_routing_edits({}, set(), {}, routing_scope=self._routing_scope(), mirror=True)
+                data = {'_routing_db': owner, **_mirror_projection(rows, mirror.entries)}
+                self._pending_routing_edits = {}
+                self._save_sessions_json(data)
                 return
             kept = {}
             for key, entry in data.items():
@@ -703,6 +765,16 @@ class SessionPersistenceMixin:
             logger.warning("gateway.session: state.db routing load failed: %s", e, exc_info=True)
             return False
 
+    def _install_routing_rows(self, rows):
+        self._entries.clear()
+        self._unparsed_routes = {}
+        for key, text in rows.items():
+            entry = self._routing_entry_from_json(key, text)
+            if entry is not None:
+                self._entries[key] = entry
+            else:
+                self._keep_unparsed_route(key, text)
+
     def _load_routing_rows_locked(self) -> bool:
         """Load state.db routing entries into ``_entries``; False when there is no loader or the
         load failed (warned). Lock held."""
@@ -750,13 +822,7 @@ class SessionPersistenceMixin:
         return None
 
     def _ensure_loaded_locked(self) -> None:
-        """Load the routing index (lock held). state.db ``gateway_routing`` is primary;
-        sessions.json is the legacy import for keys the DB lacks (persisted on the next _save).
-
-        Read order (#9006 follow-up): the ``gateway_routing`` table in state.db is the primary source;
-        sessions.json is the legacy import path for pre-migration installs (its entries are folded in for
-        keys the DB doesn't have, then persisted to the DB on the next _save).
-        """
+        """Load primary routes and transactionally consume any legacy import or fallback edits."""
         if self._loaded:
             owes_save = self._reconcile_recovered_routing_locked()
             self._promote_held_routes_locked()
@@ -770,26 +836,22 @@ class SessionPersistenceMixin:
                     logger.warning("gateway.session: routing retry to state.db failed: %s", exc, exc_info=True)
             return
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
-        db_load_succeeded = self._load_routing_rows_locked()
-        db_had_entries = db_load_succeeded and bool(self._entries)
-        mirror_retired = self._import_legacy_sessions_json(db_had_entries)
+        live = dict(self._entries)
+        mirror = self._startup_mirror()
+        with self._lazy('_save_lock', threading.Lock):
+            if mirror is not None:
+                self._install_routing_rows({key: json.dumps(value) for key, value in mirror.entries.items()})
+            if not self._load_primary(mirror):
+                if mirror is not None:
+                    self._pending_routing_edits = mirror.pending
+                    self._mirror_owner = mirror.owner
+                self._heal_missing_origins(self._entries.values())
+                self._routing_baseline = self._routing_data_locked()
+                self._routing_db_loaded = False
+            for key, entry in live.items():
+                if key not in getattr(self, '_unparsed_routes', {}):
+                    self._entries.setdefault(key, entry)
         self._loaded = True
-        self._routing_db_loaded = db_load_succeeded
-        # Heal before the fallback baseline: a heal after it reads as a caller edit, and recovery
-        # would then keep the stale mirror entry over the newer DB row.
-        self._heal_missing_origins(self._entries.values())
-        self._routing_fallback_baseline = None if db_load_succeeded else self._routing_data_locked()
-        if mirror_retired and db_load_succeeded:
-            # Rewrite the mirror while the fences that kept those routes out still hold: a prune's
-            # ages out, and the import would then restore the retired route.
-            self._save()
-            if not getattr(self, "_write_sessions_json", True):
-                # That save left an existing mirror as it was: strip the routes from it directly,
-                # or every later start imports them again.
-                try:
-                    self.strip_retired_mirror_routes()
-                except Exception:
-                    logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
         # A hard crash skips graceful shutdown and leaves sessions.json pointing at ended sessions.
         self._prune_stale_sessions_locked()
 
@@ -860,6 +922,72 @@ class SessionPersistenceMixin:
         except Exception as e:
             logger.warning("gateway.session: failed to load legacy sessions.json: %s", e, exc_info=True)
         return retired
+
+    def _startup_mirror(self):
+        try:
+            return _read_mirror(self.sessions_dir, self._routing_scope())
+        except (ValueError, OSError) as exc:
+            if isinstance(exc, OSError) and getattr(self, '_write_sessions_json', True):
+                raise
+            logger.warning('gateway.session: cannot read sessions.json: %s', exc)
+            return None
+
+    def _reconcile_mirror(self, routing, rows, mirror):
+        missing = {}
+        for key in mirror.entries.keys() - rows.keys() if mirror.allow_missing else ():
+            data = mirror.entries[key]
+            text = json.dumps(data)
+            if self._routing_entry_from_json(key, text) is not None or _fails_only_on_platform(data):
+                missing[key] = text
+        resolved = routing.reconcile_routing_mirror(missing, mirror.pending, digest=mirror.digest,
+                                                    owner=mirror.owner, routing_scope=self._routing_scope())
+        return any(value is None for value in resolved.values())
+
+    def _load_primary(self, mirror):
+        store = self._routing_persistence
+        if store is None:
+            return False
+        try:
+            rows = store.routing.load_routing_entries(routing_scope=self._routing_scope(), fresh=True)
+        except (StoreContention, DeclarativeDrift):
+            raise
+        except (OSError, RuntimeError, PersistenceError) as exc:
+            logger.warning('gateway.session: state.db routing load failed: %s', exc)
+            return False
+        try:
+            strip = mirror is not None and self._reconcile_mirror(store.routing, rows, mirror)
+            if mirror is not None:
+                rows = store.routing.load_routing_entries(routing_scope=self._routing_scope(), fresh=True)
+        except (StoreContention, DeclarativeDrift):
+            raise
+        except (OSError, PersistenceError) as exc:
+            if not self._loaded:
+                self._install_routing_rows({**{key: json.dumps(value) for key, value in mirror.entries.items()}, **rows})
+            logger.warning('gateway.session: routing mirror reconciliation failed: %s', exc)
+            return False
+        self._install_routing_rows(rows)
+        self._routing_baseline = self._routing_data_locked()
+        self._routing_original = {key: text for key, text in rows.items() if key in self._routing_baseline and
+                                  json.loads(text) != self._routing_baseline[key]}
+        if mirror:
+            self._mirror_owner = mirror.owner
+            for key in (rows.keys() - self._routing_baseline.keys()) & mirror.entries.keys():
+                text = json.dumps(mirror.entries[key])
+                entry = self._routing_entry_from_json(key, text)
+                if entry and not store.routing.route_retired(key, text):
+                    self._entries[key] = entry
+                    self._lazy('_routing_repairs', dict)[key] = rows[key]
+        self._routing_db_loaded = True
+        self._pending_routing_edits = {}
+        self._heal_missing_origins(self._entries.values())
+        if strip and self._write_sessions_json:
+            try:
+                _, owner = store.routing.save_routing_edits({}, set(), {}, routing_scope=self._routing_scope(), mirror=True)
+                self._mirror_owner = owner
+                self._save_sessions_json({**self._routing_data_locked(), '_routing_db': owner})
+            except (OSError, PersistenceError) as exc:
+                logger.warning('gateway.session: could not refresh consumed mirror: %s', exc)
+        return True
 
     def _import_legacy_sessions_json(self, db_had_entries: bool) -> int:
         """Legacy import: sessions.json fills only keys the DB lacks. Lock held."""
@@ -984,8 +1112,21 @@ class SessionPersistenceMixin:
         return "prune"
 
     def _entries_as_dicts(self) -> dict[str, Any]:
-        """Serializable snapshot of ``_entries``. Lock held."""
-        return {key: entry.to_dict() for key, entry in self._entries.items()}
+        """Reuse unchanged wire rows. Even off the SQLite lock, re-encoding every history pin
+        starves threads trying to get the GIL back to finish their commit. The comparison copy
+        must not alias in-place edits to origin, policy or nested metadata. Session lock held."""
+        previous = self._lazy('_entry_snapshots', dict)
+        for key in previous.keys() - self._entries.keys():
+            del previous[key]
+        rows = {}
+        for key, entry in self._entries.items():
+            fields = vars(entry)
+            cached = previous.get(key)
+            metadata = json.dumps(entry.metadata) if entry.metadata else ''
+            if cached is None or cached[0] != fields or cached[1] != metadata:
+                cached = previous[key] = (deepcopy(fields), metadata, entry.to_dict())
+            rows[key] = cached[2]
+        return rows
 
     def _save(self) -> None:
         """Persist the routing index while the caller holds ``_lock``."""
@@ -996,6 +1137,8 @@ class SessionPersistenceMixin:
         fast saves MUST allocate from this one counter: the stale-write protection is a total order
         over serialization times and silently breaks otherwise."""
         self._routing_generation = getattr(self, "_routing_generation", 0) + 1
+        if getattr(self, '_routing_db_loaded', None) is False:
+            self._last_unreconciled_generation = self._routing_generation
         return self._routing_generation
 
     def _next_full_snapshot_generation_locked(self) -> int:
@@ -1006,24 +1149,21 @@ class SessionPersistenceMixin:
         return generation
 
     def _reconcile_recovered_routing_locked(self) -> bool:
-        """Merge authoritative rows after a fallback-only startup load. True when the merged index
-        differs from those rows: a full save owes state.db the local changes kept over them."""
-        baseline = getattr(self, "_routing_fallback_baseline", None)
-        if getattr(self, "_routing_db_loaded", False) or baseline is None:
+        """Merge authoritative rows after a fallback-only startup load."""
+        if getattr(self, '_routing_db_loaded', None) is not False:
             return False
-        store = self._routing_persistence
-        if store is None:
-            return False
-        try:
-            durable = store.routing.load_routing_entries(routing_scope=self._routing_scope())
-        except Exception as exc:
-            logger.warning("gateway.session: recovered state.db routing load failed: %s", exc, exc_info=True)
-            return False
-        parsed = [(key, self._routing_entry_from_json(key, entry_json), entry_json) for key, entry_json in durable.items()]
-        if not self._merge_recovered_routing_locked(parsed):
-            return False
-        self._heal_missing_origins(self._entries.values())
-        return self._routing_data_locked() != self._parsed_routing_rows(durable)
+        with self._lazy('_save_lock', threading.Lock):
+            baseline, current = self._routing_baseline, self._routing_data_locked()
+            changed = {key for key, value in current.items() if baseline.get(key) != value}
+            live = {key: self._entries[key] for key in changed if key in self._entries}
+            held = {key: current[key] for key in changed - live.keys()}
+            if not self._load_primary(self._startup_mirror()):
+                return False
+            self._drop_routes_locked((baseline.keys() - current.keys()) | changed)
+            self._entries.update(live)
+            self._unparsed_routes.update(held)
+            self._recovered_fallback = (getattr(self, '_last_unreconciled_generation', 0), baseline)
+            return self._routing_data_locked() != self._routing_baseline
 
     def _snapshot_routing_locked(self) -> tuple[dict[str, Any], int]:
         """Capture immutable routing data and a monotonic generation."""
@@ -1045,7 +1185,7 @@ class SessionPersistenceMixin:
     def _routing_data_locked(self) -> dict[str, Any]:
         """Every row a full write persists: held unparsed rows, then live entries (a live entry under the
         same key wins). Lock held."""
-        return {**(getattr(self, "_unparsed_routes", None) or {}), **self._entries_as_dicts()}
+        return {**deepcopy(getattr(self, "_unparsed_routes", None) or {}), **self._entries_as_dicts()}
 
     def _persist_routing_data(self, data: dict[str, Any], generation: int) -> bool:
         """Serialize all whole-index writers through one durable write lock. False when state.db
@@ -1054,6 +1194,14 @@ class SessionPersistenceMixin:
         with self._lazy("_save_lock", threading.Lock):
             if generation <= getattr(self, "_persisted_routing_generation", 0):
                 return True  # a newer save landed: its outcome owns the retry flag
+            recovery = getattr(self, '_recovered_fallback', None)
+            if recovery and generation <= recovery[0]:
+                fallback = recovery[1]
+                merged = dict(self._routing_baseline)
+                for key in fallback.keys() - data.keys():
+                    merged.pop(key, None)
+                merged.update((key, value) for key, value in data.items() if fallback.get(key) != value)
+                data = merged
             # Fold in fast upserts and externally committed routes numbered above this snapshot:
             # they were serialized after us and a delayed full rewrite must not regress them.
             fast_persisted = getattr(self, "_fast_persisted_entries", None)
@@ -1065,37 +1213,30 @@ class SessionPersistenceMixin:
             for key, (_, entry_json) in newer.items():
                 data[key] = json.loads(entry_json)
             applied = {key: revision for key, (revision, _) in newer.items()}
-            db_saved = False
+            baseline = getattr(self, '_routing_baseline', {})
+            puts = {key: text for key, value in data.items() if value is not baseline.get(key)
+                    and (text := json.dumps(value)) != json.dumps(baseline.get(key))}
+            deletes = baseline.keys() - data.keys()
+            db_saved, retired = self._save_generation(data, puts, deletes, baseline)
             db_due = self._db_index_replace_allowed(generation)
-            store = self._routing_persistence if db_due else None
-            if store is not None:
-                try:
-                    retired = store.routing.replace_routing_entries(
-                        {k: json.dumps(v) for k, v in data.items()}, routing_scope=self._routing_scope())
-                    db_saved = True
-                    # A retired route the save skipped stays out of the mirror too: its fence may
-                    # age out (a prune's), and the next start's legacy import would restore it.
-                    if retired:
-                        data = {k: v for k, v in data.items() if k not in retired}
-                except Exception as exc:
-                    logger.warning("gateway.session: state.db routing save failed: %s", exc)
             db_failed = db_due and not db_saved
+            if retired:
+                data = {k: v for k, v in data.items() if k not in retired}
+            store = self._routing_persistence
             mirrored: dict[str, int] = {}
-            mirror_written = False
             while True:
-                write_mirror = getattr(self, "_write_sessions_json", True) or not db_saved
-                # A route published while the replace or the mirror write ran is newer than both:
-                # write it back over them, as ``_save_entry`` does after its UPSERT.
                 late = {key: fence for key, fence in list((getattr(self, "_key_persistence_fences", None) or {}).items())
                         if fence[0] > max(applied.get(key, generation), mirrored.get(key, generation))}
-                if not late and (mirror_written or not write_mirror):
+                if not late:
                     break
+                mirror_written = True
                 for key, (revision, entry_json) in late.items():
                     if db_saved and store is not None:
                         try:
                             store.routing.upsert_routing_entry(key, entry_json, routing_scope=self._routing_scope())
                             self._lazy("_fast_persisted_entries", dict)[key] = (revision, entry_json)
                             applied[key] = revision
+                            getattr(self, '_routing_original', {}).pop(key, None)
                         except Exception as exc:
                             # state.db lacks this route: its fence stays for the next save, the
                             # mirror carries it meanwhile, and the store owes state.db a retry.
@@ -1104,14 +1245,19 @@ class SessionPersistenceMixin:
                     data[key] = json.loads(entry_json)
                     mirrored[key] = revision
                     mirror_written = False  # the mirror already written lacks this route: rewrite it
+                write_mirror = getattr(self, "_write_sessions_json", True) or not db_saved
                 if write_mirror and not mirror_written:
                     if db_failed:
                         self._mark_routing_db_sync(failed=True)  # before a mirror failure can raise
-                    self._write_routing_mirror(data, db_saved)
-                    mirror_written = True
+                    owner = getattr(self, '_mirror_owner', None)
+                    payload = {**data, '_routing_db': owner} if owner is not None else data
+                    self._write_routing_mirror(payload, db_saved)
             if db_due:
                 self._mark_routing_db_sync(failed=db_failed)
+            self._routing_baseline = data
             self._persisted_routing_generation = generation
+            if recovery and generation >= recovery[0]:
+                self._recovered_fallback = None
             # This rewrite supersedes fast records at or below its generation; newer ones stay for
             # the next delayed full writer.
             if fast_persisted:
@@ -1156,9 +1302,64 @@ class SessionPersistenceMixin:
             return generation > getattr(self, "_db_replace_floor", 0)
         return getattr(self, "_routing_fallback_baseline", None) is None
 
+    def _save_generation(self, data, puts, deletes, baseline):
+        write_mirror = getattr(self, '_write_sessions_json', True)
+        pending = getattr(self, '_pending_routing_edits', {})
+        scope = self._routing_scope()
+        try:
+            store = self._routing_persistence
+            if store is None or getattr(self, '_routing_db_loaded', None) is False:
+                raise OSError('state.db routing unavailable')
+            if pending:
+                mirror = _read_mirror(self.sessions_dir, scope)
+                if mirror is None or mirror.pending != pending:
+                    raise _RoutingJournalError('pending routing journal changed before replay')
+                store.routing.reconcile_routing_mirror({}, pending, digest=mirror.digest, owner=mirror.owner, routing_scope=scope)
+                for key in pending:
+                    getattr(self, '_routing_original', {}).pop(key, None)
+                self._pending_routing_edits = pending = {}
+            originals = getattr(self, '_routing_original', {})
+            prior = {key: originals.get(key) or json.dumps(baseline[key]) for key in puts if key in baseline}
+            retired, owner = store.routing.save_routing_edits(puts, deletes,
+                {key: value['session_id'] for key, value in data.items()}, routing_scope=scope, mirror=write_mirror,
+                repairs=getattr(self, '_routing_repairs', {}), prior=prior)
+        except (StoreContention, DeclarativeDrift, _RoutingJournalError):
+            raise
+        except (OSError, PersistenceError) as exc:
+            if not write_mirror:
+                raise
+            logger.warning('gateway.session: state.db routing save failed; journaling gateway edits: %s', exc)
+            journal = dict(pending)
+            for key in puts.keys() | deletes:
+                before = getattr(self, '_routing_original', {}).get(key) or getattr(self, '_routing_repairs', {}).get(key)
+                if key in journal:
+                    before = journal[key][0]
+                elif before is None and key in baseline:
+                    before = json.dumps(baseline[key])
+                journal[key] = [before, puts.get(key)]
+            self._save_sessions_json({**data, '_routing_db': getattr(self, '_mirror_owner', None),
+                                      '_routing_journal': {'scope': scope, 'generation': uuid4().hex, 'edits': journal,
+                                                           'primary': getattr(self, '_routing_db_loaded', None) is True}})
+            self._pending_routing_edits = journal
+            return False, set()
+        self._pending_routing_edits = {}
+        self._routing_repairs = {}
+        originals = getattr(self, '_routing_original', {})
+        for key in puts.keys() | deletes:
+            originals.pop(key, None)
+        if not write_mirror:
+            return True, retired
+        self._mirror_owner = owner
+        try:
+            self._save_sessions_json({**{key: value for key, value in data.items() if key not in retired}, '_routing_db': owner})
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning('gateway.session: sessions.json mirror save failed after state.db commit: %s', exc)
+        return True, retired
+
     def _save_sessions_json(self, data: dict[str, Any]) -> None:
         """Write the legacy sessions.json mirror of the routing index (atomic + fsync)."""
-        atomic_json_write(self.sessions_dir / "sessions.json", {"_README": _SESSIONS_JSON_README, **data}, mode=0o600)
+        atomic_json_write(self.sessions_dir / "sessions.json", {"_README": _SESSIONS_JSON_README, **data},
+                          mode=0o600, fsync_dir='required' if '_routing_journal' in data else False)
 
     def _save_entries(self) -> None:
         """Snapshot latest state under ``_lock`` and persist after releasing it."""
@@ -1205,10 +1406,13 @@ class SessionPersistenceMixin:
                     fence = fences.get(session_key)
                     if fence is not None and fence[0] > revision:
                         return False
+                    if getattr(self, '_pending_routing_edits', {}) or getattr(self, '_routing_db_loaded', None) is False:
+                        raise OSError('gateway routing reconciliation pending')
                     scope = self._routing_scope()
                     store.routing.upsert_routing_entry(session_key, entry_json, routing_scope=scope)
                     fast_persisted[session_key] = (revision, entry_json)
                     written_rev = revision
+                    written_json = entry_json
                     repaired = False
                     while True:
                         fence = fences.get(session_key)
@@ -1217,7 +1421,10 @@ class SessionPersistenceMixin:
                         store.routing.upsert_routing_entry(session_key, fence[1], routing_scope=scope)
                         fast_persisted[session_key] = fence
                         written_rev = fence[0]
+                        written_json = fence[1]
                         repaired = True
+                    self._lazy('_routing_baseline', dict)[session_key] = json.loads(written_json)
+                    getattr(self, '_routing_original', {}).pop(session_key, None)
                     if repaired:
                         return False
                 return True
