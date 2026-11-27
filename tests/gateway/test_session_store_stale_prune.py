@@ -67,6 +67,7 @@ def _db_returning(rows: dict) -> MagicMock:
         lambda sid: SimpleNamespace(origin=None, chat_id=None, as_session_row=lambda: dict(rows[sid]), **rows[sid])
         if sid in rows else None)
     db.routing.route_retired.return_value = False
+    db.routing.save_routing_edits.return_value = (set(), 'mock-owner')
     return db
 
 
