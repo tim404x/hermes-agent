@@ -84,18 +84,41 @@ def parse_scheduled_marker(text: Optional[str]) -> tuple[Optional[str], Optional
     return raw, parse_until_iso(stamp[:-1] + "+00:00" if stamp[-1] in "Zz" else stamp)
 
 
-def resolve_deadline(reason: Optional[str], until: Optional[str]) -> Optional[int]:
-    """Park deadline: explicit ``until`` beats a ``SCHEDULED_UNTIL=<ISO8601>``
-    marker in ``reason``. A non-blank ``until`` or a marker that does not parse
-    raises ``ValueError`` before any write, so a park the caller meant to be
-    timed never silently becomes one only ``unblock`` can end."""
-    until = (until or "").strip()
-    if until:
-        deadline = parse_until_iso(until)
-        if deadline is None:
+def resolve_deadline(reason: Optional[str], until: object = None) -> Optional[int]:
+    """Park deadline: explicit ``until`` (ISO8601 string or epoch seconds) beats a
+    ``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``. A non-blank ``until`` or a
+    marker that does not parse raises ``ValueError`` before any write, so a park
+    the caller meant to be timed never silently becomes one only ``unblock`` can end."""
+    if until is not None:
+        if isinstance(until, bool):
             raise ValueError(
-                f"unparseable until {until!r}: expected ISO8601, e.g. 2026-10-14T09:30:00+03:00")
-        return deadline
+                f"unparseable until {until!r}: expected ISO8601 or epoch seconds")
+        if isinstance(until, (int, float)):
+            try:
+                epoch = int(until)
+                datetime.datetime.fromtimestamp(epoch, datetime.UTC)
+                return epoch
+            except (ValueError, OverflowError, OSError) as exc:
+                raise ValueError(
+                    f"unparseable until {until!r}: expected ISO8601 or epoch seconds") from exc
+        if not isinstance(until, str):
+            raise ValueError(
+                f"unparseable until {until!r}: expected ISO8601 or epoch seconds")
+        until_str = until.strip()
+        if until_str:
+            if until_str.isdecimal():
+                try:
+                    epoch = int(until_str)
+                    datetime.datetime.fromtimestamp(epoch, datetime.UTC)
+                    return epoch
+                except (ValueError, OverflowError, OSError) as exc:
+                    raise ValueError(
+                        f"unparseable until {until_str!r}: expected ISO8601 or epoch seconds") from exc
+            deadline = parse_until_iso(until_str)
+            if deadline is None:
+                raise ValueError(
+                    f"unparseable until {until_str!r}: expected ISO8601, e.g. 2026-10-14T09:30:00+03:00")
+            return deadline
     raw, deadline = parse_scheduled_marker(reason)
     if raw is not None and deadline is None:
         raise ValueError(
@@ -130,38 +153,52 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
     """Re-gate every ``scheduled`` park whose deadline has passed; returns the
     count. Runs inside the caller's write txn (``recompute_ready``)."""
     from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_dispatch.resume import reclaim_dangling_run
 
     rows = conn.execute(
         "SELECT id, scheduled_until FROM tasks WHERE status = 'scheduled' "
-        "AND scheduled_until <= ?", (now,),
+        "AND scheduled_until IS NOT NULL AND scheduled_until <= ?", (now,),
     ).fetchall()
+    woken = 0
     for row in rows:
         task_id = row["id"]
-        _kb._reclaim_dangling_run(
+        event = _kb._latest_event(conn, task_id, "scheduled")
+        source = _kb._json_dict(_kb._row_get(event, "payload")).get("source_status")
+        resume_status = "review" if source == "review" else "ready"
+        landing = _kb._landing_status_after_parents(conn, task_id)
+        new_status = "review" if landing == "ready" and resume_status == "review" else landing
+        if new_status == "review" and _kb._admit_task(conn, task_id, "scheduled"):
+            continue
+        reclaim_dangling_run(
             conn, task_id, statuses=("scheduled",), now=now,
             note="invariant recovery on scheduled wake",
         )
-        landing = _kb._landing_status_after_parents(conn, task_id)
         conn.execute(
             "UPDATE tasks SET status = ?, scheduled_until = NULL, current_run_id = NULL, "
-            "consecutive_failures = 0, last_failure_error = NULL WHERE id = ?", (landing, task_id),
+            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+            "consecutive_failures = 0, last_failure_error = NULL WHERE id = ?", (new_status, task_id),
         )
-        _kb._append_event(conn, task_id, "unblocked", {
-            "reason": "scheduled deadline elapsed", "status": landing,
-            "deadline": row["scheduled_until"],
-        })
-    return len(rows)
+        payload: dict[str, Any] = {
+            "reason": "scheduled deadline elapsed", "status": new_status,
+            "deadline": row["scheduled_until"], "auto": "scheduled_until",
+            "until": row["scheduled_until"],
+        }
+        if new_status != "ready" or resume_status != "ready":
+            payload["resume_status"] = resume_status
+        _kb._append_event(conn, task_id, "unblocked", payload)
+        woken += 1
+    return woken
 
 
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    expected_run_id: Optional[int] = None, until: Optional[str] = None,
+    expected_run_id: Optional[int] = None, until: object = None,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable).
 
-    The deadline comes from ``until`` (ISO8601; beats the reason marker) or a
-    ``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``; with one, the dispatcher
-    tick (``recompute_ready``) wakes the park once it passes. Without one,
+    The deadline comes from ``until`` (ISO8601 or epoch seconds; beats the reason
+    marker) or a ``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``; with one,
+    the dispatcher tick wakes the park once it passes. Without one,
     ``unblock_task`` is the only exit. Raises ``ValueError`` for a non-blank
     ``until`` or a ``SCHEDULED_UNTIL`` marker that does not parse, before any
     write, so the caller learns its park would have had no timer."""
@@ -169,6 +206,12 @@ def schedule_task(
 
     deadline = resolve_deadline(reason, until)
     with _kb.write_txn(conn):
+        prior_status = _kb._task_status(conn, task_id)
+        source_status = "ready"
+        if prior_status == "running":
+            source_status = _kb._retry_status_for_run(conn, task_id)
+        elif prior_status == "blocked":
+            source_status = _kb._resume_status_from_events(conn, task_id)
         params: list[Any] = [deadline, task_id]
         sql = """
             UPDATE tasks
@@ -176,6 +219,7 @@ def schedule_task(
                    claim_lock   = NULL,
                    claim_expires= NULL,
                    worker_pid   = NULL,
+                   worker_started_at = NULL,
                    scheduled_until = ?
              WHERE id = ?
                AND status IN ('todo', 'ready', 'running', 'blocked')
@@ -188,6 +232,10 @@ def schedule_task(
         run_id = _kb._end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
-        extra = {"scheduled_until": deadline} if deadline is not None else {}
-        _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
+        payload: dict[str, Any] = {
+            "reason": reason, "until": deadline, "source_status": source_status,
+        }
+        if deadline is not None:
+            payload["scheduled_until"] = deadline
+        _kb._append_event(conn, task_id, "scheduled", payload, run_id=run_id)
         return True
