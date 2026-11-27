@@ -248,3 +248,43 @@ class TestResolveGuardEnabled:
 
         section = DEFAULT_CONFIG["agent"]["empty_response_guard"]
         assert guard.resolve_guard_enabled(section) is guard.DEFAULT_GUARD_ENABLED
+
+
+class TestRecordedEmptyBudget:
+    def test_reduced_budget_latches_across_subsequent_cache_hit_attempt(self):
+        agent = _agent(provider="openai-codex", model="unpriced-model")
+        large = _response(prompt_tokens=guard.LARGE_PROMPT_TOKENS)
+        small = _response(prompt_tokens=7)
+        _record_streak(agent, [large])
+        assert guard.empty_retry_budget(agent, large) == guard.REDUCED_EMPTY_RETRY_BUDGET
+        _record_streak(agent, [small])
+        assert guard.empty_retry_budget(agent, small) == guard.REDUCED_EMPTY_RETRY_BUDGET
+        missing = _response(usage_present=False)
+        _record_streak(agent, [missing])
+        assert guard.empty_retry_budget(agent, missing) == guard.REDUCED_EMPTY_RETRY_BUDGET
+
+    def test_cumulative_streak_tokens_latch_reduced_budget(self):
+        agent = _agent()
+        first = _response(prompt_tokens=guard.LARGE_PROMPT_TOKENS - 1)
+        second = _response(prompt_tokens=1)
+        _record_streak(agent, [first])
+        assert guard.empty_retry_budget(agent, first) == guard.DEFAULT_EMPTY_RETRY_BUDGET
+        _record_streak(agent, [second])
+        assert guard.empty_retry_budget(agent, second) == guard.REDUCED_EMPTY_RETRY_BUDGET
+        assert guard.streak_input_tokens(agent) == guard.LARGE_PROMPT_TOKENS
+
+    def test_reduced_budget_latch_resets_on_new_streak(self):
+        agent = _agent()
+        large = _response(prompt_tokens=guard.LARGE_PROMPT_TOKENS)
+        small = _response(prompt_tokens=7)
+        _record_streak(agent, [large])
+        assert guard.empty_retry_budget(agent, large) == guard.REDUCED_EMPTY_RETRY_BUDGET
+        agent._empty_content_retries = 0
+        _record_streak(agent, [small])
+        assert guard.empty_retry_budget(agent, small) == guard.DEFAULT_EMPTY_RETRY_BUDGET
+
+    def test_disabled_guard_overrides_recorded_budget(self):
+        agent = _agent(_empty_guard_enabled=False)
+        large = _response(prompt_tokens=guard.LARGE_PROMPT_TOKENS)
+        _record_streak(agent, [large])
+        assert guard.empty_retry_budget(agent, large) == guard.DEFAULT_EMPTY_RETRY_BUDGET

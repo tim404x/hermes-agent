@@ -366,6 +366,8 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
     staged_row = flag_spoken_redirect(agent, row)
     append_message(messages, staged_row)
     stage_redirect_row(agent, text, staged_row)
+    agent._turn_steer_delivered = True
+    agent._notice_work = None
 
     # Stateful scrubber for <memory-context> spans split across stream deltas (#5719).  sanitize_context()
     # alone can't survive chunk boundaries because the block regex needs both tags in one string.
@@ -1796,6 +1798,7 @@ def run_conversation(
     preload_turn_completion_modules()
     agent._hold_silence_reply = hold_silence_reply is True
     begin_turn_steering(agent)
+    agent._turn_steer_delivered = False
     turn_tool_tally.reset(agent)
     trace_baseline = begin_turn_trace(agent)  # None (no allocation) without a turn_trace_callback
     agent._voice_review_reasoning = None
@@ -1838,6 +1841,7 @@ def run_conversation(
     result = export_current_turn_boundary(agent, result, user_message)
     if isinstance(result, dict):
         result["user_intervened"] = bool(getattr(agent, "_turn_user_intervened", False))
+        result["steer_delivered"] = bool(getattr(agent, "_turn_steer_delivered", False))
     stamp_turn_outcome(result)
     turn_tool_tally.export(agent, result)
     turn_retry_receipt.export(agent, result)
