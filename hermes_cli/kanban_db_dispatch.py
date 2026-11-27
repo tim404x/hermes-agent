@@ -2120,7 +2120,11 @@ def _run_reclaim_phase(
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
-    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+    try:
+        result.released_scheduled = _kb.release_due_scheduled(conn)
+    except Exception:
+        logging.getLogger(__name__).exception("Cannot release due scheduled kanban tasks")
+    result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit) + len(result.released_scheduled)
 
 
 def _tick_spawn_budget(
