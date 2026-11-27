@@ -180,7 +180,8 @@ KANBAN_BLOCK_SCHEMA = _schema(
         "``reason`` is shown to the human on the board. If a task keeps "
         "getting unblocked and re-blocked for the same reason, it is "
         "auto-escalated to triage. Use for genuine blockers only — don't "
-        "block on things you can resolve yourself."
+        "block on things you can resolve yourself. For a planned pause (maintenance window, waiting until a known "
+        "time) use kanban_schedule with `until` instead: it never counts toward triage."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -206,12 +207,12 @@ KANBAN_BLOCK_SCHEMA = _schema(
 KANBAN_SCHEDULE_SCHEMA = _schema(
     "kanban_schedule",
     (
-        "Park your task as 'scheduled' while it waits for a time or external event. This ends the current run and makes the "
-        "task non-dispatchable. With an ``until`` deadline (or a "
-        "``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``) the dispatcher "
-        "wakes it automatically once the deadline passes; without one "
-        "(an event-park) an orchestrator must unblock it. A marker or "
-        "``until`` that cannot be read is refused instead of parked."
+        "Park your task as 'scheduled' for a maintenance/quiet window or while it waits for a time or external event. "
+        "This ends the current run and makes the task non-dispatchable, and unlike kanban_block never counts toward "
+        "the unblock-loop limit: repeated parks never send the task to triage. With an ``until`` deadline (or a "
+        "``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``) the dispatcher wakes it automatically once the deadline "
+        "passes; without one (an event-park) an orchestrator must unblock it. A marker or ``until`` that cannot be "
+        "read is refused instead of parked. Goal-mode tasks require a future resume time at most 12 hours away."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -219,10 +220,15 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
             "Optional reason or machine-readable wake-up marker recorded on "
             "the completed run and scheduled event."
         )),
-        "until": _prop("string", (
-            "Optional ISO8601 wake deadline, e.g. 2026-10-14T09:30:00+03:00; "
-            "a stamp without an offset is in the configured Hermes timezone."
-        )),
+        "until": {
+            "type": ["string", "integer"],
+            "description": (
+                "Optional wake deadline: ISO8601 (e.g. 2026-10-14T09:30:00+03:00; a stamp without an offset is in "
+                "the configured Hermes timezone) or epoch seconds. The dispatcher resumes the task in ready or review "
+                "once its parents are done. If omitted, a SCHEDULED_UNTIL=<ISO8601> marker in reason is used; with "
+                "neither, the task waits for an orchestrator unblock."
+            ),
+        },
     },
     [],
 )

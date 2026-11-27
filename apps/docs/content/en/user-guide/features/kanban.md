@@ -1119,7 +1119,7 @@ hermes kanban reassign <id>... <profile>               # bulk re-assign tasks to
 hermes kanban edit <id> [--title ...] [--body ...]     # edit task title / body / priority in place
         [--priority N]
 hermes kanban promote <id>...                          # move todo/blocked tasks to ready (recovery)
-hermes kanban schedule <id> [reason] [--until <ISO8601>]  # park in Scheduled; --until auto-wakes at the deadline
+hermes kanban schedule <id> [reason...] [--ids <id>...] [--until <ISO8601-or-epoch>]  # park in Scheduled; --until auto-wakes at the deadline
 hermes kanban diagnostics [--json]                     # board health snapshot (alias: diag)
 hermes kanban link <parent_id> <child_id>
 hermes kanban unlink <parent_id> <child_id>
@@ -1130,6 +1130,7 @@ hermes kanban comment <id> "<text>" [--author NAME]
 hermes kanban complete <id>... [--result "..."] [--force]
 hermes kanban block <id> "<reason>" [--ids <id>...]
 hermes kanban unblock <id>...
+hermes kanban untriage <id>... [--reason TEXT]         # keep the spec, reset the block-loop counter
 hermes kanban archive <id>...
 
 hermes kanban request-review <id> [--summary "..."] [--metadata JSON] [--reviewer PROFILE]
@@ -1196,10 +1197,13 @@ read once at gateway start.
 ### Scheduled parks wake on their deadline
 
 `hermes kanban schedule <id>` (or a worker's `kanban_schedule` tool call) parks a card in
-**Scheduled**: it waits on time or an outside event and is never dispatched. Give the park a
-deadline and the dispatcher wakes it on the first tick after that time. It lands in `ready`
-(or `todo` while a parent is still open) with an `unblocked` event whose reason is
-`scheduled deadline elapsed`:
+**Scheduled** for planned waits or maintenance windows: it waits on time or an outside event and is
+never dispatched, and repeated parks never count toward triage. Give the park a deadline (`--until`
+with an ISO8601 timestamp or epoch seconds) and on the first tick at or after that time the
+dispatcher returns it to its prior phase (`ready` or `review`), or to `todo` while a parent is
+still open, with an `unblocked` event whose reason is `scheduled deadline elapsed`. A manual unblock
+clears the timer. Workers on goal-mode tasks must supply a future resume time no more than 12 hours
+away; orchestrator CLI calls have no such limit:
 
 ```bash
 hermes kanban schedule t_1234 "vendor reopens Monday" --until 2026-10-19T09:00:00+02:00
