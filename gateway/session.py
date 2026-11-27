@@ -7,6 +7,7 @@ import logging
 import os
 import json
 import threading
+from copy import deepcopy
 from pathlib import Path
 
 from datetime import datetime, timedelta
@@ -578,7 +579,7 @@ class SessionEntry:
             "created_at": self.created_at.isoformat(), "updated_at": self.updated_at.isoformat(),
             "display_name": self.display_name,
             "platform": self.platform.value if self.platform else None,
-            "chat_type": self.chat_type, "metadata": self.metadata,
+            "chat_type": self.chat_type, "metadata": deepcopy(self.metadata) if self.metadata else {},
         }
         result.update((name, getattr(self, name)) for name in self._PLAIN_FIELDS)
         # ``yolo`` keeps the pre-tri-state meaning (ON only) for older readers; ``yolo_toggle`` is authoritative.
