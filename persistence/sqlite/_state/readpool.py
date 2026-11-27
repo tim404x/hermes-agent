@@ -6,10 +6,12 @@ their permit and are reclaimable across peers on the same path."""
 import errno
 import logging
 import os
+import sqlite3
 import threading
 import time
 import weakref
 from pathlib import Path
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Iterator, Optional
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -32,7 +34,7 @@ logger = logging.getLogger("hermes_state")
 # number of short retries makes the open succeed instead of 500-ing the whole /api/sessions poll (or any
 # other read-only opener). Deliberately NOT attempted on writable opens: a writer owns the transition, so an
 # IOERR there means a real storage/fd problem.
-_READ_POOL_MAX = 8
+_READ_POOL_MAX = 7
 
 # Bounded wait for an in-flight pooled reader to return a connection before degrading to the
 # locked writer connection: short enough not to wedge under NFS/stalled readers, long enough
@@ -89,6 +91,18 @@ _FD_HEADROOM_RESERVE = 64
 # syscall per query. Opens admitted since the count are added to it (_note_reader_opening).
 _FD_USAGE_CACHE_SECONDS = 0.25
 
+_preparation_permit = threading.Lock()
+
+
+@contextmanager
+def reserved_preparation_reader(timeout):
+    """Lease the one slot in the process ceiling reserved for an independent routing reader."""
+    if not _fd_headroom_ok() or not _preparation_permit.acquire(timeout=timeout):
+        raise sqlite3.OperationalError('database is busy: independent routing reader unavailable')
+    try:
+        yield
+    finally:
+        _preparation_permit.release()
 
 # Process-wide generation counter + Condition for overflow readers: incremented whenever ANY
 # holder on ANY path returns a pooled read connection, releases a permit, or closes. Coupling
@@ -237,7 +251,7 @@ class _ProcessReadPermits:
 
     def acquire(self) -> bool:
         """Take a permit without waiting (a permitless reader degrades to the writer connection)."""
-        ceiling = process_read_ceiling()
+        ceiling = process_read_ceiling() - 1
         with self._lock:
             if self._held >= ceiling:
                 return False
