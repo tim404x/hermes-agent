@@ -8,6 +8,7 @@ from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX
 from persistence.sqlite._state.keys import admission_fingerprint, prefix_range
 from persistence.core.canonical import canonical_json as _json
 from persistence.sqlite.authority._queue_hold import QUEUE_HOLD_PREFIX
+from persistence.sqlite.gateway._targets import delete_target
 
 
 RETIRED_PREFIX = 'gateway.retired_session.v1.'
@@ -224,17 +225,6 @@ def retire_prunable(conn, session_ids, *, media_root, filter_quiet=None):
     return quiet
 
 
-def entry_session_id(raw):
-    """The ``session_id`` a stored routing/receipt JSON object names, else None. Unrelated rows
-    are not validated here: a malformed one (an array, invalid JSON) names no target, so it can
-    neither be retired nor abort the delete of a different session; the routing loader skips it too."""
-    try:
-        value = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
-    return value.get('session_id') if isinstance(value, dict) else None
-
-
 def _mark_retired(conn, key, *, expires, **fields):
     # Replace: the marker is a fact, not a receipt; re-retiring an id that was recreated
     # beside its tombstone must not abort the delete that removes it again (and restarts its horizon).
@@ -270,10 +260,4 @@ def retire_routes(conn, session_ids, *, expiring=()):
         outage_prefix = PROVIDER_OUTAGE_PREFIX + sid + ':'
         conn.execute("DELETE FROM state_meta WHERE key >= ? AND key < ? AND instr(substr(key, ?), ':') = 0",
                      (*prefix_range(outage_prefix), len(outage_prefix) + 1))
-    if not session_ids:
-        return
-    conn.execute(
-        "DELETE FROM gateway_routing WHERE json_valid(entry_json) "
-        "AND json_extract(entry_json, '$.session_id') IN (SELECT value FROM json_each(?))",
-        (json.dumps(list(session_ids)),),
-    )
+        delete_target(conn, sid)
