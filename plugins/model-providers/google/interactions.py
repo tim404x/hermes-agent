@@ -24,8 +24,10 @@ from typing import Any, Iterator, Optional
 
 from .native_adapter import (
     _FREE_TIER_GUIDANCE,
+    _PRIOR_CONTEXT_BOUNDARY_PLACEHOLDER,
     _SKIP_SIGNATURE,
     GeminiAPIError,
+    _needs_leading_user_boundary,
     _response_text,
     gemini_http_error,
     _coerce_content_to_text,
@@ -167,6 +169,29 @@ def _assistant_steps(message: dict[str, Any], names: dict[str, str]) -> list[dic
     return steps
 
 
+_LEADING_MODEL_STEP_TYPES = frozenset({"thought", "model_output", "function_call"})
+
+
+def _ensure_leading_user_step(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prepend a structural ``user_input`` step on the wire copy ONLY when stateless
+    Interactions ``steps`` open on a leading model turn carrying a ``function_call``
+    ahead of a real ``user_input`` step (same wire-boundary invariant as ``generateContent``).
+
+    Preserves thought signatures and mixed-call preamble order while leaving plain assistant
+    prefills, user-leading histories, and no-human fragments byte-identical."""
+    if not _needs_leading_user_boundary(
+        steps,
+        is_leading_model=lambda s: s.get("type") in _LEADING_MODEL_STEP_TYPES,
+        is_function_call=lambda s: s.get("type") == "function_call",
+        is_real_user=lambda s: s.get("type") == "user_input",
+    ):
+        return steps
+    return [
+        {"type": "user_input", "content": [{"type": "text", "text": _PRIOR_CONTEXT_BOUNDARY_PLACEHOLDER}]},
+        *steps,
+    ]
+
+
 def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], Optional[str]]:
     """``(steps, system_instruction)`` for a stateless request: the whole history as typed steps."""
     system: list[str] = []
@@ -188,7 +213,7 @@ def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
             else:
                 steps.append({"type": "user_input", "content": blocks})
     joined = "\n".join(part for part in system if part).strip()
-    return steps, joined or None
+    return _ensure_leading_user_step(steps), joined or None
 
 
 def _tools(tools: Any) -> list[dict[str, Any]]:
