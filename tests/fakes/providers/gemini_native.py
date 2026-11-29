@@ -290,6 +290,9 @@ def _check_pairing(contents: list[dict[str, Any]], gemini3: bool) -> None:
                                       "function call turn.")
         if not calls:
             continue
+        if i == 0 or contents[i - 1]["role"] != "user":
+            raise InvalidArgument("Please ensure that function call turn comes immediately after a "
+                                  "user turn or after a function response turn.")
         nxt = contents[i + 1]["parts"] if i + 1 < len(contents) else []
         answered = [p["functionResponse"] for p in nxt if "functionResponse" in p]
         if i + 1 < len(contents) and len(answered) != len(calls):
