@@ -15,7 +15,7 @@ import re
 import time
 import uuid
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import httpx
 
@@ -86,6 +86,12 @@ _STUDIO_KEY_ON_EXPRESS_GUIDANCE = (
 # the request alternation-valid while the user's message stays a turn of its own
 # (mirrors gemini-cli's placeholder repair).
 _INTERRUPTED_RESPONSE_PLACEHOLDER = "[The previous response was interrupted before it completed.]"
+# Structural boundary marker prepended on the wire copy ONLY when a resumed/compacted
+# lineage opens on a model functionCall turn ahead of a real user turn (Gemini rejects
+# a leading model/functionCall turn with HTTP 400, while plain assistant prefill is
+# valid as-is). Purely structural context — never a human request, instruction, or
+# authorization.
+_PRIOR_CONTEXT_BOUNDARY_PLACEHOLDER = "[Earlier conversation context omitted prior to this point.]"
 # Cross-provider tool_calls (e.g. fallback from xAI/Anthropic) carry no Gemini thoughtSignature;
 # without this sentinel Gemini 3 thinking models reject replayed history with 400 INVALID_ARGUMENT.
 _SKIP_SIGNATURE = "skip_thought_signature_validator"
@@ -303,6 +309,32 @@ def _has_function_response(content: dict[str, Any]) -> bool:
     return any(isinstance(part, dict) and "functionResponse" in part for part in content.get("parts", []))
 
 
+def _has_function_call(content: dict[str, Any]) -> bool:
+    return any(isinstance(part, dict) and "functionCall" in part for part in content.get("parts", []))
+
+
+def _needs_leading_user_boundary(
+    items: list[dict[str, Any]],
+    *,
+    is_leading_model: Callable[[dict[str, Any]], bool],
+    is_function_call: Callable[[dict[str, Any]], bool],
+    is_real_user: Callable[[dict[str, Any]], bool],
+) -> bool:
+    """True when wire items open on a model turn carrying a function call ahead of a real user turn.
+
+    Scans only the leading model-turn prefix so user-leading histories, plain assistant prefills
+    (with or without thought signatures), orphan tool-result prefixes, and no-human fragments
+    stay byte-identical."""
+    has_leading_call = False
+    for item in items:
+        if is_function_call(item):
+            has_leading_call = True
+            break
+        if not is_leading_model(item):
+            return False
+    return has_leading_call and any(is_real_user(item) for item in items[1:])
+
+
 def _merge_alternating(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Alternation contract for generateContent: 1) adjacent same-role contents merge (else HTTP 400
     "multiturn requests [must] alternate"); 2) EXCEPT never fuse a human user text turn into a preceding
@@ -333,6 +365,26 @@ def _merge_alternating(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
         else:
             merged.append(content)
     return merged
+
+
+def _ensure_leading_user_content(contents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prepend a structural user turn on the wire copy ONLY when ``contents`` opens on a
+    ``model`` turn containing a ``functionCall`` (including text+call turns) ahead of a
+    real user turn.
+
+    Saved or newly compacted lineages can open with ``assistant(tool_calls)`` -> ``tool`` ->
+    ``user(...)``, which native Gemini rejects with HTTP 400 ("function call turn comes
+    immediately after a user turn or after a function response turn"). Plain assistant
+    prefills before a user turn, user-leading sessions, and no-human fragments remain
+    byte-identical; idempotent and never mutates caller messages."""
+    if not _needs_leading_user_boundary(
+        contents,
+        is_leading_model=lambda c: c.get("role") == "model",
+        is_function_call=lambda c: c.get("role") == "model" and _has_function_call(c),
+        is_real_user=lambda c: c.get("role") == "user" and not _has_function_response(c),
+    ):
+        return contents
+    return [{"role": "user", "parts": [{"text": _PRIOR_CONTEXT_BOUNDARY_PLACEHOLDER}]}, *contents]
 
 
 def _build_gemini_contents(
@@ -367,7 +419,8 @@ def _build_gemini_contents(
         if parts:
             contents.append({"role": "model" if role == "assistant" else "user", "parts": parts})
     joined_system = "\n".join(part for part in system_text_parts if part).strip()
-    return _merge_alternating(contents), ({"role": "system", "parts": [{"text": joined_system}]} if joined_system else None)
+    normalized = _ensure_leading_user_content(_merge_alternating(contents))
+    return normalized, ({"role": "system", "parts": [{"text": joined_system}]} if joined_system else None)
 
 
 def _function_declaration(tool: Any, *, json_schema: bool = False) -> Optional[dict[str, Any]]:
