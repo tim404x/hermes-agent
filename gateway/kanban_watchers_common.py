@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -157,3 +158,88 @@ def _release_singleton_lock(handle) -> None:
         _release_file_lock(handle)
     with contextlib.suppress(Exception):
         handle.close()
+
+
+def _extract_prose_paths(adapter: Any, text: str) -> list[str]:
+    """Extract local file references from summary/result prose, safe on mock adapters."""
+    from gateway.platforms.base import BasePlatformAdapter
+
+    extractor = getattr(adapter, "extract_local_files", None)
+    if callable(extractor):
+        try:
+            res = extractor(text)
+            if isinstance(res, tuple) and res and isinstance(res[0], (list, tuple)):
+                return [p for p in res[0] if isinstance(p, str)]
+        except Exception:
+            pass
+    return BasePlatformAdapter.extract_local_files(text)[0]
+
+
+def _safe_resolved_path(path: str) -> Optional[str]:
+    """Expand and resolve *path* safely; returns None for malformed/unresolvable inputs."""
+    if not path or "\x00" in path:
+        return None
+    try:
+        return str(Path(os.path.expanduser(path)).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def resolve_kanban_artifact_paths(
+    *, adapter: Any, event_payload: Optional[dict], task: Any,
+) -> list[str]:
+    """Discover, deduplicate, and policy-filter unpinned Kanban artifact paths.
+
+    Sources, in priority order: ``event_payload['artifacts']``,
+    ``event_payload['summary']``, then ``task.result`` (legacy). Missing files,
+    malformed paths, and paths disallowed by media delivery policy are dropped.
+    Shared by both passive artifact uploads and wake-payload artifact listing so
+    both paths apply identical discovery and safety rules.
+    """
+    raw_paths: list[str] = []
+    prose_paths: list[str] = []
+    staged_sources: set[str] = set()
+    if isinstance(event_payload, dict):
+        raw = event_payload.get("artifacts")
+        if isinstance(raw, (list, tuple)):
+            raw_paths += [item for item in raw if isinstance(item, str)]
+        sources_map = event_payload.get("artifact_sources")
+        if isinstance(sources_map, dict):
+            for src in sources_map.values():
+                if isinstance(src, str) and src:
+                    resolved = _safe_resolved_path(src)
+                    if resolved:
+                        staged_sources.add(resolved)
+        summary = event_payload.get("summary")
+        if isinstance(summary, str) and summary:
+            prose_paths += _extract_prose_paths(adapter, summary)
+    if task is not None and getattr(task, "result", None):
+        prose_paths += _extract_prose_paths(adapter, str(task.result))
+    # A staged copy and the scratch original it was copied from are the
+    # same deliverable; on a review handoff (including repeated rounds where a
+    # reused filename is disambiguated as plot_1.png) the original still exists,
+    # so prose mentions of it must not list or upload the file a second time.
+    staged_names = {os.path.basename(p) for p in raw_paths if p and "\x00" not in p}
+    for p in prose_paths:
+        if not p or "\x00" in p:
+            continue
+        resolved = _safe_resolved_path(p)
+        if resolved and resolved in staged_sources:
+            continue
+        if os.path.basename(p) in staged_names:
+            continue
+        raw_paths.append(p)
+    candidates: list[str] = []
+    for path in raw_paths:
+        if not path or "\x00" in path:
+            continue
+        try:
+            expanded = os.path.expanduser(path)
+            if expanded and expanded not in candidates and os.path.isfile(expanded):
+                candidates.append(expanded)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    if not candidates:
+        return []
+    from gateway.platforms.base import BasePlatformAdapter
+    return BasePlatformAdapter.filter_local_delivery_paths(candidates)

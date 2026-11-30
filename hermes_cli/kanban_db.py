@@ -2784,12 +2784,18 @@ def _gate_empty_completion(
 def _stage_completion_artifacts(
     conn: sqlite3.Connection, task_id: str, metadata: dict, now: int, *,
     uploaded_by: str = "kanban_complete",
+    staged_sources_out: Optional[dict[str, str]] = None,
 ) -> list[Path]:
     """Copy scratch artifacts to the attachments dir and record each as an
     attachment row; returns the copies so the caller can discard them if its
     transaction rolls back."""
     persist_scratch_completion_artifacts(conn, task_id, metadata)
     staged = [Path(stored_path) for stored_path in metadata.pop("_staged_artifacts", [])]
+    staged_sources = metadata.pop("_staged_artifact_sources", None)
+    if staged_sources_out is not None and isinstance(staged_sources, dict):
+        staged_sources_out.update(
+            {str(k): str(v) for k, v in staged_sources.items() if isinstance(k, str) and isinstance(v, str)}
+        )
     for path in staged:
         _insert_completion_attachment(
             conn, task_id, filename=path.name, stored_path=str(path),
@@ -3245,9 +3251,11 @@ def request_review(
                 return _ret(
                     False, "task is not in running/ready (or expected_run_id did not match the current run)",
                 )
+            staged_sources: dict[str, str] = {}
             if isinstance(metadata, dict):
                 staged_copies = _stage_completion_artifacts(
                     conn, task_id, metadata, now, uploaded_by="kanban_request_review",
+                    staged_sources_out=staged_sources,
                 )
             run_id = _end_or_synthesize_run(
                 conn, task_id, outcome="review_requested", status="review",
@@ -3262,6 +3270,8 @@ def request_review(
             staged = _cleaned_artifact_paths(metadata)
             if staged:
                 payload["artifacts"] = staged
+            if staged_sources:
+                payload["artifact_sources"] = staged_sources
             _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
     except Exception:
         if staged_copies:

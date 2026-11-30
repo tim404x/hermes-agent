@@ -1914,6 +1914,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.
         "done_sub_retention_days": 30,
+        # Auto-upload artifact files alongside passive notification pings. None (default) uploads
+        # only for non-wake direct-user subscriptions (`delivery_mode: notify`) and skips raw
+        # uploads when `wake_agent` is active (`notify+wake` / `wake`) so the woken orchestrator
+        # inspects and presents artifacts with explanation. Set False to disable everywhere, or
+        # True to always upload on passive pings.
+        "passive_artifact_uploads": None,
     },
     # Bot Mode message_agent delivery: local DM routing + the cross-connection relay (bots/relay.py).
     "bot_mode": {
