@@ -1348,6 +1348,7 @@ def persist_scratch_completion_artifacts(
         return
     attachment_dir = _kb.task_attachments_dir(task_id, board=board)
     persisted: list[str] = []
+    staged_sources: dict[str, str] = {}
     used_destinations: set[Path] = set()
     changed = False
 
@@ -1391,13 +1392,17 @@ def persist_scratch_completion_artifacts(
                 f"could not preserve declared scratch artifact {artifact}: {exc}"
             ) from exc
         used_destinations.add(dest)
-        persisted.append(str(dest.resolve()))
+        resolved_dest = str(dest.resolve())
+        persisted.append(resolved_dest)
+        staged_sources[resolved_dest] = str(resolved_src)
         changed = True
     if changed:
         metadata["artifacts"] = persisted
         metadata["_staged_artifacts"] = [
             path for path in persisted if path.startswith(str(attachment_dir.resolve()))
         ]
+        if staged_sources:
+            metadata["_staged_artifact_sources"] = staged_sources
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
