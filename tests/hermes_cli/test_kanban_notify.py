@@ -897,6 +897,784 @@ async def test_notifier_uploads_review_handoff_artifacts(kanban_home, tmp_path, 
     assert documents_uploaded == [staged_path]
     assert str(scratch) not in documents_uploaded
 
+
+# ---------------------------------------------------------------------------
+# Passive artifact upload guard when wake_agent is active
+# ---------------------------------------------------------------------------
+
+
+def _make_notifier_runner_and_adapter(tmp_path):
+    from gateway.config import Platform
+    from gateway.platforms.base import BasePlatformAdapter
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    runner._owns_kanban_dispatcher_lock = lambda: True
+    runner._running = True
+    runner._kanban_sub_fail_counts = {}
+    runner._kanban_dispatcher_lock_handle = object()
+
+    adapter = MagicMock()
+    adapter.name = "telegram"
+    adapter.send = AsyncMock()
+    adapter.send_document = AsyncMock()
+    adapter.send_multiple_images = AsyncMock()
+    adapter.send_video = AsyncMock()
+    adapter.extract_local_files = BasePlatformAdapter.extract_local_files
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    return runner, adapter
+
+
+async def _run_notifier_ticks(runner, *, wake_mock, ticks: int = 2):
+    real_sleep = asyncio.sleep
+    seen = 0
+
+    async def _fast_sleep(_):
+        nonlocal seen
+        await real_sleep(0)
+        seen += 1
+        if seen >= ticks:
+            runner._running = False
+
+    with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep), \
+         patch("gateway.wake.deliver_wake", new=wake_mock):
+        await asyncio.wait_for(
+            runner._kanban_notifier_watcher(interval=1),
+            timeout=10.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_notifier_wake_agent_skips_raw_artifacts_on_review_and_passes_paths_in_wake(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """notify+wake on review_requested must NOT dump raw PNGs/docs to Telegram;
+    artifacts stay in durable attachments and their paths ride in the wake text."""
+    from hermes_cli import kanban_db_workspace as kbw
+
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="chart review", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat1",
+            delivery_mode="notify+wake",
+        )
+        task_obj = kb.get_task(conn, tid)
+        assert task_obj is not None
+        ws = kbw.resolve_workspace(task_obj)
+        kbw.set_workspace_path(conn, tid, ws)
+        chart = ws / "fig1_trajectory.png"
+        chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        report = ws / "scorecard.pdf"
+        report.write_bytes(b"%PDF-fake")
+        kb.claim_task(conn, tid)
+        claimed = kb.get_task(conn, tid)
+        assert claimed is not None
+        run_id = claimed.current_run_id
+        assert kb.request_review(
+            conn, tid, summary=f"Ready for review: {chart}",
+            metadata={"artifacts": [str(chart), str(report)]},
+            expected_run_id=run_id,
+        )
+        attachments = kb.list_attachments(conn, tid)
+
+    staged_paths = [a.stored_path for a in attachments]
+    assert len(staged_paths) == 2
+    assert all(Path(p).is_file() for p in staged_paths)
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    adapter.send.assert_awaited_once()
+    adapter.send_multiple_images.assert_not_awaited()
+    adapter.send_document.assert_not_awaited()
+    wake_mock.assert_awaited_once()
+    assert wake_mock.await_args is not None
+    wake_text = wake_mock.await_args.kwargs["text"]
+    assert "not auto-uploaded" in wake_text
+    for path in staged_paths:
+        assert path in wake_text
+
+
+@pytest.mark.asyncio
+async def test_notifier_wake_agent_skips_raw_artifacts_on_completed_receipt_and_legacy(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """notify+wake on completed (both receipt-backed pinned outputs and legacy
+    pre-receipt events) must NOT dump raw PNGs/docs; outbox still settles and
+    wake payload carries the durable artifact paths."""
+    from hermes_cli import kanban_result_receipts as kbrr
+
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+
+    chart = tmp_path / "fig2_eval.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    legacy_chart = tmp_path / "legacy_plot.png"
+    legacy_chart.write_bytes(b"\x89PNG\r\n\x1a\nfake2")
+
+    with kbc.connect() as conn:
+        receipt_tid = kb.create_task(conn, title="receipt completion", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=receipt_tid, platform="telegram", chat_id="chat1",
+            delivery_mode="notify+wake",
+        )
+        assert kb.complete_task(
+            conn, receipt_tid, summary="Benchmarks done.",
+            metadata={"artifacts": [str(chart)]},
+        )
+        receipt, = kbrr.list_result_receipts(conn, receipt_tid)
+        pinned_path = receipt.manifest["artifacts"][0]["path"]
+
+        legacy_tid = kb.create_task(conn, title="legacy completion", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=legacy_tid, platform="telegram", chat_id="chat1",
+            delivery_mode="notify+wake",
+        )
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn, legacy_tid, "completed",
+                {"summary": "Legacy done.", "artifacts": [str(legacy_chart)]},
+            )
+
+    assert Path(pinned_path).is_file()
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    assert adapter.send.await_count == 2
+    adapter.send_multiple_images.assert_not_awaited()
+    adapter.send_document.assert_not_awaited()
+    assert wake_mock.await_count == 2
+    wake_texts = [call.kwargs["text"] for call in wake_mock.await_args_list]
+    assert any(pinned_path in txt and "not auto-uploaded" in txt for txt in wake_texts)
+    assert any(str(legacy_chart) in txt and "not auto-uploaded" in txt for txt in wake_texts)
+
+    with kbc.connect() as conn:
+        ob = kbrr.get_outbox_entry(conn, receipt.completion_id)
+        assert ob is not None and ob.status == "delivered"
+
+
+@pytest.mark.asyncio
+async def test_notifier_wake_only_passes_artifact_paths_without_passive_upload(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """wake-only mode skips both text ping and raw file upload while carrying
+    pinned artifact paths in the wake text and settling the outbox."""
+    from hermes_cli import kanban_result_receipts as kbrr
+
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    chart = tmp_path / "wake_only_chart.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="wake only chart", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat1",
+            delivery_mode="wake",
+        )
+        assert kb.complete_task(
+            conn, tid, summary="Finished.",
+            metadata={"artifacts": [str(chart)]},
+        )
+        receipt, = kbrr.list_result_receipts(conn, tid)
+        pinned_path = receipt.manifest["artifacts"][0]["path"]
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    adapter.send.assert_not_awaited()
+    adapter.send_multiple_images.assert_not_awaited()
+    adapter.send_document.assert_not_awaited()
+    wake_mock.assert_awaited_once()
+    assert wake_mock.await_args is not None
+    wake_text = wake_mock.await_args.kwargs["text"]
+    assert pinned_path in wake_text
+    assert "not auto-uploaded" in wake_text
+
+    with kbc.connect() as conn:
+        ob = kbrr.get_outbox_entry(conn, receipt.completion_id)
+        assert ob is not None and ob.status == "delivered"
+
+
+@pytest.mark.asyncio
+async def test_notifier_non_wake_direct_sub_keeps_uploading_artifacts(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """Non-wake direct-user subscriptions (delivery_mode='notify') continue
+    uploading PNG artifacts directly on both review_requested and completed."""
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    chart = tmp_path / "direct_chart.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="direct user chart", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat1",
+            delivery_mode="notify",
+        )
+        assert kb.complete_task(
+            conn, tid, summary="Direct delivery.",
+            metadata={"artifacts": [str(chart)]},
+        )
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    adapter.send.assert_awaited_once()
+    adapter.send_multiple_images.assert_awaited_once()
+    wake_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_kind,config_value,delivery_mode,expect_upload",
+    [
+        ("completed", False, "notify", False),
+        ("completed", True, "notify+wake", True),
+        ("review_requested", False, "notify", False),
+        ("review_requested", True, "notify+wake", True),
+    ],
+)
+async def test_notifier_passive_artifact_uploads_config_override(
+    kanban_home, tmp_path, monkeypatch, event_kind, config_value, delivery_mode, expect_upload,
+):
+    """kanban.passive_artifact_uploads explicitly overrides the auto policy for
+    both receipt-backed completions and unpinned review_requested handoffs."""
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    (kanban_home / "config.yaml").write_text(
+        f"kanban:\n  passive_artifact_uploads: {'true' if config_value else 'false'}\n",
+        encoding="utf-8",
+    )
+    chart = tmp_path / "override_chart.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="config override", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat1",
+            delivery_mode=delivery_mode,
+        )
+        if event_kind == "completed":
+            assert kb.complete_task(
+                conn, tid, summary="Done.",
+                metadata={"artifacts": [str(chart)]},
+            )
+        else:
+            kb.claim_task(conn, tid)
+            claimed = kb.get_task(conn, tid)
+            assert claimed is not None
+            assert kb.request_review(
+                conn, tid, summary="Review ready.",
+                metadata={"artifacts": [str(chart)]},
+                expected_run_id=claimed.current_run_id,
+            )
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    adapter.send.assert_awaited_once()
+    if expect_upload:
+        adapter.send_multiple_images.assert_awaited_once()
+    else:
+        adapter.send_multiple_images.assert_not_awaited()
+    if delivery_mode == "notify+wake":
+        wake_mock.assert_awaited_once()
+        assert wake_mock.await_args is not None
+        wake_text = wake_mock.await_args.kwargs["text"]
+        assert "inspect and explain" in wake_text
+        assert "not auto-uploaded" not in wake_text
+    else:
+        wake_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_notifier_wake_discovers_legacy_task_result_path_once(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """Legacy completed event whose artifact path lives only in task.result
+    must suppress passive upload on notify+wake and carry that path once in wake."""
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    chart = tmp_path / "legacy_result_chart.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="legacy result path", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat1",
+            delivery_mode="notify+wake",
+        )
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET result = ? WHERE id = ?", (f"See chart: {chart}", tid))
+            kb._append_event(conn, tid, "completed", {"summary": "Done"})
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    adapter.send.assert_awaited_once()
+    adapter.send_multiple_images.assert_not_awaited()
+    wake_mock.assert_awaited_once()
+    assert wake_mock.await_args is not None
+    wake_text = wake_mock.await_args.kwargs["text"]
+    assert wake_text.count(str(chart)) == 1
+    assert "not auto-uploaded" in wake_text
+
+
+@pytest.mark.asyncio
+async def test_notifier_wake_filters_missing_and_disallowed_unpinned_paths(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """Unpinned review/legacy payloads must not instruct the woken agent to
+    inspect missing or policy-disallowed files."""
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(allowed_dir))
+
+    good_chart = allowed_dir / "good.png"
+    good_chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    missing_chart = allowed_dir / "missing.png"
+    disallowed_secret = allowed_dir / ".env"
+    disallowed_secret.write_text("SECRET=1\n", encoding="utf-8")
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="filter check", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat1",
+            delivery_mode="notify+wake",
+        )
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn, tid, "review_requested",
+                {
+                    "summary": "Review ready.",
+                    "artifacts": [str(good_chart), str(missing_chart), str(disallowed_secret)],
+                },
+            )
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    adapter.send.assert_awaited_once()
+    adapter.send_multiple_images.assert_not_awaited()
+    wake_mock.assert_awaited_once()
+    assert wake_mock.await_args is not None
+    wake_text = wake_mock.await_args.kwargs["text"]
+    assert str(good_chart) in wake_text
+    assert str(missing_chart) not in wake_text
+    assert str(disallowed_secret) not in wake_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_kind", ["oserror", "config_backend_unavailable", "failed_config_read"])
+async def test_notifier_rewinds_without_uploading_on_config_read_failure(
+    kanban_home, tmp_path, monkeypatch, caplog, error_kind,
+):
+    """A config read error (OSError, ConfigBackendUnavailable, FailedConfigRead)
+    must release the outbox lease, rewind the claim without uploading or waking,
+    avoid logging raw exception/YAML text, and allow immediate re-collection on
+    the very next tick once config recovers."""
+    from gateway.config import Platform
+    from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
+    from hermes_cli import kanban_result_receipts as kbrr
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.config_read_errors import FailedConfigRead
+
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    chart = tmp_path / "protected.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    secret_marker = "sk-secret-yaml-line-9999"
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="cfg read fail", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat1",
+            delivery_mode="notify",
+        )
+        initial_cursor = int(kbn.list_notify_subs(conn, tid)[0]["last_event_id"])
+        assert kb.complete_task(
+            conn, tid, summary="Done.",
+            metadata={"artifacts": [str(chart)]},
+        )
+        receipt, = kbrr.list_result_receipts(conn, tid)
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    deliveries = _notifier_collect(
+        runner, kb, notifier_profile="default", gc_due=False, gc_retention_days=30,
+    )
+    assert len(deliveries) == 1
+
+    notif = _KanbanNotification(
+        runner, deliveries[0], platform_cls=Platform, sub_fail_counts=runner._kanban_sub_fail_counts,
+    )
+    from hermes_cli.config import load_config_readonly as _real_load_config_readonly
+    failed_once = False
+
+    def _broken_load():
+        nonlocal failed_once
+        if failed_once:
+            return _real_load_config_readonly()
+        failed_once = True
+        if error_kind == "oserror":
+            raise OSError(f"transient disk error: {secret_marker}")
+        if error_kind == "config_backend_unavailable":
+            raise ConfigBackendUnavailable(f"backend unavailable: {secret_marker}")
+        return FailedConfigRead({}, error=OSError(f"parse failure: {secret_marker}"))
+
+    wake_mock = AsyncMock()
+    with caplog.at_level("WARNING"), \
+         patch("hermes_cli.config.load_config_readonly", side_effect=_broken_load), \
+         patch("gateway.wake.deliver_wake", new=wake_mock):
+        await notif.deliver()
+
+    adapter.send.assert_not_awaited()
+    adapter.send_multiple_images.assert_not_awaited()
+    adapter.send_document.assert_not_awaited()
+    wake_mock.assert_not_awaited()
+    assert secret_marker not in caplog.text, "raw config error details must not leak to logs"
+    with kbc.connect() as conn:
+        sub = kbn.list_notify_subs(conn, tid)[0]
+        assert int(sub["last_event_id"]) == initial_cursor, "claim must be rewound for retry"
+        ob = kbrr.get_outbox_entry(conn, receipt.completion_id)
+        assert ob is not None and ob.status == "pending"
+        assert secret_marker not in (ob.last_error or "")
+
+    # Config recovers: the released outbox lease allows immediate re-collection on the next tick.
+    recovered = _notifier_collect(
+        runner, kb, notifier_profile="default", gc_due=False, gc_retention_days=30,
+    )
+    assert len(recovered) == 1, "released delivery lease must allow immediate retry"
+    with patch("gateway.wake.deliver_wake", new=wake_mock):
+        await _KanbanNotification(
+            runner, recovered[0], platform_cls=Platform, sub_fail_counts=runner._kanban_sub_fail_counts,
+        ).deliver()
+    adapter.send.assert_awaited_once()
+    adapter.send_multiple_images.assert_awaited_once()
+    with kbc.connect() as conn:
+        ob = kbrr.get_outbox_entry(conn, receipt.completion_id)
+        assert ob is not None and ob.status == "delivered"
+
+
+@pytest.mark.asyncio
+async def test_notifier_wake_only_and_blocked_succeed_when_policy_config_unreadable(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """Unreadable upload policy must never block wake-only completions or
+    text-only blocked alerts where passive file upload is not possible."""
+    from gateway.config import Platform
+    from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
+    from hermes_cli import kanban_result_receipts as kbrr
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    chart = tmp_path / "wake_ok.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    with kbc.connect() as conn:
+        wake_tid = kb.create_task(conn, title="wake only resilient", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=wake_tid, platform="telegram", chat_id="chat1",
+            delivery_mode="wake",
+        )
+        assert kb.complete_task(
+            conn, wake_tid, summary="Done.",
+            metadata={"artifacts": [str(chart)]},
+        )
+        receipt, = kbrr.list_result_receipts(conn, wake_tid)
+
+        blocked_tid = kb.create_task(conn, title="blocked alert", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=blocked_tid, platform="telegram", chat_id="chat1",
+            delivery_mode="notify",
+        )
+        kb.block_task(conn, blocked_tid, reason="needs input")
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    deliveries = _notifier_collect(
+        runner, kb, notifier_profile="default", gc_due=False, gc_retention_days=30,
+    )
+    assert len(deliveries) == 2
+
+    notifs = [
+        _KanbanNotification(
+            runner, item, platform_cls=Platform, sub_fail_counts=runner._kanban_sub_fail_counts,
+        )
+        for item in deliveries
+    ]
+    wake_mock = AsyncMock()
+    with patch(
+        "gateway.kanban_watchers_notifier._passive_artifact_uploads_allowed",
+        side_effect=ConfigBackendUnavailable("backend down"),
+    ), patch("gateway.wake.deliver_wake", new=wake_mock):
+        for n in notifs:
+            await n.deliver()
+
+    wake_mock.assert_awaited_once()
+    adapter.send.assert_awaited_once()
+    adapter.send_multiple_images.assert_not_awaited()
+    with kbc.connect() as conn:
+        ob = kbrr.get_outbox_entry(conn, receipt.completion_id)
+        assert ob is not None and ob.status == "delivered"
+
+
+@pytest.mark.asyncio
+async def test_notifier_malformed_artifact_path_does_not_abort_wake_or_tick(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """A malformed path (e.g. embedded NUL) in review artifacts must be skipped
+    individually so valid artifacts, the wake, and sibling subscriptions still deliver."""
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    good_chart = tmp_path / "valid_chart.png"
+    good_chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    with kbc.connect() as conn:
+        tid1 = kb.create_task(conn, title="malformed path task", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid1, platform="telegram", chat_id="chat1",
+            delivery_mode="notify+wake",
+        )
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn, tid1, "review_requested",
+                {"summary": "Ready", "artifacts": ["~\x00bad.png", str(good_chart)]},
+            )
+        tid2 = kb.create_task(conn, title="sibling task", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid2, platform="telegram", chat_id="chat1",
+            delivery_mode="notify+wake",
+        )
+        kb.block_task(conn, tid2, reason="sibling block")
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    assert adapter.send.await_count == 2
+    assert wake_mock.await_count == 2
+    wake_texts = [call.kwargs["text"] for call in wake_mock.await_args_list]
+    assert any(str(good_chart) in txt for txt in wake_texts)
+    assert any(tid2 in txt for txt in wake_texts)
+
+
+@pytest.mark.asyncio
+async def test_notifier_repeated_review_reusing_filename_deduplicates_scratch_original(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """When Round 2 review reuses the same scratch filename (staged as plot_1.png),
+    the wake must list only the durable staged copy and not the scratch original."""
+    from hermes_cli import kanban_db_workspace as kbw
+
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="two review rounds", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat1",
+            delivery_mode="notify+wake",
+        )
+        task_obj = kb.get_task(conn, tid)
+        assert task_obj is not None
+        ws = kbw.resolve_workspace(task_obj)
+        kbw.set_workspace_path(conn, tid, ws)
+        scratch = ws / "plot.png"
+        scratch.write_bytes(b"\x89PNG\r\n\x1a\nround1")
+
+        # Round 1 review stages plot.png -> attachments/<tid>/plot.png
+        kb.claim_task(conn, tid)
+        run1 = kb.get_task(conn, tid)
+        assert run1 is not None
+        assert kb.request_review(
+            conn, tid, summary=f"Round 1 ready: {scratch}",
+            metadata={"artifacts": [str(scratch)]},
+            expected_run_id=run1.current_run_id,
+        )
+        # Rework requested -> Round 2 overwrites scratch plot.png and stages as plot_1.png
+        rev1 = kb.claim_review_task(conn, tid)
+        assert rev1 is not None
+        ok, _ = kb.request_changes(conn, tid, reason="fix axis", expected_run_id=rev1.current_run_id)
+        assert ok
+        scratch.write_bytes(b"\x89PNG\r\n\x1a\nround2")
+        run2 = kb.claim_task(conn, tid)
+        assert run2 is not None
+        assert kb.request_review(
+            conn, tid, summary=f"Round 2 ready: {scratch}",
+            metadata={"artifacts": [str(scratch)]},
+            expected_run_id=run2.current_run_id,
+        )
+        review_events = [e for e in kb.list_events(conn, tid) if e.kind == "review_requested"]
+        assert len(review_events) == 2
+        round2_payload = review_events[-1].payload
+        assert round2_payload is not None
+        round2_staged = round2_payload["artifacts"][0]
+        assert round2_staged.endswith("plot_1.png")
+        # Advance cursor past Round 1 + changes_requested so we inspect Round 2 cleanly.
+        kbn.advance_notify_cursor(
+            conn, task_id=tid, platform="telegram", chat_id="chat1",
+            new_cursor=review_events[-1].id - 1,
+        )
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    adapter.send.assert_awaited_once()
+    adapter.send_multiple_images.assert_not_awaited()
+    wake_mock.assert_awaited_once()
+    assert wake_mock.await_args is not None
+    wake_text = wake_mock.await_args.kwargs["text"]
+    assert f"- {round2_staged}" in wake_text
+    assert f"- {scratch}" not in wake_text
+
+
+@pytest.mark.asyncio
+async def test_notifier_wake_lists_all_21_handoff_artifacts_without_truncation(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """A handoff with 21 validated artifacts outside managed scratch must list
+    all 21 paths in the wake payload with zero silent truncation."""
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    files = []
+    for i in range(21):
+        p = tmp_path / f"fig_{i:02d}.png"
+        p.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        files.append(str(p))
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="21 charts", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat1",
+            delivery_mode="notify+wake",
+        )
+        with kb.write_txn(conn):
+            kb._append_event(
+                conn, tid, "review_requested",
+                {"summary": "All 21 charts ready.", "artifacts": files},
+            )
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    adapter.send_multiple_images.assert_not_awaited()
+    wake_mock.assert_awaited_once()
+    assert wake_mock.await_args is not None
+    wake_text = wake_mock.await_args.kwargs["text"]
+    for fpath in files:
+        assert fpath in wake_text
+
+
+@pytest.mark.asyncio
+async def test_notifier_non_push_adapter_wake_notes_not_auto_uploaded_even_when_override_true(
+    kanban_home, tmp_path, monkeypatch,
+):
+    """A non-push adapter skips passive sends on notify+wake even when
+    kanban.passive_artifact_uploads is true, so its wake text must still note
+    that artifacts were not auto-uploaded and carry the inspect instruction."""
+    from gateway.config import Platform
+
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    (kanban_home / "config.yaml").write_text(
+        "kanban:\n  passive_artifact_uploads: true\n",
+        encoding="utf-8",
+    )
+    chart = tmp_path / "api_chart.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="api_server wake", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="api_server", chat_id="sess-1",
+            delivery_mode="notify+wake",
+        )
+        assert kb.complete_task(
+            conn, tid, summary="Done.",
+            metadata={"artifacts": [str(chart)]},
+        )
+
+    runner, adapter = _make_notifier_runner_and_adapter(tmp_path)
+    adapter.name = "api_server"
+    adapter.supports_async_delivery = False
+    runner.adapters = {Platform.API_SERVER: adapter}
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    adapter.send.assert_not_awaited()
+    adapter.send_multiple_images.assert_not_awaited()
+    wake_mock.assert_awaited_once()
+    assert wake_mock.await_args is not None
+    wake_text = wake_mock.await_args.kwargs["text"]
+    assert "not auto-uploaded" in wake_text
+    assert "inspect and explain" in wake_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "launch_val,sub_val,expect_upload",
+    [
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+async def test_notifier_multiplex_passive_artifact_policy_uses_subscriber_profile_config(
+    kanban_home, tmp_path, monkeypatch, launch_val, sub_val, expect_upload,
+):
+    """Under multiplex_profiles, kanban.passive_artifact_uploads must be read
+    from the subscriber profile's config inside owner_scope, not the launch profile."""
+    from gateway.config import Platform
+
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    (kanban_home / "config.yaml").write_text(
+        f"kanban:\n  passive_artifact_uploads: {'true' if launch_val else 'false'}\n",
+        encoding="utf-8",
+    )
+    sub_home = kanban_home / "profiles" / "sub-prof"
+    sub_home.mkdir(parents=True)
+    (sub_home / "config.yaml").write_text(
+        f"kanban:\n  passive_artifact_uploads: {'true' if sub_val else 'false'}\n",
+        encoding="utf-8",
+    )
+
+    chart = tmp_path / "multiplex_chart.png"
+    chart.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="multiplex chart", assignee="kepler")
+        kbn.add_notify_sub(
+            conn, task_id=tid, platform="telegram", chat_id="chat1",
+            delivery_mode="notify", notifier_profile="sub-prof",
+        )
+        assert kb.complete_task(
+            conn, tid, summary="Done.",
+            metadata={"artifacts": [str(chart)]},
+        )
+
+    runner, primary_adapter = _make_notifier_runner_and_adapter(tmp_path)
+    _, sub_adapter = _make_notifier_runner_and_adapter(tmp_path)
+    runner._active_profile_name = lambda: "default"
+    runner.adapters = {Platform.TELEGRAM: primary_adapter}
+    runner.config = SimpleNamespace(multiplex_profiles=True, profile_routes=[])  # type: ignore[assignment]
+    runner._profile_adapters = {"sub-prof": {Platform.TELEGRAM: sub_adapter}}
+    runner._authorization_adapter = (
+        lambda platform, profile=None: sub_adapter if profile == "sub-prof" else primary_adapter
+    )
+    runner._resolve_profile_home_for_source = lambda source: sub_home
+
+    wake_mock = AsyncMock()
+    await _run_notifier_ticks(runner, wake_mock=wake_mock, ticks=3)
+
+    sub_adapter.send.assert_awaited_once()
+    primary_adapter.send.assert_not_awaited()
+    if expect_upload:
+        sub_adapter.send_multiple_images.assert_awaited_once()
+    else:
+        sub_adapter.send_multiple_images.assert_not_awaited()
+
 # ---------------------------------------------------------------------------
 # Migration backfill: pre-delivery_mode gateway subscriptions keep active wake.
 #
