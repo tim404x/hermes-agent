@@ -17,8 +17,15 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 
-from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
+from gateway.kanban_watchers_common import (
+    _list_boards,
+    _to_thread_process_service,
+    logger,
+    resolve_kanban_artifact_paths,
+)
 from gateway.wake import session_owned_by_profile
+from hermes_cli.config_backend import ConfigBackendUnavailable
+from hermes_cli.config_read_errors import FailedConfigRead
 
 
 def _kbc():
@@ -43,6 +50,53 @@ def _event_completion_id(ev: Any) -> str:
     if not isinstance(payload, dict):
         return ""
     return str(payload.get("completion_id") or "")
+
+
+class _PassiveArtifactPolicyUnavailable(RuntimeError):
+    """Raised when the subscriber profile's config cannot be read to decide upload policy."""
+
+
+def _passive_artifact_uploads_allowed(*, wake_agent: bool) -> bool:
+    """Whether passive notification pings should auto-upload raw artifacts.
+
+    Reads ``kanban.passive_artifact_uploads`` live from the active profile's
+    config (evaluated inside ``owner_scope``):
+    - ``None`` / unset / ``"auto"`` (default): upload only for non-wake
+      direct-user subscriptions (``not wake_agent``). When ``wake_agent`` is
+      active (``notify+wake`` / ``wake``), the woken orchestrator owns
+      inspecting and presenting artifacts with plain-English context rather
+      than dumping unexplained raw files on every review/completion event.
+    - ``False`` (or ``"false"`` / ``"off"`` / ``"no"`` / ``"0"`` / ``"never"``):
+      suppress passive artifact uploads for all subscriptions.
+    - ``True`` (or ``"true"`` / ``"on"`` / ``"yes"`` / ``"1"`` / ``"always"``):
+      allow passive artifact uploads even on ``notify+wake`` subscriptions.
+
+    Raises :class:`_PassiveArtifactPolicyUnavailable` on config read failures
+    (``OSError``, :class:`FailedConfigRead`, :class:`ConfigBackendUnavailable`)
+    so the caller rewinds and retries instead of silently enabling uploads when
+    the subscriber configured ``false``.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = load_config_readonly()
+    except (Exception, ConfigBackendUnavailable) as exc:
+        raise _PassiveArtifactPolicyUnavailable(type(exc).__name__) from exc
+    if isinstance(cfg, FailedConfigRead):
+        err_type = type(getattr(cfg, "read_error", None)).__name__
+        raise _PassiveArtifactPolicyUnavailable(f"FailedConfigRead({err_type})")
+    if not isinstance(cfg, dict):
+        raise _PassiveArtifactPolicyUnavailable(f"unexpected_config_type({type(cfg).__name__})")
+    kanban_cfg = cfg.get("kanban")
+    raw = kanban_cfg.get("passive_artifact_uploads") if isinstance(kanban_cfg, dict) else None
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in ("true", "1", "yes", "on", "always"):
+            return True
+        if norm in ("false", "0", "no", "off", "never"):
+            return False
+    return not wake_agent
 
 
 def _pin_first():
@@ -599,6 +653,51 @@ class _KanbanNotification:
         self.is_push_adapter = True
         self.wake_kinds: set = set()
         self.pinged_cids: set[str] = set(d.get("pinged_completion_ids") or ())
+        self.outputs: dict = {}
+        self._passive_artifact_uploads: Optional[bool] = None
+
+    def _can_upload_passive_artifacts(self) -> bool:
+        """True only when this delivery batch could attempt a passive file upload."""
+        return (
+            self.is_push_adapter
+            and self.send_passive
+            and any(getattr(ev, "kind", None) in ("completed", "review_requested") for ev in self.d["events"])
+        )
+
+    def _should_upload_passive_artifacts(self) -> bool:
+        """Resolved policy for passive artifact uploads on this delivery."""
+        if self._passive_artifact_uploads is None:
+            if not self._can_upload_passive_artifacts():
+                self._passive_artifact_uploads = False
+            else:
+                self._passive_artifact_uploads = _passive_artifact_uploads_allowed(wake_agent=self.wake_agent)
+        return self._passive_artifact_uploads
+
+    def _collect_wake_artifacts(self) -> list[str]:
+        """Collect deduplicated validated artifact paths for completed/review_requested events."""
+        paths: list[str] = []
+        seen: set[str] = set()
+        outputs = self.outputs or {}
+        for ev in self.d["events"]:
+            if getattr(ev, "kind", None) not in ("completed", "review_requested"):
+                continue
+            cid = _event_completion_id(ev)
+            if cid:
+                ev_paths = [
+                    str(p) for p in (outputs.get(cid) or {}).keys()
+                    if isinstance(p, str) and p.strip()
+                ]
+            else:
+                ev_paths = resolve_kanban_artifact_paths(
+                    adapter=self.adapter,
+                    event_payload=getattr(ev, "payload", None),
+                    task=self.task,
+                )
+            for path in ev_paths:
+                if path not in seen:
+                    seen.add(path)
+                    paths.append(path)
+        return paths
 
     # -- cursor / subscription ops (blocking, run in a fresh-context thread) --
 
@@ -699,6 +798,26 @@ class _KanbanNotification:
             synth += "\n" + t("gateway.kanban.wake.handoff", summary=self.wake_handoff)
         if self.wake_review_detail:
             synth += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
+        try:
+            wake_artifacts = self._collect_wake_artifacts()
+        except Exception as exc:
+            logger.warning(
+                "kanban notifier: artifact discovery failed for %s (%s); delivering wake without artifact list",
+                self.task_id, type(exc).__name__,
+            )
+            wake_artifacts = []
+        if wake_artifacts:
+            art_lines = "\n".join(f"- {p}" for p in wake_artifacts)
+            passive_uploaded = (
+                self.is_push_adapter
+                and self.send_passive
+                and self._should_upload_passive_artifacts()
+            )
+            if passive_uploaded:
+                art_header = "Artifacts (inspect and explain before sharing or referencing):"
+            else:
+                art_header = "Artifacts (not auto-uploaded; inspect and explain before sharing with the user):"
+            synth += f"\n{art_header}\n{art_lines}"
         self.synth = synth + "\n\n" + t("gateway.kanban.wake.guidance")
 
     def _log_woke(self) -> None:
@@ -800,11 +919,15 @@ class _KanbanNotification:
         logger.debug("kanban notifier: delivered %s event for %s to %s/%s on board %s",
                      ev.kind, self.task_id, self.platform_str, sub["chat_id"], self.board_slug)
         # Upload artifact paths from the handoff payload / legacy result as
-        # native files. Both handoff kinds stage files for exactly this: a
-        # review-bound card's files exist precisely so the human sees them at
-        # handoff time. Retry exposure matches ``completed`` (the sub cursor is
-        # rewound only when a send failed).
-        if ev.kind in ("completed", "review_requested") and not _event_completion_id(ev):
+        # native files ONLY when passive artifact uploads are allowed (default:
+        # non-wake direct-user subscriptions only). When wake_agent is active,
+        # the woken orchestrator owns inspecting and presenting artifacts with
+        # plain-English context rather than dumping raw files on every ping.
+        if (
+            ev.kind in ("completed", "review_requested")
+            and not _event_completion_id(ev)
+            and self._should_upload_passive_artifacts()
+        ):
             try:
                 await self.runner._deliver_kanban_artifacts(
                     adapter=adapter, chat_id=sub["chat_id"], metadata=metadata,
@@ -845,7 +968,7 @@ class _KanbanNotification:
                     await _to_thread_process_service(partial(
                         self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub, event_id=ev.id,
                     ))
-                if cid and self.outputs[cid]:
+                if cid and self.outputs[cid] and self._should_upload_passive_artifacts():
                     await self.runner._send_pinned_kanban_files(self.adapter, self.sub['chat_id'], self._send_metadata(), self.outputs[cid])
                 self.clear_failures()
             except Exception as exc:
@@ -894,6 +1017,21 @@ class _KanbanNotification:
                     "kanban notifier: dropping subscription %s on %s after %d refusals", exc, False)
             return
         async with owner_scope:
+            if self._can_upload_passive_artifacts():
+                try:
+                    self._passive_artifact_uploads = _passive_artifact_uploads_allowed(wake_agent=self.wake_agent)
+                except _PassiveArtifactPolicyUnavailable as exc:
+                    logger.warning(
+                        "kanban notifier: cannot read passive_artifact_uploads policy for %s (%s); rewinding claim",
+                        self.task_id, exc,
+                    )
+                    cids = self._batch_completion_ids()
+                    if cids:
+                        await self._outbox_op("record_outbox_delivery_failure", cids, self.task_id, error=str(exc))
+                    await self.rewind()
+                    return
+            else:
+                self._passive_artifact_uploads = False
             try:
                 self.outputs = await _to_thread_process_service(self._verified_outputs) if self._batch_completion_ids() else {}
             except _kbrr().CorruptResultReceiptError as exc:
