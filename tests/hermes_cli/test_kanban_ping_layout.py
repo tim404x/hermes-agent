@@ -38,7 +38,7 @@ def test_review_requested_layout_hides_default_board_and_uses_blockquote():
     msg, wake, _ = _fmt_review_requested(ev, n)
     assert "[default]" not in msg
     assert "\u2014" not in msg
-    assert msg.startswith("👀 **Ready for review** | `@kepler` | `t_26d60a34`\n**")
+    assert msg.startswith("📋 **KANBAN | 👀 Ready for review** (`@kepler` | `t_26d60a34`)\n**")
     assert "\n\n> Completed 4xH100 benchmark cleanly" in msg
     assert wake == "Completed 4xH100 benchmark cleanly and verified HTTP 404 teardown."
 
@@ -48,4 +48,4 @@ def test_non_default_board_is_displayed_and_completed_uses_clean_card():
     ev = SimpleNamespace(payload={"summary": "All gates passed."})
     msg, _, _ = _fmt_completed(ev, n)
     assert "`mlops` |" in msg
-    assert msg.startswith("✅ **Done** | `mlops` | `@kepler` | `t_abc123`\n**Ship release**\n\n> All gates passed.")
+    assert msg.startswith("📋 **KANBAN | ✅ Done** (`mlops` | `@kepler` | `t_abc123`)\n**Ship release**\n\n> All gates passed.")
