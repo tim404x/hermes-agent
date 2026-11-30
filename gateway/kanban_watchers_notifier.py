@@ -421,11 +421,24 @@ def _payload(ev: Any, key: str) -> Any:
     return ev.payload.get(key) if ev.payload and ev.payload.get(key) else None
 
 
+def _clip_words(text: str, limit: int) -> str:
+    """Collapse whitespace and trim on a word boundary with '...' when over ``limit``."""
+    clean = " ".join(str(text).strip().split())
+    if len(clean) <= limit:
+        return clean
+    cutoff = max(1, limit - 3)
+    head = clean[:cutoff]
+    if " " in head:
+        head = head.rsplit(" ", 1)[0]
+    head = head.rstrip(" ,;:-(")
+    return f"{head or clean[:cutoff]}..."
+
+
 def _clip(ev: Any, key: str, msg_key: str, limit: int) -> str:
     """Catalog message ``msg_key`` (``{value}`` placeholder) rendered with the truncated payload
     value, or ``""`` when absent."""
     value = _payload(ev, key)
-    return t(msg_key, value=str(value)[:limit]) if value else ""
+    return t(msg_key, value=_clip_words(str(value), limit)) if value else ""
 
 
 _NL = "\n{}"
@@ -433,18 +446,28 @@ _NL = "\n{}"
 
 def _first_line(text: str, limit: int) -> str:
     lines = text.strip().splitlines()
-    return lines[0][:limit] if lines else text[:limit]
+    raw = lines[0] if lines else text
+    return _clip_words(raw, limit)
+
+
+def _format_handoff_quote(text: str, limit: int = 280) -> str:
+    """Format a user-facing handoff snippet as a clean markdown blockquote."""
+    clipped = _clip_words(text, limit)
+    return f"\n\n> {clipped}" if clipped else ""
 
 
 def _fmt_completed(ev, n) -> tuple:
     # Prefer the run summary from the event payload; fall back to task.result for legacy rows.
     wake_handoff = None
+    handoff = ""
     payload_summary = _payload(ev, "summary")
     if payload_summary:
-        wake_handoff = _first_line(str(payload_summary), 200)
+        raw = str(payload_summary)
+        wake_handoff = _first_line(raw, 200)
+        handoff = _format_handoff_quote(raw, 280)
     elif n.task and n.task.result:
         wake_handoff = _first_line(n.task.result, 160)
-    handoff = f"\n{wake_handoff}" if wake_handoff is not None else ""
+        handoff = _format_handoff_quote(n.task.result, 240)
     return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
 
@@ -456,7 +479,7 @@ def _fmt_review_requested(ev, n) -> tuple:
     summary = _payload(ev, "summary")
     if summary:
         summary = str(summary)
-        handoff = f"\n{summary[:200]}"
+        handoff = _format_handoff_quote(summary, 280)
         wake_handoff = _first_line(summary, 200)
     return t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
@@ -554,8 +577,12 @@ class _KanbanNotification:
         self.platform_str = (sub["platform"] or "").lower()
         self.task_id = sub["task_id"]
         self.sub_profile = sub.get("notifier_profile") or ""
-        self.title = (task.title if task else sub["task_id"])[:120]
-        self.board_tag = t("gateway.kanban.ping.board_tag", board=self.board_slug) if self.board_slug else ""
+        self.title = _clip_words(task.title if task else sub["task_id"], 120)
+        self.board_tag = (
+            t("gateway.kanban.ping.board_tag", board=self.board_slug)
+            if (self.board_slug and self.board_slug != "default")
+            else ""
+        )
         # Attribute the ping to the worker that did the work.
         tag = t("gateway.kanban.ping.assignee_tag", assignee=task.assignee) if task and task.assignee else ""
         self.head = t("gateway.kanban.ping.head", board_tag=self.board_tag, assignee_tag=tag, task_id=self.task_id)
