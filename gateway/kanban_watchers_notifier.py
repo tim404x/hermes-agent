@@ -503,9 +503,9 @@ def _first_line(text: str, limit: int) -> str:
 
 
 def _format_handoff_quote(text: str, limit: int = 280) -> str:
-    """Format a user-facing handoff snippet as a clean markdown blockquote."""
+    """Format a user-facing handoff snippet as a clean separated paragraph (no blockquote box)."""
     clipped = _clip_words(text, limit)
-    return f"\n\n> {clipped}" if clipped else ""
+    return f"\n\n{clipped}" if clipped else ""
 
 
 def _missing_files(ev: Any) -> str:
