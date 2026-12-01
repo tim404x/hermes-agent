@@ -16,8 +16,8 @@ from persistence.sqlite._state.errors import StateDbReplacedError
 from persistence import JsonValue, SessionId, SessionRowMissing
 from persistence.core.artifacts import SessionArtifacts
 from persistence.gateway.routing import (
-    ORPHAN_ADOPTION_MAX_GAP_S, NeverActivePrune, NeverActiveSession, OrphanReport, RecoveredPeerSession,
-    TopicAlreadyLinked, TopicBinding, normalize_topic_profile_name,
+    ORPHAN_ADOPTION_MAX_GAP_S, NeverActivePrune, NeverActiveSession, OrphanReport, PromoteResult, RecoveredPeerSession,
+    TopicAlreadyLinked, TopicBinding, cold_routing_scope, is_cold_routing_scope, normalize_topic_profile_name,
 )
 
 from .._backend import SQLiteStore, register_repository, translated
@@ -25,8 +25,8 @@ from ..conversation._store.core import _session_row_dict
 from ..conversation._store.local import owned_lineage_ids
 from ..conversation._store.sessions import _own_profile_name
 from ..conversation.sessions import session_record
-from ._delta import load_scope, replace_scope
-from ._edits import reconcile, save_edits
+from ._delta import _PUT, load_scope, replace_scope
+from ._edits import _current, _matches, reconcile, save_edits
 from ._targets import delete_target, target_keys
 from ._local_lineage import hand_off_conversations, moved_receipts
 from ._routes import (
@@ -91,8 +91,10 @@ class SQLiteRoutingRepository:
 
     def save_routing_edits(self, puts, deletes, targets, *, routing_scope, mirror, repairs=None, prior=None):
         with translated():
-            result, self._live_generation = save_edits(self._store.holder(), routing_scope, puts, deletes, targets,
-                                                       mirror, repairs or {}, prior or {}, self._live_generation)
+            result, live_gen = save_edits(self._store.holder(), routing_scope, puts, deletes, targets,
+                                          mirror, repairs or {}, prior or {}, self._live_generation)
+            if not is_cold_routing_scope(routing_scope):
+                self._live_generation = live_gen
             return result
 
     def reconcile_routing_mirror(self, missing, pending, *, routing_scope, digest, owner):
@@ -102,17 +104,99 @@ class SQLiteRoutingRepository:
     def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = "") -> None:
         if not session_key or not entry_json:
             return
-        with translated():
-            holder = self._store.holder()
-            holder._write_sql(
+        params = {'scope': routing_scope, 'key': session_key,
+                  **route_retired_params(session_key, entry_json, time.time())}
+
+        def _do(conn):
+            cur = conn.execute(
                 f"""INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at)
                    SELECT :scope, :key, :entry, :now WHERE NOT {ROUTE_RETIRED_SQL}
                    ON CONFLICT(scope, session_key) DO UPDATE SET
                        entry_json = excluded.entry_json,
                        updated_at = excluded.updated_at""",
-                {'scope': routing_scope, 'key': session_key,
-                 **route_retired_params(session_key, entry_json, time.time())},
+                params,
             )
+            if cur.rowcount and not is_cold_routing_scope(routing_scope):
+                conn.execute(
+                    "DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?",
+                    (cold_routing_scope(routing_scope), session_key),
+                )
+
+        with translated():
+            self._store.holder()._execute_write(_do)
+
+    def demote_routing_entries(
+        self, entries: Mapping[str, str], *, hot_scope: str, cold_scope: str,
+    ) -> set[str]:
+        if hot_scope == cold_scope:
+            raise ValueError("hot_scope and cold_scope must differ")
+        candidates = [(key, expected) for key, expected in entries.items() if key and expected]
+        if not candidates:
+            return set()
+
+        def _do(conn) -> set[str]:
+            now = time.time()
+            demoted: set[str] = set()
+            for key, expected in candidates:
+                current = _current(conn, hot_scope, key)
+                if current is None or not _matches(current, expected):
+                    continue
+                if conn.execute(
+                    "SELECT " + ROUTE_RETIRED_SQL, route_retired_params(key, current, now)
+                ).fetchone()[0]:
+                    continue
+                conn.execute(_PUT, (cold_scope, key, current, now))
+                conn.execute("DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?", (hot_scope, key))
+                demoted.add(key)
+            return demoted
+
+        with translated():
+            return self._store.holder()._execute_write(_do)
+
+    def promote_routing_entry(
+        self,
+        session_key: str,
+        *,
+        hot_scope: str,
+        cold_scope: str,
+        fallback_entry_json: str | None = None,
+    ) -> PromoteResult:
+        if hot_scope == cold_scope:
+            raise ValueError("hot_scope and cold_scope must differ")
+        if not session_key:
+            return PromoteResult("absent")
+
+        def _do(conn) -> PromoteResult:
+            now = time.time()
+            hot = _current(conn, hot_scope, session_key)
+            if hot is not None:
+                conn.execute("DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?", (cold_scope, session_key))
+                if conn.execute(
+                    "SELECT " + ROUTE_RETIRED_SQL, route_retired_params(session_key, hot, now)
+                ).fetchone()[0]:
+                    conn.execute("DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?", (hot_scope, session_key))
+                    return PromoteResult("retired")
+                return PromoteResult("promoted", hot)
+            cold = _current(conn, cold_scope, session_key)
+            if cold is not None:
+                conn.execute("DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?", (cold_scope, session_key))
+                if conn.execute(
+                    "SELECT " + ROUTE_RETIRED_SQL, route_retired_params(session_key, cold, now)
+                ).fetchone()[0]:
+                    return PromoteResult("retired")
+                conn.execute(_PUT, (hot_scope, session_key, cold, now))
+                return PromoteResult("promoted", cold)
+            if fallback_entry_json:
+                if conn.execute(
+                    "SELECT " + ROUTE_RETIRED_SQL, route_retired_params(session_key, fallback_entry_json, now)
+                ).fetchone()[0]:
+                    return PromoteResult("retired")
+                conn.execute(_PUT, (hot_scope, session_key, fallback_entry_json, now))
+                return PromoteResult("promoted", fallback_entry_json)
+            return PromoteResult("absent")
+
+        with translated():
+            return self._store.holder()._execute_write(_do)
 
     def replace_routing_entries(
         self, entries: Mapping[str, str], *, routing_scope: str = "", rewrite: bool = False,
@@ -133,7 +217,16 @@ class SQLiteRoutingRepository:
                 conn.executemany(_INSERT_ROUTE_SQL, rows)
             kept = {r[0] for r in conn.execute(
                 "SELECT session_key FROM gateway_routing WHERE scope = ?", (routing_scope,))}
-            return {row['key'] for row in rows} - kept
+            retired = {row['key'] for row in rows} - kept
+            if not is_cold_routing_scope(routing_scope):
+                cold = cold_routing_scope(routing_scope)
+                cold_drops = kept | retired
+                if cold_drops:
+                    conn.executemany(
+                        "DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?",
+                        ((cold, key) for key in cold_drops),
+                    )
+            return retired
         with translated():
             holder = self._store.holder()
             return holder._execute_write(_do)
@@ -443,17 +536,44 @@ class SQLiteRoutingRepository:
                 "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))
         return {r["session_key"]: r["entry_json"] for r in rows}
 
-    def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
+    def load_routing_entry(self, session_key: str, *, routing_scope: str = "") -> str | None:
+        if not session_key:
+            return None
         with translated():
-            holder = self._store.holder()
-            rows = holder._read_all("SELECT entry_json FROM gateway_routing")
-        for row in rows:
-            try:
-                entry = json.loads(row["entry_json"] or "{}")
-            except (ValueError, TypeError, RecursionError):  # malformed / non-text / over-nested entry
-                continue
-            if isinstance(entry, dict) and entry.get("session_id") == session_id:
-                return entry
+            row = self._store.holder()._read_one(
+                "SELECT entry_json FROM gateway_routing WHERE scope = ? AND session_key = ?",
+                (routing_scope, session_key),
+            )
+        return row["entry_json"] if row is not None else None
+
+    def routing_key_for_session(self, session_id: str, *, routing_scope: str) -> str | None:
+        if not session_id:
+            return None
+        with translated():
+            with self._store.holder()._read_ctx() as conn:
+                for scope, key in target_keys(conn, session_id):
+                    if scope == routing_scope:
+                        return key
+        return None
+
+    def routing_entry_for_session(self, session_id: str, *, hot_only: bool = False) -> Mapping[str, JsonValue] | None:
+        with translated():
+            with self._store.holder()._read_ctx() as conn:
+                for scope, key in target_keys(conn, session_id):
+                    if is_cold_routing_scope(scope) or (hot_only and not scope):
+                        continue
+                    row = conn.execute(
+                        "SELECT entry_json FROM gateway_routing WHERE scope = ? AND session_key = ?",
+                        (scope, key),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    try:
+                        entry = json.loads(row["entry_json"] or "{}")
+                    except (ValueError, TypeError, RecursionError):  # malformed / non-text / over-nested entry
+                        continue
+                    if isinstance(entry, dict) and entry.get("session_id") == session_id:
+                        return entry
         return None
 
     @staticmethod

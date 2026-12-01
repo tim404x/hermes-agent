@@ -11,7 +11,7 @@ prefixes are imported from it where each function uses them; the hand-off bodies
 import json
 import time
 
-from persistence.authority.bindings import SessionBinding
+from persistence.authority.bindings import LocalBindingStatus, SessionBinding
 from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
 from persistence.core.errors import AuthorityRefusal
 from persistence.core.identity import SessionId
@@ -459,3 +459,203 @@ def validate_lineage(holder, receipt):
     from ..conversation._store.local_lineage import validate_local_lineage
     with holder._read_ctx() as conn:
         return validate_local_lineage(conn, receipt)
+
+
+def _has_active_transcript_guard(holder, conn, sid, now):
+    """Read-only check mirroring ``_runtime_guards._require_transcript_unleased`` without mutating stale rows."""
+    from ..conversation._store.compression import _session_turn_lease_key_on_conn
+    from ..conversation._store.messages_sql import _TURN_LEASE_ROW_SQL, _stale_holder
+    from ..conversation._store.sql_common import _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL
+    from ._runtime_guards import _ended_by_compression
+
+    if _ended_by_compression(conn.execute(_ENDED_ROW_SQL, (sid,)).fetchone()):
+        return False
+    active_lock = conn.execute(_COMPRESSION_LOCK_ROW_SQL, (sid,)).fetchone()
+    if active_lock is not None and not _stale_holder(active_lock, now):
+        return True
+    conversation_id = _session_turn_lease_key_on_conn(holder, conn, sid)
+    lease = conn.execute(_TURN_LEASE_ROW_SQL, (conversation_id,)).fetchone()
+    return lease is not None and not _stale_holder(lease, now)
+
+
+def _has_live_automation_meta(conn, ids):
+    keys = [f"{prefix}{sid}" for sid in ids for prefix in ("heartbeat:", "loop:", "goal:")]
+    slots = ",".join("?" for _ in keys)
+    return conn.execute(
+        f"SELECT 1 FROM state_meta WHERE key IN ({slots}) AND TRIM(COALESCE(value, '')) != '' LIMIT 1",
+        keys,
+    ).fetchone() is not None
+
+
+def _parse_receipt_for_route(raw, owner_session_id, route):
+    try:
+        receipt = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(receipt, dict):
+        return None
+    if receipt.get("session_id") != owner_session_id or receipt.get("route") != route:
+        return None
+    entry = receipt.get("entry")
+    policy = receipt.get("policy")
+    if not isinstance(entry, dict) or not isinstance(policy, dict):
+        return None
+    target_id = entry.get("session_id")
+    if not isinstance(target_id, str) or not target_id:
+        return None
+    principal_id = receipt.get("principal_id")
+    if not isinstance(principal_id, str) or not principal_id:
+        return None
+    if entry.get("session_key") != route:
+        return None
+    origin = entry.get("origin")
+    if (
+        not isinstance(origin, dict)
+        or origin.get("platform") != "local"
+        or origin.get("chat_id") != owner_session_id
+        or origin.get("chat_type") != "dm"
+        or origin.get("user_id") != principal_id
+    ):
+        return None
+    return receipt
+
+
+def _session_identity_matches(conn, target_id, route, owner_session_id, principal_id):
+    row = conn.execute(
+        "SELECT ended_at, end_reason, session_key, chat_id, user_id FROM sessions WHERE id = ?",
+        (target_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    if (row["session_key"], row["chat_id"], row["user_id"]) != (route, owner_session_id, principal_id):
+        return None
+    return row
+
+
+def local_demotion_eligible(
+    holder,
+    owner_session_id,
+    *,
+    route,
+    expected_target_id,
+    ended_before,
+    allowed_sources,
+):
+    """True when ``route``'s local session is strictly quiet, ended before ``ended_before``, and safe to demote."""
+    if not owner_session_id or not route or not expected_target_id or not allowed_sources:
+        return False
+    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local_lineage import _routed_entry, validate_local_lineage
+    from ..conversation._store.retirement import RETIRED_PREFIX, VIEWER_CLOSE_PREFIX
+    from ..conversation._store.sql_common import _in_one_read
+
+    ids = (owner_session_id,) if owner_session_id == expected_target_id else (owner_session_id, expected_target_id)
+    id_slots = ",".join("?" for _ in ids)
+
+    def read(conn):
+        for sid in ids:
+            if conn.execute("SELECT 1 FROM state_meta WHERE key = ?", (RETIRED_PREFIX + sid,)).fetchone():
+                return False
+        raw = conn.execute("SELECT value FROM state_meta WHERE key = ?", (POLICY_PREFIX + owner_session_id,)).fetchone()
+        if raw is None:
+            return False
+        receipt = _parse_receipt_for_route(raw[0], owner_session_id, route)
+        if receipt is None or receipt["entry"]["session_id"] != expected_target_id:
+            return False
+        if receipt["policy"].get("source") not in allowed_sources:
+            return False
+        try:
+            if validate_local_lineage(conn, receipt) != expected_target_id:
+                return False
+            if _routed_entry(conn, route, expected_target_id) is None:
+                return False
+        except (AuthorityRefusal, KeyError, TypeError, ValueError):
+            return False
+        row = _session_identity_matches(conn, expected_target_id, route, owner_session_id, receipt["principal_id"])
+        if row is None or row["ended_at"] is None or row["end_reason"] == "compression":
+            return False
+        try:
+            if float(row["ended_at"]) > float(ended_before):
+                return False
+        except (TypeError, ValueError):
+            return False
+        if conn.execute(
+            f"SELECT 1 FROM session_admissions WHERE target_session_id IN ({id_slots}) "
+            "AND status IN ('queued','started','unknown') LIMIT 1",
+            ids,
+        ).fetchone():
+            return False
+        if conn.execute(
+            f"SELECT 1 FROM worker_executions WHERE session_id IN ({id_slots}) "
+            "AND status IN ('registered','running','unknown') LIMIT 1",
+            ids,
+        ).fetchone():
+            return False
+        if conn.execute("SELECT 1 FROM state_meta WHERE key = ?", (VIEWER_CLOSE_PREFIX + owner_session_id,)).fetchone():
+            return False
+        if _has_live_automation_meta(conn, ids):
+            return False
+        now = time.time()
+        return not any(_has_active_transcript_guard(holder, conn, sid, now) for sid in ids)
+
+    return bool(_in_one_read(holder, read))
+
+
+def local_binding_status(holder, owner_session_id, *, route):
+    """Authoritative read-only status of a local DM route on its owning profile store."""
+    if not owner_session_id or not route:
+        return LocalBindingStatus(kind="absent")
+    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local_lineage import _routed_entry, validate_local_lineage
+    from ..conversation._store.local_migration import LEGACY_PREFIX
+    from ..conversation._store.retirement import RETIRED_PREFIX
+    from ..conversation._store.sql_common import _in_one_read
+    from ..gateway._targets import stored_target
+
+    def read(conn):
+        if conn.execute("SELECT 1 FROM state_meta WHERE key = ?", (RETIRED_PREFIX + owner_session_id,)).fetchone():
+            return LocalBindingStatus(kind="retired")
+        raw = conn.execute("SELECT value FROM state_meta WHERE key = ?", (POLICY_PREFIX + owner_session_id,)).fetchone()
+        if raw is None:
+            scope_row = conn.execute(
+                "SELECT entry_json FROM gateway_routing WHERE scope = '' AND session_key = ?",
+                (route,),
+            ).fetchone()
+            if scope_row is not None:
+                target = stored_target(scope_row[0])
+                if isinstance(target, str) and target and conn.execute(
+                    "SELECT 1 FROM state_meta WHERE key = ?", (RETIRED_PREFIX + target,)
+                ).fetchone():
+                    return LocalBindingStatus(kind="retired")
+                return LocalBindingStatus(kind="refused")
+            if conn.execute("SELECT 1 FROM state_meta WHERE key = ?", (LEGACY_PREFIX + owner_session_id,)).fetchone():
+                return LocalBindingStatus(kind="refused")
+            return LocalBindingStatus(kind="absent")
+        receipt = _parse_receipt_for_route(raw[0], owner_session_id, route)
+        if receipt is None:
+            return LocalBindingStatus(kind="refused")
+        target_id = receipt["entry"]["session_id"]
+        raw_lineage = receipt.get("lineage")
+        check_ids = {target_id}
+        if isinstance(raw_lineage, list):
+            check_ids.update(sid for sid in raw_lineage if isinstance(sid, str) and sid)
+        for sid in check_ids:
+            if conn.execute("SELECT 1 FROM state_meta WHERE key = ?", (RETIRED_PREFIX + sid,)).fetchone():
+                return LocalBindingStatus(kind="retired")
+        try:
+            tip = validate_local_lineage(conn, receipt)
+            if _routed_entry(conn, route, tip) is None:
+                return LocalBindingStatus(kind="refused")
+        except (AuthorityRefusal, KeyError, TypeError, ValueError):
+            return LocalBindingStatus(kind="refused")
+        if _session_identity_matches(conn, tip, route, owner_session_id, receipt["principal_id"]) is None:
+            return LocalBindingStatus(kind="refused")
+        lineage = tuple(SessionId(sid) for sid in receipt.get("lineage", [owner_session_id]))
+        return LocalBindingStatus(
+            kind="valid",
+            target_id=SessionId(tip),
+            entry=json.loads(json.dumps(receipt["entry"])),
+            lineage=lineage,
+        )
+
+    return _in_one_read(holder, read)
