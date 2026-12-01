@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Optional, Protocol, runtime_checkable
 
 from ..core.artifacts import SessionArtifacts
 from ..core.errors import Conflict
@@ -31,6 +31,7 @@ __all__ = [
     "NeverActivePrune",
     "NeverActiveSession",
     "OrphanReport",
+    "PromoteResult",
     "RecoveredPeerSession",
     "RoutingRepository",
     "TopicAlreadyLinked",
@@ -45,6 +46,14 @@ __all__ = [
 
 #: Prefix partitioning cold-tier routing rows from hot-tier rows within one ``sessions_dir`` scope.
 _COLD_ROUTING_SCOPE_PREFIX = "cold:"
+
+
+@dataclass(frozen=True)
+class PromoteResult:
+    """Outcome of an atomic cold-to-hot routing promotion."""
+
+    status: Literal["promoted", "absent", "retired"]
+    entry_json: str | None = None
 
 
 def cold_routing_scope(routing_scope: str) -> str:
@@ -277,9 +286,14 @@ class RoutingRepository(Protocol):
         ...
 
     def promote_routing_entry(
-        self, session_key: str, *, hot_scope: str, cold_scope: str,
-    ) -> str | None:
-        """Atomically promote ``session_key`` from ``cold_scope`` to ``hot_scope`` unless retired; returns the active ``hot_scope`` entry JSON (preserving an already-hot entry and clearing any stale cold copy), or ``None`` when absent or retired."""
+        self,
+        session_key: str,
+        *,
+        hot_scope: str,
+        cold_scope: str,
+        fallback_entry_json: str | None = None,
+    ) -> PromoteResult:
+        """Atomically promote ``session_key`` from ``cold_scope`` to ``hot_scope`` (or install ``fallback_entry_json`` when absent) unless retired; returns an explicit ``PromoteResult`` distinguishing ``promoted``, ``retired`` and ``absent``."""
         ...
 
     def replace_routing_entries(
@@ -383,8 +397,8 @@ class RoutingRepository(Protocol):
         """The ``session_key`` in ``routing_scope`` whose entry names ``session_id`` (indexed), or ``None``."""
         ...
 
-    def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
-        """The parsed entry, in any non-cold routing scope, whose ``session_id`` is the given id, or ``None``; malformed or non-object entries and cold-tier scopes (``is_cold_routing_scope``) are skipped and the first match wins."""
+    def routing_entry_for_session(self, session_id: str, *, hot_only: bool = False) -> Mapping[str, JsonValue] | None:
+        """The parsed entry, in any non-cold routing scope (or only non-empty hot gateway scopes when ``hot_only=True``), whose ``session_id`` is the given id, or ``None``; malformed or non-object entries and cold-tier scopes (``is_cold_routing_scope``) are skipped and the first match wins."""
         ...
 
     def latest_session_for_peer(

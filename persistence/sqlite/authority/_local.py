@@ -491,7 +491,19 @@ def _parse_receipt_for_route(raw, owner_session_id, route):
     target_id = entry.get("session_id")
     if not isinstance(target_id, str) or not target_id:
         return None
-    if not isinstance(receipt.get("principal_id"), str) or not receipt["principal_id"]:
+    principal_id = receipt.get("principal_id")
+    if not isinstance(principal_id, str) or not principal_id:
+        return None
+    if entry.get("session_key") != route:
+        return None
+    origin = entry.get("origin")
+    if (
+        not isinstance(origin, dict)
+        or origin.get("platform") != "local"
+        or origin.get("chat_id") != owner_session_id
+        or origin.get("chat_type") != "dm"
+        or origin.get("user_id") != principal_id
+    ):
         return None
     return receipt
 

@@ -32,6 +32,7 @@ from persistence.gateway.routing import (
     NeverActivePrune,
     NeverActiveSession,
     OrphanReport,
+    PromoteResult,
     RecoveredPeerSession,
     TopicAlreadyLinked,
     TopicBinding,
@@ -243,12 +244,17 @@ class InMemoryRoutingRepository:
         return demoted
 
     def promote_routing_entry(
-        self, session_key: str, *, hot_scope: str, cold_scope: str,
-    ) -> str | None:
+        self,
+        session_key: str,
+        *,
+        hot_scope: str,
+        cold_scope: str,
+        fallback_entry_json: str | None = None,
+    ) -> PromoteResult:
         if hot_scope == cold_scope:
             raise ValueError("hot_scope and cold_scope must differ")
         if not session_key:
-            return None
+            return PromoteResult("absent")
         now = time.time()
         hot = self._index().setdefault(hot_scope, {})
         cold = self._index().setdefault(cold_scope, {})
@@ -256,18 +262,23 @@ class InMemoryRoutingRepository:
             cold.pop(session_key, None)
             current = hot[session_key].text(session_key)
             if self._route_retired(session_key, current, now):
-                return None
-            return current
+                hot.pop(session_key, None)
+                return PromoteResult("retired")
+            return PromoteResult("promoted", current)
         cold_route = cold.get(session_key)
-        if cold_route is None:
-            return None
-        current = cold_route.text(session_key)
-        if self._route_retired(session_key, current, now):
+        if cold_route is not None:
+            current = cold_route.text(session_key)
             cold.pop(session_key, None)
-            return None
-        hot[session_key] = StoredRoute.of(session_key, current)
-        cold.pop(session_key, None)
-        return current
+            if self._route_retired(session_key, current, now):
+                return PromoteResult("retired")
+            hot[session_key] = StoredRoute.of(session_key, current)
+            return PromoteResult("promoted", current)
+        if fallback_entry_json:
+            if self._route_retired(session_key, fallback_entry_json, now):
+                return PromoteResult("retired")
+            hot[session_key] = StoredRoute.of(session_key, fallback_entry_json)
+            return PromoteResult("promoted", fallback_entry_json)
+        return PromoteResult("absent")
 
     def replace_routing_entries(
         self, entries: Mapping[str, str], *, routing_scope: str = "", rewrite: bool = False,
@@ -350,9 +361,9 @@ class InMemoryRoutingRepository:
                 return key
         return None
 
-    def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
+    def routing_entry_for_session(self, session_id: str, *, hot_only: bool = False) -> Mapping[str, JsonValue] | None:
         for scope, entries in self._index().items():
-            if is_cold_routing_scope(scope):
+            if is_cold_routing_scope(scope) or (hot_only and not scope):
                 continue
             for key, route in entries.items():
                 entry = _parse(_entry_text(key, route))

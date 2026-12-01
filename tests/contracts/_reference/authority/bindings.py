@@ -467,6 +467,31 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
                 return True
         return False
 
+    @staticmethod
+    def _receipt_entry_valid(receipt: Any, owner_sid: str, route: str) -> bool:
+        if not isinstance(receipt, dict) or receipt.get("session_id") != owner_sid or receipt.get("route") != route:
+            return False
+        entry, policy = receipt.get("entry"), receipt.get("policy")
+        principal_id = receipt.get("principal_id")
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(policy, dict)
+            or not isinstance(principal_id, str)
+            or not principal_id
+            or not isinstance(entry.get("session_id"), str)
+            or not entry["session_id"]
+            or entry.get("session_key") != route
+        ):
+            return False
+        origin = entry.get("origin")
+        return (
+            isinstance(origin, dict)
+            and origin.get("platform") == "local"
+            and origin.get("chat_id") == owner_sid
+            and origin.get("chat_type") == "dm"
+            and origin.get("user_id") == principal_id
+        )
+
     def local_demotion_eligible(
         self,
         owner_session_id: SessionId,
@@ -494,12 +519,10 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
             receipt = decode(saved)
         except (TypeError, ValueError):
             return False
-        if not isinstance(receipt, dict) or receipt.get("session_id") != owner_sid or receipt.get("route") != route:
+        if not self._receipt_entry_valid(receipt, owner_sid, route):
             return False
-        entry, policy = receipt.get("entry"), receipt.get("policy")
-        if not isinstance(entry, dict) or not isinstance(policy, dict) or entry.get("session_id") != target_sid:
-            return False
-        if policy.get("source") not in allowed_sources or not isinstance(receipt.get("principal_id"), str) or not receipt["principal_id"]:
+        entry, policy = receipt["entry"], receipt["policy"]
+        if entry["session_id"] != target_sid or policy.get("source") not in allowed_sources:
             return False
         try:
             if validate_local_lineage(self._backend, self._backend.scope, meta, sessions, receipt) != target_sid:
@@ -549,14 +572,10 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
             receipt = decode(saved)
         except (TypeError, ValueError):
             return LocalBindingStatus(kind="refused")
-        if not isinstance(receipt, dict) or receipt.get("session_id") != owner_sid or receipt.get("route") != route:
+        if not self._receipt_entry_valid(receipt, owner_sid, route):
             return LocalBindingStatus(kind="refused")
-        entry, policy = receipt.get("entry"), receipt.get("policy")
-        if not isinstance(entry, dict) or not isinstance(policy, dict):
-            return LocalBindingStatus(kind="refused")
-        target_id = entry.get("session_id")
-        if not isinstance(target_id, str) or not target_id or not isinstance(receipt.get("principal_id"), str) or not receipt["principal_id"]:
-            return LocalBindingStatus(kind="refused")
+        entry = receipt["entry"]
+        target_id = entry["session_id"]
         check_ids = {target_id}
         raw_lineage = receipt.get("lineage")
         if isinstance(raw_lineage, list):

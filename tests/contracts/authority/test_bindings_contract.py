@@ -8,6 +8,7 @@ Validation order: the client-request and encoding checks precede the epoch; the 
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -482,3 +483,44 @@ def test_local_binding_status_valid_absent_retired_and_orphan(backend, scope_a):
     orphan_route = f"agent:main:local:dm:{orphan_sid}"
     store.routing.upsert_routing_entry(orphan_route, json.dumps({"session_id": str(orphan_sid)}), routing_scope="")
     assert store.bindings.local_binding_status(orphan_sid, route=orphan_route).kind == "refused"
+
+    # Well-formed receipt with mismatched inner entry.session_key or entry.origin -> refused & ineligible.
+    bad_binding = _derived_binding(request_id="cron:job-bad-inner:exec-1", source="cron")
+    store.bindings.reserve(epoch=epoch, binding=bad_binding, owner=None)
+    store.sessions.end(bad_binding.session_id, reason="cron_complete")
+    receipt_key = f"gateway.local_policy.v1:{bad_binding.session_id}"
+    raw_receipt = store.state_meta.get(receipt_key)
+    if raw_receipt is None:
+        # In-memory reference stores receipts under authority_state meta with RECEIPT_PREFIX ('binding:').
+        from tests.contracts._reference.authority.bindings_lineage import RECEIPT_PREFIX
+        ref_key = f"{RECEIPT_PREFIX}{bad_binding.session_id}"
+        auth_meta = authority_state(backend, scope_a).snapshot["meta"]
+        stored = auth_meta.get(ref_key)
+        assert stored is not None
+        raw_receipt = json.dumps(stored) if isinstance(stored, dict) else stored
+        set_receipt = lambda val: auth_meta.__setitem__(ref_key, json.loads(val) if isinstance(stored, dict) else val)
+    else:
+        set_receipt = lambda val: store.state_meta.set(receipt_key, val)
+    tampered_key = json.loads(raw_receipt)
+    tampered_key["entry"]["session_key"] = "agent:main:local:dm:wrong-route"
+    set_receipt(json.dumps(tampered_key))
+    assert store.bindings.local_binding_status(bad_binding.session_id, route=bad_binding.route).kind == "refused"
+    assert store.bindings.local_demotion_eligible(
+        bad_binding.session_id,
+        route=bad_binding.route,
+        expected_target_id=bad_binding.session_id,
+        ended_before=time.time() + 60,
+        allowed_sources=("cron",),
+    ) is False
+
+    tampered_origin = json.loads(raw_receipt)
+    tampered_origin["entry"]["origin"]["user_id"] = "other-user"
+    set_receipt(json.dumps(tampered_origin))
+    assert store.bindings.local_binding_status(bad_binding.session_id, route=bad_binding.route).kind == "refused"
+    assert store.bindings.local_demotion_eligible(
+        bad_binding.session_id,
+        route=bad_binding.route,
+        expected_target_id=bad_binding.session_id,
+        ended_before=time.time() + 60,
+        allowed_sources=("cron",),
+    ) is False

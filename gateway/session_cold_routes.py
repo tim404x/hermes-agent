@@ -103,11 +103,18 @@ class SessionColdRoutesMixin:
     """Hot/cold routing tier operations mixed into ``SessionStore``."""
 
     def _bump_route_epoch_locked(self, session_key: str) -> int:
-        """Advance the per-key mutation counter so an overlapping cold sweep aborts its pop. Lock held."""
+        """Advance the monotonic mutation counter so an overlapping cold sweep aborts its pop. Lock held."""
+        seq = getattr(self, "_route_epoch_seq", 0) + 1
+        self._route_epoch_seq = seq
         epochs = self._lazy("_route_epochs", dict)
-        nxt = epochs.get(session_key, 0) + 1
-        epochs[session_key] = nxt
-        return nxt
+        epochs[session_key] = seq
+        return seq
+
+    def _drop_route_epoch_locked(self, session_key: str) -> None:
+        """Reclaim a removed/demoted key's epoch entry without risking ABA (global counter stays monotonic)."""
+        epochs = getattr(self, "_route_epochs", None)
+        if epochs is not None:
+            epochs.pop(session_key, None)
 
     def _is_route_pinned_safe(self, session_key: str, owner_sid: str) -> bool:
         """Whether live authority state pins *session_key* / *owner_sid*; fails closed (True)."""
@@ -123,19 +130,31 @@ class SessionColdRoutesMixin:
             )
             return True
 
-    def _cold_owner_key_for_session_id(self, session_id: Optional[str]) -> Optional[str]:
-        """O(1) indexed fallback lookup of a cold-demoted route key by physical *session_id*."""
+    def _cold_owner_key_lookup(self, session_id: Optional[str]) -> tuple[Optional[str], bool]:
+        """O(1) indexed fallback lookup of a cold-demoted route key by physical *session_id*.
+
+        Returns ``(key, lookup_ok)`` where ``lookup_ok=False`` signals a storage failure / unavailable
+        routing DB so callers never fall back to the launch root store for a demoted secondary session.
+        """
         if not session_id:
-            return None
+            return None, True
+        if self._pinned_db() is None:
+            return None, True
         store = self._routing_persistence
         if store is None:
-            return None
+            return None, False
         try:
-            return store.routing.routing_key_for_session(
+            key = store.routing.routing_key_for_session(
                 session_id, routing_scope=cold_routing_scope(self._routing_scope()),
             )
+            return (str(key) if isinstance(key, str) and key else None), True
         except (*STORE_FAILURES, sqlite3.Error, OSError):
-            return None
+            return None, False
+
+    def _cold_owner_key_for_session_id(self, session_id: Optional[str]) -> Optional[str]:
+        """O(1) indexed fallback lookup of a cold-demoted route key by physical *session_id*."""
+        key, _ok = self._cold_owner_key_lookup(session_id)
+        return key
 
     def peek_cold_local_entry(
         self,
@@ -143,22 +162,36 @@ class SessionColdRoutesMixin:
         *,
         expected_session_id: Optional[str] = None,
         lineage: Optional[Collection[str]] = None,
+        fail_closed: bool = False,
     ) -> Optional[SessionEntry]:
-        """Read-only O(1) lookup of a cold-stored local route entry for metadata hydration."""
+        """Read-only O(1) lookup of a cold-stored local route entry for metadata hydration.
+
+        When ``fail_closed=True`` (used by ``prepare_local_session``), unavailable routing storage,
+        read errors, or corrupt cold JSON raise ``AuthorityRefusal('storage_unavailable')`` so
+        restoration never silently drops persisted overrides and overwrites the cold copy on retry.
+        """
         if _parse_local_dm_owner_id(session_key) is None:
+            return None
+        if self._pinned_db() is None:
             return None
         routing_store = self._routing_persistence
         if routing_store is None:
+            if fail_closed:
+                raise AuthorityRefusal("storage_unavailable")
             return None
         cold_scope = cold_routing_scope(self._routing_scope())
         try:
             raw = routing_store.routing.load_routing_entry(session_key, routing_scope=cold_scope)
-        except (*STORE_FAILURES, sqlite3.Error, OSError):
+        except (*STORE_FAILURES, sqlite3.Error, OSError) as exc:
+            if fail_closed:
+                raise AuthorityRefusal("storage_unavailable") from exc
             return None
         if raw is None:
             return None
         entry = self._routing_entry_from_json(session_key, raw)
         if entry is None:
+            if fail_closed:
+                raise AuthorityRefusal("storage_unavailable")
             return None
         if expected_session_id is not None and entry.session_id != expected_session_id:
             if lineage is None or entry.session_id not in lineage:
@@ -371,42 +404,55 @@ class SessionColdRoutesMixin:
                 raise AuthorityRefusal("storage_unavailable")
             return None
 
-        retired_probe = json.dumps({"session_id": target_id})
+        fallback_entry = self._build_entry_from_binding_status(
+            session_key, status, source=source,
+        )
+        fallback_json = json.dumps(fallback_entry.to_dict()) if fallback_entry is not None else None
         entry: Optional[SessionEntry] = None
         try:
             with self._lazy("_save_lock", threading.Lock):
-                if routing_store.routing.route_retired(session_key, retired_probe):
+                res = routing_store.routing.promote_routing_entry(
+                    session_key,
+                    hot_scope=hot_scope,
+                    cold_scope=cold_scope,
+                    fallback_entry_json=fallback_json,
+                )
+                if res.status == "retired":
                     if fail_closed:
                         raise AuthorityRefusal("not_found")
                     return None
-                promoted_raw = routing_store.routing.promote_routing_entry(
-                    session_key, hot_scope=hot_scope, cold_scope=cold_scope,
-                )
-                needs_upsert = False
-                if promoted_raw is not None:
-                    candidate = self._routing_entry_from_json(session_key, promoted_raw)
-                    if candidate is not None and candidate.session_id in lineage:
-                        entry = candidate
-                        if entry.session_id != target_id:
-                            entry.session_id = target_id
-                            needs_upsert = True
-                    else:
-                        needs_upsert = True
-                if entry is None:
-                    entry = self._build_entry_from_binding_status(
-                        session_key, status, source=source,
-                    )
-                    if entry is None:
+                if res.status != "promoted" or res.entry_json is None:
+                    if fail_closed:
+                        raise AuthorityRefusal("storage_unavailable")
+                    return None
+                needs_rewrite = False
+                candidate = self._routing_entry_from_json(session_key, res.entry_json)
+                if candidate is not None and candidate.session_id in lineage:
+                    entry = candidate
+                    if entry.session_id != target_id:
+                        entry.session_id = target_id
+                        needs_rewrite = True
+                else:
+                    if fallback_entry is None:
                         if fail_closed:
                             raise AuthorityRefusal("storage_unavailable")
                         return None
-                    needs_upsert = True
+                    entry = fallback_entry
+                    needs_rewrite = True
                 entry_dict = entry.to_dict()
                 entry_json = json.dumps(entry_dict)
-                if needs_upsert:
-                    routing_store.routing.upsert_routing_entry(
-                        session_key, entry_json, routing_scope=hot_scope,
+                if needs_rewrite:
+                    retired, _ = routing_store.routing.save_routing_edits(
+                        {session_key: entry_json},
+                        set(),
+                        {session_key: target_id},
+                        routing_scope=hot_scope,
+                        mirror=False,
                     )
+                    if session_key in retired:
+                        if fail_closed:
+                            raise AuthorityRefusal("not_found")
+                        return None
                 self._lazy("_routing_baseline", dict)[session_key] = entry_dict
                 getattr(self, "_routing_original", {}).pop(session_key, None)
                 getattr(self, "_cold_demoted_entries", {}).pop(session_key, None)
@@ -466,7 +512,7 @@ class SessionColdRoutesMixin:
             logger.debug("gateway.session: cold-route removal failed for %s: %s", session_id, exc)
         return removed
 
-    def _is_receipt_protected_for_prune(self, key: str, entry: SessionEntry) -> bool:
+    def _is_receipt_protected_for_prune(self, key: str, entry: Optional[SessionEntry] = None) -> bool:
         """True if *key* is a local DM backed by an authority receipt (or unreadable/refused DB)."""
         owner_sid = _parse_local_dm_owner_id(key)
         if owner_sid is None or self._pinned_db() is None:
@@ -482,41 +528,57 @@ class SessionColdRoutesMixin:
 
     def _collect_cold_demotion_candidates(
         self,
+        cursor: Optional[str],
         checked_keys: set[str],
         inflight: set[str],
         cutoff_epoch: float,
         batch_size: int,
-    ) -> tuple[list[tuple[str, Any, str, str, int, dict[str, Any]]], bool, bool]:
+    ) -> tuple[list[tuple[str, Any, str, str, int, dict[str, Any]]], Optional[str], bool, bool]:
         """Step 1 (under ``_lock`` only, pure RAM): snapshot up to *batch_size* idle local candidates.
 
-        Returns ``(candidates, more_unchecked, aborted)``.
+        Scans keys in sorted order strictly after *cursor* so ineligible entries at the front of the
+        index can never starve eligible entries behind them.
+        Returns ``(candidates, next_cursor, more_unchecked, aborted)``.
         """
         candidates: list[tuple[str, Any, str, str, int, dict[str, Any]]] = []
+        next_cursor = cursor
         more_unchecked = False
         with self._lock:
             self._ensure_loaded_locked()
             if getattr(self, "_routing_db_loaded", None) is False or getattr(self, "_pending_routing_edits", {}):
-                return [], False, True
+                return [], cursor, False, True
             epochs = self._lazy("_route_epochs", dict)
             rows_pending = getattr(self, "_rows_pending", ())
-            for key, entry in list(self._entries.items()):
+            keys = sorted(self._entries.keys())
+            for key in keys:
+                if cursor is not None and key <= cursor:
+                    continue
                 if key in checked_keys:
+                    next_cursor = key
+                    continue
+                entry = self._entries.get(key)
+                if entry is None:
+                    next_cursor = key
                     continue
                 owner_sid = _parse_local_dm_owner_id(key)
                 if owner_sid is None or self._is_candidate_active_in_memory(
                     key, entry, owner_sid, rows_pending, inflight, cutoff_epoch,
                 ):
                     checked_keys.add(key)
+                    next_cursor = key
                     continue
                 if len(candidates) >= batch_size:
                     more_unchecked = True
                     break
                 checked_keys.add(key)
+                next_cursor = key
                 candidates.append((
                     key, entry, owner_sid, entry.session_id,
                     epochs.get(key, 0), entry.to_dict(),
                 ))
-        return candidates, more_unchecked, False
+        if not more_unchecked:
+            next_cursor = None
+        return candidates, next_cursor, more_unchecked, False
 
     @staticmethod
     def _is_candidate_active_in_memory(
@@ -577,7 +639,6 @@ class SessionColdRoutesMixin:
         cold_scope: str,
     ) -> set[str]:
         """Step 3 (under ``_save_lock`` ONLY, NO ``_lock``): atomic CAS hot -> cold move in launch DB."""
-        expected_dict_by_key = {key: expected_dict for key, _, _, _, expected_dict, _ in eligible}
         with self._lazy("_save_lock", threading.Lock):
             if getattr(self, "_pending_routing_edits", {}) or getattr(self, "_routing_db_loaded", None) is False:
                 return set()
@@ -605,7 +666,7 @@ class SessionColdRoutesMixin:
                     for cache in caches:
                         if cache is not None:
                             cache.pop(key, None)
-                    cold_demoted[key] = (expected_dict_by_key[key], None)
+                    cold_demoted[key] = None
             return demoted
 
     def _finalize_cold_demotion_batch(
@@ -654,9 +715,13 @@ class SessionColdRoutesMixin:
                     self._entries.pop(key, None)
                     if entry_snapshots is not None:
                         entry_snapshots.pop(key, None)
-                    self._bump_route_epoch_locked(key)
+                    self._drop_route_epoch_locked(key)
                     popped_keys.append(key)
-            popped_gen = getattr(self, "_routing_generation", 0)
+            popped_gen = (
+                self._next_routing_generation_locked()
+                if popped_keys
+                else getattr(self, "_routing_generation", 0)
+            )
 
         self._record_cold_demotion_pop_generations(demoted, popped_keys, popped_gen)
         for key in re_persist_keys:
@@ -674,12 +739,11 @@ class SessionColdRoutesMixin:
             persisted_gen = getattr(self, "_persisted_routing_generation", 0)
             popped_set = set(popped_keys)
             for key in popped_keys:
-                rec = cold_demoted.get(key)
-                if rec is not None and rec[1] is None:
+                if key in cold_demoted and cold_demoted[key] is None:
                     if persisted_gen >= popped_gen:
                         cold_demoted.pop(key, None)
                     else:
-                        cold_demoted[key] = (rec[0], popped_gen)
+                        cold_demoted[key] = popped_gen
             for key in demoted:
                 if key not in popped_set:
                     cold_demoted.pop(key, None)
@@ -715,25 +779,33 @@ class SessionColdRoutesMixin:
         cutoff_epoch = time.time() - float(max_age_seconds)
         inflight_lock = self._lazy("_inflight_lock", threading.Lock)
         checked_keys: set[str] = set()
+        cursor: Optional[str] = getattr(self, "_cold_demote_cursor", None)
         total_demoted = 0
         write_batches = 0
         inspected = 0
         max_inspected = max(batch_size * max_batches * 4, 256)
-        hit_cap = False
+        more_unchecked = False
 
         while write_batches < max_batches and inspected < max_inspected:
             with inflight_lock:
                 inflight = set(self._lazy("_inflight_sessions", dict).keys())
-            candidates, more_unchecked, aborted = self._collect_cold_demotion_candidates(
-                checked_keys, inflight, cutoff_epoch, batch_size,
+            candidates, next_cursor, more_unchecked, aborted = self._collect_cold_demotion_candidates(
+                cursor, checked_keys, inflight, cutoff_epoch, batch_size,
             )
-            if aborted or not candidates:
+            if aborted:
+                more_unchecked = False
+                break
+            cursor = next_cursor
+            if not candidates:
+                if not more_unchecked:
+                    cursor = None
                 break
             inspected += len(candidates)
 
             eligible = self._filter_cold_demotion_eligible(candidates, cutoff_epoch, sources, inflight_lock)
             if not eligible:
                 if not more_unchecked:
+                    cursor = None
                     break
                 continue
 
@@ -741,11 +813,11 @@ class SessionColdRoutesMixin:
             if demoted:
                 total_demoted += self._finalize_cold_demotion_batch(eligible, demoted, inflight_lock)
             write_batches += 1
-            if write_batches >= max_batches and more_unchecked:
-                hit_cap = True
             if not more_unchecked:
+                cursor = None
                 break
 
+        self._cold_demote_cursor = cursor if more_unchecked else None
         if total_demoted > 0 and getattr(self, "_write_sessions_json", True):
             self._save_entries()
         if total_demoted > 0:
@@ -753,5 +825,5 @@ class SessionColdRoutesMixin:
                 "SessionStore demoted %d inactive local routing entr%s to cold scope",
                 total_demoted, "y" if total_demoted == 1 else "ies",
             )
-        self._cold_demote_has_backlog = bool(hit_cap and total_demoted > 0)
+        self._cold_demote_has_backlog = bool(more_unchecked)
         return total_demoted

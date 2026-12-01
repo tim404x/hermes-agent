@@ -1023,23 +1023,17 @@ class SessionStore(
             with self._lock:
                 self._ensure_loaded_locked()
                 observed = self._entries.get(session_key)
+            cold_validated_sid: Optional[str] = None
             # Cold local route resolution (no lock): runs BEFORE stale checks / recovery / create.
-            if observed is None and is_local_dm:
-                if force_new:
-                    self._assert_local_route_not_bound(session_key)
-                else:
-                    promoted = self._resolve_cold_local_route(
-                        session_key, source=source, promote=True, fail_closed=True,
-                    )
-                    if promoted is not None:
-                        observed = promoted
-            elif force_new and observed is not None and is_local_dm:
-                if self._local_receipt_target(observed) is not None:
-                    raise AuthorityRefusal(
-                        "admission_conflict",
-                        field="force_new",
-                        detail="cannot replace receipt-bound local route",
-                    )
+            if force_new and is_local_dm:
+                self._assert_local_route_not_bound(session_key)
+            elif observed is None and is_local_dm:
+                promoted = self._resolve_cold_local_route(
+                    session_key, source=source, promote=True, fail_closed=True,
+                )
+                if promoted is not None:
+                    observed = promoted
+                    cold_validated_sid = promoted.session_id
 
             # Phase 1b (no lock): compression tip + stale check + explicit suspension.
             checks = None
@@ -1047,11 +1041,19 @@ class SessionStore(
                 sid = observed.session_id
                 # A local or API route the authority holds by receipt is never stale: a stamped row is
                 # reopened by its next admitted turn, never replaced (#140642).
+                is_stale = False
+                if cold_validated_sid != sid and self._is_session_ended_in_db(sid):
+                    if is_local_dm:
+                        # Fail closed when owning DB is unavailable or receipt is valid/refused.
+                        is_stale = not self._is_receipt_protected_for_prune(session_key, observed)
+                    else:
+                        is_stale = (
+                            self._local_receipt_target(observed) is None
+                            and not self._api_bound(observed)
+                        )
                 checks = _RouteChecks(
                     sid, self._compression_tip_for_session_id(sid),
-                    self._is_session_ended_in_db(sid)
-                    and self._local_receipt_target(observed) is None
-                    and not self._api_bound(observed),
+                    is_stale,
                     self._route_reset_reason(observed),
                 )
             # Phase 2 (lock): apply the decisions to _entries.
@@ -1475,7 +1477,15 @@ class SessionStore(
     def release_route(self, session_key: str, session_id: str) -> bool:
         """Drop *session_key*'s routing entry while it still names *session_id*: the conversation
         moved onto another lane (a handoff into another Telegram topic), so this one starts a fresh
-        conversation at its next message instead of sharing it. Nothing is ended. True = dropped."""
+        conversation at its next message instead of sharing it. Nothing is ended. True = dropped.
+
+        A receipt-owned local DM route cannot be released by deleting a routing row alone (its
+        authority receipt would immediately rebuild the same session ID minus mutable state), so
+        receipt-protected local routes are refused without modifying hot or cold state.
+        """
+        if _parse_local_dm_owner_id(session_key) is not None:
+            if self._is_receipt_protected_for_prune(session_key, None):
+                return False
         with self._lock:
             entry = self._entry_locked(session_key)
             if entry is not None:

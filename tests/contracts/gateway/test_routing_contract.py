@@ -493,14 +493,17 @@ def test_cold_scope_helpers_and_point_lookups(backend, scope_a):
     assert routing.load_routing_entries(routing_scope=hot) == {}
     assert routing.load_routing_entry("agent:main:local:dm:s-cold-1", routing_scope=cold) == raw
     assert routing.routing_key_for_session("s-cold-1", routing_scope=cold) == "agent:main:local:dm:s-cold-1"
-    # CONTRACT: routing_entry_for_session skips cold: scopes.
-    assert routing.routing_entry_for_session("s-cold-1") is None
+    # CONTRACT: routing_entry_for_session skips cold: scopes, and hot_only skips authority scope ''.
+    routing.upsert_routing_entry("agent:main:local:dm:s-cold-1", raw, routing_scope="")
+    assert routing.routing_entry_for_session("s-cold-1", hot_only=True) is None
+    assert routing.routing_entry_for_session("s-cold-1") == json.loads(raw)
 
     promoted = routing.promote_routing_entry("agent:main:local:dm:s-cold-1", hot_scope=hot, cold_scope=cold)
-    assert promoted == raw
+    assert promoted.status == "promoted"
+    assert promoted.entry_json == raw
     assert routing.load_routing_entry("agent:main:local:dm:s-cold-1", routing_scope=hot) == raw
     assert routing.load_routing_entry("agent:main:local:dm:s-cold-1", routing_scope=cold) is None
-    assert routing.routing_entry_for_session("s-cold-1") == json.loads(raw)
+    assert routing.routing_entry_for_session("s-cold-1", hot_only=True) == json.loads(raw)
 
 
 def test_demote_cas_and_retirement_and_shadow_cleanup(backend, scope_a):
@@ -527,7 +530,8 @@ def test_demote_cas_and_retirement_and_shadow_cleanup(backend, scope_a):
     v2_hot = entry("s2", model_override="m2")
     routing.upsert_routing_entry(k2, v2_hot, routing_scope=hot)
     assert routing.load_routing_entry(k2, routing_scope=cold) is None
-    assert routing.promote_routing_entry(k2, hot_scope=hot, cold_scope=cold) == v2_hot
+    res_hot = routing.promote_routing_entry(k2, hot_scope=hot, cold_scope=cold)
+    assert res_hot.status == "promoted" and res_hot.entry_json == v2_hot
 
     # save_routing_edits clears cold copy on put/delete; stale mirror reconcile never resurrects cold route.
     assert routing.demote_routing_entries({k2: v2_hot}, hot_scope=hot, cold_scope=cold) == {k2}
@@ -541,10 +545,16 @@ def test_demote_cas_and_retirement_and_shadow_cleanup(backend, scope_a):
     routing.save_routing_edits({}, {k2}, {}, routing_scope=hot, mirror=False)
     assert routing.load_routing_entry(k2, routing_scope=cold) is None
 
-    # Promoting a retired cold route refuses and cleans cold row.
-    routing.upsert_routing_entry(k2, v2_hot, routing_scope=hot)
+    # Promoting absent key returns status="absent", or installs fallback_entry_json if provided.
+    assert routing.promote_routing_entry(k2, hot_scope=hot, cold_scope=cold).status == "absent"
+    res_fb = routing.promote_routing_entry(k2, hot_scope=hot, cold_scope=cold, fallback_entry_json=v2_hot)
+    assert res_fb.status == "promoted" and res_fb.entry_json == v2_hot
+    assert routing.load_routing_entry(k2, routing_scope=hot) == v2_hot
+
+    # Promoting a retired cold route returns status="retired" (distinct from "absent") and cleans cold row.
     assert routing.demote_routing_entries({k2: v2_hot}, hot_scope=hot, cold_scope=cold) == {k2}
     routing.fence_retired_routes(["s2"], namespace="main")
-    assert routing.promote_routing_entry(k2, hot_scope=hot, cold_scope=cold) is None
+    res_ret = routing.promote_routing_entry(k2, hot_scope=hot, cold_scope=cold, fallback_entry_json=v2_hot)
+    assert res_ret.status == "retired" and res_ret.entry_json is None
     assert routing.load_routing_entry(k2, routing_scope=hot) is None
     assert routing.load_routing_entry(k2, routing_scope=cold) is None
