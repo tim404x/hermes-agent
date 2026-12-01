@@ -226,9 +226,21 @@ def prepare_local_session(authority, sid, *, catch_up=True):
         if not catch_up and bindings.compression_adoptable(binding):
             raise _CatchUpPending('storage_unavailable')
         bindings.validate_lineage(binding)
+        store = getattr(authority.runner, 'session_store', None)
+        peek_cold = getattr(store, 'peek_cold_local_entry', None)
+        if callable(peek_cold):
+            cold_entry = peek_cold(
+                route,
+                expected_session_id=entry.session_id,
+                lineage=receipt.get('lineage') or (entry.session_id,),
+                fail_closed=True,
+            )
+            if cold_entry is not None:
+                from gateway.session_cold_routes import hydrate_entry_from_cold
+                hydrate_entry_from_cold(entry, cold_entry)
     except _CatchUpPending:
         raise
-    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+    except (AuthorityRefusal, KeyError, TypeError, ValueError, AttributeError) as exc:
         # The client only sees the bounded code: gateway.log names the check that refused (#140099).
         logging.getLogger(__name__).warning('Local session %s receipt refused: %s', sid, _refused_check(exc))
         if isinstance(exc, AuthorityRefusal):
@@ -266,11 +278,15 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 current = None
             # The receipt is the creation copy; a persisted entry for the same target keeps the
             # route's explicit ``/yolo`` toggle (an OFF over a ``--yolo`` launch must survive a
-            # cold restore). An untoggled entry stays None and keeps following the launch policy.
+            # cold restore) plus any persisted route-level overrides/metadata/prompt pin.
             if current is not None:
-                entry.yolo = current.yolo
+                from gateway.session_cold_routes import hydrate_entry_from_cold
+                hydrate_entry_from_cold(entry, current)
             entry.origin = source
             _publish_local_route_locked(store, entry)
+            bump = getattr(store, '_bump_route_epoch_locked', None)
+            if bump is not None:
+                bump(route)
         adapter.policies[chat_id] = policy
         if live is None:
             authority.sessions[sid] = LiveSession(source, route)
@@ -294,6 +310,9 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 # receipt's to rebuild, as on a cold restore: refusing wedges every claim until a restart.
                 entry.origin = source
                 _publish_local_route_locked(store, entry)
+                bump = getattr(store, '_bump_route_epoch_locked', None)
+                if bump is not None:
+                    bump(route)
             elif (current.session_id not in receipt.get('lineage', [sid])
                     and not (_stray_route_target(authority, receipt, current.session_id)
                              if route_proof is None else route_proof[1])):
@@ -301,6 +320,9 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             else:
                 current.session_id = target
                 _publish_local_route_locked(store, current)
+                bump = getattr(store, '_bump_route_epoch_locked', None)
+                if bump is not None:
+                    bump(route)
     return SessionRef(authority.profile_id, sid)
 
 
@@ -502,20 +524,52 @@ def reset_local_session(store, old_entry, session_id, now, display_name):
         if current is None or current.session_id != old_entry.session_id:
             return None
         _publish_local_route_locked(store, entry)
+        bump = getattr(store, '_bump_route_epoch_locked', None)
+        if bump is not None:
+            bump(old_entry.session_key)
     return entry
+
+
+def _authority_for_local_route(runner, session_key, profile):
+    """Resolve the authority owning *session_key* (explicit launch/secondary lookup under multiplex)."""
+    from gateway.session_authorities import authority_for_home, serving_authorities
+    registry = getattr(runner, 'session_authorities', None)
+    if not profile or profile in ('default', 'main'):
+        if registry is not None:
+            return registry.launch
+        return getattr(runner, 'session_authority', None)
+    store = getattr(runner, 'session_store', None)
+    home_lookup = getattr(store, '_profile_home_for_key', None)
+    home = home_lookup(session_key) if callable(home_lookup) else None
+    if home is not None:
+        authority = authority_for_home(runner, home)
+        if authority is not None:
+            return authority
+    if registry is not None:
+        for candidate in serving_authorities(runner):
+            if registry.profile_name(candidate) == profile:
+                return candidate
+    return None
 
 
 def restore_completion_route(runner, session_key):
     """Background work that outlived its local session reports after a restart: boot left that ended
     session unrestored, so restore it first, as ``authorize`` does on a viewer's first touch, and its
     completion is noted on it as before. Anything else is left to the delivery's own checks."""
-    from gateway.run import _parse_session_key
-    from gateway.session_authorities import active_authority
-    authority, parsed = active_authority(runner), _parse_session_key(session_key) or {}
-    if authority is None or parsed.get('platform') != Platform.LOCAL.value or parsed['chat_id'] in authority.sessions:
+    from gateway.session_authorities import owner_scope
+    from gateway.session_cold_routes import _parse_local_dm_owner_id
+    from persistence.gateway.routing import route_namespace
+
+    chat_id = _parse_local_dm_owner_id(session_key)
+    if not chat_id:
+        return
+    ns = route_namespace(session_key)
+    authority = _authority_for_local_route(runner, session_key, None if ns == 'main' else ns)
+    if authority is None or chat_id in authority.sessions:
         return
     with contextlib.suppress(AuthorityRefusal):
-        restore_local_session(authority, parsed['chat_id'])
+        with owner_scope(authority):
+            restore_local_session(authority, chat_id)
 
 
 def _messaging_lanes():

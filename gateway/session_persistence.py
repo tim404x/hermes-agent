@@ -201,6 +201,7 @@ class SessionPersistenceMixin:
         held = getattr(self, "_unparsed_routes", None) or {}
         key_revs = getattr(self, "_key_revisions", None)
         fences = getattr(self, "_key_persistence_fences", None)
+        drop_epoch = getattr(self, "_drop_route_epoch_locked", None)
         for key in keys:
             self._entries.pop(key, None)
             held.pop(key, None)
@@ -208,6 +209,8 @@ class SessionPersistenceMixin:
                 key_revs.pop(key, None)
             if fences is not None:
                 fences.pop(key, None)
+            if drop_epoch is not None:
+                drop_epoch(key)
 
     def fence_retired_routes(self, session_ids, *, namespace, expiring=()) -> None:
         """Durably retire *session_ids* in the routing index's own database (fences + route
@@ -403,26 +406,47 @@ class SessionPersistenceMixin:
         except (AttributeError, RuntimeError):
             return None  # degrades to the JSONL fallback, as a failed open does
 
-    def _owner_key_for_session_id(self, session_id: Optional[str]) -> Optional[str]:
-        """The routing key that owns *session_id*, or None. The published index is authoritative;
-        ``_session_owner_hints`` covers the window where ownership is proven but routing not yet
-        published. Deliberately lock-free: several callers already hold ``_lock``."""
+    def _owner_key_lookup_for_session_id(self, session_id: Optional[str]) -> tuple[Optional[str], bool]:
+        """Return ``(owner_key, lookup_ok)`` for *session_id*.
+
+        ``lookup_ok=False`` indicates the cold-tier reverse lookup failed (storage error / unavailable
+        routing DB) so callers like ``_persistence_for_session_id`` fail closed instead of falling back
+        to the launch root store for a demoted secondary-profile session.
+        """
         if not session_id:
-            return None
+            return None, True
         try:
             for entry in list(self._entries.values()):
                 if entry.session_id == session_id:
-                    return entry.session_key
+                    return entry.session_key, True
         except Exception:
             pass  # bare stores / foreign entry objects in suites
-        return (getattr(self, "_session_owner_hints", None) or {}).get(session_id)
+        hint = (getattr(self, "_session_owner_hints", None) or {}).get(session_id)
+        if hint is not None:
+            return hint, True
+        cold_lookup = getattr(self, "_cold_owner_key_lookup", None)
+        if callable(cold_lookup):
+            res: Any = cold_lookup(session_id)
+            return (res[0], bool(res[1]))
+        return None, True
+
+    def _owner_key_for_session_id(self, session_id: Optional[str]) -> Optional[str]:
+        """The routing key that owns *session_id*, or None. The published index is authoritative;
+        ``_session_owner_hints`` covers the window where ownership is proven but routing not yet
+        published, and cold-scope lookup covers demoted local routes. Deliberately lock-free:
+        several callers already hold ``_lock``."""
+        key, _ok = self._owner_key_lookup_for_session_id(session_id)
+        return key
 
     def _persistence_for_session_id(self, session_id: Optional[str]):
         """The storage interface handle on the store holding *session_id*'s row (owner from the index or a
-        pre-published hint; unknown ids fall back to the ambient store)."""
+        pre-published hint; unknown ids fall back to the ambient store; failed cold lookup defers)."""
         if not session_id:
             return self._scoped_persistence()
-        return self._persistence_for_key(self._owner_key_for_session_id(session_id))
+        owner_key, ok = self._owner_key_lookup_for_session_id(session_id)
+        if not ok:
+            return None
+        return self._persistence_for_key(owner_key)
 
     @property
     def persistence(self):
@@ -1187,6 +1211,47 @@ class SessionPersistenceMixin:
         same key wins). Lock held."""
         return {**deepcopy(getattr(self, "_unparsed_routes", None) or {}), **self._entries_as_dicts()}
 
+    def _apply_cold_transitions_to_snapshot(self, data: dict[str, Any], generation: int) -> dict[str, Any]:
+        """Reconcile in-flight cold demotions and promotions against a full-save snapshot. ``_save_lock`` held."""
+        cold_demoted = getattr(self, "_cold_demoted_entries", None)
+        cold_promoted = getattr(self, "_cold_promoted_pending", None)
+        if not cold_demoted and not cold_promoted:
+            return data
+        fast_persisted = getattr(self, "_fast_persisted_entries", None) or {}
+        data = dict(data)
+        if cold_demoted:
+            for key, popped_gen in list(cold_demoted.items()):
+                if key in fast_persisted:
+                    # Step 3 clears _fast_persisted_entries[key], so any entry present now was
+                    # written strictly after the cold demotion and supersedes it.
+                    cold_demoted.pop(key, None)
+                elif popped_gen is not None and generation > popped_gen:
+                    # Snapshot was captured strictly after the demotion pop (e.g. post re-promotion).
+                    cold_demoted.pop(key, None)
+                else:
+                    # Snapshot was captured before or during demotion: unconditionally omit key so a
+                    # delayed full save (even one older than an intermediate fast save) never restores
+                    # a stale payload to hot and erases the newer cold row.
+                    data.pop(key, None)
+        if cold_promoted:
+            for key, (entry_json, pub_gen) in list(cold_promoted.items()):
+                if pub_gen is not None and generation > pub_gen:
+                    cold_promoted.pop(key, None)
+                elif key not in data:
+                    data[key] = json.loads(entry_json)
+        return data
+
+    def _prune_completed_cold_transitions(self, generation: int) -> None:
+        """Drop cold-transition markers superseded by *generation*. ``_save_lock`` held."""
+        cold_demoted = getattr(self, "_cold_demoted_entries", None)
+        if cold_demoted:
+            for key in [k for k, pgen in cold_demoted.items() if pgen is not None and pgen <= generation]:
+                del cold_demoted[key]
+        cold_promoted = getattr(self, "_cold_promoted_pending", None)
+        if cold_promoted:
+            for key in [k for k, (_, pgen) in cold_promoted.items() if pgen is not None and pgen <= generation]:
+                del cold_promoted[key]
+
     def _persist_routing_data(self, data: dict[str, Any], generation: int) -> bool:
         """Serialize all whole-index writers through one durable write lock. False when state.db
         was due this snapshot (and every route fenced while it ran) and did not take all of it: the
@@ -1202,6 +1267,7 @@ class SessionPersistenceMixin:
                     merged.pop(key, None)
                 merged.update((key, value) for key, value in data.items() if fallback.get(key) != value)
                 data = merged
+            data = self._apply_cold_transitions_to_snapshot(data, generation)
             # Fold in fast upserts and externally committed routes numbered above this snapshot:
             # they were serialized after us and a delayed full rewrite must not regress them.
             fast_persisted = getattr(self, "_fast_persisted_entries", None)
@@ -1263,6 +1329,7 @@ class SessionPersistenceMixin:
             if fast_persisted:
                 for key in [k for k, (rev, _) in fast_persisted.items() if rev <= generation]:
                     del fast_persisted[key]
+            self._prune_completed_cold_transitions(generation)
             return not db_failed
 
     def _mark_routing_db_sync(self, *, failed: bool) -> None:
@@ -1425,6 +1492,8 @@ class SessionPersistenceMixin:
                         repaired = True
                     self._lazy('_routing_baseline', dict)[session_key] = json.loads(written_json)
                     getattr(self, '_routing_original', {}).pop(session_key, None)
+                    getattr(self, '_cold_demoted_entries', {}).pop(session_key, None)
+                    getattr(self, '_cold_promoted_pending', {}).pop(session_key, None)
                     if repaired:
                         return False
                 return True

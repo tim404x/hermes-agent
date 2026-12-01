@@ -7,7 +7,7 @@ Each verb converts its typed parameters to its body's arguments, runs one body (
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Optional
 
 from persistence.authority.runtime import HistoryActor
@@ -16,6 +16,7 @@ from persistence.authority.bindings import (
     ApiBinding,
     BindingMarks,
     LegacyAdoptionScan,
+    LocalBindingStatus,
     LocalLineage,
     NewApiBinding,
     NewSessionBinding,
@@ -178,6 +179,29 @@ class SQLiteSessionBindingRepository:
     def boot_session_ids(self) -> list[SessionId]:
         with refused():
             return [SessionId(sid) for sid in _local.local_receipt_ids(self._store.holder())]
+
+    def local_demotion_eligible(
+        self,
+        owner_session_id: SessionId,
+        *,
+        route: str,
+        expected_target_id: SessionId,
+        ended_before: float,
+        allowed_sources: Collection[str],
+    ) -> bool:
+        with refused():
+            return _local.local_demotion_eligible(
+                self._store.holder(),
+                owner_session_id,
+                route=route,
+                expected_target_id=expected_target_id,
+                ended_before=ended_before,
+                allowed_sources=allowed_sources,
+            )
+
+    def local_binding_status(self, owner_session_id: SessionId, *, route: str) -> LocalBindingStatus:
+        with refused():
+            return _local.local_binding_status(self._store.holder(), owner_session_id, route=route)
 
 
 register_repository("bindings", SQLiteSessionBindingRepository, {"receipted_writes": True})

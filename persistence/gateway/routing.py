@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Optional, Protocol, runtime_checkable
 
 from ..core.artifacts import SessionArtifacts
 from ..core.errors import Conflict
@@ -31,15 +31,39 @@ __all__ = [
     "NeverActivePrune",
     "NeverActiveSession",
     "OrphanReport",
+    "PromoteResult",
     "RecoveredPeerSession",
     "RoutingRepository",
     "TopicAlreadyLinked",
     "TopicBinding",
+    "cold_routing_scope",
     "gateway_runtime",
+    "is_cold_routing_scope",
     "normalize_topic_profile_name",
     "resume_route",
     "route_namespace",
 ]
+
+#: Prefix partitioning cold-tier routing rows from hot-tier rows within one ``sessions_dir`` scope.
+_COLD_ROUTING_SCOPE_PREFIX = "cold:"
+
+
+@dataclass(frozen=True)
+class PromoteResult:
+    """Outcome of an atomic cold-to-hot routing promotion."""
+
+    status: Literal["promoted", "absent", "retired"]
+    entry_json: str | None = None
+
+
+def cold_routing_scope(routing_scope: str) -> str:
+    """Return the cold-tier scope corresponding to ``routing_scope`` (idempotent if already cold)."""
+    return routing_scope if routing_scope.startswith(_COLD_ROUTING_SCOPE_PREFIX) else f"{_COLD_ROUTING_SCOPE_PREFIX}{routing_scope}"
+
+
+def is_cold_routing_scope(routing_scope: str) -> bool:
+    """Whether ``routing_scope`` names a cold-tier routing scope."""
+    return isinstance(routing_scope, str) and routing_scope.startswith(_COLD_ROUTING_SCOPE_PREFIX)
 
 #: End reasons that fence peer recovery: a peer row ended with one of these after a candidate's last activity blocks the candidate.
 PEER_RESET_END_REASONS: frozenset[str] = frozenset(
@@ -252,7 +276,24 @@ class RoutingRepository(Protocol):
         ...
 
     def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = "") -> None:
-        """Insert or replace the entry under ``session_key`` in ``routing_scope``. An empty key or entry is a silent no-op; a retired route (``route_retired``) is silently skipped inside the same write."""
+        """Insert or replace the entry under ``session_key`` in ``routing_scope``. An empty key or entry is a silent no-op; a retired route (``route_retired``) is silently skipped inside the same write. Writing to a hot scope clears any cold-tier row for the same key in the same write."""
+        ...
+
+    def demote_routing_entries(
+        self, entries: Mapping[str, str], *, hot_scope: str, cold_scope: str,
+    ) -> set[str]:
+        """Atomically move each ``(session_key, expected_entry_json)`` from ``hot_scope`` to ``cold_scope`` when the current ``hot_scope`` row JSON-matches ``expected_entry_json`` and the route is not retired; returns the keys demoted."""
+        ...
+
+    def promote_routing_entry(
+        self,
+        session_key: str,
+        *,
+        hot_scope: str,
+        cold_scope: str,
+        fallback_entry_json: str | None = None,
+    ) -> PromoteResult:
+        """Atomically promote ``session_key`` from ``cold_scope`` to ``hot_scope`` (or install ``fallback_entry_json`` when absent) unless retired; returns an explicit ``PromoteResult`` distinguishing ``promoted``, ``retired`` and ``absent``."""
         ...
 
     def replace_routing_entries(
@@ -348,8 +389,16 @@ class RoutingRepository(Protocol):
         """``routing_scope``'s index as ``{session_key: entry_json}``, the text as stored."""
         ...
 
-    def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
-        """The parsed entry, in any routing scope, whose ``session_id`` is the given id, or ``None``; malformed or non-object entries are skipped and the first match wins."""
+    def load_routing_entry(self, session_key: str, *, routing_scope: str = "") -> str | None:
+        """The stored ``entry_json`` for ``(routing_scope, session_key)``, or ``None``."""
+        ...
+
+    def routing_key_for_session(self, session_id: str, *, routing_scope: str) -> str | None:
+        """The ``session_key`` in ``routing_scope`` whose entry names ``session_id`` (indexed), or ``None``."""
+        ...
+
+    def routing_entry_for_session(self, session_id: str, *, hot_only: bool = False) -> Mapping[str, JsonValue] | None:
+        """The parsed entry, in any non-cold routing scope (or only non-empty hot gateway scopes when ``hot_only=True``), whose ``session_id`` is the given id, or ``None``; malformed or non-object entries and cold-tier scopes (``is_cold_routing_scope``) are skipped and the first match wins."""
         ...
 
     def latest_session_for_peer(

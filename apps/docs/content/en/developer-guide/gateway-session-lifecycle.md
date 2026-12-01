@@ -686,6 +686,41 @@ Resource eviction removes the cached agent and commits memory before soft-releas
 clients. Full `_cleanup_agent_resources(agent)` teardown is reserved for actual
 conversation boundaries and shutdown.
 
+### Receipt-Safe Hot/Cold Local Routing Tier
+
+Finite local automation sessions (`cron`, `oneshot`, `kanban`) keep a local creation receipt
+and are therefore never dropped by `prune_old_entries` (#140642). To keep `SessionStore._entries`,
+full-save serialization, and `sessions.json` bounded on long-lived gateways, `gateway_routing`
+in the launch `state.db` partitions routes into two scopes per `sessions_dir`:
+
+- **Hot scope (`<sessions_dir>`):** Loaded into `SessionStore._entries` and mirrored to
+  `sessions.json`.
+- **Cold scope (`cold:<sessions_dir>`):** Never loaded into `_entries` or written to
+  `sessions.json`; accessed strictly by O(1) primary-key lookup or `idx_gateway_routing_target`.
+
+Housekeeping periodically runs `SessionStore.demote_cold_local_routes(local_route_cold_after_seconds)`
+(hourly in steady state, every 5 minutes while a backlog remains). A local DM route is demoted
+only when:
+
+- Its owning profile DB verifies `local_demotion_eligible(...)`: unretired, valid receipt whose
+  `policy.source` is in `{"cron", "oneshot", "kanban"}`, validated lineage matching the current
+  target, ended session (`end_reason != "compression"`) older than `local_route_cold_after_seconds`,
+  no pending admissions, no active workers, no active transcript write leases or compression locks,
+  no pending viewer close, and no active `heartbeat:` / `loop:` / `goal:` metadata.
+- The route is not active in memory (`active_turn_token`, `suspended`, `resume_pending`,
+  `_rows_pending`, `_inflight_sessions`, active background processes, or pinned in any served
+  authority).
+- An atomic single-DB CAS move (`demote_routing_entries`) matches the exact hot JSON and passes
+  `NOT ROUTE_RETIRED_SQL`; concurrent hot edits abort demotion or re-persist hot immediately.
+
+Demotion never modifies `sessions` rows, creation receipts, or `scope=''` authority rows.
+Read-only lookups (`lookup_by_session_key`, `peek_session_id`, `resolve_session_id_for_key`,
+`peek_cold_local_entry`) read `cold:<scope>` without promoting; mutators and `get_or_create_session`
+atomically promote cold routes back to hot scope with full mutable-field parity (`yolo`,
+`model_override`, `prompt_pin`, `metadata`, `transport_profile`, `display_name`). Local DM misses
+always fail closed (`AuthorityRefusal`) when the owning profile DB reports a retired, refused,
+orphaned, or unreachable binding, never minting a stray replacement ID.
+
 ---
 
 ## Appendix: Key Configuration
@@ -695,6 +730,7 @@ conversation boundaries and shutdown.
 | `group_sessions_per_user` | `bool` | `true` | Isolate group/channel sessions per user |
 | `thread_sessions_per_user` | `bool` | `false` | Isolate thread sessions per user |
 | `session_store_max_age_days` | `int` | `90` | Hourly, drop routing entries idle longer than N days (0=disabled); `config.yaml` top level or `gateway.session_store_max_age_days` |
+| `local_route_cold_after_seconds` | `int` | `86400` | Demote eligible idle local automation routes to cold scope after N seconds (0=disabled) |
 | `agent.gateway_auto_continue_freshness` | `int` | `3600` | Seconds for resume freshness window |
 | `agent.gateway_timeout` | `int` | `1800` | Agent turn timeout (30 min default) |
 | `agent.agent_cache.max_size` | `int` | `128` | LRU entry cap on cached AIAgents |

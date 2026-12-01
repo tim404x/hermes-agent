@@ -11,7 +11,7 @@ import copy
 import json
 import sqlite3
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Optional
 
@@ -19,6 +19,7 @@ from persistence import AuthorityRefusal, PermanentStoreError, ProfileScope, Pro
 from persistence.authority.bindings import (
     BindingMarks,
     LegacyAdoptionScan,
+    LocalBindingStatus,
     LocalLineage,
     NewSessionBinding,
     ReservedBinding,
@@ -460,6 +461,157 @@ class InMemorySessionBindingRepository(ApiBindingVerbs, LineageWriteVerbs):
             return
         if not native_transport:
             raise ProofRejected("session", sid)
+
+    def _has_demotion_blockers(self, authority: dict, sessions: dict, owner_sid: str, ids: tuple[str, ...]) -> bool:
+        from .._lease_fence import lease_guarded
+        from ..housekeeping.state_meta import state_meta_table
+        from .mutation_commands import VIEWER_CLOSE_PREFIX
+
+        if any(a.get("target_session_id") in ids and a["status"] in ("queued", "started", "unknown") for a in authority["admissions"].values()):
+            return True
+        if any(w.get("session_id") in ids and w["status"] in ("registered", "running", "unknown") for w in authority["workers"].values()):
+            return True
+        if VIEWER_CLOSE_PREFIX + owner_sid in authority["meta"]:
+            return True
+        sm = state_meta_table(self._backend, self._backend.scope)
+        for sid in ids:
+            if any(str(sm.get(prefix + sid) or "").strip() for prefix in ("heartbeat:", "loop:", "goal:")):
+                return True
+            if (sessions.get(sid) or {}).get("end_reason") != "compression" and lease_guarded(self._backend, self._backend.scope, SessionId(sid)):
+                return True
+        return False
+
+    @staticmethod
+    def _receipt_entry_valid(receipt: Any, owner_sid: str, route: str) -> bool:
+        if not isinstance(receipt, dict) or receipt.get("session_id") != owner_sid or receipt.get("route") != route:
+            return False
+        entry, policy = receipt.get("entry"), receipt.get("policy")
+        principal_id = receipt.get("principal_id")
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(policy, dict)
+            or not isinstance(principal_id, str)
+            or not principal_id
+            or not isinstance(entry.get("session_id"), str)
+            or not entry["session_id"]
+            or entry.get("session_key") != route
+        ):
+            return False
+        origin = entry.get("origin")
+        return (
+            isinstance(origin, dict)
+            and origin.get("platform") == "local"
+            and origin.get("chat_id") == owner_sid
+            and origin.get("chat_type") == "dm"
+            and origin.get("user_id") == principal_id
+        )
+
+    def local_demotion_eligible(
+        self,
+        owner_session_id: SessionId,
+        *,
+        route: str,
+        expected_target_id: SessionId,
+        ended_before: float,
+        allowed_sources: Collection[str],
+    ) -> bool:
+        from .bindings_lineage import routed_entry
+
+        owner_sid, target_sid = str(owner_session_id), str(expected_target_id)
+        if not owner_sid or not route or not target_sid or not allowed_sources:
+            return False
+        authority = self._state().snapshot
+        tables = self._backend.scope_store(self._backend.scope)
+        meta, sessions = authority["meta"], tables.setdefault("sessions", {})
+        ids = (owner_sid,) if owner_sid == target_sid else (owner_sid, target_sid)
+        if any(sid in authority["retired"] for sid in ids):
+            return False
+        saved = meta.get(RECEIPT_PREFIX + owner_sid)
+        if saved is None:
+            return False
+        try:
+            receipt = decode(saved)
+        except (TypeError, ValueError):
+            return False
+        if not self._receipt_entry_valid(receipt, owner_sid, route):
+            return False
+        entry, policy = receipt["entry"], receipt["policy"]
+        if entry["session_id"] != target_sid or policy.get("source") not in allowed_sources:
+            return False
+        try:
+            if validate_local_lineage(self._backend, self._backend.scope, meta, sessions, receipt) != target_sid:
+                return False
+            if routed_entry(tables, route, target_sid) is None:
+                return False
+        except (AuthorityRefusal, KeyError, TypeError, ValueError):
+            return False
+        row = sessions.get(target_sid)
+        if row is None or (row.get("session_key"), row.get("chat_id"), row.get("user_id")) != (route, owner_sid, receipt["principal_id"]):
+            return False
+        ended_at = row.get("ended_at")
+        if ended_at is None or row.get("end_reason") == "compression":
+            return False
+        ended_ts = ended_at.timestamp() if isinstance(ended_at, datetime) else float(ended_at)
+        if ended_ts > float(ended_before):
+            return False
+        return not self._has_demotion_blockers(authority, sessions, owner_sid, ids)
+
+    def local_binding_status(self, owner_session_id: SessionId, *, route: str) -> LocalBindingStatus:
+        from .bindings_lineage import routed_entry
+
+        owner_sid = str(owner_session_id)
+        if not owner_sid or not route:
+            return LocalBindingStatus(kind="absent")
+        authority = self._state().snapshot
+        tables = self._backend.scope_store(self._backend.scope)
+        meta, sessions = authority["meta"], tables.setdefault("sessions", {})
+        if owner_sid in authority["retired"]:
+            return LocalBindingStatus(kind="retired")
+        saved = meta.get(RECEIPT_PREFIX + owner_sid)
+        if saved is None:
+            scope_route = tables.get("routing", {}).get("", {}).get(route)
+            if scope_route is not None:
+                try:
+                    parsed = json.loads(scope_route.text(route))
+                    target = parsed.get("session_id") if isinstance(parsed, dict) else None
+                except (TypeError, ValueError):
+                    target = None
+                if isinstance(target, str) and target and target in authority["retired"]:
+                    return LocalBindingStatus(kind="retired")
+                return LocalBindingStatus(kind="refused")
+            if LEGACY_PREFIX + owner_sid in meta:
+                return LocalBindingStatus(kind="refused")
+            return LocalBindingStatus(kind="absent")
+        try:
+            receipt = decode(saved)
+        except (TypeError, ValueError):
+            return LocalBindingStatus(kind="refused")
+        if not self._receipt_entry_valid(receipt, owner_sid, route):
+            return LocalBindingStatus(kind="refused")
+        entry = receipt["entry"]
+        target_id = entry["session_id"]
+        check_ids = {target_id}
+        raw_lineage = receipt.get("lineage")
+        if isinstance(raw_lineage, list):
+            check_ids.update(sid for sid in raw_lineage if isinstance(sid, str) and sid)
+        if any(sid in authority["retired"] for sid in check_ids):
+            return LocalBindingStatus(kind="retired")
+        try:
+            tip = validate_local_lineage(self._backend, self._backend.scope, meta, sessions, receipt)
+            if routed_entry(tables, route, tip) is None:
+                return LocalBindingStatus(kind="refused")
+        except (AuthorityRefusal, KeyError, TypeError, ValueError):
+            return LocalBindingStatus(kind="refused")
+        row = sessions.get(tip)
+        if row is None or (row.get("session_key"), row.get("chat_id"), row.get("user_id")) != (route, owner_sid, receipt["principal_id"]):
+            return LocalBindingStatus(kind="refused")
+        lineage = tuple(SessionId(sid) for sid in receipt.get("lineage", [owner_sid]))
+        return LocalBindingStatus(
+            kind="valid",
+            target_id=SessionId(tip),
+            entry=copy.deepcopy(entry),
+            lineage=lineage,
+        )
 
 
 register_repository("bindings", InMemorySessionBindingRepository, {"receipted_writes": True})

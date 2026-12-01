@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
+from gateway.session_cold_routes import _parse_local_dm_owner_id
+
 PROMPT_PIN_VERSION = 1
 
 
@@ -77,9 +79,18 @@ class SessionPromptPinMixin:
             if expected_session_id is not None and current.session_id != expected_session_id:
                 return False
             current.prompt_pin = cleaned
+            bump = getattr(self, "_bump_route_epoch_locked", None)
+            if bump is not None:
+                bump(session_key)
             return True
 
-        return self._persist_entry_candidate(session_key, _prepare, _publish)
+        if self._persist_entry_candidate(session_key, _prepare, _publish):
+            return True
+        if _parse_local_dm_owner_id(session_key) is not None:
+            resolver = getattr(self, "_resolve_cold_local_route", None)
+            if callable(resolver) and resolver(session_key, promote=True, fail_closed=False) is not None:
+                return self._persist_entry_candidate(session_key, _prepare, _publish)
+        return False
 
     def get_prompt_pin(
         self, session_key: str, *, expected_session_id: Optional[str] = None,
@@ -88,8 +99,14 @@ class SessionPromptPinMixin:
         self._ensure_loaded()
         with self._lock:
             entry = self._entries.get(session_key)
-            if entry is None:
-                return None
-            if expected_session_id is not None and entry.session_id != expected_session_id:
-                return None
-            return dict(entry.prompt_pin) if entry.prompt_pin else None
+            if entry is not None:
+                if expected_session_id is not None and entry.session_id != expected_session_id:
+                    return None
+                return dict(entry.prompt_pin) if entry.prompt_pin else None
+        if _parse_local_dm_owner_id(session_key) is not None:
+            resolver = getattr(self, "_resolve_cold_local_route", None)
+            if callable(resolver):
+                cold = resolver(session_key, promote=False, fail_closed=False)
+                if cold is not None and (expected_session_id is None or cold.session_id == expected_session_id):
+                    return dict(cold.prompt_pin) if cold.prompt_pin else None
+        return None
