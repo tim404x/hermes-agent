@@ -8,11 +8,12 @@ Validation order: the client-request and encoding checks precede the epoch; the 
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
 from persistence import AuthorityRefusal, FenceStale, SessionId, StaleFenceKind, TurnLeaseLost
-from persistence.authority.bindings import NewSessionBinding
+from persistence.authority.bindings import LocalBindingStatus, NewSessionBinding, local_session_id
 from persistence.conversation.sessions import NewSession
 from tests.contracts._reference._authority import InjectedFailure, authority_state
 from tests.contracts._reference.authority.bindings import BETWEEN_ROUTE_AND_RECEIPT, BETWEEN_SESSION_AND_ROUTE
@@ -364,3 +365,162 @@ def test_legacy_arm_refusals(backend, scope_a):
     store_a.coordination.release_turn_lease(session_id=SessionId("old-2"), holder="live")
     assert store_a.sessions.get(SessionId("old-2")).session_key is None
     assert store_a.bindings.reserve(epoch=epoch, binding=_legacy("old-2"), owner=None).created is True
+
+
+# ── cold-tier binding eligibility and status ─────────────────────────────────
+
+
+def _derived_binding(
+    *,
+    profile_id: str = "default",
+    principal_id: str = "user-1",
+    request_id: str = "cron:job-1:exec-1",
+    source: str = "cron",
+) -> NewSessionBinding:
+    sid = local_session_id(profile_id, principal_id, request_id)
+    route = f"agent:main:local:dm:{sid}"
+    return make_binding(
+        str(sid),
+        route=route,
+        principal_id=principal_id,
+        request_id=request_id,
+        profile_id=profile_id,
+        policy={"source": source},
+        created_source=source,
+    )
+
+
+def test_local_demotion_eligible_and_exclusions(backend, scope_a):
+    import time
+
+    store = backend.open(scope_a)
+    epoch = begin(store)
+    binding = _derived_binding(request_id="cron:job-elig:exec-1", source="cron")
+    store.bindings.reserve(epoch=epoch, binding=binding, owner=None)
+    sid, route = binding.session_id, binding.route
+    allowed = frozenset({"cron", "oneshot", "kanban"})
+
+    # Open session is ineligible.
+    assert store.bindings.local_demotion_eligible(
+        sid, route=route, expected_target_id=sid, ended_before=time.time() + 3600, allowed_sources=allowed,
+    ) is False
+
+    # End the session -> eligible once ended_at <= ended_before.
+    assert store.bindings.end_idle(epoch=epoch, session_id=sid, target_id=sid, reason="idle") == 1
+    assert store.bindings.local_demotion_eligible(
+        sid, route=route, expected_target_id=sid, ended_before=time.time() - 3600, allowed_sources=allowed,
+    ) is False
+    assert store.bindings.local_demotion_eligible(
+        sid, route=route, expected_target_id=sid, ended_before=time.time() + 60, allowed_sources=allowed,
+    ) is True
+    # Wrong source excluded.
+    assert store.bindings.local_demotion_eligible(
+        sid, route=route, expected_target_id=sid, ended_before=time.time() + 60, allowed_sources=frozenset({"kanban"}),
+    ) is False
+
+    # Active turn lease / compression lock / heartbeat meta / viewer close / queued admission each exclude.
+    assert store.coordination.try_acquire_turn_lease(session_id=sid, holder="h1", ttl_seconds=300.0) is True
+    assert store.bindings.local_demotion_eligible(
+        sid, route=route, expected_target_id=sid, ended_before=time.time() + 60, allowed_sources=allowed,
+    ) is False
+    store.coordination.release_turn_lease(session_id=sid, holder="h1")
+
+    assert store.coordination.try_acquire_compression_lock(session_id=sid, holder="c1", ttl_seconds=300.0) is True
+    assert store.bindings.local_demotion_eligible(
+        sid, route=route, expected_target_id=sid, ended_before=time.time() + 60, allowed_sources=allowed,
+    ) is False
+    store.coordination.release_compression_lock(session_id=sid, holder="c1")
+
+    store.state_meta.set(f"heartbeat:{sid}", '{"status":"active"}')
+    assert store.bindings.local_demotion_eligible(
+        sid, route=route, expected_target_id=sid, ended_before=time.time() + 60, allowed_sources=allowed,
+    ) is False
+    store.state_meta.set(f"heartbeat:{sid}", "")
+
+    store.runtime.store_viewer_close(epoch, session_id=sid, record="{}")
+    assert store.bindings.local_demotion_eligible(
+        sid, route=route, expected_target_id=sid, ended_before=time.time() + 60, allowed_sources=allowed,
+    ) is False
+    assert store.runtime.forget_viewer_close(epoch, session_id=sid, record="{}") is True
+
+    # Queued admission excludes demotion until settled/cancelled.
+    adm, _ = store.admissions.admit(
+        epoch=epoch, principal_id="user-1", session_id=sid, request_id="req-adm-1",
+        payload={"text": "hi"},
+    )
+    assert store.bindings.local_demotion_eligible(
+        sid, route=route, expected_target_id=sid, ended_before=time.time() + 60, allowed_sources=allowed,
+    ) is False
+    store.admissions.cancel(epoch=epoch, admission_id=adm.admission_id)
+
+    assert store.bindings.local_demotion_eligible(
+        sid, route=route, expected_target_id=sid, ended_before=time.time() + 60, allowed_sources=allowed,
+    ) is True
+
+
+def test_local_binding_status_valid_absent_retired_and_orphan(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = begin(store)
+    missing_sid = SessionId("local-missing-001")
+    assert store.bindings.local_binding_status(
+        missing_sid, route=f"agent:main:local:dm:{missing_sid}",
+    ) == LocalBindingStatus(kind="absent")
+
+    binding = _derived_binding(request_id="cron:job-status:exec-1", source="cron")
+    store.bindings.reserve(epoch=epoch, binding=binding, owner=None)
+    status = store.bindings.local_binding_status(binding.session_id, route=binding.route)
+    assert status.kind == "valid"
+    assert status.target_id == binding.session_id
+    assert status.lineage == (binding.session_id,)
+    assert status.entry is not None and status.entry["session_id"] == binding.session_id
+
+    # Deleting the session retires the binding -> kind == "retired".
+    store.sessions.delete(binding.session_id, media_root=MEDIA_ROOT)
+    assert store.bindings.local_binding_status(binding.session_id, route=binding.route).kind == "retired"
+
+    # Orphaned scope='' route with no receipt -> kind == "refused".
+    orphan_sid = SessionId("local-orphan-001")
+    orphan_route = f"agent:main:local:dm:{orphan_sid}"
+    store.routing.upsert_routing_entry(orphan_route, json.dumps({"session_id": str(orphan_sid)}), routing_scope="")
+    assert store.bindings.local_binding_status(orphan_sid, route=orphan_route).kind == "refused"
+
+    # Well-formed receipt with mismatched inner entry.session_key or entry.origin -> refused & ineligible.
+    bad_binding = _derived_binding(request_id="cron:job-bad-inner:exec-1", source="cron")
+    store.bindings.reserve(epoch=epoch, binding=bad_binding, owner=None)
+    store.sessions.end(bad_binding.session_id, reason="cron_complete")
+    receipt_key = f"gateway.local_policy.v1:{bad_binding.session_id}"
+    raw_receipt = store.state_meta.get(receipt_key)
+    if raw_receipt is None:
+        # In-memory reference stores receipts under authority_state meta with RECEIPT_PREFIX ('binding:').
+        from tests.contracts._reference.authority.bindings_lineage import RECEIPT_PREFIX
+        ref_key = f"{RECEIPT_PREFIX}{bad_binding.session_id}"
+        auth_meta = authority_state(backend, scope_a).snapshot["meta"]
+        stored = auth_meta.get(ref_key)
+        assert stored is not None
+        raw_receipt = json.dumps(stored) if isinstance(stored, dict) else stored
+        set_receipt = lambda val: auth_meta.__setitem__(ref_key, json.loads(val) if isinstance(stored, dict) else val)
+    else:
+        set_receipt = lambda val: store.state_meta.set(receipt_key, val)
+    tampered_key = json.loads(raw_receipt)
+    tampered_key["entry"]["session_key"] = "agent:main:local:dm:wrong-route"
+    set_receipt(json.dumps(tampered_key))
+    assert store.bindings.local_binding_status(bad_binding.session_id, route=bad_binding.route).kind == "refused"
+    assert store.bindings.local_demotion_eligible(
+        bad_binding.session_id,
+        route=bad_binding.route,
+        expected_target_id=bad_binding.session_id,
+        ended_before=time.time() + 60,
+        allowed_sources=("cron",),
+    ) is False
+
+    tampered_origin = json.loads(raw_receipt)
+    tampered_origin["entry"]["origin"]["user_id"] = "other-user"
+    set_receipt(json.dumps(tampered_origin))
+    assert store.bindings.local_binding_status(bad_binding.session_id, route=bad_binding.route).kind == "refused"
+    assert store.bindings.local_demotion_eligible(
+        bad_binding.session_id,
+        route=bad_binding.route,
+        expected_target_id=bad_binding.session_id,
+        ended_before=time.time() + 60,
+        allowed_sources=("cron",),
+    ) is False

@@ -9,7 +9,7 @@ from math import inf
 
 from persistence.authority.vocabulary import RETRY_HORIZON_S
 from persistence.core.errors import StoreContention
-from persistence.gateway.routing import route_namespace
+from persistence.gateway.routing import cold_routing_scope, is_cold_routing_scope, route_namespace
 
 from ..conversation._store.retirement import RETIRED_PREFIX
 from ._revision import ROUTE_FENCE_PREFIX, revision, verified_schema
@@ -126,6 +126,12 @@ class _Delta:
         conn.executemany('DELETE FROM gateway_routing WHERE scope=? AND session_key=?',
                          ((self.scope, key) for key in self.drops))
         conn.executemany(_PUT, ((self.scope, key, text, now) for key, text in self.puts.items()))
+        if not is_cold_routing_scope(self.scope):
+            cold = cold_routing_scope(self.scope)
+            cold_drops = set(self.puts) | self.retired
+            if cold_drops:
+                conn.executemany('DELETE FROM gateway_routing WHERE scope=? AND session_key=?',
+                                 ((cold, key) for key in cold_drops))
         return True
 
 

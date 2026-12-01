@@ -12,10 +12,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Optional, Protocol, runtime_checkable
+from typing import Literal, Optional, Protocol, runtime_checkable
 
 from ..core.identity import JsonValue, SessionId
 from .admissions import AdmissionGate
@@ -25,6 +25,8 @@ __all__ = [
     "ApiBinding",
     "BindingMarks",
     "LegacyAdoptionScan",
+    "LocalBindingKind",
+    "LocalBindingStatus",
     "LocalLineage",
     "NewApiBinding",
     "NewSessionBinding",
@@ -182,6 +184,19 @@ class ReservedBinding:
 
     binding: SessionBinding
     created: bool
+
+
+LocalBindingKind = Literal["valid", "absent", "retired", "refused"]
+
+
+@dataclass(frozen=True, slots=True)
+class LocalBindingStatus:
+    """Authoritative binding verdict for a local DM route on its owning profile store."""
+
+    kind: LocalBindingKind
+    target_id: Optional[SessionId] = None
+    entry: Optional[Mapping[str, JsonValue]] = None
+    lineage: tuple[SessionId, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,4 +370,20 @@ class SessionBindingRepository(Protocol):
 
     def boot_session_ids(self) -> list[SessionId]:
         """The receipt ids boot restores, in one read (gateway/session_local_recovery.py:366-371, :412-417): the receipt's target row is open, missing or ended by compression, or the receipt's id has a queued, started or unknown admission, or a stored viewer close. A receipt that does not decode names no target row, so it is kept. Order unspecified."""
+        ...
+
+    def local_demotion_eligible(
+        self,
+        owner_session_id: SessionId,
+        *,
+        route: str,
+        expected_target_id: SessionId,
+        ended_before: float,
+        allowed_sources: Collection[str],
+    ) -> bool:
+        """One read snapshot: True only when ``owner_session_id`` on ``route`` is unretired, receipt-backed with a source in ``allowed_sources``, validated lineage tip ``expected_target_id`` matching ``scope=''`` and the session row, ended (not by compression) at or before ``ended_before``, with no pending admissions, active workers, live transcript leases/compression locks, persisted viewer closes, or non-empty ``heartbeat:``/``loop:``/``goal:`` entries."""
+        ...
+
+    def local_binding_status(self, owner_session_id: SessionId, *, route: str) -> LocalBindingStatus:
+        """One read snapshot classifying ``owner_session_id`` on ``route`` as ``valid``, ``absent``, ``retired``, or ``refused``."""
         ...
