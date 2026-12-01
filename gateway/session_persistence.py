@@ -175,9 +175,12 @@ class SessionPersistenceMixin:
         """Drop *keys* from the live index AND the held rows: a held copy left behind is written back by
         the next full save, so the route outlives its removal. Lock held."""
         held = getattr(self, "_unparsed_routes", None) or {}
+        bump = getattr(self, "_bump_route_epoch_locked", None)
         for key in keys:
             self._entries.pop(key, None)
             held.pop(key, None)
+            if bump is not None:
+                bump(key)
 
     def fence_retired_routes(self, session_ids, *, namespace, expiring=()) -> None:
         """Durably retire *session_ids* in the routing index's own database (fences + route
@@ -376,7 +379,8 @@ class SessionPersistenceMixin:
     def _owner_key_for_session_id(self, session_id: Optional[str]) -> Optional[str]:
         """The routing key that owns *session_id*, or None. The published index is authoritative;
         ``_session_owner_hints`` covers the window where ownership is proven but routing not yet
-        published. Deliberately lock-free: several callers already hold ``_lock``."""
+        published, and cold-scope lookup covers demoted local routes. Deliberately lock-free:
+        several callers already hold ``_lock``."""
         if not session_id:
             return None
         try:
@@ -385,7 +389,14 @@ class SessionPersistenceMixin:
                     return entry.session_key
         except Exception:
             pass  # bare stores / foreign entry objects in suites
-        return (getattr(self, "_session_owner_hints", None) or {}).get(session_id)
+        hint = (getattr(self, "_session_owner_hints", None) or {}).get(session_id)
+        if hint is not None:
+            return hint
+        cold_lookup = getattr(self, "_cold_owner_key_for_session_id", None)
+        if callable(cold_lookup):
+            cold_key = cold_lookup(session_id)
+            return str(cold_key) if isinstance(cold_key, str) and cold_key else None
+        return None
 
     def _persistence_for_session_id(self, session_id: Optional[str]):
         """The storage interface handle on the store holding *session_id*'s row (owner from the index or a
@@ -784,6 +795,38 @@ class SessionPersistenceMixin:
         same key wins). Lock held."""
         return {**deepcopy(getattr(self, "_unparsed_routes", None) or {}), **self._entries_as_dicts()}
 
+    def _apply_cold_transitions_to_snapshot(self, data: dict[str, Any], generation: int) -> dict[str, Any]:
+        """Reconcile in-flight cold demotions and promotions against a full-save snapshot. ``_save_lock`` held."""
+        cold_demoted = getattr(self, "_cold_demoted_entries", None)
+        cold_promoted = getattr(self, "_cold_promoted_pending", None)
+        if not cold_demoted and not cold_promoted:
+            return data
+        data = dict(data)
+        if cold_demoted:
+            for key, (expected_dict, popped_gen) in list(cold_demoted.items()):
+                if popped_gen is not None and generation > popped_gen:
+                    cold_demoted.pop(key, None)
+                elif key in data:
+                    if data[key] == expected_dict:
+                        data.pop(key, None)
+                    else:
+                        cold_demoted.pop(key, None)
+        if cold_promoted:
+            for key, (entry_json, pub_gen) in list(cold_promoted.items()):
+                if pub_gen is not None and generation > pub_gen:
+                    cold_promoted.pop(key, None)
+                elif key not in data:
+                    data[key] = json.loads(entry_json)
+        return data
+
+    def _prune_completed_cold_transitions(self, generation: int) -> None:
+        """Drop cold-transition markers superseded by *generation*. ``_save_lock`` held."""
+        for attr in ("_cold_demoted_entries", "_cold_promoted_pending"):
+            cache = getattr(self, attr, None)
+            if cache:
+                for key in [k for k, (_, pgen) in cache.items() if pgen is not None and pgen <= generation]:
+                    del cache[key]
+
     def _persist_routing_data(self, data: dict[str, Any], generation: int) -> None:
         """Serialize all whole-index writers through one durable write lock."""
         with self._lazy("_save_lock", threading.Lock):
@@ -797,6 +840,7 @@ class SessionPersistenceMixin:
                     merged.pop(key, None)
                 merged.update((key, value) for key, value in data.items() if fallback.get(key) != value)
                 data = merged
+            data = self._apply_cold_transitions_to_snapshot(data, generation)
             # Fold in fast upserts numbered above this snapshot: they were serialized after us and
             # a delayed full rewrite must not regress them.
             fast_persisted = getattr(self, "_fast_persisted_entries", None)
@@ -818,6 +862,7 @@ class SessionPersistenceMixin:
             if fast_persisted:
                 for key in [k for k, (rev, _) in fast_persisted.items() if rev <= generation]:
                     del fast_persisted[key]
+            self._prune_completed_cold_transitions(generation)
 
     def _save_generation(self, data, puts, deletes, baseline):
         write_mirror = getattr(self, '_write_sessions_json', True)
@@ -918,6 +963,8 @@ class SessionPersistenceMixin:
                     fast_persisted[session_key] = (revision, entry_json)
                     self._lazy('_routing_baseline', dict)[session_key] = json.loads(entry_json)
                     getattr(self, '_routing_original', {}).pop(session_key, None)
+                    getattr(self, '_cold_demoted_entries', {}).pop(session_key, None)
+                    getattr(self, '_cold_promoted_pending', {}).pop(session_key, None)
                 return
             except Exception as exc:
                 logger.warning(
