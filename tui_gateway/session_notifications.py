@@ -474,7 +474,7 @@ def _notif_gateway_owns_heartbeat(session: dict, session_key: str) -> bool:
     try:
         with _session_db(session) as db, _persistence_for(db) as own, _persistence_for(_get_db()) as launch:
             for store in {id(p): p for p in (own, launch) if p is not None}.values():
-                if (entry := store.routing.routing_entry_for_session(session_key)) is not None:
+                if (entry := store.routing.routing_entry_for_session(session_key, hot_only=True)) is not None:
                     return bool(entry.get("origin")) and not entry.get("suspended")
         return False
     except Exception:
@@ -762,7 +762,8 @@ def _kb_poll_sub(_kb, conn, slug: str, sub: dict, delivery: dict | None = None, 
             entries.append((ev.id, None))
             continue
         diagnostic = diagnostic_event(ev)
-        if delivery is not None and (ev.id > sub.get("last_ping_event_id", 0) or bool(cid)):
+        due_replay = bool(cid) and ev.id <= sub.get("last_event_id", 0)
+        if delivery is not None and (ev.id > sub.get("last_ping_event_id", 0) or due_replay):
             accepted_ping = True
             def _emit_ping():
                 nonlocal accepted_ping

@@ -117,3 +117,133 @@ def test_gateway_10k_competing_writers(tmp_path, monkeypatch, mode):
         assert len(result) == 10_000 and json.loads(result['agent:main:peer:2'])['last_prompt_tokens'] == 20
     finally:
         store.close_all_db_handles()
+
+
+@pytest.mark.parametrize('mode', ['wal', 'delete'])
+def test_gateway_local_cold_tier_competing_writers(tmp_path, monkeypatch, mode):
+    """Real receipt-backed local routes with mirror enabled: demoting idle automation routes shrinks
+    the hot index, sessions.json mirror, serialization work, and save latency under competing traffic."""
+    from datetime import timedelta
+
+    from persistence import SessionId
+    from persistence.authority.bindings import NewSessionBinding, local_session_id
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    if mode == 'delete':
+        monkeypatch.setattr(_holder, 'apply_wal_with_fallback', lambda conn, **_: conn.execute('PRAGMA journal_mode=DELETE').fetchone()[0])
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig(write_sessions_json=True))
+    try:
+        store._ensure_loaded()
+        db = store.persistence
+        assert db is not None
+        holder = raw_holder(db)
+        assert holder._conn.execute('PRAGMA journal_mode').fetchone()[0] == mode
+        epoch = db.runtime.begin_epoch(instance_id='bench-local-cold')
+        now = datetime.now(UTC)
+        old_dt = now - timedelta(days=2)
+        old_ts = time.time() - 2 * 86400.0
+        n_cold, n_hot = 400, 40
+        sample_origin = None
+        sample_sid = None
+        for idx in range(n_cold + n_hot):
+            is_cold = idx < n_cold
+            sid = local_session_id(str(tmp_path), 'owner', f'local-bench-{idx}')
+            route = f'agent:main:local:dm:{sid}'
+            origin = SessionSource(Platform.LOCAL, chat_id=sid, chat_type='dm', user_id='owner')
+            dt = old_dt if is_cold else now
+            entry = SessionEntry(
+                route, sid, dt, dt, origin=origin,
+                yolo=(False if idx == 0 else None),
+                model_override=({'model': 'custom/m', 'provider': 'openai'} if idx == 0 else None),
+                prompt_pin={'version': 1, 'context_prompt': 'p' * 2048, 'context_key': 'k', 'redact_pii': False},
+            )
+            binding = NewSessionBinding(
+                profile_id=str(tmp_path),
+                principal_id='owner',
+                request_id=f'local-bench-{idx}',
+                session_id=SessionId(sid),
+                route=route,
+                entry=entry.to_dict(),
+                policy={'source': 'cron' if is_cold else 'cli', 'model': 'm', 'cwd': '/w', 'request_json': '{}'},
+                created_source='cron' if is_cold else 'cli',
+            )
+            db.bindings.reserve(epoch=epoch, binding=binding, owner=None)
+            if is_cold:
+                db.sessions.end(SessionId(sid), reason='cron_complete')
+                holder._write_sql('UPDATE sessions SET ended_at=? WHERE id=?', (old_ts, sid))
+            store._entries[route] = entry
+            if idx == 0:
+                sample_origin, sample_sid = origin, sid
+        store._save_entries()
+        mirror_path = tmp_path / 'sessions' / 'sessions.json'
+        before_bytes = mirror_path.stat().st_size
+        assert len(store._entries) == n_cold + n_hot
+
+        # Demote the 400 old automation routes while keeping 40 interactive routes hot
+        demoted = store.demote_cold_local_routes(86400, batch_size=64, max_batches=16)
+        assert demoted == n_cold
+        assert len(store._entries) == n_hot
+        after_bytes = mirror_path.stat().st_size
+        assert after_bytes < before_bytes * 0.25
+
+        # Competing writers (upsert + admit + retire) alongside bounded full saves
+        for idx in range(8):
+            seed_session(db, f'admit-local-{idx}', 'api_server')
+        mutex = _holder.writer_mutex_until
+        local = threading.local()
+        holds, blocks, writes = (defaultdict(list) for _ in range(3))
+
+        @contextmanager
+        def timed_mutex(*args, **kwargs):
+            op = getattr(local, 'operation', 'other')
+            with mutex(*args, **kwargs):
+                start = time.perf_counter()
+                changed = holder._conn.total_changes
+                work = []
+                holder._conn.set_progress_handler(lambda: work.append(1), 128)
+                try:
+                    yield
+                finally:
+                    holder._conn.set_progress_handler(None, 0)
+                    blocks[op].append(len(work))
+                    writes[op].append(holder._conn.total_changes - changed)
+            holds[op].append((time.perf_counter() - start) * 1000)
+
+        stop, running = threading.Event(), threading.Event()
+        hot_key = next(iter(store._entries))
+
+        def traffic():
+            i = 0
+            while i < 40 and (not stop.is_set() or i < 8):
+                local.operation = 'upsert'
+                db.routing.upsert_routing_entry('direct', json.dumps({'session_id': f'd-{i}'}))
+                local.operation = 'admit'
+                db.admissions.admit(epoch=epoch, principal_id='tester', session_id=f'admit-local-{i % 8}',
+                                    request_id=f'req-local-{i}', payload={'text': str(i)})
+                local.operation = 'retire'
+                db.routing.fence_retired_routes([f'out-local-{i}'], namespace='other')
+                i += 1
+                running.set()
+
+        with monkeypatch.context() as m, ThreadPoolExecutor(max_workers=1) as pool:
+            m.setattr(_holder, 'writer_mutex_until', timed_mutex)
+            fut = pool.submit(traffic)
+            try:
+                assert running.wait(10) or fut.result()
+                for v in range(8):
+                    store._entries[hot_key].last_prompt_tokens = v + 1
+                    local.operation = 'save'
+                    store._save_entries()
+            finally:
+                stop.set()
+                fut.result(timeout=20)
+
+        assert len(holds['save']) == 8 and max(writes['save']) <= 3 and max(blocks['save']) < 16
+        # First touch on a cold route promotes with exact identity + mutable parity
+        assert sample_origin is not None and sample_sid is not None
+        promoted = store.get_or_create_session(sample_origin)
+        assert promoted.session_id == sample_sid
+        assert promoted.yolo is False
+        assert promoted.model_override == {'model': 'custom/m', 'provider': 'openai'}
+    finally:
+        store.close_all_db_handles()
