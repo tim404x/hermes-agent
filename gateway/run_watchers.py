@@ -29,6 +29,7 @@ from gateway.session_stall import (
 logger = logging.getLogger("gateway.run")
 
 _SESSION_STORE_PRUNE_INTERVAL = 3600.0  # once per hour
+_LOCAL_ROUTE_COLD_DEMOTE_INTERVAL = 3600.0  # hourly steady state; 5-min drain while backlog remains
 # Summaries running at once: each is a full-context LLM call, so a burst of due chats must not fan
 # out unbounded, but one slow summary must not hold every other chat past its window either.
 _CACHE_EXPIRY_CONCURRENCY = 3
@@ -101,6 +102,26 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
             except Exception as e:
                 logger.debug("SessionStore prune failed: %s", e)
             self._last_session_store_prune_ts = time.time()
+        # Demote eligible inactive local automation routes into the cold scope so _entries and
+        # sessions.json stay bounded without dropping receipt-backed identities (#140642).
+        cold_ts = getattr(self, "_last_local_route_cold_demote_ts", 0.0)
+        cold_backlog = bool(getattr(self, "_local_route_cold_demote_backlog", False))
+        if cold_backlog or (time.time() - cold_ts > _LOCAL_ROUTE_COLD_DEMOTE_INTERVAL):
+            try:
+                cold_after = int(getattr(self.config, "local_route_cold_after_seconds", 86400) or 0)
+                if cold_after > 0:
+                    n_cold = await self.async_session_store.demote_cold_local_routes(cold_after)
+                    self._local_route_cold_demote_backlog = bool(
+                        getattr(self.session_store, "_cold_demote_has_backlog", False)
+                    )
+                    if n_cold:
+                        logger.info("SessionStore cold demote: moved %d inactive local route(s) to cold scope", n_cold)
+                else:
+                    self._local_route_cold_demote_backlog = False
+            except Exception as e:
+                logger.debug("SessionStore cold demote failed: %s", e, exc_info=True)
+                self._local_route_cold_demote_backlog = False
+            self._last_local_route_cold_demote_ts = time.time()
         await self._warn_expiring_nous_grants()
 
     async def _warn_expiring_nous_grants(self) -> None:
