@@ -650,8 +650,12 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         derived = {}
         if session_key:
             try:
-                self.session_store._ensure_loaded()
-                entry = self.session_store._entries.get(session_key)
+                lookup = getattr(self.session_store, "lookup_by_session_key", None)
+                if callable(lookup):
+                    entry = lookup(session_key)
+                else:
+                    self.session_store._ensure_loaded()
+                    entry = self.session_store._entries.get(session_key)
                 if entry and getattr(entry, "origin", None):
                     return self._restored_source(entry)
             except Exception as exc:
@@ -1085,8 +1089,12 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         if session_key:
             try:
                 session_store: SessionStore = cast(Any, self).session_store
-                await asyncio.to_thread(session_store._ensure_loaded)
-                entry = session_store._entries.get(session_key)
+                lookup = getattr(session_store, "lookup_by_session_key", None)
+                if callable(lookup):
+                    entry = await asyncio.to_thread(lookup, session_key)
+                else:
+                    await asyncio.to_thread(session_store._ensure_loaded)
+                    entry = session_store._entries.get(session_key)
             except Exception:
                 logger.debug("Completion route lookup failed for %s", session_key, exc_info=True)
                 return "retry", "", ""

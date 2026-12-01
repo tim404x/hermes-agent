@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone, UTC
 from typing import TYPE_CHECKING, Any, Optional
 
+from gateway.session_cold_routes import _parse_local_dm_owner_id
 from gateway.session_persistence import _apply_to_held_row, _held_row_entry
 from gateway.session_routing_state import SessionStoreHost
 from persistence.conversation.sessions import parse_model_config
@@ -182,13 +183,26 @@ class SessionLifecycleMixin(SessionStoreHost):
 
     def _update_entry(self, session_key: str, mutate) -> bool:
         """Apply ``mutate(entry)`` under ``_lock`` and full-save outside ``_lock``; False when the
-        entry is missing or *mutate* returned False (nothing to persist)."""
-        self._ensure_loaded()
-        with self._lock:
-            entry = self._entries.get(session_key)
-            if entry is None or mutate(entry) is False:
-                return False
-            save = None if self._state.awaits_db_reconcile else self._routing_save_locked()
+        entry is missing or *mutate* returned False (nothing to persist). Promotes a cold local DM on hot miss."""
+        for _attempt in range(2):
+            self._ensure_loaded()
+            with self._lock:
+                entry = self._entries.get(session_key)
+                if entry is not None:
+                    if mutate(entry) is False:
+                        return False
+                    bump = getattr(self, "_bump_route_epoch_locked", None)
+                    if bump is not None:
+                        bump(session_key)
+                    save = None if self._state.awaits_db_reconcile else self._routing_save_locked()
+                    break
+            if _attempt == 0 and _parse_local_dm_owner_id(session_key) is not None:
+                resolver = getattr(self, "_resolve_cold_local_route", None)
+                if callable(resolver) and resolver(session_key, promote=True, fail_closed=False) is not None:
+                    continue
+            return False
+        else:
+            return False
         if save is None:
             # Reconcile a recovered state.db off-lock first, so the full write keeps DB-only routes.
             self._ensure_loaded()
@@ -216,7 +230,13 @@ class SessionLifecycleMixin(SessionStoreHost):
         releasing it, if any returned True. Returns the count that did."""
         self._ensure_loaded()
         with self._lock:
-            changed = sum(1 for entry in self._entries.values() if mutate(entry))
+            bump = getattr(self, "_bump_route_epoch_locked", None)
+            changed = 0
+            for key, entry in self._entries.items():
+                if mutate(entry):
+                    changed += 1
+                    if bump is not None:
+                        bump(key)
             held = self._unparsed_routes
             for key, data in list(held.items()):  # a held row gets the verdict now, on disk too
                 updated = _apply_to_held_row(data, mutate)
@@ -260,6 +280,9 @@ class SessionLifecycleMixin(SessionStoreHost):
             current.active_turn_started_at = started_at
             if touched is not None:
                 current.updated_at = touched
+            bump = getattr(self, "_bump_route_epoch_locked", None)
+            if bump is not None:
+                bump(session_key)
             return True
 
         return self._persist_entry_candidate(session_key, _prepare, _publish)
@@ -271,7 +294,14 @@ class SessionLifecycleMixin(SessionStoreHost):
         token = uuid.uuid4().hex
         # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
         # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
-        return token if self._persist_turn_marker(session_key, token, datetime.now(UTC)) else None
+        if self._persist_turn_marker(session_key, token, datetime.now(UTC)):
+            return token
+        if _parse_local_dm_owner_id(session_key) is not None:
+            resolver = getattr(self, "_resolve_cold_local_route", None)
+            if callable(resolver) and resolver(session_key, promote=True, fail_closed=False) is not None:
+                if self._persist_turn_marker(session_key, token, datetime.now(UTC)):
+                    return token
+        return None
 
     def clear_turn_active(self, session_key: str, token: str) -> bool:
         """Compare-and-swap clear an active-turn marker; ``False`` when the entry disappeared or a
@@ -356,11 +386,13 @@ class SessionLifecycleMixin(SessionStoreHost):
 
     def prune_old_entries(self, max_age_days: int) -> int:
         """Drop routing entries idle (by ``updated_at``) for more than max_age_days; suspended
-        entries and entries with active background processes are kept. Only the key -> session_id
-        mapping is dropped (the transcript stays). ``max_age_days <= 0`` disables. Returns count."""
+        entries, entries with active background processes, and local receipt-backed routes (#140642)
+        are kept. Only the key -> session_id mapping is dropped (the transcript stays).
+        ``max_age_days <= 0`` disables. Returns count."""
         if max_age_days is None or max_age_days <= 0:
             return 0
         cutoff = _now() - timedelta(days=max_age_days)
+
         def _idle(key: str, entry: SessionEntry) -> bool:
             # The callback is keyed by session_key, NOT session_id.
             return (not entry.suspended and entry.updated_at < cutoff
@@ -368,11 +400,45 @@ class SessionLifecycleMixin(SessionStoreHost):
 
         self._ensure_loaded()
         with self._lock:
+            epochs = self._state.route_epochs
             held = self._unparsed_routes
-            removed_keys = [key for key, entry in list(self._entries.items()) if _idle(entry.session_key, entry)]
+            live_candidates = [
+                (key, entry, epochs.get(key, 0))
+                for key, entry in list(self._entries.items())
+                if _idle(entry.session_key, entry)
+            ]
             # A held route (platform not registered yet) expires on the same clock, or it outlives every peer.
-            removed_keys += [key for key, data in held.items()
-                             if key not in self._entries and _idle(key, _held_row_entry(data))]
+            held_candidates = [
+                key for key, data in list(held.items())
+                if key not in self._entries and _idle(key, _held_row_entry(data))
+            ]
+
+        # Phase 2 (no lock): skip receipt-backed local DM routes (#140642 — demotion handles them safely).
+        protected: set[str] = set()
+        receipt_check = getattr(self, "_is_receipt_protected_for_prune", None)
+        if callable(receipt_check):
+            for key, entry, _ in live_candidates:
+                if _parse_local_dm_owner_id(key) is not None and receipt_check(key, entry):
+                    protected.add(key)
+
+        # Phase 3 (lock): re-verify candidates are still idle and unchanged before dropping.
+        with self._lock:
+            epochs = self._state.route_epochs
+            held = self._unparsed_routes
+            removed_keys: list[str] = []
+            for key, entry_obj, epoch_0 in live_candidates:
+                if key in protected:
+                    continue
+                current = self._entries.get(key)
+                if (
+                    current is entry_obj
+                    and epochs.get(key, 0) == epoch_0
+                    and _idle(current.session_key, current)
+                ):
+                    removed_keys.append(key)
+            for key in held_candidates:
+                if key not in self._entries and key in held and _idle(key, _held_row_entry(held[key])):
+                    removed_keys.append(key)
             self._state.drop_routes_locked(removed_keys)
             save = self._routing_save_locked() if removed_keys else None
         if save is not None:
