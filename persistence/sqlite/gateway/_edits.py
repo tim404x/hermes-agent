@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from persistence.authority.vocabulary import RETRY_HORIZON_S
 from persistence.core.errors import StoreContention
-from persistence.gateway.routing import route_namespace
+from persistence.gateway.routing import cold_routing_scope, is_cold_routing_scope, route_namespace
 
 from ..conversation._store.retirement import RETIRED_PREFIX
 from ._delta import _Fences, _PUT
@@ -87,8 +87,21 @@ def _write_edits(conn, scope, puts, deletes, repairs, retired, stale, now):
     conn.executemany('DELETE FROM gateway_routing WHERE scope=? AND session_key=?', ((scope, key) for key in deletes))
     conn.executemany('DELETE FROM gateway_routing WHERE scope=? AND session_key=?', stale)
     conn.executemany(_PUT, ((scope, key, text, now) for key, text in puts.items() if key not in retired and key not in repairs))
-    conn.executemany('UPDATE gateway_routing SET updated_at=?,entry_json=? WHERE scope=? AND session_key=? AND entry_json=?',
-                     ((now, puts[key], scope, key, repairs[key]) for key in repairs if key in puts and key not in retired))
+    repaired_keys = set()
+    for key in repairs:
+        if key in puts and key not in retired:
+            cur = conn.execute('UPDATE gateway_routing SET updated_at=?,entry_json=? WHERE scope=? AND session_key=? AND entry_json=?',
+                               (now, puts[key], scope, key, repairs[key]))
+            if cur.rowcount:
+                repaired_keys.add(key)
+    if not is_cold_routing_scope(scope):
+        cold = cold_routing_scope(scope)
+        cold_drops = set(deletes) | {key for _, key in stale} | {
+            key for key in puts if key not in retired and key not in repairs
+        } | repaired_keys
+        if cold_drops:
+            conn.executemany('DELETE FROM gateway_routing WHERE scope=? AND session_key=?',
+                             ((cold, key) for key in cold_drops))
 
 
 def _id_text(conn, sid):
@@ -187,6 +200,7 @@ def reconcile(conn, scope, digest, owner, missing, pending):
     consumed = 'gateway.routing_mirror.consumed:' + json.dumps([scope, digest])
     if _meta(conn, consumed) is not None:
         return {}
+    cold = None if is_cold_routing_scope(scope) else cold_routing_scope(scope)
     resolved, now = {}, time.time()
     for key in (pending.keys() if projection else missing.keys() | pending.keys()):
         current = _current(conn, scope, key)
@@ -194,14 +208,21 @@ def reconcile(conn, scope, digest, owner, missing, pending):
         if not _matches(current, before) and (current is not None or projection or key not in missing):
             resolved[key] = current
             continue
+        if key not in pending and current is None and cold is not None and _current(conn, cold, key) is not None:
+            resolved[key] = None
+            continue
         if after is not None and conn.execute('SELECT ' + ROUTE_RETIRED_SQL,
                                               route_retired_params(key, after, now)).fetchone()[0]:
             after = None
         if after is None:
             if current is not None:
                 conn.execute('DELETE FROM gateway_routing WHERE scope=? AND session_key=?', (scope, key))
+            if cold is not None:
+                conn.execute('DELETE FROM gateway_routing WHERE scope=? AND session_key=?', (cold, key))
         elif after != current:
             conn.execute(_PUT, (scope, key, after, now))
+            if cold is not None:
+                conn.execute('DELETE FROM gateway_routing WHERE scope=? AND session_key=?', (cold, key))
         resolved[key] = after
     conn.execute('INSERT INTO state_meta VALUES (?,?)', (consumed, '1'))
     return resolved

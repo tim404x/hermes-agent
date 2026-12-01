@@ -32,9 +32,12 @@ from persistence.gateway.routing import (
     NeverActivePrune,
     NeverActiveSession,
     OrphanReport,
+    PromoteResult,
     RecoveredPeerSession,
     TopicAlreadyLinked,
     TopicBinding,
+    cold_routing_scope,
+    is_cold_routing_scope,
     normalize_topic_profile_name,
     route_namespace,
 )
@@ -188,12 +191,94 @@ class InMemoryRoutingRepository:
     def route_retired(self, session_key: str, entry_json: str) -> bool:
         return self._route_retired(session_key, entry_json, time.time())
 
+    def _json_matches(self, current: Optional[str], expected: Optional[str]) -> bool:
+        if current == expected:
+            return True
+        if current is None or expected is None:
+            return False
+        try:
+            return json.dumps(json.loads(current), sort_keys=True) == json.dumps(json.loads(expected), sort_keys=True)
+        except (ValueError, TypeError):
+            return False
+
+    def _drop_cold(self, routing_scope: str, keys: Iterable[str]) -> None:
+        if is_cold_routing_scope(routing_scope):
+            return
+        cold = self._index().get(cold_routing_scope(routing_scope))
+        if cold:
+            for key in keys:
+                cold.pop(key, None)
+
     def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = "") -> None:
         if not session_key or not entry_json:
             return
         if self._route_retired(session_key, entry_json, time.time()):
             return
         self._index().setdefault(routing_scope, {})[session_key] = StoredRoute.of(session_key, entry_json)
+        self._drop_cold(routing_scope, (session_key,))
+
+    def demote_routing_entries(
+        self, entries: Mapping[str, str], *, hot_scope: str, cold_scope: str,
+    ) -> set[str]:
+        if hot_scope == cold_scope:
+            raise ValueError("hot_scope and cold_scope must differ")
+        candidates = [(key, expected) for key, expected in entries.items() if key and expected]
+        if not candidates:
+            return set()
+        now = time.time()
+        hot = self._index().setdefault(hot_scope, {})
+        cold = self._index().setdefault(cold_scope, {})
+        demoted: set[str] = set()
+        for key, expected in candidates:
+            route = hot.get(key)
+            if route is None:
+                continue
+            current = route.text(key)
+            if not self._json_matches(current, expected):
+                continue
+            if self._route_retired(key, current, now):
+                continue
+            cold[key] = StoredRoute.of(key, current)
+            del hot[key]
+            demoted.add(key)
+        return demoted
+
+    def promote_routing_entry(
+        self,
+        session_key: str,
+        *,
+        hot_scope: str,
+        cold_scope: str,
+        fallback_entry_json: str | None = None,
+    ) -> PromoteResult:
+        if hot_scope == cold_scope:
+            raise ValueError("hot_scope and cold_scope must differ")
+        if not session_key:
+            return PromoteResult("absent")
+        now = time.time()
+        hot = self._index().setdefault(hot_scope, {})
+        cold = self._index().setdefault(cold_scope, {})
+        if session_key in hot:
+            cold.pop(session_key, None)
+            current = hot[session_key].text(session_key)
+            if self._route_retired(session_key, current, now):
+                hot.pop(session_key, None)
+                return PromoteResult("retired")
+            return PromoteResult("promoted", current)
+        cold_route = cold.get(session_key)
+        if cold_route is not None:
+            current = cold_route.text(session_key)
+            cold.pop(session_key, None)
+            if self._route_retired(session_key, current, now):
+                return PromoteResult("retired")
+            hot[session_key] = StoredRoute.of(session_key, current)
+            return PromoteResult("promoted", current)
+        if fallback_entry_json:
+            if self._route_retired(session_key, fallback_entry_json, now):
+                return PromoteResult("retired")
+            hot[session_key] = StoredRoute.of(session_key, fallback_entry_json)
+            return PromoteResult("promoted", fallback_entry_json)
+        return PromoteResult("absent")
 
     def replace_routing_entries(
         self, entries: Mapping[str, str], *, routing_scope: str = "", rewrite: bool = False,
@@ -202,18 +287,26 @@ class InMemoryRoutingRepository:
         rows = [(key, text) for key, text in entries.items() if key and text]
         skipped = {key for key, text in rows if self._route_retired(key, text, now)}
         self._index()[routing_scope] = {key: StoredRoute.of(key, text) for key, text in rows if key not in skipped}
+        self._drop_cold(routing_scope, {key for key, _ in rows})
         return skipped
 
     def save_routing_edits(self, puts, deletes, targets, *, routing_scope, mirror, repairs=None, prior=None):
         rows = self._index().setdefault(routing_scope, {})
         retired = {key for key, sid in targets.items() if self.route_retired(key, json.dumps({'session_id': sid}))}
-        for key in deletes | {key for key in retired if key in rows and (_route_sid(rows[key]) == targets[key]
-                              or (prior and key in prior and _parse(rows[key].text(key)) == _parse(prior[key])))}:
+        stale_keys = {key for key in retired if key in rows and (_route_sid(rows[key]) == targets[key]
+                      or (prior and key in prior and _parse(rows[key].text(key)) == _parse(prior[key])))}
+        for key in deletes | stale_keys:
             rows.pop(key, None)
+        repaired_keys: set[str] = set()
         for key in puts.keys() - retired:
-            if repairs and key in repairs and (key not in rows or rows[key].text(key) != repairs[key]):
-                continue
+            if repairs and key in repairs:
+                if key not in rows or rows[key].text(key) != repairs[key]:
+                    continue
+                repaired_keys.add(key)
             rows[key] = StoredRoute.of(key, puts[key])
+        self._drop_cold(routing_scope, deletes | stale_keys | {
+            key for key in puts.keys() - retired if not (repairs and key in repairs)
+        } | repaired_keys)
         owners = self._store().setdefault('routing_mirror_owners', {})
         return retired, owners.setdefault(routing_scope, uuid4().hex) if mirror else None
 
@@ -225,6 +318,7 @@ class InMemoryRoutingRepository:
         if projection and not pending:
             return {}
         rows, resolved = self._index().setdefault(routing_scope, {}), {}
+        cold = None if is_cold_routing_scope(routing_scope) else self._index().get(cold_routing_scope(routing_scope))
         for key in pending.keys() if projection else pending.keys() | missing.keys():
             current = rows[key].text(key) if key in rows else None
             before, after = pending.get(key, (None, missing.get(key)))
@@ -232,12 +326,19 @@ class InMemoryRoutingRepository:
                     before is not None and current is not None and json.dumps(_parse(before), sort_keys=True) == json.dumps(_parse(current), sort_keys=True)):
                 resolved[key] = current
                 continue
+            if key not in pending and current is None and cold is not None and key in cold:
+                resolved[key] = None
+                continue
             if after is not None and self.route_retired(key, after):
                 after = None
             if after is None:
                 rows.pop(key, None)
+                if cold is not None:
+                    cold.pop(key, None)
             else:
                 rows[key] = StoredRoute.of(key, after)
+                if cold is not None:
+                    cold.pop(key, None)
             resolved[key] = after
         consumed.add((routing_scope, digest))
         return resolved
@@ -245,8 +346,25 @@ class InMemoryRoutingRepository:
     def load_routing_entries(self, *, routing_scope: str = "", fresh: bool = False) -> dict[str, str]:
         return {key: _entry_text(key, route) for key, route in self._index().get(routing_scope, {}).items()}
 
-    def routing_entry_for_session(self, session_id: str) -> Mapping[str, JsonValue] | None:
-        for entries in self._index().values():
+    def load_routing_entry(self, session_key: str, *, routing_scope: str = "") -> str | None:
+        if not session_key:
+            return None
+        route = self._index().get(routing_scope, {}).get(session_key)
+        return None if route is None else _entry_text(session_key, route)
+
+    def routing_key_for_session(self, session_id: str, *, routing_scope: str) -> str | None:
+        if not session_id:
+            return None
+        for key, route in self._index().get(routing_scope, {}).items():
+            entry = _parse(_entry_text(key, route))
+            if isinstance(entry, dict) and entry.get("session_id") == session_id:
+                return key
+        return None
+
+    def routing_entry_for_session(self, session_id: str, *, hot_only: bool = False) -> Mapping[str, JsonValue] | None:
+        for scope, entries in self._index().items():
+            if is_cold_routing_scope(scope) or (hot_only and not scope):
+                continue
             for key, route in entries.items():
                 entry = _parse(_entry_text(key, route))
                 if isinstance(entry, dict) and entry.get("session_id") == session_id:

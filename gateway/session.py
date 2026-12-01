@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Any
 
 from .config import Platform, GatewayConfig, HomeChannel
 from .whatsapp_identity import canonical_whatsapp_identifier
+from gateway.session_cold_routes import SessionColdRoutesMixin, _parse_local_dm_owner_id
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import transport_profile_of
 from gateway.session_persistence import SessionPersistenceMixin, _DB_UNPINNED
@@ -22,6 +23,7 @@ from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pi
 from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso
 from gateway.session_transcript import SessionTranscriptMixin
+from persistence.core.errors import AuthorityRefusal
 # Inverse of _session_key_namespace, defined in the neutral session_keys module (storage must not import gateway).
 from session_keys import profile_from_session_key_namespace
 
@@ -813,6 +815,16 @@ class AsyncSessionStore:
     def __init__(self, store: "SessionStore") -> None:
         self._store = store
 
+    async def demote_cold_local_routes(
+        self, max_age_seconds: int, *, batch_size: int = 64, max_batches: int = 32,
+    ) -> int:
+        return await asyncio.to_thread(
+            self._store.demote_cold_local_routes,
+            max_age_seconds,
+            batch_size=batch_size,
+            max_batches=max_batches,
+        )
+
     def __getattr__(self, name: str):
         attr = getattr(self._store, name)
         if not callable(attr):
@@ -825,12 +837,18 @@ class AsyncSessionStore:
 
 
 class SessionStore(
-    SessionPersistenceMixin, SessionRecoveryMixin, SessionLifecycleMixin, SessionTranscriptMixin,
-    SessionPromptPinMixin,
+    SessionColdRoutesMixin, SessionPersistenceMixin, SessionRecoveryMixin, SessionLifecycleMixin,
+    SessionTranscriptMixin, SessionPromptPinMixin,
 ):
     """Session routing index + transcripts: SQLite through the storage interface, legacy JSONL fallback."""
 
-    def __init__(self, sessions_dir: Path, config: GatewayConfig, has_active_processes_fn=None):
+    def __init__(
+        self,
+        sessions_dir: Path,
+        config: GatewayConfig,
+        has_active_processes_fn=None,
+        is_route_pinned_fn=None,
+    ):
         self.sessions_dir = sessions_dir
         self.config = config
         self._entries: dict[str, SessionEntry] = {}
@@ -844,6 +862,10 @@ class SessionStore(
         self._routing_generation = 0
         self._persisted_routing_generation = 0
         self._fast_persisted_entries: dict[str, tuple[int, str]] = {}
+        self._route_epochs: dict[str, int] = {}
+        self._cold_demoted_entries: dict[str, tuple[dict[str, Any], Optional[int]]] = {}
+        self._cold_promoted_pending: dict[str, tuple[str, Optional[int]]] = {}
+        self._cold_demote_has_backlog = False
         self._inflight_lock = threading.Lock()
         self._inflight_sessions: dict[str, _SessionFlight] = {}
         # Ids a route names before their state.db row is live: a route transition publishes under
@@ -863,6 +885,7 @@ class SessionStore(
         # SessionTranscriptMixin._rebuild_fts_once for the cooldown this gates.
         self._fts_rebuild_last_attempt_at: Optional[float] = None
         self._has_active_processes_fn = has_active_processes_fn
+        self._is_route_pinned_fn = is_route_pinned_fn
         self._write_sessions_json = bool(getattr(config, "write_sessions_json", True))
 
         # Storage handles are cached per profile and resolved for the active scope per call, never bound
@@ -992,24 +1015,71 @@ class SessionStore(
         if not force_new:
             self._adopt_legacy_slack_entry(source, session_key)
 
-        # Phase 1 (lock): snapshot the entry for stale/reset checks.
-        with self._lock:
-            self._ensure_loaded_locked()
-            observed = self._entries.get(session_key)
-        # Phase 1b (no lock): compression tip + stale check + explicit suspension.
-        checks = None
-        if not force_new and observed is not None:
-            sid = observed.session_id
-            # A local or API route the authority holds by receipt is never stale: a stamped row is
-            # reopened by its next admitted turn, never replaced (#140642).
-            checks = _RouteChecks(
-                sid, self._compression_tip_for_session_id(sid),
-                self._is_session_ended_in_db(sid) and self._local_receipt_target(observed) is None
-                and not self._api_bound(observed),
-                self._route_reset_reason(observed),
-            )
-        # Phase 2 (lock): apply the decisions to _entries.
-        decision = self._apply_route_checks(session_key, checks, force_new, touch_activity, now, source)
+        is_local_dm = _parse_local_dm_owner_id(session_key) is not None
+        observed: Optional[SessionEntry] = None
+        decision = _RouteDecision()
+        for _attempt in range(4):
+            # Phase 1 (lock): snapshot the entry for stale/reset checks.
+            with self._lock:
+                self._ensure_loaded_locked()
+                observed = self._entries.get(session_key)
+            cold_validated_sid: Optional[str] = None
+            # Cold local route resolution (no lock): runs BEFORE stale checks / recovery / create.
+            if force_new and is_local_dm:
+                self._assert_local_route_not_bound(session_key)
+            elif observed is None and is_local_dm:
+                promoted = self._resolve_cold_local_route(
+                    session_key, source=source, promote=True, fail_closed=True,
+                )
+                if promoted is not None:
+                    observed = promoted
+                    cold_validated_sid = promoted.session_id
+
+            # Phase 1b (no lock): compression tip + stale check + explicit suspension.
+            checks = None
+            if not force_new and observed is not None:
+                sid = observed.session_id
+                # A local or API route the authority holds by receipt is never stale: a stamped row is
+                # reopened by its next admitted turn, never replaced (#140642).
+                is_stale = False
+                if cold_validated_sid != sid and self._is_session_ended_in_db(sid):
+                    if is_local_dm:
+                        # Fail closed when owning DB is unavailable or receipt is valid/refused.
+                        is_stale = not self._is_receipt_protected_for_prune(session_key, observed)
+                    else:
+                        is_stale = (
+                            self._local_receipt_target(observed) is None
+                            and not self._api_bound(observed)
+                        )
+                checks = _RouteChecks(
+                    sid, self._compression_tip_for_session_id(sid),
+                    is_stale,
+                    self._route_reset_reason(observed),
+                )
+            # Phase 2 (lock): apply the decisions to _entries.
+            decision = self._apply_route_checks(session_key, checks, force_new, touch_activity, now, source)
+            # Close a hot->cold race between Phase 1 and Phase 2: if a local DM was hot (or just
+            # promoted) and disappeared from _entries without being stale/suspended, re-resolve
+            # from cold instead of falling through to recovery/create.
+            if (
+                not force_new
+                and is_local_dm
+                and observed is not None
+                and decision.entry is None
+                and decision.prev_session_id is None
+                and not (checks and checks.is_stale)
+            ):
+                continue
+            break
+        else:
+            if (
+                not force_new
+                and is_local_dm
+                and observed is not None
+                and decision.entry is None
+                and decision.prev_session_id is None
+            ):
+                raise AuthorityRefusal("storage_unavailable")
 
         # Phase 3 (no lock): recovery + create + save + DB ops.
         if decision.needs_recover and decision.prev_session_id is None:
@@ -1093,6 +1163,8 @@ class SessionStore(
                 # after a restart. Its next inbound turn records the bot that verifiably received it.
                 if touch_activity and entry.transport_profile is None:
                     entry.transport_profile = transport_profile_of(source)
+                if decision.needs_save:
+                    self._bump_route_epoch_locked(session_key)
         return decision
 
     def _route_recover(
@@ -1104,7 +1176,13 @@ class SessionStore(
             return
         self._reopen_session_row(session_key, recovered.session_id)
         with self._lock:
-            decision.entry = self._entries.setdefault(session_key, recovered)
+            existing = self._entries.get(session_key)
+            if existing is None:
+                self._entries[session_key] = recovered
+                self._bump_route_epoch_locked(session_key)
+                decision.entry = recovered
+            else:
+                decision.entry = existing
         decision.needs_save = True
 
     def _route_create(
@@ -1130,6 +1208,7 @@ class SessionStore(
             current = self._entries.get(session_key)
             if current is None or (force_new and current is observed):
                 self._entries[session_key] = current = candidate
+                self._bump_route_epoch_locked(session_key)
                 self._rows_pending.add(session_id)  # the caller settles it once create_kwargs land
         decision.entry = current
         decision.needs_save = True
@@ -1140,27 +1219,45 @@ class SessionStore(
     ) -> None:
         """Update lightweight session metadata after an interaction; internal turns pass
         ``touch_activity=False`` so the reset-policy clock does not advance."""
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None:
-                return
-            if touch_activity:
-                entry.updated_at = _now()
-            if last_prompt_tokens is not None:
-                entry.last_prompt_tokens = last_prompt_tokens
-            # Snapshot peer fields under _lock so a concurrent reset/heal cannot tear the row.
-            peer_sid, peer_origin, peer_name = entry.session_id, entry.origin, entry.display_name
-            peer_transport = entry.transport_profile
+        peer_fields: Optional[tuple[str, Optional[SessionSource], Optional[str], Optional[str]]] = None
+        for _attempt in range(2):
+            with self._lock:
+                entry = self._entry_locked(session_key)
+                if entry is not None:
+                    if touch_activity:
+                        entry.updated_at = _now()
+                    if last_prompt_tokens is not None:
+                        entry.last_prompt_tokens = last_prompt_tokens
+                    if touch_activity or last_prompt_tokens is not None:
+                        self._bump_route_epoch_locked(session_key)
+                    # Snapshot peer fields under _lock so a concurrent reset/heal cannot tear the row.
+                    peer_fields = (
+                        entry.session_id, entry.origin, entry.display_name, entry.transport_profile,
+                    )
+                    break
+            if _attempt == 0 and _parse_local_dm_owner_id(session_key) is not None:
+                if self._resolve_cold_local_route(session_key, promote=True, fail_closed=False) is not None:
+                    continue
+            return
+        if peer_fields is None:
+            return
+        peer_sid, peer_origin, peer_name, peer_transport = peer_fields
         # Metadata-only: single-row UPSERT, outside ``_lock``.
         self._save_entry(session_key)
         self._record_gateway_session_peer(
             peer_sid, session_key, peer_origin, display_name=peer_name, transport_profile=peer_transport)
 
     def get_session_metadata(self, session_key: str, key: str, default: Any = None) -> Any:
-        """Return a metadata value stored on a live session entry."""
+        """Return a metadata value stored on a live (or cold-tiered) session entry."""
         with self._lock:
             entry = self._entry_locked(session_key)
-            return default if entry is None else entry.metadata.get(key, default)
+            if entry is not None:
+                return entry.metadata.get(key, default)
+        if _parse_local_dm_owner_id(session_key) is not None:
+            cold = self._resolve_cold_local_route(session_key, promote=False, fail_closed=False)
+            if cold is not None:
+                return cold.metadata.get(key, default)
+        return default
 
     def set_session_metadata(self, session_key: str, key: str, value: Any) -> bool:
         """Persist a small JSON-serializable metadata value. Deliberately does NOT advance
@@ -1177,17 +1274,25 @@ class SessionStore(
 
         cleaned = sanitize_model_override(override)
 
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or entry.model_override == cleaned:
-                return
-            # Publish only after persistence so a failed clear remains retryable.
-            data, generation = self._snapshot_routing_locked()
-            # Snapshot reconciliation may replace the entry after database recovery.
-            entry = self._entries[session_key]
-            data[session_key] = replace(entry, model_override=cleaned).to_dict()
-            self._persist_routing_data(data, generation)
-            entry.model_override = cleaned
+        for _attempt in range(2):
+            with self._lock:
+                entry = self._entry_locked(session_key)
+                if entry is not None:
+                    if entry.model_override == cleaned:
+                        return
+                    # Publish only after persistence so a failed clear remains retryable.
+                    data, generation = self._snapshot_routing_locked()
+                    # Snapshot reconciliation may replace the entry after database recovery.
+                    entry = self._entries[session_key]
+                    data[session_key] = replace(entry, model_override=cleaned).to_dict()
+                    self._persist_routing_data(data, generation)
+                    entry.model_override = cleaned
+                    self._bump_route_epoch_locked(session_key)
+                    return
+            if _attempt == 0 and _parse_local_dm_owner_id(session_key) is not None:
+                if self._resolve_cold_local_route(session_key, promote=True, fail_closed=False) is not None:
+                    continue
+            return
 
     def set_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
         """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no
@@ -1202,29 +1307,45 @@ class SessionStore(
         """Return the persisted /model override for *session_key*, if any."""
         with self._lock:
             entry = self._entry_locked(session_key)
-            return dict(entry.model_override) if entry and entry.model_override else None
+            if entry is not None:
+                return dict(entry.model_override) if entry.model_override else None
+        if _parse_local_dm_owner_id(session_key) is not None:
+            cold = self._resolve_cold_local_route(session_key, promote=False, fail_closed=False)
+            if cold is not None and cold.model_override:
+                return dict(cold.model_override)
+        return None
 
     def reset_session(self, session_key: str, display_name: Optional[str] = None) -> Optional[SessionEntry]:
         """Force reset a session, creating a new session ID."""
-        with self._lock:
-            old_entry = self._entry_locked(session_key)
-            if old_entry is None:
-                return None
-            now = _now()
-            session_id = _new_session_id(now)
-            if old_entry.origin and old_entry.origin.platform == Platform.LOCAL:
-                from gateway.session_local_recovery import reset_local_session
-                return reset_local_session(self, old_entry, session_id, now, display_name)
-            db_create_kwargs = self._session_create_kwargs(
-                session_id=session_id, session_key=session_key, origin=old_entry.origin,
-                source_value=old_entry.platform.value if old_entry.platform else "unknown",
-                display_name=old_entry.display_name, parent_session_id=old_entry.session_id,
-            )
-            new_entry = self._replace_route_locked(
-                session_key, old_entry, session_id, now,
-                display_name=display_name if display_name is not None else old_entry.display_name,
-                is_fresh_reset=True,
-            )
+        reset_state: Optional[tuple[SessionEntry, SessionEntry, str, dict[str, Any]]] = None
+        for _attempt in range(2):
+            with self._lock:
+                old_entry = self._entry_locked(session_key)
+                if old_entry is not None:
+                    now = _now()
+                    session_id = _new_session_id(now)
+                    if old_entry.origin and old_entry.origin.platform == Platform.LOCAL:
+                        from gateway.session_local_recovery import reset_local_session
+                        return reset_local_session(self, old_entry, session_id, now, display_name)
+                    db_create_kwargs = self._session_create_kwargs(
+                        session_id=session_id, session_key=session_key, origin=old_entry.origin,
+                        source_value=old_entry.platform.value if old_entry.platform else "unknown",
+                        display_name=old_entry.display_name, parent_session_id=old_entry.session_id,
+                    )
+                    new_entry = self._replace_route_locked(
+                        session_key, old_entry, session_id, now,
+                        display_name=display_name if display_name is not None else old_entry.display_name,
+                        is_fresh_reset=True,
+                    )
+                    reset_state = (old_entry, new_entry, session_id, db_create_kwargs)
+                    break
+            if _attempt == 0 and _parse_local_dm_owner_id(session_key) is not None:
+                if self._resolve_cold_local_route(session_key, promote=True, fail_closed=False) is not None:
+                    continue
+            return None
+        if reset_state is None:
+            return None
+        old_entry, new_entry, session_id, db_create_kwargs = reset_state
         try:
             self._finish_route_transition(
                 session_key, end_session_id=old_entry.session_id, end_reason="session_reset",
@@ -1244,6 +1365,7 @@ class SessionStore(
             transport_profile=old_entry.transport_profile, **fields,
         )
         self._entries[session_key] = new_entry
+        self._bump_route_epoch_locked(session_key)
         self._save()
         self._rows_pending.add(session_id)  # after the save: a raising save leaves nothing pending
         return new_entry
@@ -1273,6 +1395,8 @@ class SessionStore(
                 if origin is not None and getattr(origin, "profile", None) == old:
                     origin = _dc_replace(origin, profile=new)
                 self._entries[new_key] = _dc_replace(entry, session_key=new_key, origin=origin)
+                self._bump_route_epoch_locked(key)
+                self._bump_route_epoch_locked(new_key)
             for key in moving_held:  # a held row (platform not registered yet) moves with its profile too
                 new_key = new_ns + key[len(old_ns):]
                 data = held.pop(key)
@@ -1281,6 +1405,12 @@ class SessionStore(
                                  "origin": {**origin, "profile": new} if origin.get("profile") == old else origin}
             if moving or moving_held:
                 self._save()
+        with self._lazy("_save_lock", threading.Lock):
+            for cache_name in ("_cold_demoted_entries", "_cold_promoted_pending"):
+                cache = getattr(self, cache_name, None)
+                if cache:
+                    for key in [k for k in cache if k.startswith(old_ns)]:
+                        cache.pop(key, None)
         return len(moving) + len(moving_held)
 
     def purge_profile_routing(self, profile: str) -> int:
@@ -1302,6 +1432,12 @@ class SessionStore(
             self._drop_routes_locked(dropped)
             if dropped:
                 self._save()
+        with self._lazy("_save_lock", threading.Lock):
+            for cache_name in ("_cold_demoted_entries", "_cold_promoted_pending"):
+                cache = getattr(self, cache_name, None)
+                if cache:
+                    for key in [k for k in cache if k.startswith(ns)]:
+                        cache.pop(key, None)
         return len(dropped)
 
     def remove_by_session_id(self, session_id: str) -> int:
@@ -1311,7 +1447,8 @@ class SessionStore(
         elsewhere in a delete flow is undone by the next whole-index save: the surviving entry
         hands the same id to the next inbound message and run_agent's INSERT OR IGNORE
         re-creates the row — the deleted conversation comes back (#42422). A held route (its
-        platform's plugin not registered yet) goes too, or that save writes it back. Idempotent;
+        platform's plugin not registered yet) goes too, or that save writes it back. Cold-tiered
+        local routes pointing at *session_id* are dropped from ``cold:<scope>`` as well. Idempotent;
         returns the number of routes dropped.
         """
         if not session_id:
@@ -1325,22 +1462,52 @@ class SessionStore(
                 if hints is not None:
                     hints.pop(session_id, None)
                 self._save()
-        if dropped:
+        cold_dropped = self._delete_cold_routes_for_session_id(session_id)
+        if cold_dropped:
+            with self._lock:
+                hints = getattr(self, "_session_owner_hints", None)
+                if hints is not None:
+                    hints.pop(session_id, None)
+        total = len(dropped) + cold_dropped
+        if total:
             logger.info("SessionStore removed %d routing entr%s for deleted session %s",
-                        len(dropped), "y" if len(dropped) == 1 else "ies", session_id)
-        return len(dropped)
+                        total, "y" if total == 1 else "ies", session_id)
+        return total
 
     def release_route(self, session_key: str, session_id: str) -> bool:
         """Drop *session_key*'s routing entry while it still names *session_id*: the conversation
         moved onto another lane (a handoff into another Telegram topic), so this one starts a fresh
-        conversation at its next message instead of sharing it. Nothing is ended. True = dropped."""
+        conversation at its next message instead of sharing it. Nothing is ended. True = dropped.
+
+        A receipt-owned local DM route cannot be released by deleting a routing row alone (its
+        authority receipt would immediately rebuild the same session ID minus mutable state), so
+        receipt-protected local routes are refused without modifying hot or cold state.
+        """
+        if _parse_local_dm_owner_id(session_key) is not None:
+            if self._is_receipt_protected_for_prune(session_key, None):
+                return False
         with self._lock:
             entry = self._entry_locked(session_key)
-            if entry is None or entry.session_id != session_id:
-                return False
-            self._drop_routes_locked([session_key])
-            self._save()
-        return True
+            if entry is not None:
+                if entry.session_id != session_id:
+                    return False
+                self._drop_routes_locked([session_key])
+                self._save()
+                return True
+        if _parse_local_dm_owner_id(session_key) is not None:
+            cold = self.peek_cold_local_entry(session_key, expected_session_id=session_id)
+            if cold is not None and cold.session_id == session_id:
+                routing_store = self._routing_persistence
+                if routing_store is not None:
+                    from persistence.gateway.routing import cold_routing_scope
+                    cold_scope = cold_routing_scope(self._routing_scope())
+                    with self._lazy("_save_lock", threading.Lock):
+                        routing_store.routing.save_routing_edits(
+                            {}, {session_key}, {}, routing_scope=cold_scope, mirror=False,
+                        )
+                        getattr(self, "_cold_demoted_entries", {}).pop(session_key, None)
+                    return True
+        return False
 
     def restore_route(self, entry: SessionEntry, *, expected_session_id: str) -> bool:
         """Undo a ``switch_session`` that could not complete: put *entry* (the route as it was, pins
@@ -1351,6 +1518,7 @@ class SessionStore(
             if current is None or current.session_id != expected_session_id:
                 return False
             self._entries[entry.session_key] = entry
+            self._bump_route_epoch_locked(entry.session_key)
             self._save()
         if self._persistence_for_key(entry.session_key):
             self._reopen_session_row(entry.session_key, entry.session_id)
@@ -1373,40 +1541,54 @@ class SessionStore(
         Prompt pins follow non-boundary repoints by default; /resume opts out explicitly because it
         starts a different conversation on the same routing key.
         """
-        with self._lock:
-            old_entry = self._entry_locked(session_key)
-            refused = old_entry is None or (
-                expected_session_id is not None and old_entry.session_id != expected_session_id)
-            if refused and old_entry is not None:
-                logger.info(
-                    "Session switch for %s refused: route moved from %s to %s after the caller's snapshot",
-                    session_key, expected_session_id, old_entry.session_id,
-                )
-            # Adopt a delegate target under the route lock, after the CAS and BEFORE the route moves: a
-            # failed marker write leaves the old route intact, and a refused switch never adopts, so it
-            # has nothing to undo that an overlapping successful switch onto the same row relies on.
-            if not refused and self._persistence_for_key(session_key):
-                self._adopt_delegate_row(session_key, target_session_id)
-            if not refused and old_entry.session_id != target_session_id:
-                new_entry = self._replace_route_locked(
-                    session_key, old_entry, target_session_id, _now(),
-                    display_name=old_entry.display_name, model_override=old_entry.model_override,
-                    yolo=old_entry.yolo,
-                    prompt_pin=(
-                        dict(old_entry.prompt_pin)
-                        if preserve_prompt_pin and old_entry.prompt_pin is not None else None
-                    ),
-                    # Keep this chat's terminal cwd over non-boundary repoints (e.g. compression-tip
-                    # binding heals). An explicit /resume opts out, and /new takes the reset path.
-                    metadata=(
-                        {"terminal_cwd": old_entry.metadata["terminal_cwd"]}
-                        if preserve_prompt_pin and "terminal_cwd" in old_entry.metadata else {}
-                    ),
-                )
-        if refused:
+        old_entry: Optional[SessionEntry] = None
+        new_entry: Optional[SessionEntry] = None
+        refused = True
+        for _attempt in range(2):
+            with self._lock:
+                old_entry = self._entry_locked(session_key)
+                if old_entry is None and _attempt == 0 and _parse_local_dm_owner_id(session_key) is not None:
+                    promote_cold = True
+                else:
+                    promote_cold = False
+                    refused = old_entry is None or (
+                        expected_session_id is not None and old_entry.session_id != expected_session_id)
+                    if refused and old_entry is not None:
+                        logger.info(
+                            "Session switch for %s refused: route moved from %s to %s after the caller's snapshot",
+                            session_key, expected_session_id, old_entry.session_id,
+                        )
+                    # Adopt a delegate target under the route lock, after the CAS and BEFORE the route moves: a
+                    # failed marker write leaves the old route intact, and a refused switch never adopts, so it
+                    # has nothing to undo that an overlapping successful switch onto the same row relies on.
+                    if not refused and old_entry is not None and self._persistence_for_key(session_key):
+                        self._adopt_delegate_row(session_key, target_session_id)
+                    if not refused and old_entry is not None and old_entry.session_id != target_session_id:
+                        new_entry = self._replace_route_locked(
+                            session_key, old_entry, target_session_id, _now(),
+                            display_name=old_entry.display_name, model_override=old_entry.model_override,
+                            yolo=old_entry.yolo,
+                            prompt_pin=(
+                                dict(old_entry.prompt_pin)
+                                if preserve_prompt_pin and old_entry.prompt_pin is not None else None
+                            ),
+                            # Keep this chat's terminal cwd over non-boundary repoints (e.g. compression-tip
+                            # binding heals). An explicit /resume opts out, and /new takes the reset path.
+                            metadata=(
+                                {"terminal_cwd": old_entry.metadata["terminal_cwd"]}
+                                if preserve_prompt_pin and "terminal_cwd" in old_entry.metadata else {}
+                            ),
+                        )
+            if promote_cold:
+                if self._resolve_cold_local_route(session_key, promote=True, fail_closed=False) is not None:
+                    continue
+                return None
+            break
+        if refused or old_entry is None:
             return None
         if old_entry.session_id == target_session_id:
             return old_entry
+        assert new_entry is not None
 
         try:
             if self._persistence_for_key(session_key) and old_entry.session_id:
@@ -1452,19 +1634,30 @@ class SessionStore(
             return next((e for e in self._entries.values() if e.session_id == session_id), None)
 
     def lookup_by_session_key(self, session_key: str) -> Optional[SessionEntry]:
-        """Return the persisted routing entry for an exact session key."""
-        if not session_key:
-            return None
-        with self._lock:
-            return self._entry_locked(session_key)
-
-    def peek_session_id(self, session_key: str) -> Optional[str]:
-        """Lock-held accessor for the key -> session_id mapping (None if unknown)."""
+        """Return the persisted routing entry for an exact session key (hot or cold-tiered local)."""
         if not session_key:
             return None
         with self._lock:
             entry = self._entry_locked(session_key)
-            return entry.session_id if entry else None
+        if entry is not None:
+            return entry
+        if _parse_local_dm_owner_id(session_key) is not None:
+            return self._resolve_cold_local_route(session_key, promote=False, fail_closed=False)
+        return None
+
+    def peek_session_id(self, session_key: str) -> Optional[str]:
+        """Accessor for the key -> session_id mapping (hot or cold-tiered local; None if unknown)."""
+        if not session_key:
+            return None
+        with self._lock:
+            entry = self._entry_locked(session_key)
+            if entry is not None:
+                return entry.session_id
+        if _parse_local_dm_owner_id(session_key) is not None:
+            cold = self._resolve_cold_local_route(session_key, promote=False, fail_closed=False)
+            if cold is not None:
+                return cold.session_id
+        return None
 
 
 def build_session_context(

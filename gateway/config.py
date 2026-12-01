@@ -756,6 +756,9 @@ class GatewayConfig:
     streaming: StreamingConfig = field(default_factory=StreamingConfig)
     # Prune SessionEntry records older than this (a resumed chat gets a fresh session). 0 = off.
     session_store_max_age_days: int = 90
+    # Demote idle finite local automation routes (cron/oneshot/kanban) into the cold routing scope
+    # after this many seconds so hot _entries / sessions.json stay bounded. 0 = off.
+    local_route_cold_after_seconds: int = 86400
     profile_routes: list = field(default_factory=list)  # gateway/profile_routing.py
     # Runtime-only, never serialized: True only when ``load_gateway_config()`` built this config from
     # the profile home's config.yaml/.env. Explicit ``gateway --config <file>`` and programmatic configs
@@ -812,6 +815,7 @@ class GatewayConfig:
             **{name: getattr(self, name) for name in self._SCALAR_DICT_FIELDS},
             "streaming": self.streaming.to_dict(),
             "session_store_max_age_days": self.session_store_max_age_days,
+            "local_route_cold_after_seconds": self.local_route_cold_after_seconds,
             "profile_routes": [
                 {k: v for k, v in asdict(r).items() if k != "user_id" or v is not None}
                 if is_dataclass(r) and not isinstance(r, type) else r
@@ -888,6 +892,12 @@ class GatewayConfig:
         except (TypeError, ValueError):
             session_store_max_age_days = 90
 
+        raw_cold_after = pick("local_route_cold_after_seconds")
+        try:
+            local_route_cold_after_seconds = max(int(86400 if raw_cold_after is None else raw_cold_after), 0)
+        except (TypeError, ValueError):
+            local_route_cold_after_seconds = 86400
+
         from gateway.profile_routing import parse_profile_routes
 
         return cls(
@@ -911,6 +921,7 @@ class GatewayConfig:
             unauthorized_dm_decline_message=str(data.get("unauthorized_dm_decline_message") or "").strip(),
             streaming=StreamingConfig.from_dict(data.get("streaming", {})),
             session_store_max_age_days=session_store_max_age_days,
+            local_route_cold_after_seconds=local_route_cold_after_seconds,
             profile_routes=parse_profile_routes(data.get("profile_routes") or []),
         )
 
