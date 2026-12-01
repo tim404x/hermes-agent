@@ -35,13 +35,29 @@ class GatewayRuntimeInitMixin:
         self._fallback_model = self._load_fallback_model()
 
     def _init_session_store(self) -> None:
-        """Build the SessionStore (with process-registry reset guard), its async facade and the router."""
+        """Build the SessionStore (with process-registry & authority pin guards), its async facade and the router."""
         from gateway.run import (AsyncSessionStore, DeliveryRouter, SessionStore)
+        from gateway.session_authorities import all_authorities
         from terminal_backends.process_registry import process_registry
+
+        def _is_route_pinned(session_key: str, owner_sid: str) -> bool:
+            is_running = getattr(self, "_is_session_running", None)
+            if callable(is_running) and is_running(session_key):
+                return True
+            for authority in all_authorities(self):
+                if (
+                    owner_sid in getattr(authority, "sessions", ())
+                    or owner_sid in getattr(authority, "pending_closes", ())
+                    or owner_sid in getattr(authority, "orphan_closes", ())
+                    or owner_sid in getattr(authority, "executing", ())
+                ):
+                    return True
+            return False
         self.session_store = SessionStore(
             self.config.sessions_dir, self.config,
-            has_active_processes_fn=lambda key: process_registry.has_active_for_session(
-                key))
+            has_active_processes_fn=lambda key: process_registry.has_active_for_session(key),
+            is_route_pinned_fn=_is_route_pinned,
+        )
         # Loop-side boundary: sync helpers use ``session_store`` directly; async handlers await this facade.
         self._async_session_store = AsyncSessionStore(self.session_store)
         self.delivery_router = DeliveryRouter(self.config)
