@@ -58,6 +58,8 @@ class RoutingIndexState:
     key_revisions: dict[str, int] = field(default_factory=dict)
     key_persistence_fences: dict[str, tuple[int, str]] = field(default_factory=dict)
     entry_snapshots: dict[str, tuple[dict[str, Any], str, dict[str, Any]]] = field(default_factory=dict)
+    route_epochs: dict[str, int] = field(default_factory=dict)
+    route_epoch_seq: int = 0
     persisted_routing_generation: int = 0  # ``save_lock`` from here down
     fast_persisted_entries: dict[str, tuple[int, str]] = field(default_factory=dict)
     routing_baseline: dict[str, Any] = field(default_factory=dict)
@@ -66,6 +68,8 @@ class RoutingIndexState:
     pending_routing_edits: dict[str, Any] = field(default_factory=dict)
     mirror_owner: str | None = None
     recovered_fallback: Optional[tuple[int, dict[str, Any]]] = None
+    cold_demoted_entries: dict[str, Optional[int]] = field(default_factory=dict)
+    cold_promoted_pending: dict[str, tuple[str, Optional[int]]] = field(default_factory=dict)
     routing_db_sync_pending: bool = False
     routing_db_retry_at: float = 0.0
 
@@ -81,7 +85,10 @@ class RoutingIndexState:
     def drop_routes_locked(self, keys: Iterable[str]) -> None:
         """Held rows too: a held copy left behind would be written back by the next full save."""
         for key in keys:
-            for index in (self.entries, self.unparsed_routes, self.key_revisions, self.key_persistence_fences):
+            for index in (
+                self.entries, self.unparsed_routes, self.key_revisions,
+                self.key_persistence_fences, self.route_epochs,
+            ):
                 index.pop(key, None)
 
     def next_generation_locked(self) -> int:
@@ -172,6 +179,7 @@ class SessionStoreHost:
     _loaded = _StateField[bool]()
     _routing_db_loaded = _StateField[bool | None]()
     _persisted_routing_generation = _StateField[int]()
+    _route_epochs = _StateField[dict[str, int]]()
     _rows_pending = _StateField[set[str]]()
     _session_owner_hints = _StateField[dict[str, str]]()
 
