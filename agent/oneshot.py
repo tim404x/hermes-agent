@@ -109,7 +109,9 @@ def run_oneshot(
         timeout=timeout,
         main_runtime=main_runtime,
     )
-    return _strip_code_fence((extract_content_or_reasoning(response) or "").strip())
+    return _strip_code_fence(
+        (extract_content_or_reasoning(response, allow_reasoning_fallback=False) or "").strip()
+    )
 
 
 def _strip_code_fence(text: str) -> str:

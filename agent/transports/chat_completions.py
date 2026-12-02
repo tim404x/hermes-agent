@@ -648,21 +648,49 @@ class ChatCompletionsTransport(ProviderTransport):
             provider_data["reasoning_details"] = msg.reasoning_details
         # Message-level carriers (Gemini text-turn signature, profile-declared reasoning keys):
         # agent/reasoning_carriers.py.
-        from agent.reasoning_carriers import declared_carrier_keys
+        from agent.reasoning_carriers import declared_carrier_keys, is_google_thought, strip_google_thought_flag
 
         opaque_keys, text_keys = declared_carrier_keys()
         for key in dict.fromkeys(("extra_content", *opaque_keys, *text_keys)):
             if (value := _attr_or_model_extra(msg, key)) is not None:
                 provider_data[key] = _dump_extra_content(value)
 
-        # OpenAI structured refusal (``message.refusal`` set, ``content`` empty); without
-        # promotion the loop retries a deterministic refusal as an empty response.
         content = getattr(msg, "content", None)
+        if is_google_thought(msg):
+            from session_rules.turns import flatten_message_text
+
+            thought_text = flatten_message_text(content, sep="")
+            if thought_text:
+                existing = provider_data.get("reasoning_content")
+                provider_data["reasoning_content"] = (
+                    f"{existing}\n\n{thought_text}" if isinstance(existing, str) and existing else thought_text
+                )
+            content = None
+            if "extra_content" in provider_data:
+                cleaned_extra = strip_google_thought_flag(provider_data["extra_content"])
+                if cleaned_extra is None:
+                    provider_data.pop("extra_content", None)
+                else:
+                    provider_data["extra_content"] = cleaned_extra
+
+        # OpenAI structured refusal (``message.refusal`` set, ``content`` empty or think-only);
+        # without promotion the loop retries a deterministic refusal as an empty response.
         refusal = _attr_or_model_extra(msg, "refusal")
         if isinstance(refusal, str) and refusal.strip():
             provider_data["refusal"] = refusal
-            # Terminal ``content_filter`` only when the refusal is the sole payload.
-            if not (isinstance(content, str) and content.strip()) and not tool_calls:
+            visible_content = ""
+            if isinstance(content, str) and content.strip():
+                from agent.turn_empty_response import _strip_reasoning_only
+
+                visible_content = _strip_reasoning_only(content).strip()
+            # Terminal ``content_filter`` only when the refusal is the sole visible payload.
+            if not visible_content and not tool_calls:
+                if isinstance(content, str) and content.strip() and not provider_data.get("reasoning_content"):
+                    from agent.agent_runtime_helpers import extract_reasoning
+
+                    extracted = extract_reasoning(None, msg)
+                    if extracted:
+                        provider_data["reasoning_content"] = extracted
                 content = refusal
                 if finish_reason in (None, "stop"):
                     finish_reason = "content_filter"

@@ -760,13 +760,23 @@ def handle_content_policy_refusal(
     else surface the refusal (explanation may live only in the reasoning channel)."""
     from agent.conversation_loop import _arm_fallback_restart, _content_policy_blocked_result
 
+    from agent.agent_runtime_helpers import strip_think_blocks
+    from agent.chat_completion_helpers import _split_typed_content_blocks
+
     _refusal_result = normalize_response_for_agent(agent, response)
-    _refusal_text = (getattr(_refusal_result, "content", None) or "").strip()
-    if not _refusal_text:
-        _refusal_text = (agent._extract_reasoning(_refusal_result) or "").strip()
+    _raw_refusal_content = getattr(_refusal_result, "content", None)
+    _visible_refusal, _ = _split_typed_content_blocks(_raw_refusal_content)
+    _refusal_text = strip_think_blocks(agent, _visible_refusal).strip() if _visible_refusal else ""
+    _provider_data = getattr(_refusal_result, "provider_data", None) or {}
+    if not _refusal_text and isinstance(_provider_data, dict):
+        _raw_provider_refusal = _provider_data.get("refusal")
+        if isinstance(_raw_provider_refusal, str) and _raw_provider_refusal:
+            _refusal_text = strip_think_blocks(agent, _raw_provider_refusal).strip()
     # Anthropic stop_reason=refusal carries its reason on stop_details (category + optional explanation),
     # not in a content block — without it a classifier halt reads as "(no text)" (#113689).
-    _stop_details = (getattr(_refusal_result, "provider_data", None) or {}).get("stop_details")
+    # Never fall back to private reasoning here: a refusal with no public text must not leak
+    # hidden thoughts into the user-visible chat bubble.
+    _stop_details = _provider_data.get("stop_details") if isinstance(_provider_data, dict) else None
     if not _refusal_text and isinstance(_stop_details, dict):
         _refusal_text = str(_stop_details.get("explanation") or "").strip() or (
             f"provider refusal category: {_stop_details['category']}" if _stop_details.get("category") else ""
