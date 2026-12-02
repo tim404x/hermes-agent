@@ -18,6 +18,7 @@ plugin is no longer installed.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from types import SimpleNamespace
 from typing import Any, NamedTuple, Optional
 
 CARRIER_TYPE = "hermes.native_assistant"
@@ -50,31 +51,55 @@ def field(obj: Any, name: str) -> Any:
     return dump() if callable(dump) else value
 
 
+def _dump_mapping(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        try:
+            value = value.model_dump(warnings=False)
+        except TypeError:
+            value = value.model_dump()
+    elif isinstance(value, SimpleNamespace):
+        value = vars(value)
+    if isinstance(value, dict):
+        return {k: _dump_mapping(v) for k, v in value.items()}
+    return value
+
+
 def thought_signature(extra: Any) -> Optional[str]:
-    """Gemini signature inside an ``extra_content`` dict (``google.thought_signature`` or flat)."""
+    """Gemini signature inside an ``extra_content`` mapping/namespace (``google.thought_signature`` or flat)."""
+    extra = _dump_mapping(extra)
     if not isinstance(extra, dict):
         return None
-    google = extra.get("google")
+    google = _dump_mapping(extra.get("google"))
     sig = google.get("thought_signature") if isinstance(google, dict) else extra.get("thought_signature")
     return sig if isinstance(sig, str) and sig.strip() else None
+
+
+def extra_content_is_thought(extra: Any) -> bool:
+    """True when Gemini/Vertex OpenAI-compat ``extra_content`` marks a thought-summary payload
+    (``extra_content.google.thought is True``, or flat ``extra_content.thought is True``)."""
+    extra = _dump_mapping(extra)
+    if extra is None:
+        return False
+    google = _dump_mapping(extra.get("google") if isinstance(extra, Mapping) else getattr(extra, "google", None))
+    if isinstance(google, Mapping):
+        return google.get("thought") is True
+    if google is not None:
+        return getattr(google, "thought", None) is True
+    return extra.get("thought") is True if isinstance(extra, Mapping) else getattr(extra, "thought", None) is True
+
+
+def is_google_thought(obj: Any) -> bool:
+    """True when a chat-completions ``delta`` or ``message`` carries ``extra_content.google.thought is True``."""
+    if obj is None:
+        return False
+    extra = obj.get(_GEMINI_KEY) if isinstance(obj, Mapping) else field(obj, _GEMINI_KEY)
+    return extra_content_is_thought(extra)
 
 
 def is_google_thought_delta(delta: Any) -> bool:
     """True when a Google/Vertex OpenAI-compat stream delta marks ``content`` as internal thinking
     (``delta.extra_content.google.thought is True``, or flat ``extra_content.thought is True``)."""
-    if isinstance(delta, Mapping):
-        extra = delta.get(_GEMINI_KEY)
-        dump = getattr(extra, "model_dump", None)
-        if callable(dump):
-            extra = dump()
-    else:
-        extra = field(delta, _GEMINI_KEY)
-    if not isinstance(extra, Mapping):
-        return False
-    google = extra.get("google")
-    if isinstance(google, Mapping):
-        return google.get("thought") is True
-    return extra.get("thought") is True
+    return is_google_thought(delta)
 
 
 def route_google_thought(delta: Any, content: Any, reasoning: Any) -> tuple[str, Any]:
@@ -148,6 +173,19 @@ def replay_message_parts(message: Any) -> tuple[str, str]:
     return text, reasoning or typed_block_reasoning(content)
 
 
+def strip_google_thought_flag(extra: Any) -> Any:
+    """Drop the consumed ``google.thought`` boolean from ``extra_content`` while keeping signatures/other keys."""
+    extra = _dump_mapping(extra)
+    if not isinstance(extra, dict):
+        return extra
+    google = _dump_mapping(extra.get("google"))
+    if not isinstance(google, dict) or "thought" not in google:
+        return extra
+    remaining_google = {k: v for k, v in google.items() if k != "thought"}
+    cleaned = {k: v for k, v in extra.items() if k != "google"}
+    if remaining_google:
+        cleaned["google"] = remaining_google
+    return cleaned or None
 def carrier_record(assistant_message: Any) -> Optional[dict]:
     """The private ``reasoning_details`` record for one response message, or None when it has no carrier."""
     record: dict[str, Any] = {}
