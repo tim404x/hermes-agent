@@ -7001,9 +7001,13 @@ class _ChatStreamAccumulator:
         if delta is None:
             return False
         made_progress = False
+        from agent.reasoning_carriers import is_google_thought
         from session_rules.turns import flatten_message_text
 
         piece = flatten_message_text(getattr(delta, "content", None), sep="")
+        thought_piece = ""
+        if is_google_thought(delta):
+            thought_piece, piece = piece, ""
         if piece:
             self.content_parts.append(piece)
             made_progress = True
@@ -7011,6 +7015,8 @@ class _ChatStreamAccumulator:
         if reasoning_piece is None and isinstance(getattr(delta, "model_extra", None), dict):
             reasoning_piece = delta.model_extra.get("reasoning") or delta.model_extra.get("reasoning_content")
         reasoning_piece = flatten_message_text(reasoning_piece, sep="")
+        if thought_piece:
+            reasoning_piece = f"{reasoning_piece}{thought_piece}" if reasoning_piece else thought_piece
         if reasoning_piece:
             self.reasoning_parts.append(reasoning_piece)
             made_progress = True
@@ -8012,32 +8018,50 @@ def _message_field(msg, name):
     return msg.get(name) if isinstance(msg, dict) else getattr(msg, name, None)
 
 
-def extract_content_or_reasoning(response, *, max_reasoning_chars: int | None = None) -> str:
-    """Extract content from an LLM response, falling back to reasoning fields.
-    Order: ``content`` (inline think blocks stripped) → ``reasoning``/``reasoning_content`` →
-    ``reasoning_details`` (OpenRouter array). Accepts a response or bare message;
-    ``max_reasoning_chars`` bounds a reasoning fallback so unbounded chain-of-thought can't
-    become the compaction summary. Returns ``""`` if nothing found."""
+def extract_content_or_reasoning(
+    response, *, max_reasoning_chars: int | None = None, allow_reasoning_fallback: bool = True,
+) -> str:
+    """Extract content from an LLM response, falling back to reasoning fields when allowed.
+    Order: ``content`` (inline think blocks stripped) → explicit public ``refusal`` →
+    ``reasoning``/``reasoning_content`` → ``reasoning_details`` (OpenRouter array). Accepts a
+    response or bare message; ``max_reasoning_chars`` bounds a reasoning fallback so unbounded
+    chain-of-thought can't become the compaction summary. Pass ``allow_reasoning_fallback=False``
+    for user-facing surfaces (like ``/btw``) so private thoughts never become visible answers.
+    Returns ``""`` if nothing found."""
     msg = _coerce_llm_message(response)
     if msg is None:
         return ""
     if isinstance(msg, str):
         return msg.strip()
+    from agent.agent_runtime_helpers import _REASONING_BLOCK_PATTERNS, strip_think_blocks
+    from agent.reasoning_carriers import is_google_thought
+
     raw = _message_field(msg, "content")
     if not isinstance(raw, str):
         raw = str(raw) if raw else ""
     content = raw.strip()
+    thought_content = ""
+    if is_google_thought(msg):
+        thought_content, content = content, ""
     if content:
         # Same precompiled closed-pair patterns as strip_think_blocks.
-        from agent.agent_runtime_helpers import _REASONING_BLOCK_PATTERNS
         cleaned = content
         for pattern in _REASONING_BLOCK_PATTERNS:
             cleaned = pattern.sub("", cleaned)
         cleaned = cleaned.strip()
         if cleaned:
             return cleaned
+    raw_refusal = _message_field(msg, "refusal")
+    if isinstance(raw_refusal, str) and raw_refusal.strip():
+        cleaned_refusal = strip_think_blocks(None, raw_refusal).strip()
+        if cleaned_refusal:
+            return cleaned_refusal
+    if not allow_reasoning_fallback:
+        return ""
     # Content is empty or reasoning-only — try structured reasoning fields
     reasoning_parts: list[str] = []
+    if thought_content:
+        reasoning_parts.append(thought_content)
     for field in ("reasoning", "reasoning_content"):
         val = _message_field(msg, field)
         if val and isinstance(val, str) and val.strip() and val not in reasoning_parts:

@@ -1548,6 +1548,10 @@ def _assistant_content_for_storage(agent, assistant_message):
     # strip inline <think> tags at the storage boundary (they leaked to platforms and
     # polluted titles), then redact inlined credentials before the message enters
     # history / state.db / gateway delivery (no-op with HERMES_REDACT_SECRETS off).
+    from agent.reasoning_carriers import is_google_thought
+
+    if is_google_thought(assistant_message):
+        return ""
     content = _sanitize_surrogates(flatten_message_text(getattr(assistant_message, "content", None)))
     if isinstance(content, str) and content:
         content = agent._strip_think_blocks(content).strip()
@@ -2388,19 +2392,67 @@ def _relay_stream_metadata(agent, api_mode: str) -> dict:
         "call_role": call_role}
 
 
+def _split_typed_content_blocks(raw_content: Any) -> tuple[str, str]:
+    """Split a response ``content`` value into ``(visible_text, thinking_text)``.
+
+    Structured content lists (DeepSeek V4 / Anthropic style) may interleave typed
+    ``thinking``/``reasoning``/``thought`` blocks with ordinary ``text``/``output_text``
+    blocks. Flattening the whole list blindly merges private thinking into visible text.
+    """
+    if isinstance(raw_content, str):
+        return raw_content, ""
+    if not isinstance(raw_content, list):
+        return "", ""
+    text_bits: list[str] = []
+    think_bits: list[str] = []
+    for block in raw_content:
+        if isinstance(block, str):
+            text_bits.append(block)
+            continue
+        if isinstance(block, dict):
+            btype = block.get("type")
+            if btype in ("thinking", "reasoning", "thought"):
+                val = block.get("thinking") or block.get("reasoning") or block.get("text")
+                if isinstance(val, str) and val:
+                    think_bits.append(val)
+            elif btype in (None, "text", "output_text"):
+                val = block.get("text")
+                if isinstance(val, str) and val:
+                    text_bits.append(val)
+            continue
+        btype = getattr(block, "type", None)
+        if btype in ("thinking", "reasoning", "thought"):
+            val = getattr(block, "thinking", None) or getattr(block, "reasoning", None) or getattr(block, "text", None)
+            if isinstance(val, str) and val:
+                think_bits.append(val)
+        elif btype in (None, "text", "output_text"):
+            val = getattr(block, "text", None)
+            if isinstance(val, str) and val:
+                text_bits.append(val)
+    return "".join(text_bits), "\n\n".join(think_bits)
+
+
 def _stream_final_text(response) -> str:
+    from agent.agent_runtime_helpers import strip_think_blocks
+    from agent.reasoning_carriers import is_google_thought
+
     with contextlib.suppress(Exception):
         choices = getattr(response, "choices", None)
         first_choice = choices[0] if isinstance(choices, (list, tuple)) and choices else None
-        content = getattr(getattr(first_choice, "message", None), "content", None)
-        if isinstance(content, str):
-            return content
+        msg = getattr(first_choice, "message", None)
+        if msg is not None:
+            if is_google_thought(msg):
+                return ""
+            visible, _ = _split_typed_content_blocks(getattr(msg, "content", None))
+            if visible:
+                return strip_think_blocks(None, visible)
+            if getattr(msg, "content", None) is not None:
+                return ""
     with contextlib.suppress(Exception):
         content = getattr(response, "content", None)
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            return "".join(t for t in (getattr(part, "text", None) for part in content) if isinstance(t, str))
+        visible, _ = _split_typed_content_blocks(content)
+        if visible:
+            return strip_think_blocks(None, visible)
     return ""
 
 
@@ -2951,7 +3003,7 @@ class _StreamingCall(StreamingWaitMonitor):
         from agent.chat_completion_helpers_tool_calls import _ToolCallAccumulator
         tool_calls = _ToolCallAccumulator()
         tool_calls_acc = tool_calls.acc
-        from agent.reasoning_carriers import StreamCarriers
+        from agent.reasoning_carriers import StreamCarriers, is_google_thought
         carriers = StreamCarriers()
         finish_reason = model_name = usage_obj = None
         response_id = upstream_provider = None  # the provider's own id / serving upstream, from the chunks
@@ -3037,6 +3089,15 @@ class _StreamingCall(StreamingWaitMonitor):
                 reasoning_text = delta.model_extra.get("reasoning_content") or delta.model_extra.get("reasoning")
             # A profile-declared text carrier doubles as the readable reasoning.
             reasoning_text = carriers.feed(delta, reasoning_text)
+            # Text (list-of-blocks deltas flattened once). Vertex OpenAI-compat emits Gemini
+            # thought summaries in ``delta.content`` flagged with ``extra_content.google.thought=true``
+            # (no ``<think>`` tags): route them exclusively to the reasoning channel while preserving
+            # any ``thought_signature`` (captured above) and ``tool_calls`` on the same chunk.
+            delta_content = flatten_message_text(getattr(delta, "content", None), sep="")
+            if is_google_thought(delta):
+                if delta_content:
+                    reasoning_text = f"{reasoning_text}{delta_content}" if reasoning_text else delta_content
+                delta_content = ""
             if reasoning_text:
                 # Summary-part models omit the separator between markdown blocks; re-insert it.
                 reasoning_text = separate_glued_reasoning_blocks(
@@ -3080,9 +3141,9 @@ class _StreamingCall(StreamingWaitMonitor):
             if isinstance(delta_refusal, str) and delta_refusal:
                 refusal_parts.append(delta_refusal)
 
-            # Text (list-of-blocks deltas flattened once); possible echoed SSE is
-            # buffered until it can be judged.
-            delta_content = flatten_message_text(getattr(delta, "content", None), sep="")
+            # Possible echoed SSE / router timeout shim is buffered until it can be judged.
+            # Do not ``continue`` past ``delta_tool_calls``: a signed tool call can land on the
+            # same chunk as a buffered public text update.
             if delta_content:
                 content_parts.append(delta_content)
                 if content_watch.feed(delta_content):
@@ -3098,7 +3159,6 @@ class _StreamingCall(StreamingWaitMonitor):
                     pending = "".join(pending_text_parts)
                     if not (_provider_stream_text_may_be_sse(pending) or router_timeout_shim_may_follow(pending)):
                         _flush_pending_stream_text()
-                    continue
                 else:
                     self._emit_text(delta_content)
 
@@ -3149,16 +3209,28 @@ class _StreamingCall(StreamingWaitMonitor):
 
     def _replay_final_response(self, final_response):
         """Replay a completed chat-completions response's reasoning/content as deltas."""
+        from agent.reasoning_carriers import is_google_thought
+
         choices = final_response.choices
         message = getattr(choices[0] if isinstance(choices, (list, tuple)) and choices else None, "message", None)
         if message is not None:
             reasoning_text = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
             if reasoning_text is None and isinstance(getattr(message, "model_extra", None), dict):
                 reasoning_text = message.model_extra.get("reasoning_content") or message.model_extra.get("reasoning")
+            content, typed_thinking = _split_typed_content_blocks(getattr(message, "content", None))
+            if typed_thinking:
+                reasoning_text = (
+                    f"{reasoning_text}\n\n{typed_thinking}"
+                    if isinstance(reasoning_text, str) and reasoning_text
+                    else typed_thinking
+                )
+            if is_google_thought(message):
+                if content:
+                    reasoning_text = f"{reasoning_text}\n\n{content}" if isinstance(reasoning_text, str) and reasoning_text else content
+                content = ""
             if isinstance(reasoning_text, str) and reasoning_text:
                 self._emit_reasoning(reasoning_text)
-            content = getattr(message, "content", None)
-            if isinstance(content, str) and content:
+            if content:
                 self._fire_first_delta()
                 self.agent._fire_stream_delta(content)  # not _emit_text: deltas_were_sent stays False here
         return final_response
@@ -3237,7 +3309,7 @@ class _StreamingCall(StreamingWaitMonitor):
             return _build_partial_stream_stub(
                 role, full_content, full_reasoning, model_name, usage_obj, dropped_tool_names=_dropped_names or None,
                 clean_eof=True)
-        if finish_reason is None and (content_parts or reasoning_parts) and not tool_calls_acc and usage_obj is None:
+        if finish_reason is None and (content_parts or reasoning_parts) and not refusal_parts and not tool_calls_acc and usage_obj is None:
             # Text-only (or reasoning-only) drop: otherwise the partial text is stamped "stop"
             # and the next step is lost — for reasoning-only, the clean-stop promotion in
             # finish_text_response would then surface a truncated thought as the answer.
