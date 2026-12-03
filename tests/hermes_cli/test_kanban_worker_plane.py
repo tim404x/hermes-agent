@@ -616,7 +616,7 @@ def test_launch_passes_bind_readonly_paths_and_fails_closed_without_copy_fallbac
 
     monkeypatch.setattr(kwp.subprocess, "run", fake_run)
 
-    from tools.process_registry import RestartSafeScopeUnavailable
+    from terminal_backends.process_registry import RestartSafeScopeUnavailable
 
     base_env = {
         "PATH": "/usr/bin:/bin",

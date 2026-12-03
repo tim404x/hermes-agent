@@ -47,7 +47,7 @@ def _by_title(bot, title):
 
 
 async def _settled(bot, key):
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
     await async_wait_until(lambda: (read_delivery_result(bot.home, key) or {}).get('status') == 'settled',
                            timeout=10, what='the cron delivery to settle')
 
@@ -70,7 +70,7 @@ async def test_cron_delivery_lands_in_the_configured_chat_not_the_bot_chat(door)
     assert _admitted(bot, crons['id']) == ['bot:' + 'a' * 32, 'bot:' + 'b' * 32]
     assert _admitted(bot, bot.chat) == []
     # The receipt records its chat: the one allowed retry re-targets the same title.
-    from tools.bot_live_delivery import read_delivery_result
+    from bots.live_delivery import read_delivery_result
     assert (read_delivery_result(bot.home, 'a' * 32) or {}).get('title') == 'Crons'
 
 

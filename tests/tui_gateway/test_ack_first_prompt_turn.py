@@ -129,19 +129,25 @@ def test_a_relayed_bot_message_gets_no_ack(monkeypatch, submits, note_for):
 def test_a_kanban_notification_batch_gets_no_ack(monkeypatch, submits, note_for):
     monkeypatch.setattr(srv, "_session_turn_admission", lambda _s: contextlib.nullcontext(True))
 
-    def collect(_session, *, on_text=None):
-        # Like the real collector: each claimed text is presented through ``on_text``, which buffers it.
-        texts = ["✔ [default] @kepler Kanban t_abc123 done: Build the Figure heatmap"]
-        return [text for text in texts if on_text is None or on_text(text)]
+    text = "✔ [default] @kepler Kanban t_abc123 done: Build the Figure heatmap"
+    ident = dict(task_id="t_abc123", platform="tui", chat_id="k", thread_id="")
+    advanced = []
+
+    def collect(_session, delivery):
+        delivery["subs"].append(("default", ident, 1, False, [(1, text)]))
+        return [text]
 
     monkeypatch.setattr(srv, "_collect_kanban_notifications", collect)
+    monkeypatch.setattr(srv, "_kb_advance_boards", lambda items, pending: advanced.extend(items))
     srv._notif_poll_kanban_scoped("sid", _session())
     assert _only_submit(submits, note_for) == ""
+    assert submits[0][0] == text
+    assert advanced == [("default", ident, 1, False)]
 
 
 def test_a_process_watch_match_event_gets_no_ack(monkeypatch, submits, note_for):
-    import tools.async_delegation as ad
-    from tools.process_registry_notifications import format_process_notification
+    import agent.subagents.background as ad
+    from agent.completion_notices.rendering import format_process_notification
 
     monkeypatch.setattr(ad, "claim_event_delivery", lambda _evt, _who: object())
     monkeypatch.setattr(ad, "complete_event_delivery", lambda *_a, **_k: None)
