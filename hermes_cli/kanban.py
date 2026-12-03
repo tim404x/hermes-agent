@@ -1007,10 +1007,15 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 fail_msg[tid] = gate_err
                 return False
             fail_msg[tid] = f"cannot complete {tid} (unknown id or terminal state)"
+            fail_reason = None
             try:
-                done = kb.complete_task(conn, tid, result=args.result, summary=summary, metadata=metadata,
-                                        expected_run_id=_worker_run_id_for(tid),
-                                        force=bool(getattr(args, "force", False)))
+                res = kb.complete_task(
+                    conn, tid, result=args.result, summary=summary, metadata=metadata,
+                    expected_run_id=_worker_run_id_for(tid),
+                    force=bool(getattr(args, "force", False)),
+                    with_reason=True,
+                )
+                done, fail_reason = res if isinstance(res, tuple) else (bool(res), None)
             except kb.LiveClaimError:
                 fail_msg[tid] = (f"cannot complete {tid}: a live worker is running it. Wait for the "
                                  f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
@@ -1021,13 +1026,23 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                                  f"describing what was done (an empty completion is not evidence).")
                 return False
             if not done:
-                # complete_task returns bare False for a dependency refusal too;
-                # name the open parents instead of claiming the id is unknown.
+                # complete_task returns structured reasons when with_reason=True;
+                # name open parents or brief_changed instead of claiming unknown id.
                 blockers = kb.unsatisfied_parents(conn, tid)
                 if blockers:
                     detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
                     fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
                                      f"complete the parents first, or `hermes kanban unlink <parent> {tid}`.")
+                elif fail_reason == "brief_changed":
+                    fail_msg[tid] = (
+                        f"cannot complete {tid}: brief_changed (task brief or unacknowledged "
+                        f"operator instructions changed since this run started; inspect with "
+                        f"`hermes kanban show {tid}` or reclaim/re-run)"
+                    )
+                elif fail_reason == "unwitnessed_run":
+                    fail_msg[tid] = (
+                        f"cannot complete {tid}: unwitnessed_run (reclaim and re-claim before completing)"
+                    )
             return done
 
         return _bulk_apply(ids, op, lambda tid: f"Completed {tid}", fail_msg.__getitem__)

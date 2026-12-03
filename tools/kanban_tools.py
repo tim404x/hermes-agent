@@ -630,6 +630,52 @@ def heartbeat_current_worker_from_env() -> bool:
 _COMMENT_POLL_MIN_INTERVAL_SECONDS = 6.0
 _comment_poll_last_attempt: float = 0.0
 _comment_watermark: dict[str, int] = {}
+# Steers queued via ``agent.steer()`` that have NOT entered model-visible messages yet.
+# Keyed by (id(agent), task_id) -> (run_id, max_comment_id).
+_pending_steer_ack: dict[tuple[int, str], tuple[int, int]] = {}
+# Steers confirmed delivered into model-visible messages whose durable DB
+# acknowledgment has not succeeded yet (retried on next poll / complete).
+# Keyed by (task_id, run_id) -> max_comment_id.
+_delivered_unacked: dict[tuple[str, int], int] = {}
+
+
+def _flush_delivered_unacked(tid: str, run_id: int) -> None:
+    """Retry durable acknowledgment for comments already shown to the model."""
+    key = (tid, int(run_id))
+    pending_cid = _delivered_unacked.get(key)
+    if pending_cid is None:
+        return
+    try:
+        with _board(None, quiet_close=True) as (kb, conn):
+            if kb.acknowledge_run_comments(conn, tid, run_id=int(run_id), up_to_comment_id=pending_cid):
+                if _delivered_unacked.get(key, 0) <= pending_cid:
+                    _delivered_unacked.pop(key, None)
+    except Exception:
+        logger.debug("comment-inject: acknowledge_run_comments retry failed", exc_info=True)
+
+
+def confirm_delivered_comment_steers(agent: Any) -> bool:
+    """Acknowledge any queued kanban comment steers that just entered model-visible
+    messages for ``agent``. Never raises; retains failed DB writes for retry."""
+    if agent is None:
+        return False
+    agent_id = id(agent)
+    matches = [k for k in list(_pending_steer_ack) if k[0] == agent_id]
+    if not matches:
+        return False
+    acked_any = False
+    for key in matches:
+        entry = _pending_steer_ack.pop(key, None)
+        if entry is None:
+            continue
+        _, tid = key
+        run_id, max_cid = entry
+        dkey = (tid, int(run_id))
+        _delivered_unacked[dkey] = max(_delivered_unacked.get(dkey, 0), max_cid)
+        _flush_delivered_unacked(tid, run_id)
+        if dkey not in _delivered_unacked:
+            acked_any = True
+    return acked_any
 
 
 def inject_new_comments_from_env(agent: Any) -> bool:
@@ -645,8 +691,18 @@ def inject_new_comments_from_env(agent: Any) -> bool:
         return False
     _comment_poll_last_attempt = now
     seen = _comment_watermark.get(tid)
+    run_id = _worker_run_id(tid)
+    if run_id is not None:
+        _flush_delivered_unacked(tid, run_id)
     try:
         with _board(None, quiet_close=True) as (kb, conn):
+            if seen is None and run_id is not None:
+                acked = kb.run_acked_comment_id(conn, tid, run_id)
+                if acked is None:
+                    acked = kb.infer_run_claim_comment_id(conn, tid, run_id)
+                if acked is not None:
+                    seen = acked
+                    _comment_watermark[tid] = acked
             rows = kb.list_comments_after(conn, tid, after_id=seen or 0)
     except Exception:
         logger.debug("comment-inject: bridge failed", exc_info=True)
@@ -655,24 +711,46 @@ def inject_new_comments_from_env(agent: Any) -> bool:
         _comment_watermark[tid] = max((c.id for c in rows), default=0)
     if seen is None or not rows:
         return False
-    # Advance past everything read (including our own notes) so nothing is re-injected.
-    _comment_watermark[tid] = max(c.id for c in rows)
+    max_read_id = max(c.id for c in rows)
     # Same resolution the write side used, so a worker skips its OWN comments even
     # when the dispatcher did not pin HERMES_PROFILE (echoed notes would otherwise
     # re-enter the live turn as fake operator steering).
     own = _persisted_identity()
     fresh = [c for c in rows if (c.author or "").strip() != own and (c.body or "").strip()]
     if not fresh:
+        _comment_watermark[tid] = max_read_id
         return False
     lines = [f"- {c.author or 'operator'}: {c.body.strip()}" for c in fresh]
     note = ("New note" + ("s" if len(fresh) > 1 else "")
             + " on your kanban task from the operator (delivered mid-run). "
             + "Take it into account for the work you're doing right now:\n" + "\n".join(lines))
     try:
-        return bool(agent.steer(note))
+        steered = bool(agent.steer(note))
     except Exception:
         logger.debug("comment-inject: steer failed", exc_info=True)
         return False
+    if not steered:
+        return False
+    # Advance past everything queued so nothing is re-injected.
+    _comment_watermark[tid] = max_read_id
+    if run_id is not None:
+        # Real AIAgent queues steers in ``_pending_steer`` until pre-API-call drain
+        # inserts them into model-visible messages (where confirm_delivered_comment_steers
+        # commits the durable ack). Only acknowledge immediately when the agent has no
+        # pending-steer queue (synchronous delivery / minimal test stub).
+        is_queued = hasattr(agent, "_drain_pending_steer") and bool(
+            getattr(agent, "_pending_steer", None)
+        )
+        if is_queued:
+            pkey = (id(agent), tid)
+            prev = _pending_steer_ack.get(pkey)
+            prev_cid = prev[1] if prev and prev[0] == run_id else 0
+            _pending_steer_ack[pkey] = (run_id, max(prev_cid, max_read_id))
+        else:
+            dkey = (tid, int(run_id))
+            _delivered_unacked[dkey] = max(_delivered_unacked.get(dkey, 0), max_read_id)
+            _flush_delivered_unacked(tid, run_id)
+    return True
 
 
 # --- Handlers ---
@@ -694,7 +772,8 @@ def _handle_show(args: dict, **kw) -> str:
         })
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
-        return json.dumps({
+        comments = kb.list_comments(conn, tid)
+        payload_json = json.dumps({
             "task": {**_fields(task, _TASK_FIELDS), **task.admission_fields()},
             "parents": kb.parent_ids(conn, tid),
             # Non-terminal parents; on a running card this means the dependency
@@ -702,12 +781,25 @@ def _handle_show(args: dict, **kw) -> str:
             "unsatisfied_parents": [
                 {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
             "children": kb.child_ids(conn, tid),
-            "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
+            "comments": [_fields(c, _COMMENT_FIELDS) for c in comments],
             # Capped; full log via CLI.
             "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
             "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
             # Same string build_worker_context hands the dispatcher at spawn time.
             "worker_context": kb.build_worker_context(conn, tid)})
+        # Acknowledge comments ONLY after the full JSON payload serialized cleanly
+        # AND fits within the inline tool result budget (if tool_result_storage would
+        # spill it to a truncated preview, leave comments unacknowledged so the steer
+        # channel still delivers them to the model).
+        if comments and not _is_delegated_child_context() and owned_kanban_task() == tid:
+            run_id = _worker_run_id(tid)
+            if run_id is not None:
+                from tools.budget_config import DEFAULT_BUDGET
+                if len(payload_json) <= DEFAULT_BUDGET.resolve_threshold("kanban_show"):
+                    max_cid = max(c.id for c in comments)
+                    if kb.acknowledge_run_comments(conn, tid, run_id=run_id, up_to_comment_id=max_cid):
+                        _comment_watermark[tid] = max(_comment_watermark.get(tid, 0), max_cid)
+        return payload_json
 
 
 @_kanban_handler("kanban_list")
@@ -763,10 +855,15 @@ def _handle_complete(args: dict, **kw) -> str:
         # actually reachable — see _goal_judge_available for why an unavailable judge fails open.
         task = kb.get_task(conn, tid)
         _goal_gate("kanban_complete", task, tid, (summary or result or "").strip())
+        expected_run_id = _worker_run_id(tid)
+        if expected_run_id is not None:
+            _flush_delivered_unacked(tid, expected_run_id)
         try:
-            ok = kb.complete_task(
+            res = kb.complete_task(
                 conn, tid, result=result, summary=summary, metadata=metadata,
-                created_cards=created_cards, expected_run_id=_worker_run_id(tid))
+                created_cards=created_cards, expected_run_id=expected_run_id,
+                with_reason=True)
+            ok, fail_reason = res if isinstance(res, tuple) else (bool(res), None)
         except kb.ArtifactPreservationError as artifact_err:
             # Structured rejection — surface the phantom ids so the worker can retry with a corrected list
             # or drop the field. Audit event already landed in the DB. The task itself was NOT mutated (the
@@ -803,15 +900,25 @@ def _handle_complete(args: dict, **kw) -> str:
                 f"what was done.")
         task = kb.get_task(conn, tid)
         if not ok:
-            # complete_task reports every refusal as bare False; a reopened or
-            # never-finished parent is the actionable one. Name the blockers so
-            # the worker/operator completes the parents instead of re-running.
+            # complete_task reports structured refusal reasons when with_reason=True;
+            # distinguish unsatisfied parents and brief_changed from generic stale/unknown errors.
             blockers = kb.unsatisfied_parents(conn, tid)
             if blockers:
                 detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
                 raise _Reject(
                     f"could not complete {tid}: unsatisfied parent dependencies: "
                     f"{detail}; complete the parents first (done or archived)")
+            if fail_reason == "brief_changed":
+                raise _Reject(
+                    f"could not complete {tid}: brief_changed — task brief or operator "
+                    f"instructions changed since this run started. Call kanban_show to "
+                    f"inspect the latest brief and comments; if only new operator comments "
+                    f"arrived, reading them acknowledges them before retrying kanban_complete, "
+                    f"otherwise stop and re-align with the updated brief.")
+            if fail_reason == "unwitnessed_run":
+                raise _Reject(
+                    f"could not complete {tid}: unwitnessed_run — this run predates "
+                    f"input_rev tracking and must be reclaimed before completing.")
             _check(False, (task.last_failure_error if task else None) or
                    f"could not complete {tid} (unknown id, stale run, or already terminal)")
         run = kb.latest_run(conn, tid)
