@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.process_registry_notifications import (
+from agent.completion_notices.rendering import (
     process_completion_display_text,
     process_job_label,
     relabel_legacy_process_title,
