@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional, TypeVar
 
 from hermes_constants import get_hermes_home
-from tools.delegate_tool_config import _get_in_process_children_limits, _get_launch_waves, _get_max_children_per_child
+from agent.subagents.config import _get_in_process_children_limits, _get_launch_waves, _get_max_children_per_child
 from tools.delegate_tool_process_slots import (
     admit_in_process_child, in_process_children_running, release_in_process_child,
 )

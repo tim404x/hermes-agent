@@ -2,7 +2,7 @@ import time
 from unittest.mock import patch
 
 from tests.tools import test_async_delegation_failed_surface as surface
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import delegation_redaction as redaction
 from tools.delegate_tool_auto_resume import waiting_on_resume
 

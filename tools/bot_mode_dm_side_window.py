@@ -161,8 +161,8 @@ def _mid_turn(home: Path) -> str:
 
 def _mailbox_waiting(home: Path) -> str:
     """A queued or claimed live delivery that a runner may still be waiting on."""
-    from tools.bot_live_delivery import pending_deliveries
-    from tools.bot_mode_dm import _LIVE_WAIT_MAX_SECONDS
+    from bots.live_delivery import pending_deliveries
+    from bots.dm_delivery import _LIVE_WAIT_MAX_SECONDS
 
     # Claims never expire; past the runner's wait budget nobody is waiting on the receipt.
     cutoff = time.time_ns() - _LIVE_WAIT_MAX_SECONDS * 1_000_000_000
