@@ -8,7 +8,6 @@ from typing import Sequence
 from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS
 from persistence.sqlite._state.keys import CRON_PRINCIPAL_ID
 from persistence.sqlite.conversation._store.list_revision import VISIBLE_LIST_REVISION_SQL
-from persistence.sqlite.conversation._store.local import LOCAL_LINEAGE_INDEX_SQL
 from persistence.sqlite.gateway._revision import REVISION_TRIGGERS_SQL
 
 # Pre-split logger identity so log filtering/capture is unchanged.
@@ -756,8 +755,8 @@ CREATE INDEX IF NOT EXISTS idx_sessions_pinned
 -- Without this the query JSON-parses every local-policy receipt (each carries its session's whole policy):
 -- 116 MB / 222 ms per listing on the default store, 374 MB / 623 ms on a cron-heavy one (#152507/#152508).
 -- The expression must stay structurally identical to local.LOCAL_LINEAGE_LEN_EXPR, or the planner silently
--- falls back to the scan (a test pins the plan).
-{LOCAL_LINEAGE_INDEX_SQL};
+-- falls back to scanning every state_meta row on the first open of a database.
+CREATE INDEX IF NOT EXISTS idx_state_meta_local_lineage ON state_meta({LOCAL_LINEAGE_LEN_EXPR});
 """ + VISIBLE_LIST_REVISION_SQL + REVISION_TRIGGERS_SQL
 
 

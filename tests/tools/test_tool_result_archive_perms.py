@@ -14,8 +14,8 @@ import pytest
 
 from gateway import rich_sent_store
 from hermes_constants import hermes_home_key
-import tools.tool_result_storage as trs
-from tools.tool_result_storage import (
+import tools.results as trs
+from tools.results import (
     PRUNED_SUBDIR,
     SPILLOVER_SUBDIR,
     _sweep_archive_dir,
@@ -78,7 +78,7 @@ def test_spillover_failed_fchmod_preserves_existing_bytes(tmp_path):
     target.parent.mkdir(parents=True)
     target.write_bytes(b"original bytes")
 
-    with patch("tools.tool_result_storage.os.fchmod", side_effect=OSError("chmod failed")):
+    with patch("tools.results.os.fchmod", side_effect=OSError("chmod failed")):
         assert _write_to_spillover("replacement", target.name) is None
     assert target.read_bytes() == b"original bytes"
 
@@ -112,7 +112,7 @@ def test_preexisting_loose_dir_and_kept_file_migrated_by_write_and_sweep(tmp_pat
         chmod_calls.append((str(path), mode))
         return real_chmod(path, mode, *a, **kw)
 
-    with patch("tools.tool_result_storage.os.chmod", side_effect=tracking_chmod):
+    with patch("tools.results.os.chmod", side_effect=tracking_chmod):
         assert write_pruned_original("second archive", "s1", "terminal", "call_3") is not None
     assert chmod_calls == []
 
@@ -241,7 +241,7 @@ def test_dir_chmod_eperm_does_not_fail_write(tmp_path):
     def fail_chmod(path, mode, *a, **kw):
         raise PermissionError(errno.EPERM, "Operation not permitted", str(path))
 
-    with patch("tools.tool_result_storage.os.chmod", side_effect=fail_chmod):
+    with patch("tools.results.os.chmod", side_effect=fail_chmod):
         archived = write_pruned_original("still written", "s1", "read_file", "call_e1")
     assert archived is not None
     host_path, _ = archived

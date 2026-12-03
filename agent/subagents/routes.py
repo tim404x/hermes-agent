@@ -297,7 +297,7 @@ def _undeclared_error(provider: DelegationProvider, index: int, names: list[str]
 def _inherited_effort(parent_agent: Any, config: Mapping[str, Any]) -> str:
     """The level a child runs at when its route sets no ``reasoning_effort``, as the provider reads it
     (``task["inherited_effort"]``): a level name, ``"none"`` when thinking is off, ``""`` for the provider default."""
-    from tools.delegate_tool_config import _child_reasoning
+    from agent.subagents.config import _child_reasoning
     reasoning = _child_reasoning(parent_agent, dict(config), None)
     if not isinstance(reasoning, dict):
         return ""

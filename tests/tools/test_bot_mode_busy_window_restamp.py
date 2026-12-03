@@ -3,7 +3,7 @@ import time
 from tests.tools.test_bot_mode_side_window_marker import (
     target, AUTHOR, KEY, _db, _window, _append, _ready_authority, _side_argv, _dm, _windows,
 )
-from tools import bot_mode_dm
+from bots import dm_delivery as bot_mode_dm
 
 
 def test_busy_window_admission_refreshes_the_tab_stamp(tmp_path, target, monkeypatch):

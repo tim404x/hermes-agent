@@ -12,7 +12,7 @@ import pytest
 
 from cron import scheduler_delivery as delivery
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-from tools import bot_live_delivery as mailbox
+from bots import live_delivery as mailbox
 
 
 def _write_title(home, title):

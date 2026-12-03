@@ -16,8 +16,8 @@ from unittest.mock import patch
 
 import pytest
 
-import tools.credential_files as _cred_mod
-from tools.credential_files import clear_credential_files, get_credential_file_mounts
+import terminal_backends.credential_files as _cred_mod
+from terminal_backends.credential_files import clear_credential_files, get_credential_file_mounts
 
 
 @pytest.fixture(autouse=True)
