@@ -176,7 +176,7 @@ class TestAgentConstruction:
         """``enabled_toolsets=[]`` (what ``none`` produces) is "no toolsets", not "all": the real
         AIAgent carries zero tool definitions, MCP and memory-provider tools included."""
         from run_agent import AIAgent
-        from toolsets import resolve_toolset
+        from tools.toolsets import resolve_toolset
         common = dict(model="test/model", api_key="sk-test", base_url="http://127.0.0.1:9/v1",
                       provider="openrouter", api_mode="chat_completions", quiet_mode=True,
                       skip_memory=True, skip_context_files=True, platform="api_server")

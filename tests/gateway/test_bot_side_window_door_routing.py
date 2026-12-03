@@ -14,7 +14,7 @@ from persistence.conversation.messages import NewMessage
 
 @pytest.mark.asyncio
 async def test_busy_window_admits_into_the_numbered_chat_the_transport_resolves(peer, monkeypatch):
-    from tools import bot_mode_dm, bot_live_delivery
+    from bots import dm_delivery as bot_mode_dm, live_delivery as bot_live_delivery
     from hermes_cli import gateway_runtime
     authority = peer.authority
     home = authority.persistence.scope.profile_dir
@@ -50,7 +50,7 @@ async def test_busy_window_admits_into_the_numbered_chat_the_transport_resolves(
 
 
 def test_door_refuses_an_open_tab_stamp_but_accepts_a_dm_side_window(peer, monkeypatch):
-    from tools.bot_live_delivery import door_accepts_title
+    from bots.live_delivery import door_accepts_title
     authority = peer.authority
     home = authority.persistence.scope.profile_dir
     monkeypatch.setenv('HERMES_HOME', str(home))
@@ -67,6 +67,6 @@ def test_door_refuses_an_open_tab_stamp_but_accepts_a_dm_side_window(peer, monke
                                                    key='cto>default|topic:keyed')
     assert not door_accepts_title(home, 'Opened by hand')
     assert door_accepts_title(home, 'Keyed window')
-    from tools.bot_live_delivery import door_title_kind
+    from bots.live_delivery import door_title_kind
     assert door_title_kind(home, 'Keyed window') == 'side_window'
     assert door_title_kind(home, 'Bot Chat') == 'bot_chat'

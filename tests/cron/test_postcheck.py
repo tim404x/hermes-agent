@@ -292,7 +292,7 @@ def test_detached_worker_and_waiter_do_not_book_the_refusal_twice(
     cron_home, monkeypatch
 ):
     import os
-    from tools.process_registry import GatewayChildDispatch
+    from terminal_backends.process_registry import GatewayChildDispatch
     from cron import scheduler_authority
 
     jid, due = make_due("every 30m", timedelta(seconds=10))
@@ -306,7 +306,7 @@ def test_detached_worker_and_waiter_do_not_book_the_refusal_twice(
         return GatewayChildDispatch("degraded", command)
 
     monkeypatch.setattr(
-        "tools.process_registry.restart_safe_gateway_child_argv", dispatch
+        "terminal_backends.process_registry.restart_safe_gateway_child_argv", dispatch
     )
     monkeypatch.setattr(S, "_maybe_run_worktree_maintenance", lambda: None)
     for n in (1, 2):
