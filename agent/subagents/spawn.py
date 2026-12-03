@@ -616,7 +616,7 @@ def _oneshot_spawn_budget(parent_agent: Any, requested: int) -> Optional[str]:
 
 def _child_fanout_error(n_tasks: int) -> Optional[str]:
     """Refusal for a SUBAGENT's batch over delegation.max_children_per_child (the depth-2 fan-out bound)."""
-    from tools.delegate_tool_config import _get_max_children_per_child
+    from agent.subagents.config import _get_max_children_per_child
     cap = _get_max_children_per_child()
     if not cap or n_tasks <= cap:
         return None
