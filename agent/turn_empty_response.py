@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 from agent import empty_response_guard as _empty_guard
 from agent.message_metadata import append_message
 from agent.message_sanitization import _sanitize_surrogates
-from agent.tool_result_classification import is_guardrail_refusal
+from tools.results import is_guardrail_refusal
 from agent.turn_context_compaction import _refund_api_call
 from agent.turn_recovery import interruptible_backoff_sleep
 from session_rules.silence import is_intentional_silence_response, is_machinery_display_kind
