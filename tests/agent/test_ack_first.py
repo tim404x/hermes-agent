@@ -97,7 +97,7 @@ def test_goal_continuations_heartbeats_and_bot_dms_written_by_hermes_get_no_ack(
         KANBAN_GOAL_CONTINUATION_TEMPLATE,
     )
     from hermes_cli.heartbeat import HEARTBEAT_PROMPT_TEMPLATE
-    from tools.bot_mode_dm import _ATTRIBUTION_RE
+    from bots.dm_delivery import _ATTRIBUTION_RE
 
     machine = [
         CONTINUATION_PROMPT_TEMPLATE.format(goal="ship it"),
