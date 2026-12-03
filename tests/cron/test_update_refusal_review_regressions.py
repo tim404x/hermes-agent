@@ -249,7 +249,7 @@ def test_detached_worker_death_after_refusal_journal_restores_slot(
     """Item 5: if a detached worker dies after writing the refusal journal but before restoring
     the job, the waiter must recognize the verified refusal journal instead of booking a
     provisional unknown failure that clears the fire claim."""
-    from tools.process_registry import GatewayChildDispatch
+    from terminal_backends.process_registry import GatewayChildDispatch
 
     monkeypatch.setattr(scheduler_authority, "reconcile_pending", _real_reconcile)
     monkeypatch.setattr(S, "_maybe_run_worktree_maintenance", lambda: None)
@@ -290,7 +290,7 @@ S._run_external_worker_payload(payload, ack)
         argv = [sys.executable, str(worker_script), *command[idx:]]
         return GatewayChildDispatch("degraded", argv)
 
-    monkeypatch.setattr("tools.process_registry.restart_safe_gateway_child_argv", dispatch)
+    monkeypatch.setattr("terminal_backends.process_registry.restart_safe_gateway_child_argv", dispatch)
 
     S.tick(verbose=False, sync=True)
 
