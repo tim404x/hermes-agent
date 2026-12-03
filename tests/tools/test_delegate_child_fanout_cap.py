@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from hermes_constants import get_hermes_home
-from tools import delegate_tool
+from agent.subagents import spawn as delegate_tool
 
 
 def _config(extra: str = "") -> None:

@@ -17,8 +17,8 @@ import pytest
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from tests.waiting import wait_until
 from tools import delegate_tool_launch_waves as waves
-from tools.delegate_tool_child_run import _attach_child
-from tools.delegate_tool_dispatch import _run_children_parallel
+from agent.subagents.child_run import _attach_child
+from agent.subagents.batch import _run_children_parallel
 
 
 def _config(extra: str = "", home=None) -> None:
@@ -149,7 +149,7 @@ def test_named_credential_pools_at_one_endpoint_keep_separate_schedules(monkeypa
     account B's first child is not held 300 s behind account A's. The schedule follows the pool's name, never
     the object, so a rebuilt pool for account A still waits behind account A."""
     from agent.credential_pool import CredentialPool, PooledCredential
-    from tools import delegate_tool_config
+    from agent.subagents import config as delegate_tool_config
 
     url = "https://gateway.example/v1"
     _config(f"  launch_wave_size: 1\n  launch_wave_seconds: 300\nproviders:\n  account-a:\n    api: {url}\n"
@@ -291,7 +291,7 @@ def _lifecycle(monkeypatch, run=None):
     """The real lifecycle service with only child construction and the model run stubbed."""
     from agent.subagent_lifecycle import SubagentLifecycleService
     from tests.agent.test_subagent_lifecycle import FakeChild
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     class Child(FakeChild):
         _interrupt_requested = property(lambda self: self.interrupted)
