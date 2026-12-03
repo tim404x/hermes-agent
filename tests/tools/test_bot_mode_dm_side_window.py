@@ -100,7 +100,7 @@ def test_no_bot_chat_is_idle(tmp_path):
 def _authority_receipt(target, key, status):
     """The receipt the profile authority's mailbox writes for one admitted Bot Chat delivery
     (``gateway/session_bot_mailbox.write_receipt``): the busy probe reads these files."""
-    from tools import bot_live_delivery as live
+    from bots import live_delivery as live
 
     root = live._root(target)
     root.mkdir(parents=True, exist_ok=True)

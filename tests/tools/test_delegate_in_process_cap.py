@@ -18,8 +18,8 @@ from hermes_constants import get_hermes_home
 from tests.waiting import wait_until
 from tools import delegate_tool_launch_waves as waves
 from tools import delegate_tool_process_slots as slots
-from tools.delegate_tool_child_run import _attach_child
-from tools.delegate_tool_dispatch import _run_batch_children
+from agent.subagents.child_run import _attach_child
+from agent.subagents.batch import _run_batch_children
 
 
 def _config(extra: str = "") -> None:
@@ -225,7 +225,7 @@ def test_a_returning_parent_is_served_before_new_launches():
 def test_a_background_unit_queued_for_a_slot_is_not_read_as_stalled():
     """The async stale monitor interrupts a unit whose progress token freezes for 450 s; a child queued for an
     in-process slot must keep the token moving, or a busy gateway would cancel every queued background unit."""
-    from tools.delegate_tool_dispatch import _batch_progress_token
+    from agent.subagents.batch import _batch_progress_token
 
     class _Clock:
         now = 1000.0
@@ -253,7 +253,7 @@ def test_a_background_unit_queued_for_a_slot_is_not_read_as_stalled():
 
 def test_the_defaults_are_a_bounded_cap_and_wait():
     from hermes_cli.config_defaults import DEFAULT_CONFIG
-    from tools.delegate_tool_config import _get_in_process_children_limits
+    from agent.subagents.config import _get_in_process_children_limits
     _config()
     assert _get_in_process_children_limits() == (10, 1800.0)
     assert DEFAULT_CONFIG["delegation"]["max_in_process_children"] == 10
