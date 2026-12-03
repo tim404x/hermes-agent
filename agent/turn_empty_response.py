@@ -19,7 +19,7 @@ from agent import empty_response_guard as _empty_guard
 from agent.message_metadata import append_message
 from agent.message_sanitization import _sanitize_surrogates
 from agent.compaction.turn_context_compaction import _refund_api_call
-from agent.tool_result_classification import is_guardrail_refusal
+from tools.results import is_guardrail_refusal
 from agent.turn_interrupt_exit import interruptible_backoff_sleep
 from agent.usage_anchor import release_discarded_reply
 from session_rules.display_kinds import MACHINERY_DISPLAY_KINDS
@@ -35,10 +35,6 @@ NOTIFICATION_NO_REPLY_EXIT = "notification_no_reply"
 # Assistant row persisted for that exit: the same marker a deliberate no-reply on a human
 # turn already leaves in the transcript (gateway.response_filters.LIVE_GATEWAY_SILENT_MARKERS).
 MACHINERY_NO_REPLY_ROW = "[SILENT]"
-
-
-def is_unaddressed_machinery_turn(display_kind: str | None, metadata: dict | None) -> bool:
-    return is_machinery_display_kind(display_kind) and (metadata or {}).get("reply_expected") is not True
 
 
 @dataclass
@@ -76,8 +72,13 @@ def _turn_has_active_user_intervention(agent: Any) -> bool:
     return not bool(getattr(agent, "_pending_steer", None))
 
 
-def is_unaddressed_machinery_turn(agent: Any) -> bool:
-    """True for an unaddressed internal/producer wake with no active human intervention."""
+def is_unaddressed_machinery_turn(
+    agent: Any = None, metadata: dict | None = None, *, display_kind: str | None = None,
+) -> bool:
+    """Classify a new wake by kind and metadata, or an active turn by its agent."""
+    if agent is None or isinstance(agent, str):
+        kind = display_kind if agent is None else agent
+        return is_machinery_display_kind(kind) and (metadata or {}).get("reply_expected") is not True
     return (
         is_machinery_display_kind(getattr(agent, "_turn_display_kind", None))
         and not getattr(agent, "_turn_reply_expected", False)
