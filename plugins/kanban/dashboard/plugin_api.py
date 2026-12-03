@@ -633,15 +633,42 @@ _OVERRIDE_OPS = (
 )
 
 
+def _apply_status_with_reason(conn, task_id: str, s: str, payload: Any, unknown_msg: str) -> tuple[bool, Optional[str]]:
+    """Run ``_STATUS_HANDLERS[s]`` and return ``(ok, reason)`` so single-card PATCH
+    and bulk updates surface the exact refusal reason without re-probing."""
+    if s == "done":
+        res = kanban_db.complete_task(
+            conn, task_id, result=payload.result, summary=payload.summary,
+            metadata=payload.metadata, force=True, with_reason=True,
+        )
+        return res if isinstance(res, tuple) else (bool(res), None)
+    return _apply_status(conn, task_id, s, payload, unknown_msg), None
+
+
+def _status_refusal_message(conn, task_id: str, s: str, reason: Optional[str]) -> Optional[str]:
+    refusal = _open_parent_refusal(conn, task_id, s)
+    if refusal:
+        return refusal
+    if s == "done":
+        if reason == "brief_changed":
+            return f"cannot complete {task_id}: brief_changed (task brief or unacknowledged operator instructions changed since run started)"
+        if reason == "unwitnessed_run":
+            return f"cannot complete {task_id}: unwitnessed_run (reclaim and re-claim before completing)"
+    return None
+
+
 def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_deferred: bool) -> None:
     """PATCH status phase: 400 on a rejected verb, 409 when the transition is refused
-    (naming the blocking parent(s) for ``ready``/``done``/``review`` so the UI renders an actionable toast)."""
+    (naming the blocking parent(s) or brief_changed so the UI renders an actionable toast)."""
     s = payload.status
+    if s is None:
+        return
+    reason: Optional[str] = None
     if s == "archived":
         ok = kanban_db.archive_task(conn, task_id)
     else:
         with _map_errors(400, _StatusRejected, ValueError):
-            ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
+            ok, reason = _apply_status_with_reason(conn, task_id, s, payload, f"unknown status: {s}")
         if s == "review" and ok and review_assignee_deferred and not payload.assignee:
             ok = kanban_db.assign_task(conn, task_id, None)
     if ok:
@@ -650,7 +677,10 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
     if blockers:
         names = ", ".join(f"{p['title']!r} ({p['id']}, status={p['status']})" for p in blockers)
         raise _conflict(f"Cannot move to 'ready': blocked by parent(s) not done — {names}")
-    raise _conflict(_open_parent_refusal(conn, task_id, s) or f"status transition to {s!r} not valid from current state")
+    raise _conflict(
+        _status_refusal_message(conn, task_id, s, reason)
+        or f"status transition to {s!r} not valid from current state"
+    )
 
 
 def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
@@ -833,8 +863,12 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
         entry.update(ok=False, error="archive refused")
     if payload.status is not None and not payload.archive:
         s = payload.status
-        if not _apply_status(conn, tid, s, payload, f"unknown status {s!r}"):
-            entry.update(ok=False, error=_open_parent_refusal(conn, tid, s) or f"transition to {s!r} refused")
+        ok, reason = _apply_status_with_reason(conn, tid, s, payload, f"unknown status {s!r}")
+        if not ok:
+            entry.update(
+                ok=False,
+                error=_status_refusal_message(conn, tid, s, reason) or f"transition to {s!r} refused",
+            )
     if payload.assignee is not None:
         try:
             ok = (kanban_db.reassign_task(conn, tid, payload.assignee or None, reclaim_first=True) if payload.reclaim_first
