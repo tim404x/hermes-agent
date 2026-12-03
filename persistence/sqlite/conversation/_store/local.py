@@ -6,7 +6,7 @@ import threading
 from collections import OrderedDict
 
 from persistence.sqlite._schema_ddl import (
-    LOCAL_LINEAGE_LEN_EXPR, LOCAL_POLICY_GLOB_LITERAL, POLICY_PREFIX, local_policy_target_expr,
+    LOCAL_POLICY_GLOB_LITERAL, POLICY_PREFIX, local_policy_target_expr,
 )
 
 

@@ -270,7 +270,7 @@ def _ready_authority(monkeypatch):
     from types import SimpleNamespace
 
     from hermes_cli import gateway_runtime
-    from tools import bot_live_delivery as live
+    from bots import live_delivery as live
     from tests.tools.test_bot_mode_dm import _FakeAuthority
 
     monkeypatch.setattr(gateway_runtime, "discover_gateway_endpoint", lambda home, timeout=5: SimpleNamespace(
@@ -338,7 +338,7 @@ def test_another_conversations_window_with_the_title_still_retries_numbered(tmp_
 
 def test_an_owner_that_cannot_admit_falls_back_to_the_numbered_retry(tmp_path, target, monkeypatch):
     """No live owner reachable, nothing admitted: the DM still lands (in the old "(2)" window)."""
-    from tools import bot_live_delivery as live
+    from bots import live_delivery as live
 
     monkeypatch.setattr(bot_mode_dm, "_default_home", lambda: str(target.parent.parent))
     _idle_window(target, "w1", "micro1")
@@ -362,7 +362,7 @@ def test_an_owner_that_cannot_admit_falls_back_to_the_numbered_retry(tmp_path, t
 def test_the_door_admits_into_a_stamped_side_window_only(target):
     """The owner's ``bot_relay.deliver`` door accepts a side window message_agent stamped, and still
     no other titled chat of the profile."""
-    from tools import bot_live_delivery as live
+    from bots import live_delivery as live
 
     _window(target, "w1", "micro1")
     _window(target, "p1", "Tim's private chat")

@@ -30,7 +30,7 @@ from collections import deque
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Optional
 
-from tools.delegate_tool_config import _get_in_process_children_limits
+from agent.subagents.config import _get_in_process_children_limits
 
 logger = logging.getLogger("tools.delegate_tool")  # log-record parity with the origin module
 

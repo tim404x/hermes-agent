@@ -1,7 +1,7 @@
 """Warn from the process-wide live registry, not from the size of one spawn request."""
 import logging
 
-from tools import delegate_tool_registry as registry
+from agent.subagents import registry as registry
 
 
 def test_many_small_delegations_warn_once_per_pressure_episode(monkeypatch, caplog):
