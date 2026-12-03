@@ -140,8 +140,8 @@ def test_a_kanban_notification_batch_gets_no_ack(monkeypatch, submits, note_for)
 
 
 def test_a_process_watch_match_event_gets_no_ack(monkeypatch, submits, note_for):
-    import tools.async_delegation as ad
-    from tools.process_registry_notifications import format_process_notification
+    import agent.subagents.background as ad
+    from agent.completion_notices.rendering import format_process_notification
 
     monkeypatch.setattr(ad, "claim_event_delivery", lambda _evt, _who: object())
     monkeypatch.setattr(ad, "complete_event_delivery", lambda *_a, **_k: None)
