@@ -200,7 +200,7 @@ def test_real_neo_profile_wins_over_display_name_alias(alias_env):
 
 
 def test_installed_name_fast_path_skips_alias_lookup(alias_env, monkeypatch):
-    from tools import bot_mode_probe
+    from bots import roster_probe as bot_mode_probe
 
     def _boom(*args, **kwargs):
         raise AssertionError("fast path must not read aliases")
@@ -217,7 +217,7 @@ def test_resolve_assignee_none_and_non_string_and_resolver_exception(alias_env, 
     with pytest.raises(ValueError):
         kb.resolve_assignee(123)  # type: ignore[arg-type]
 
-    from tools import bot_mode_dm
+    from bots import dm_delivery as bot_mode_dm
 
     def _boom(*args, **kwargs):
         raise RuntimeError("disk gone")
@@ -383,7 +383,7 @@ def test_cli_create_succeeds_without_roster_when_list_profile_names_raises(alias
 
 def test_resolve_assignee_logs_exceptions_on_fallback(alias_env, monkeypatch, caplog):
     from hermes_cli import profiles as profiles_mod
-    from tools import bot_mode_dm
+    from bots import dm_delivery as bot_mode_dm
 
     caplog.set_level(logging.DEBUG, logger=ka.__name__)
     with monkeypatch.context() as mp:
