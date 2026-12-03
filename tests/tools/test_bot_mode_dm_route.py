@@ -199,7 +199,7 @@ def test_a_failing_side_window_path_falls_back_to_auto(tmp_path, spawned, monkey
     home, target = _install(tmp_path)
     _bot_chat(target, ("user", 30), ("assistant", 20))
 
-    with caplog.at_level(logging.WARNING, logger="tools.bot_mode_dm"):
+    with caplog.at_level(logging.WARNING, logger="bots.dm_delivery"):
         idle = _send(home, topic="micro1")
     assert "routed" not in idle
     flags, _, argv = _runner(spawned[-1]["command"])

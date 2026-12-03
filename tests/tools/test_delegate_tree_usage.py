@@ -13,8 +13,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from hermes_constants import get_hermes_home
-from tools.delegate_tool import delegate_task
-from tools.delegate_tool_results import _rollup_tree_usage
+from agent.subagents.spawn import delegate_task
+from agent.subagents.results import _rollup_tree_usage
 
 
 def _agent(depth=0, *, cost=0.0, inp=0, out=0, cache_read=0, reasoning=0):
@@ -143,7 +143,7 @@ def _bare_parent(has_warmer: bool):
 
 def _finalize_old_batch(parent, out: list) -> None:
     """Finish one child built in the parent's session epoch 0: 100 input tokens, $0.50."""
-    from tools.delegate_tool_results import _finalize_child_results
+    from agent.subagents.results import _finalize_child_results
 
     child = SimpleNamespace(_delegate_parent_epoch=0, session_id="child", session_input_tokens=100,
                             session_estimated_cost_usd=0.5)
@@ -187,7 +187,7 @@ def test_a_reset_while_a_batch_waits_for_the_accounting_lock_fences_the_batch_ou
 def test_a_reset_waits_for_a_batch_that_already_passed_its_epoch_check(monkeypatch, has_warmer):
     """The other order: the old batch passed its epoch check and pauses before folding. The check and every
     fold are one critical section with reset_session_state, so /new waits for the fold and then zeroes it."""
-    from tools import delegate_tool_results as results
+    from agent.subagents import results as results
 
     parent = _bare_parent(has_warmer)
     checked, proceed, reset_done = threading.Event(), threading.Event(), threading.Event()
