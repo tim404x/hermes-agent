@@ -16,7 +16,10 @@ from pathlib import Path
 
 import pytest
 
-from tools import bot_mode_dm, bot_mode_dm_side_window as side, bot_mode_probe, bot_relay
+from bots import dm_delivery as bot_mode_dm
+from bots import relay as bot_relay
+from bots import roster_probe as bot_mode_probe
+from tools import bot_mode_dm_side_window as side
 
 from tests.tools.test_bot_mode_dm import _FakeAgent, _append, _capture_spawn, _managed_home, _new_session, _profile_store
 
