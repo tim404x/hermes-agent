@@ -15,7 +15,7 @@ import pytest
 
 from hermes_cli import plugins as plugins_mod
 from hermes_cli.plugins import PluginManager
-from tools.delegate_tool_child_run import _route_report
+from agent.subagents.child_run import _route_report
 
 REPO_PLUGINS = Path(__file__).resolve().parents[2] / "plugins"
 
@@ -44,7 +44,7 @@ def home(tmp_path, monkeypatch):
 
 @pytest.fixture
 def recorded(monkeypatch):
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     built = []
 
     def build(**kwargs):
@@ -66,8 +66,8 @@ def _parent(depth=0, reasoning_config=None):
 
 
 def _routes(tasks, depth=0, parent=None):
-    from tools.delegate_tool_config import _load_config
-    from tools.delegate_tool_routes import resolve_task_routes
+    from agent.subagents.config import _load_config
+    from agent.subagents.routes import resolve_task_routes
     routes, err = resolve_task_routes(tasks, _load_config(), parent or _parent(depth))
     assert err is None and not any(r.error for r in routes), [r.error for r in routes]
     return [(r.reasoning_effort, r.label) for r in routes]
@@ -209,7 +209,7 @@ def test_explicit_picks_win_on_neutral_tasks_and_xhigh_is_never_automatic_for_th
 
 @pytest.mark.parametrize("default", ["medium", "low", "minimal", "none", "", False, None])
 def test_a_cheap_empty_or_disabled_default_is_still_floored_for_sensitive_work(home, default):
-    from tools.delegate_tool_config import _child_reasoning, _load_config
+    from agent.subagents.config import _child_reasoning, _load_config
     home({"backend": "effort-router", "reasoning_effort": default})
     [(effort, label)] = _routes([{"goal": "Send the Slack update to Theo"}])
     assert effort == "high" and label.startswith("effort high (floor: default")
@@ -227,7 +227,7 @@ def test_an_xhigh_default_stays_xhigh_for_sensitive_work(home):
 def test_the_floor_only_raises_an_inherited_level(home, default):
     """An empty default inherits the parent's level: sensitive work gets max(high, parent), never less than
     neutral work gets (round-2 review N2, 19 Nov 2026: an xhigh parent's send ran at high, its neutral work at xhigh)."""
-    from tools.delegate_tool_config import _child_reasoning, _load_config
+    from agent.subagents.config import _child_reasoning, _load_config
     home({"backend": "effort-router", "reasoning_effort": default})
     tasks = [{"goal": "Send the Slack update to Theo"}, {"goal": "Send the Slack update to Theo", "effort": "low"},
              {"goal": "Think through the three options for the onboarding flow and pick one"}]
@@ -244,7 +244,7 @@ def test_the_floor_only_raises_an_inherited_level(home, default):
 
 def test_every_level_gets_the_effort_param_the_guidance_and_the_heuristic(home, recorded):
     home({"backend": "effort-router", "reasoning_effort": "high", "max_spawn_depth": 2})
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     from tools.registry import registry
     definition = registry.get_definitions({"delegate_task"})[0]["function"]
     effort = definition["parameters"]["properties"]["tasks"]["items"]["properties"]["effort"]
@@ -322,7 +322,7 @@ def test_options_add_an_option_param_with_their_descriptions_and_nothing_without
 
 def test_an_option_routes_its_own_model_with_the_same_effort_tiers(home):
     from agent.delegation_registry import get_active_provider
-    from tools.delegate_tool_config import _load_config
+    from agent.subagents.config import _load_config
     home({"backend": "effort-router", "reasoning_effort": "high", "provider": "anthropic", "model": "claude-opus-5-5",
           "request_overrides": {"service_tier": "priority"},
           "backends": {"effort-router": {"options": [*OPTIONS[:2],
@@ -348,7 +348,7 @@ def test_an_adversarial_review_fans_one_brief_out_to_three_models_through_delega
     model and endpoint with no fallback, every reviewer at xhigh, and each result names the model it ran on."""
     home({"backend": "effort-router", "reasoning_effort": "high",
           "backends": {"effort-router": {"options": OPTIONS[:2]}}})
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     brief = {"goal": "Write an independent adversarial review of the claims in /tmp/run-1119/REPORT.md",
              "context": "Work blind: findings only, each with evidence."}
     out = json.loads(delegate_task(tasks=[{**brief}, {**brief, "option": "gpt"}, {**brief, "option": "gemini"}],
