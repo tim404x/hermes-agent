@@ -34,6 +34,15 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
+# How long the new_tab ack waits for a NEW tab's stamp (the runner starts, the gateway mints the row) to name its id.
+SELF_TAB_WAIT_SECONDS = 15.0
+_SELF_ALIASES = frozenset({"me", "self", "myself"})
+_SELF_MESSAGE_ERROR = (
+    "You can't message yourself. To work something in a NEW tab of your own, call message_agent again with "
+    "new_tab=true, target='me', topic='<tab title>' and message='<the brief>': the tab opens under you in the app "
+    "and runs the brief in the background. Never ask the user to open a chat or paste a brief for you.")
+
+
 # Message body cap — generous for real work, small enough that a runaway paste can't
 # turn one DM into a context bomb on the recipient.
 MESSAGE_MAX_CHARS = 16000
