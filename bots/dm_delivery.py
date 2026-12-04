@@ -34,6 +34,7 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
+SELF_TAB_MAX_DEPTH = 3
 # How long the new_tab ack waits for a NEW tab's stamp (the runner starts, the gateway mints the row) to name its id.
 SELF_TAB_WAIT_SECONDS = 15.0
 _SELF_ALIASES = frozenset({"me", "self", "myself"})
