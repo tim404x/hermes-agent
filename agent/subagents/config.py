@@ -100,11 +100,11 @@ def _get_launch_waves() -> tuple[int, float]:
     across the process (tools/delegate_tool_launch_waves.py). Size 0 = off, the default; the window defaults
     to 10 s and is capped at 300."""
     size = _knob(
-        "launch_wave_size", None, lambda v: max(0, int(v)), 0,
+        "launch_wave_size", lambda v: max(0, int(v)), 0,
         "delegation.launch_wave_size=%r is not a valid integer; subagents launch without waves",
     )
     window = _knob(
-        "launch_wave_seconds", None, lambda v: min(300.0, max(0.0, float(v))), 10.0,
+        "launch_wave_seconds", lambda v: min(300.0, max(0.0, float(v))), 10.0,
         "delegation.launch_wave_seconds=%r is not a number; using 10",
     )
     return size, window
@@ -119,13 +119,24 @@ def _get_in_process_children_limits() -> tuple[int, float]:
     threads of this process at once, across every profile and parent it serves (0 = no cap); a child over it
     waits for a slot, at most the wait seconds (0 = until one frees), then is refused. See
     tools/delegate_tool_process_slots.py."""
-    cap = _knob(
-        "max_in_process_children", "DELEGATION_MAX_IN_PROCESS_CHILDREN", lambda v: max(0, int(v)),
-        _DEFAULT_MAX_IN_PROCESS_CHILDREN,
-        f"delegation.max_in_process_children=%r is not a valid integer; using {_DEFAULT_MAX_IN_PROCESS_CHILDREN}",
-    )
+    env_cap = os.environ.get("DELEGATION_MAX_IN_PROCESS_CHILDREN")
+    if env_cap is not None:
+        try:
+            cap = max(0, int(env_cap))
+        except (TypeError, ValueError):
+            logger.warning(
+                f"delegation.max_in_process_children=%r is not a valid integer; using {_DEFAULT_MAX_IN_PROCESS_CHILDREN}",
+                env_cap,
+            )
+            cap = _DEFAULT_MAX_IN_PROCESS_CHILDREN
+    else:
+        cap = _knob(
+            "max_in_process_children", lambda v: max(0, int(v)),
+            _DEFAULT_MAX_IN_PROCESS_CHILDREN,
+            f"delegation.max_in_process_children=%r is not a valid integer; using {_DEFAULT_MAX_IN_PROCESS_CHILDREN}",
+        )
     wait_s = _knob(
-        "in_process_wait_seconds", None, lambda v: max(0.0, float(v)), _DEFAULT_IN_PROCESS_WAIT_SECONDS,
+        "in_process_wait_seconds", lambda v: max(0.0, float(v)), _DEFAULT_IN_PROCESS_WAIT_SECONDS,
         f"delegation.in_process_wait_seconds=%r is not a number; using {_DEFAULT_IN_PROCESS_WAIT_SECONDS:g}",
     )
     return cap, wait_s
@@ -137,7 +148,7 @@ def _get_max_children_per_child() -> int:
     N orchestrator children could otherwise run N x max_concurrent_children grandchildren at once. A subagent's
     delegations are synchronous, so the per-call cap is also its live child count."""
     return _knob(
-        "max_children_per_child", None, lambda v: max(0, int(v)), 0,
+        "max_children_per_child", lambda v: max(0, int(v)), 0,
         "delegation.max_children_per_child=%r is not a valid integer; subagent batches are not capped separately",
     )
 

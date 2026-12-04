@@ -1009,7 +1009,7 @@ async def get_session_messages(
             page.has_more, page.next_cursor, find_bot_brief(store, sid), bot_chat, opener,
         )
 
-    from tools.bot_mode_probe import BOT_CHAT_TITLE
+    from bots.roster_probe import BOT_CHAT_TITLE
     try:
         result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
     except ValueError as exc:

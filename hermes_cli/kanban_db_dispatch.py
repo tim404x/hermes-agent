@@ -2655,7 +2655,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
 
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
     env = pin_hermes_tree_on_pythonpath(env, Path(project_root_str()))
-    from tools.process_registry import systemd_user_bus_env
+    from terminal_backends.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
 
     from hermes_cli.kanban_worker_plane import (
