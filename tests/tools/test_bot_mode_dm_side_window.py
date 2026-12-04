@@ -1,3 +1,4 @@
+from tools import message_agent_tool as _mat
 """``message_agent`` side window: a teammate whose Bot Chat is busy gets the DM in a new
 titled session instead of having it queued into (or racing) its main Bot Chat.
 
@@ -237,7 +238,7 @@ def test_busy_teammate_gets_a_side_window(tmp_path, monkeypatch):
     home, target = _target(tmp_path)
     _bot_chat(target, ("user", None, 5))
 
-    result = json.loads(bot_mode_dm.message_agent_tool(
+    result = json.loads(_mat.message_agent_tool(
         "researcher", "check the micro1 call", agent=_FakeAgent(home), topic="micro1 | Pricing + Volume"))
 
     assert result["status"] == "queued"
@@ -260,7 +261,7 @@ def test_busy_teammate_without_topic_gets_the_fallback_title(tmp_path, monkeypat
     home, target = _target(tmp_path)
     _bot_chat(target, ("user", None, 5))
 
-    result = json.loads(bot_mode_dm.message_agent_tool(
+    result = json.loads(_mat.message_agent_tool(
         "researcher", "please review the Q3 volume numbers today", agent=_FakeAgent(home)))
 
     assert result["window"] == "Please review the Q3 volume numbers today"
@@ -278,7 +279,7 @@ def test_idle_teammate_keeps_the_exact_bot_chat_path(tmp_path, monkeypatch):
     home, target = _target(tmp_path)
     _bot_chat(target, ("user", None, 30), ("assistant", None, 20))
 
-    result = json.loads(bot_mode_dm.message_agent_tool(
+    result = json.loads(_mat.message_agent_tool(
         "researcher", "hello", agent=_FakeAgent(home), topic="ignored when idle"))
 
     assert "routed" not in result and "window" not in result
@@ -297,15 +298,15 @@ def test_peer_and_relay_targets_never_take_a_side_window(tmp_path, monkeypatch):
         {"profile": "default", "handle": "hermes", "connection_id": "cloud-1", "connection_label": "Hermes Cloud"},
     ])
 
-    peer = json.loads(bot_mode_dm.message_agent_tool("spark/researcher", "ping", agent=_FakeAgent(home), topic="t"))
-    relay = json.loads(bot_mode_dm.message_agent_tool("hermes", "ping", agent=_FakeAgent(home), topic="t"))
+    peer = json.loads(_mat.message_agent_tool("spark/researcher", "ping", agent=_FakeAgent(home), topic="t"))
+    relay = json.loads(_mat.message_agent_tool("hermes", "ping", agent=_FakeAgent(home), topic="t"))
 
     assert "routed" not in peer and "routed" not in relay
     assert all("--side-window" not in call["command"] for call in calls)
 
 
 def test_schema_offers_an_optional_topic():
-    schema = bot_mode_dm.message_agent_tool_schema()["function"]
+    schema = _mat.message_agent_tool_schema()["function"]
     assert "topic" in schema["parameters"]["properties"]
     assert "topic" not in schema["parameters"]["required"]
     assert "side window" in schema["description"]
