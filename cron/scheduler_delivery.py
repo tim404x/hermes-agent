@@ -806,7 +806,7 @@ def parse_bot_chat_frame(text) -> Optional[tuple[str, str]]:
 def _titled_owner(lookup, home, title: str):
     """``lookup(home)`` for the canonical Bot Chat (the historical call shape), ``lookup(home, title)``
     for a dedicated cron chat (``cron.bot_chat_title``)."""
-    from tools.bot_live_delivery import BOT_CHAT_TITLE
+    from bots.live_delivery import BOT_CHAT_TITLE
     return lookup(home) if title == BOT_CHAT_TITLE else lookup(home, title)
 
 

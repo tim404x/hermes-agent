@@ -150,7 +150,7 @@ def _mid_turn(home: Path) -> str:
     if not (home / "state.db").is_file():
         return ""
     from persistence_assembly import open_persistence_reader
-    from tools.bot_mode_probe import BOT_CHAT_TITLE
+    from bots.roster_probe import BOT_CHAT_TITLE
 
     with open_persistence_reader(home) as store:
         row = store.sessions.get_by_title(BOT_CHAT_TITLE)
@@ -172,7 +172,7 @@ def _mailbox_waiting(home: Path) -> str:
 
 
 def _turn_locked(home: Path) -> str:
-    from tools.bot_mode_probe import _hermes_root, _profile_name
+    from bots.roster_probe import _hermes_root, _profile_name
     from tools.bot_relay import turn_lock_held
 
     if turn_lock_held(_hermes_root(home), _profile_name(home)):
@@ -185,7 +185,7 @@ def dm_route(profile_home: Path | str) -> str:
     machine-root config.yaml, else ``DEFAULT_DM_ROUTE``. A missing, unreadable or unknown value
     falls through to the next source. Read once per delivery; never raises."""
     try:
-        from tools.bot_mode_probe import _hermes_root
+        from bots.roster_probe import _hermes_root
 
         home = Path(profile_home)
         sources = [home / "config.yaml", _hermes_root(home) / "config.yaml"]
@@ -201,7 +201,7 @@ def dm_route(profile_home: Path | str) -> str:
 
 def _configured_route(path: Path) -> str:
     try:
-        from tools.bot_mode_probe import _read_yaml_dict
+        from bots.roster_probe import _read_yaml_dict
 
         section = (_read_yaml_dict(path, "dm_route") or {}).get("bot_mode")
         value = str((section if isinstance(section, dict) else {}).get("dm_route") or "")
@@ -251,7 +251,7 @@ def window_busy(profile_home: Path | str, profile: str, title: str, now: float |
     held (a delivery runner is in it). Never raises; unknown is not busy."""
     try:
         from persistence_assembly import open_persistence_reader
-        from tools.bot_mode_probe import _hermes_root
+        from bots.roster_probe import _hermes_root
         from tools.bot_relay import turn_lock_held
 
         home = Path(profile_home)
@@ -288,7 +288,7 @@ def side_window_title(topic: str, sender: str, message: str) -> str:
     on a stop word, sentence case. No sender prefix: the tab already sits under that bot. Never
     option-looking, never the canonical Bot Chat."""
     title = _cut(_clean(topic), TITLE_MAX_CHARS) or _fallback_title(sender, message)
-    from tools.bot_mode_probe import BOT_CHAT_TITLE
+    from bots.roster_probe import BOT_CHAT_TITLE
 
     if title.casefold() == BOT_CHAT_TITLE.casefold():
         title = f"{title} (side window)"

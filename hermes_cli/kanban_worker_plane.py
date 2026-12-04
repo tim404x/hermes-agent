@@ -168,7 +168,7 @@ def _command(name):
 
 
 def _bus_env(base_env: Optional[Mapping[str, str]] = None) -> dict[str, str]:
-    from tools.process_registry import systemd_user_bus_env
+    from terminal_backends.process_registry import systemd_user_bus_env
     return systemd_user_bus_env(dict(base_env) if base_env is not None else None)
 
 
@@ -344,7 +344,7 @@ def launch_isolated_worker_service(
     """
     from gateway.drain_control import current_instantiation_epoch
     from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
-    from tools.process_registry import RestartSafeScopeUnavailable, _worker_memory_max_bytes
+    from terminal_backends.process_registry import RestartSafeScopeUnavailable, _worker_memory_max_bytes
 
     if task.current_run_id is None:
         raise RuntimeError(

@@ -951,7 +951,7 @@ async def get_session_messages(
             offset=offset, latest=latest_page, include_lineage=True))
         return sid, _limit, wire, find_bot_brief(store, sid), bot_chat, opener
 
-    from tools.bot_mode_probe import BOT_CHAT_TITLE
+    from bots.roster_probe import BOT_CHAT_TITLE
     result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
     if result is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
