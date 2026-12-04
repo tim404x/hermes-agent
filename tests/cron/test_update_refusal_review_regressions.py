@@ -290,7 +290,7 @@ S._run_external_worker_payload(payload, ack)
         argv = [sys.executable, str(worker_script), *command[idx:]]
         return GatewayChildDispatch("degraded", argv)
 
-    monkeypatch.setattr("terminal_backends.process_registry.restart_safe_gateway_child_argv", dispatch)
+    monkeypatch.setattr("gateway.systemd_scope.restart_safe_gateway_child_argv", dispatch)
 
     S.tick(verbose=False, sync=True)
 
