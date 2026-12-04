@@ -173,7 +173,7 @@ def _mailbox_waiting(home: Path) -> str:
 
 def _turn_locked(home: Path) -> str:
     from bots.roster_probe import _hermes_root, _profile_name
-    from tools.bot_relay import turn_lock_held
+    from bots.relay import turn_lock_held
 
     if turn_lock_held(_hermes_root(home), _profile_name(home)):
         return "a delivery turn is running in its Bot Chat"
@@ -252,7 +252,7 @@ def window_busy(profile_home: Path | str, profile: str, title: str, now: float |
     try:
         from persistence_assembly import open_persistence_reader
         from bots.roster_probe import _hermes_root
-        from tools.bot_relay import turn_lock_held
+        from bots.relay import turn_lock_held
 
         home = Path(profile_home)
         if turn_lock_held(_hermes_root(home), side_window_lock_name(profile, title)):
