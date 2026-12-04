@@ -1,3 +1,4 @@
+from tools import message_agent_tool as _mat
 """``message_agent(new_tab=true)``: a bot opens a NEW task tab of its own in one tool call.
 
 Before this, a bot asked to "work this in a new tab" told the user to open a chat and paste a brief:
@@ -68,7 +69,7 @@ def _kepler(me: Path, *, turn_author=None, session_id="bot-chat-1") -> _FakeAgen
 def _open(agent, message=BRIEF, **kwargs) -> dict:
     kwargs.setdefault("target", "kepler")
     kwargs.setdefault("new_tab", True)
-    return json.loads(bot_mode_dm.message_agent_tool(message=message, agent=agent, **kwargs))
+    return json.loads(_mat.message_agent_tool(message=message, agent=agent, **kwargs))
 
 
 def _command_parts(command: str) -> dict:
@@ -270,7 +271,7 @@ def test_a_tab_not_stamped_within_the_wait_is_reported_pending(install, spawned)
 @pytest.mark.parametrize("target", ["kepler", "me"])
 def test_a_plain_self_message_is_refused_and_names_new_tab(install, spawned, target):
     _home, me = install
-    result = json.loads(bot_mode_dm.message_agent_tool(target=target, message="hi", agent=_kepler(me)))
+    result = json.loads(_mat.message_agent_tool(target=target, message="hi", agent=_kepler(me)))
 
     assert "yourself" in result["error"] and "new_tab=true" in result["error"]
     assert spawned == []
@@ -332,7 +333,7 @@ def test_tab_depth_survives_the_turn_author_parse_and_garbage_is_dropped():
 
 
 def test_the_schema_offers_new_tab():
-    function = bot_mode_dm.message_agent_tool_schema()["function"]
+    function = _mat.message_agent_tool_schema()["function"]
     assert function["parameters"]["properties"]["new_tab"]["type"] == "boolean"
     assert "new_tab" in function["description"]
 
