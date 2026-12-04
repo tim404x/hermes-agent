@@ -63,7 +63,7 @@ def built(monkeypatch):
     monkeypatch.setattr("gateway.run.GatewayRunner._load_reasoning_config", staticmethod(lambda model="": {}))
     monkeypatch.setattr("gateway.run.GatewayRunner._load_fallback_model", staticmethod(lambda: None))
     monkeypatch.setattr("gateway.run._current_max_iterations", lambda: 90)
-    monkeypatch.setattr("hermes_cli.tools_config._get_platform_tools", lambda *_a, **_k: set(SERVER_TOOLSETS))
+    monkeypatch.setattr("tools.toolsets._get_platform_tools", lambda *_a, **_k: set(SERVER_TOOLSETS))
     return toolsets_seen
 
 
@@ -309,7 +309,7 @@ class TestNarrowedRealAgentPrompt:
         monkeypatch.setattr("gateway.run.GatewayRunner._load_reasoning_config", staticmethod(lambda model="": {}))
         monkeypatch.setattr("gateway.run.GatewayRunner._load_fallback_model", staticmethod(lambda: None))
         monkeypatch.setattr("gateway.run._current_max_iterations", lambda: 5)
-        monkeypatch.setattr("hermes_cli.tools_config._get_platform_tools", lambda *_a, **_k: {"file"})
+        monkeypatch.setattr("tools.toolsets._get_platform_tools", lambda *_a, **_k: {"file"})
         adapter = _make_adapter(API_KEY)
         with _patched_store(adapter):
             agent = adapter._create_agent(session_id="n3-real", toolsets_narrowing=narrowing)

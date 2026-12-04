@@ -175,7 +175,7 @@ def _detach_child(parent_agent: Any, child: Any) -> None:
 def release_unstarted_child(parent_agent: Any, child: Any) -> None:
     """Teardown for a built child whose run never started (``_run_single_child``'s finally never runs for it):
     hand back a continued child's claim, detach it from the parent's stop fan-out, close its resources."""
-    from tools.delegate_tool_resumable import release_unstarted
+    from agent.subagents.resumable import release_unstarted
     release_unstarted(child)
     _detach_child(parent_agent, child)
     _close_child(child, "Failed to close a subagent that never started")
