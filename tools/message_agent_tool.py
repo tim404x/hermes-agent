@@ -23,6 +23,15 @@ from bots.dm_delivery import MESSAGE_MAX_CHARS, Sender, _default_home, _err
 
 logger = logging.getLogger(__name__)
 
+# How long the new_tab ack waits for a NEW tab's stamp (the runner starts, the gateway mints the row) to name its id.
+SELF_TAB_WAIT_SECONDS = 15.0
+_SELF_ALIASES = frozenset({"me", "self", "myself"})
+_SELF_MESSAGE_ERROR = (
+    "You can't message yourself. To work something in a NEW tab of your own, call message_agent again with "
+    "new_tab=true, target='me', topic='<tab title>' and message='<the brief>': the tab opens under you in the app "
+    "and runs the brief in the background. Never ask the user to open a chat or paste a brief for you.")
+
+
 MESSAGE_AGENT_TOOL_NAME = "message_agent"
 
 # Fan-out bound: one combined runner holds one sub-runner per target.
