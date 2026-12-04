@@ -1,6 +1,7 @@
 """session_search team scope: profile='all' (or config session_search.default_scope: all) searches every
 profile's state.db read-only, merges hits, tags each with its profile, and keeps own-store behaviour intact."""
 import json
+import sqlite3
 import time
 
 import pytest
@@ -16,9 +17,11 @@ def _seed(db, sid, texts, t0):
     ids = []
     for i, (role, text) in enumerate(texts):
         ids.append(db.append_message(sid, role=role, content=text))
-        db._conn.execute("UPDATE messages SET timestamp=? WHERE id=?", (t0 + i, ids[-1]))
-    db._conn.execute("UPDATE sessions SET started_at=? WHERE id=?", (t0, sid))
-    db._conn.commit()
+    with sqlite3.connect(db.db_path) as conn:
+        for i, mid in enumerate(ids):
+            conn.execute("UPDATE messages SET timestamp=? WHERE id=?", (t0 + i, mid))
+        conn.execute("UPDATE sessions SET started_at=? WHERE id=?", (t0, sid))
+        conn.commit()
     return ids
 
 
