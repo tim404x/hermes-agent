@@ -1,3 +1,4 @@
+from tools import message_agent_tool as _mat
 """``bot_mode.dm_route``: where a local teammate's ``message_agent`` DM lands.
 
 ``side_window`` (the default) opens every bot-to-bot DM in its own tab, a titled side-window
@@ -83,7 +84,7 @@ def _bot_chat(profile_home: Path, *rows) -> None:
 def _send(home, message="check the micro1 call", *, topic="", session_id="sess-1"):
     agent = _FakeAgent(home)
     agent.session_id = session_id
-    return json.loads(bot_mode_dm.message_agent_tool("researcher", message, agent=agent, topic=topic))
+    return json.loads(_mat.message_agent_tool("researcher", message, agent=agent, topic=topic))
 
 
 def _mint_window(profile_home: Path, title: str) -> str:
