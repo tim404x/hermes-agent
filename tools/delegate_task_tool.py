@@ -111,6 +111,14 @@ def _build_dynamic_schema_overrides() -> dict:
         tasks = overrides_params["properties"]["tasks"]
         tasks["items"] = {**tasks["items"], "properties": {**tasks["items"]["properties"], **extra_params}}
     description = _build_top_level_description(independent_completions=independent_completions)
+    from agent.subagents.config import _get_max_children_per_child
+    per_child_cap = _get_max_children_per_child()
+    if per_child_cap > 0:
+        description = (
+            f"{description}\n"
+            f"- A subagent may put at most {per_child_cap} tasks in one delegate_task call "
+            f"(delegation.max_children_per_child={per_child_cap})."
+        )
     return {
         "description": f"{description}\n{addendum}" if addendum else description,
         "parameters": overrides_params,
