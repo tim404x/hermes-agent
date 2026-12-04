@@ -1,3 +1,4 @@
+from tools import message_agent_tool as _mat
 """``message_agent(route="main")``: one DM into a teammate's MAIN Bot Chat, on the user's word.
 
 ``bot_mode.dm_route`` is profile-wide and defaults to ``side_window``. When the user tells a bot
@@ -47,7 +48,7 @@ def _agent(home, *user_texts, synthesized=False):
 
 
 def _send(agent, route="main", topic="Investor doc"):
-    return json.loads(bot_mode_dm.message_agent_tool("researcher", "Tim's taking the investor doc",
+    return json.loads(_mat.message_agent_tool("researcher", "Tim's taking the investor doc",
                                                      agent=agent, topic=topic, route=route))
 
 
@@ -163,9 +164,9 @@ def test_an_unknown_route_is_rejected_before_anything_is_sent(tmp_path, spawned)
 
 
 def test_the_schema_offers_only_main():
-    props = bot_mode_dm.message_agent_tool_schema()["function"]["parameters"]["properties"]
+    props = _mat.message_agent_tool_schema()["function"]["parameters"]["properties"]
     assert props["route"]["enum"] == ["main"]
-    assert "route" not in bot_mode_dm.message_agent_tool_schema()["function"]["parameters"]["required"]
+    assert "route" not in _mat.message_agent_tool_schema()["function"]["parameters"]["required"]
 
 
 # ── wiring: the turn and steer paths record the human's words ───────────────
@@ -226,7 +227,7 @@ def test_the_marker_follows_the_notify_only_marker(tmp_path, delivered):
     _bot_chat(target, ("user", 30), ("assistant", 20))
     agent = _agent(home, "handoff to Neo in main chat")
 
-    bot_mode_dm.message_agent_tool("researcher", "post Tim a wrap-up", agent=agent, route="main",
+    _mat.message_agent_tool("researcher", "post Tim a wrap-up", agent=agent, route="main",
                                    expects_reply=False)
 
     body = delivered[-1].partition("): ")[2]
@@ -248,7 +249,7 @@ def test_the_main_chat_marker_keeps_the_receivers_size_bound(tmp_path, delivered
     _bot_chat(target, ("user", 30), ("assistant", 20))
     body = "x" * (bot_mode_dm.MESSAGE_MAX_CHARS - 10)
 
-    result = json.loads(bot_mode_dm.message_agent_tool("researcher", body, agent=_agent(home, "main chat please"),
+    result = json.loads(_mat.message_agent_tool("researcher", body, agent=_agent(home, "main chat please"),
                                                        route="main"))
 
     assert "too long for route='main'" in result["error"]

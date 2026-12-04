@@ -1,3 +1,4 @@
+from tools import message_agent_tool as _mat
 """Tests for tools/message_agent_tool.py — the Bot-Chat-only ``message_agent`` tool — and its delivery in bots/dm_delivery.py.
 
 The containment contract is the headline here: the tool must exist ONLY in a
@@ -186,7 +187,7 @@ def test_injects_into_attended_side_chat(tmp_path, monkeypatch, platform):
     home = _managed_home(tmp_path)
     agent = _FakeAgent(home, title="Finance.hub Halo fund VC view")
     agent.platform = platform
-    assert bot_mode_dm.ensure_message_agent_tool(agent) is True
+    assert _mat.ensure_message_agent_tool(agent) is True
     assert bot_mode_dm.MESSAGE_AGENT_TOOL_NAME in agent.valid_tool_names
 
 
@@ -205,7 +206,7 @@ def test_unattended_or_room_sessions_stay_tool_free(tmp_path, monkeypatch, platf
     home = _managed_home(tmp_path)
     agent = _FakeAgent(home, title=title)
     agent.platform = platform
-    assert bot_mode_dm.ensure_message_agent_tool(agent) is False
+    assert _mat.ensure_message_agent_tool(agent) is False
     assert agent.tools == []
 
 
@@ -219,7 +220,7 @@ def test_side_window_stays_tool_free_even_when_cli_attended(tmp_path, monkeypatc
     agent = _FakeAgent(home, title="Sales | Daily task build")
     agent.platform = "cli"
     agent.persistence.sessions.origin = {"side_window": {"at": 1.0, "by": "bot:default"}}
-    assert bot_mode_dm.ensure_message_agent_tool(agent) is False
+    assert _mat.ensure_message_agent_tool(agent) is False
     assert agent.tools == []
 
 
@@ -234,7 +235,7 @@ def test_gateway_created_side_window_stays_tool_free(tmp_path, monkeypatch):
     agent.platform = "desktop"
     agent.persistence.sessions.origin = {"platform": "local", "chat_id": "local-1"}
     agent.persistence.sessions.side_window_json = json.dumps({"at": 1.0, "by": "bot:default", "key": "k"})
-    assert bot_mode_dm.ensure_message_agent_tool(agent) is False
+    assert _mat.ensure_message_agent_tool(agent) is False
     assert agent.tools == []
 
 
@@ -247,7 +248,7 @@ def test_attended_chat_on_unmanaged_install_stays_tool_free(tmp_path, monkeypatc
     home.mkdir()
     agent = _FakeAgent(home, title="My chat")
     agent.platform = "desktop"
-    assert bot_mode_dm.ensure_message_agent_tool(agent) is False
+    assert _mat.ensure_message_agent_tool(agent) is False
 
 
 def test_never_injects_on_unmanaged_install(tmp_path):
