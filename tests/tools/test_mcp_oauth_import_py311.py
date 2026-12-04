@@ -110,12 +110,12 @@ def test_legacy_shim_check_includes_canonical_implementation():
         "tools.mcp_oauth",
         "tools.mcp.oauth",
         "tools.mcp_oauth_manager",
-        "tools.mcp.oauth_manager",
+        "tools.mcp.auth.coordinator",
         "tools.mcp_tool",
         "tools.mcp.client",
         "tools.mcp.oauth_provider",
-        "tools.mcp.oauth_device",
-        "tools.mcp.dashboard_oauth",
+        "tools.mcp.auth.device",
+        "tools.mcp.auth.flows",
     ],
 )
 def test_mcp_oauth_modules_evaluate_no_lock_union_at_import(module):
@@ -130,7 +130,7 @@ def test_mcp_oauth_modules_evaluate_no_lock_union_at_import(module):
     ("legacy_module", "canonical_module"),
     [
         ("tools.mcp_oauth", "tools.mcp.oauth"),
-        ("tools.mcp_oauth_manager", "tools.mcp.oauth_manager"),
+        ("tools.mcp_oauth_manager", "tools.mcp.auth.coordinator"),
         ("tools.mcp_tool", "tools.mcp.client"),
     ],
 )
