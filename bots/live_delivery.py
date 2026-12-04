@@ -54,7 +54,7 @@ def cron_chat_title(profile_home: Path | str, job_title: Any = None) -> str:
     if title := _clean_title(job_title):
         return title
     try:
-        from tools.bot_mode_probe import _hermes_root
+        from bots.roster_probe import _hermes_root
 
         home = Path(profile_home)
         sources = [home / "config.yaml", _hermes_root(home) / "config.yaml"]
@@ -70,7 +70,7 @@ def cron_chat_title(profile_home: Path | str, job_title: Any = None) -> str:
 
 def _configured_cron_chat_title(path: Path) -> str:
     try:
-        from tools.bot_mode_probe import _read_yaml_dict
+        from bots.roster_probe import _read_yaml_dict
 
         section = (_read_yaml_dict(path, "bot_chat_title") or {}).get("cron")
         value = (section if isinstance(section, dict) else {}).get("bot_chat_title")
@@ -166,7 +166,7 @@ def _job_chat_titles(profile_home: Path | str) -> frozenset[str]:
     try:
         from cron.scheduler_delivery import _normalize_deliver_value, parse_bot_chat_deliver_token
         from hermes_cli.profiles import normalize_profile_name
-        from tools.bot_mode_probe import _hermes_root, _roster
+        from bots.roster_probe import _hermes_root, _roster
 
         home = Path(profile_home).resolve()
         root = _hermes_root(home)

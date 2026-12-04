@@ -173,7 +173,7 @@ def _home(authority, actor, profile):
 
 async def _target(authority, actor, title=BOT_CHAT_TITLE, pinned=None):
     if title != BOT_CHAT_TITLE:
-        from tools.bot_live_delivery import door_title_kind
+        from bots.live_delivery import door_title_kind
         if door_title_kind(authority_persistence(authority).scope.profile_dir, title) == 'side_window':
             return await _side_window_target(authority, actor, title, pinned)
         return await _titled_target(authority, actor, title)
@@ -241,7 +241,7 @@ async def _side_window_target(authority, actor, title, pinned=None):
     ``"<title> #N"`` continuation, then the compression tip), never an exact-title lookup. *pinned*,
     the id the producer resolved the same way, must be that session, or nothing is admitted. Never
     minted here: a side window exists before a DM is queued into it."""
-    from tools.bot_live_delivery import resolve_side_window_id
+    from bots.live_delivery import resolve_side_window_id
     store = authority_persistence(authority)
     session_id = resolve_side_window_id(store, title)
     if session_id is None:
@@ -886,7 +886,7 @@ def _delivery_params(authority, actor, params):
         raise AuthorityRefusal('invalid_params')
     title = BOT_CHAT_TITLE if params.get('title') is None else params['title']
     if title != BOT_CHAT_TITLE:
-        from tools.bot_live_delivery import door_accepts_title
+        from bots.live_delivery import door_accepts_title
         if not door_accepts_title(home, title):
             raise AuthorityRefusal('invalid_params')
     from gateway.session_automation import automation_notification_metadata
@@ -1005,7 +1005,7 @@ def _not_sent_record(authority, actor, home, key, message, author, category, tit
     the FIFO holds a ``bot:<id>`` row anyway or there is no Bot Chat to name."""
     store = authority_persistence(authority)
     admitted = store.admissions.match(request_id='bot:' + key)
-    from tools.bot_live_delivery import door_title_kind, resolve_side_window_id
+    from bots.live_delivery import door_title_kind, resolve_side_window_id
     if title != BOT_CHAT_TITLE and door_title_kind(home, title) == 'side_window':
         target_id = resolve_side_window_id(store, title)  # the transport's resolution, as admitted
     else:

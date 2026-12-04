@@ -130,7 +130,7 @@ def _older_dialogue_preview(persistence, session_id, project):
     from persistence.conversation.messages import TranscriptRead
     from session_rules.silent_turns import silent_turns
     from session_rules.turns import flatten_message_text
-    from tools.bot_mode_probe import BOT_CHAT_TITLE
+    from bots.roster_probe import BOT_CHAT_TITLE
     rows = persistence.messages.read_transcript(session_id, TranscriptRead(limit=_PREVIEW_FALLBACK_ROWS, latest=True))
     turns = silent_turns([row.as_wire_row() for row in rows], silence_ok_session=(
         persistence.sessions.get_title(session_id) or "").strip() == BOT_CHAT_TITLE)

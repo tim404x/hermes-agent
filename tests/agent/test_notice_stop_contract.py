@@ -7,7 +7,7 @@ import pytest
 
 from agent.bedrock_adapter import normalize_converse_response
 from agent.conversation_loop import _EMPTY_TOOL_RESPONSE_NUDGE
-from agent.tool_result_classification import GUARDRAIL_REFUSAL_KEY
+from tools.results import GUARDRAIL_REFUSAL_KEY
 from tools.registry import tool_error
 from tests.agent import test_empty_response_recovery_persistence as recovery
 

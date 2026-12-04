@@ -2662,7 +2662,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # `No module named 'hermes_cli'` (#112729). Pinned last, after every other env decision.
     from cron.scheduler_worker_env import anchor_pythonpath, pin_hermes_tree_on_pythonpath
     env = anchor_pythonpath(pin_hermes_tree_on_pythonpath(env, Path(project_root_str())))
-    from tools.process_registry import systemd_user_bus_env
+    from terminal_backends.process_registry import systemd_user_bus_env
     env = systemd_user_bus_env(env)
 
     from hermes_cli.kanban_worker_plane import (

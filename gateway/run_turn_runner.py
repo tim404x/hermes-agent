@@ -317,7 +317,7 @@ def _list_turn_persist_message(run_message: list, override, live_text):
 
 def _is_bot_chat_agent(agent) -> bool:
     """The Bot Chat surface, resolved as tui_gateway's turn does: the agent's session title hint."""
-    from tools.bot_mode_probe import BOT_CHAT_TITLE
+    from bots.roster_probe import BOT_CHAT_TITLE
     return str(getattr(agent, "_session_title_hint", "") or "").strip() == BOT_CHAT_TITLE
 
 class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
