@@ -58,7 +58,8 @@ def message_agent_tool_schema() -> dict:
                 "private 1:1 content. Targets: a roster name ('researcher'), '<peer>/<agent>' or '<peer>' for "
                 "a peer gateway, '<handle>@<connection>' when a handle exists on several machines. "
                 "The message usually opens in a side window (a tab under that teammate) titled `topic`; "
-                "reuse the same topic to keep one conversation in one tab. "
+                "reuse the same topic to keep one conversation in one tab. Pass `new_tab=true` with `target='me'` "
+                "to open a new task tab of your own and run the brief in the background. "
                 "Set route='main' only when the user explicitly told you, in this turn, to put it in the "
                 "teammate's MAIN chat (e.g. 'handoff to Neo in main chat')."
             ),
@@ -159,10 +160,11 @@ def _attended_side_chat(agent: Any) -> bool:
     try:
         from agent.session_source import is_attended
 
-        if not is_attended(agent):
+        if not getattr(agent, "platform", None) or not is_attended(agent):
             return False
-        title = _session_title(agent)
-        if any(title.startswith(p) for p in _NEVER_DM_TITLE_PREFIXES):
+        title = agent.persistence.sessions.get_title(agent.session_id) or ""
+        hint = getattr(agent, "_session_title_hint", None) or ""
+        if title.startswith(_NEVER_DM_TITLE_PREFIXES) or hint.startswith(_NEVER_DM_TITLE_PREFIXES):
             return False
         # A side window is where a teammate's DM lands: replying there with message_agent would
         # bounce bot-to-bot. Side-window turns are CLI-sourced, so is_attended alone can't tell.
