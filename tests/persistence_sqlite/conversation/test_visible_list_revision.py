@@ -566,9 +566,10 @@ def test_dropping_them_first_lets_a_column_drop_through(store, scope_a):
     with _db(scope_a) as conn:
         conn.isolation_level = None
         conn.execute("BEGIN IMMEDIATE")
-        # Upstream's idx_sessions_model_config_key_live also references end_reason; drop it inside the
-        # rolled-back transaction so this check isolates the visible-list triggers specifically.
+        # Upstream's idx_sessions_model_config_key_live and sessions_list_revision_update also reference
+        # end_reason; drop them inside the rolled-back transaction so this check isolates the visible-list triggers.
         conn.execute("DROP INDEX IF EXISTS idx_sessions_model_config_key_live")
+        conn.execute("DROP TRIGGER IF EXISTS sessions_list_revision_update")
         with pytest.raises(sqlite3.OperationalError, match="visible_list_rev"):
             conn.execute("ALTER TABLE sessions DROP COLUMN end_reason")
         assert set(list_revision.drop_visible_list_triggers(conn.cursor(), "sessions")) == set(

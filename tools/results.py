@@ -372,9 +372,9 @@ def _archive_files_private() -> bool:
     any resolution error fail closed to private permissions.
     """
     try:
-        from tools.environments.sandbox_scope import hosted_scope
-        from tools.terminal_scope import terminal_env
-        from tools.terminal_tool_config import _tenv_bool
+        from terminal_backends.hosted_scope import hosted_scope
+        from terminal_backends.terminal_scope import terminal_env
+        from terminal_backends.config import _tenv_bool
 
         if hosted_scope() is not None:
             return True
