@@ -13,6 +13,7 @@ import pytest
 
 from hermes_constants import get_hermes_home
 from agent.subagents import spawn as delegate_tool
+from tools import delegate_task_tool as _dtt
 
 
 def _config(extra: str = "") -> None:
@@ -70,6 +71,6 @@ def test_unset_zero_or_invalid_keeps_todays_behaviour(built, extra):
 
 def test_the_schema_states_the_per_child_cap_only_when_it_is_set():
     _config("  max_children_per_child: 10\n")
-    assert "max_children_per_child=10" in delegate_tool._build_dynamic_schema_overrides()["description"]
+    assert "max_children_per_child=10" in _dtt._build_dynamic_schema_overrides()["description"]
     _config()
-    assert "max_children_per_child" not in delegate_tool._build_dynamic_schema_overrides()["description"]
+    assert "max_children_per_child" not in _dtt._build_dynamic_schema_overrides()["description"]
