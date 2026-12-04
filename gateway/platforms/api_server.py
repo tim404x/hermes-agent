@@ -1463,7 +1463,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         if narrowing is None:
             return None
         from gateway.run import _load_gateway_config
-        from hermes_cli.tools_config import _get_platform_tools
+        from tools.toolsets import _get_platform_tools
         with self._profile_scope(_api_request_profile.get()):
             return _narrow_toolsets(_get_platform_tools(_load_gateway_config(), "api_server"), narrowing)
 
