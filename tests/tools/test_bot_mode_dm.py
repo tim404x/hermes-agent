@@ -188,7 +188,7 @@ def test_injects_into_attended_side_chat(tmp_path, monkeypatch, platform):
     agent = _FakeAgent(home, title="Finance.hub Halo fund VC view")
     agent.platform = platform
     assert _mat.ensure_message_agent_tool(agent) is True
-    assert bot_mode_dm.MESSAGE_AGENT_TOOL_NAME in agent.valid_tool_names
+    assert _mat.MESSAGE_AGENT_TOOL_NAME in agent.valid_tool_names
 
 
 @pytest.mark.parametrize("platform,title,finite", [
