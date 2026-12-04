@@ -1587,10 +1587,11 @@ def _env_key_auto_detected(
     """First registry api_key provider (registry order) with a usable env key, warning when it
     preempts a logged-in OAuth provider so a stale key in ~/.hermes/.env never switches silently."""
     from providers import list_providers
+    from hermes_cli.kanban_admission.provider_policy import denied_at_runtime
 
     ambient = {p.name for p in list_providers() if p.ambient_credentials}  # never per-pid lookups: a miss walks the ladder
     for pid, pconfig in _canonical_registry_rows():
-        if pconfig.auth_type != "api_key" or pid in _NO_AUTO_DETECT_PROVIDERS or pid in ambient:
+        if pconfig.auth_type != "api_key" or pid in _NO_AUTO_DETECT_PROVIDERS or pid in ambient or denied_at_runtime(pid):
             continue
         for env_var in pconfig.api_key_env_vars:
             if has_usable_secret(scoped_key_env(env_var)):
@@ -1629,8 +1630,11 @@ def resolve_provider(
     1. 3. 4. 5. Provider-specific API keys (GLM, Kimi, MiniMax, ...) -> that provider 7. 8. Error (no
     provider configured) See #29285.
     """
+    from hermes_cli.kanban_admission.provider_policy import REFUSAL, denied_at_runtime
     normalized = (requested or "auto").strip().lower()
     normalized = _plugin_aliases().get(normalized, normalized)
+    if denied_at_runtime(normalized):
+        raise AuthError(REFUSAL, provider=normalized, code="kanban_provider_blocked")
 
     if normalized in ("openrouter", "custom") or _registry_lookup(normalized) is not None:
         return normalized
@@ -1645,7 +1649,7 @@ def resolve_provider(
         return "openrouter"
 
     _model_cfg, cfg_provider = _config_model_provider()
-    if cfg_provider:
+    if cfg_provider and not denied_at_runtime(cfg_provider):
         return cfg_provider
 
     _scoped_key_env = _scoped_key_env_reader()
@@ -1664,7 +1668,7 @@ def resolve_provider(
     # checks, so a stale login silently overrode explicit intent).
     # Logged-in OAuth provider (auth.json `active_provider`) — a LAST-RESORT fallback, chosen only when the
     # user expressed no other preference above. Demoted here so explicit intent always wins. See #29285.
-    if _oauth_active:
+    if _oauth_active and not denied_at_runtime(_oauth_active):
         if isinstance(_model_cfg, dict) and _model_cfg and not _model_cfg.get("provider"):
             logger.warning(
                 "Provider resolved to logged-in OAuth provider %r because "

@@ -1317,7 +1317,8 @@ def policy_scope(policy, *, authority=None, home=None):
         # session never reads the profile: its side tasks use its own saved section (code defaults only).
         aux_scope = (session_auxiliary_scope(policy.config(authority, secrets=False).get('auxiliary'))
                      if policy.ignore_user_config else contextlib.nullcontext())
-        with (editor_scope(policy), editor_mcp_scope(authority, policy), aux_scope,
+        from hermes_cli.kanban_admission.provider_policy import guard_runtime
+        with (guard_runtime(policy), editor_scope(policy), editor_mcp_scope(authority, policy), aux_scope,
               policy.client_env_scope()):
             yield
     finally:

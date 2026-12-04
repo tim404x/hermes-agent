@@ -1369,7 +1369,10 @@ def resolve_runtime_with_fallback(config: Optional[dict[str, Any]], *, requested
                                         explicit_base_url=explicit_base_url, explicit_api_key=explicit_api_key), None
     except AuthError as primary_exc:
         from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs, get_fallback_chain
+        from hermes_cli.kanban_admission.provider_policy import denied_at_runtime
         for entry in get_fallback_chain(config):
+            if denied_at_runtime(entry.get("provider")):
+                continue
             provider = (entry.get("provider") or "").strip().lower()
             model = (entry.get("model") or "").strip()
             if not provider or not model:

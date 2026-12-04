@@ -14,8 +14,10 @@ def _fallback_entries(fallback_model) -> list[dict[str, Any]]:
         fallback_model = [fallback_model]
     if not isinstance(fallback_model, list):
         return []
+    from hermes_cli.kanban_admission.provider_policy import denied_at_runtime
     return [
         f for f in fallback_model if isinstance(f, dict) and f.get("provider") and f.get("model")
+        and not denied_at_runtime(f["provider"])
     ]
 
 

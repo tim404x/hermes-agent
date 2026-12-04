@@ -1877,7 +1877,8 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
     if fb_key in unavailable:
         logger.debug("Fallback skip: %s previously marked unavailable", fb_key)
         return True
-    if not fb_provider or not fb_model:
+    from hermes_cli.kanban_admission.provider_policy import denied_at_runtime
+    if not fb_provider or not fb_model or denied_at_runtime(fb_provider):
         return True
     from agent.fallback_cooldown import _is_entitlement_rejected
     if _is_entitlement_rejected(agent, fb_provider, fb_model):
