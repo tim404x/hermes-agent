@@ -305,7 +305,7 @@ def _deliver_local(profile: str, profile_home: Path, content: str, *, author: di
                                                agent=agent, wake=wake, route_override=route_override),
                                 route_note)
     from tools.bot_mode_dm_side_window import ROUTE_MAIN, ROUTE_SIDE_WINDOW, dm_route
-    from tools.bot_mode_probe import _display_name, _handle
+    from bots.roster_probe import _display_name, _handle
     from tools.bot_relay import _hermes_cli
 
     delivery = dict(author=author, roster=roster, task_id=task_id, agent=agent, wake=wake)
@@ -349,7 +349,7 @@ def mark_main_chat(content: str) -> str:
     """``content`` with ``MAIN_CHAT_MARKER`` after its attribution and any notify-only marker: the
     receiving bot answers the user who asked for the main chat, and the Desktop shows that answer
     unfolded. A delivery without the attribution is returned unchanged."""
-    from tools.bot_mode_probe import MAIN_CHAT_MARKER, NO_REPLY_MARKER
+    from bots.roster_probe import MAIN_CHAT_MARKER, NO_REPLY_MARKER
 
     match = _ATTRIBUTION_RE.match(content)
     if match is None or MAIN_CHAT_MARKER in content:
@@ -395,7 +395,7 @@ def _start_side_window_if_busy(profile: str, profile_home: Path, content: str, *
     """The ``auto`` route: a busy local teammate gets the DM in a side window, its own titled
     session, never queued into (or racing) the main Bot Chat. None when the teammate is idle."""
     from tools.bot_mode_dm_side_window import bot_chat_busy, side_window_title
-    from tools.bot_mode_probe import _display_name, _handle
+    from bots.roster_probe import _display_name, _handle
 
     busy, why = bot_chat_busy(profile_home)
     if not busy:
@@ -414,7 +414,7 @@ def _launch_side_window(profile: str, profile_home: Path, content: str, window: 
     admission) and decorate its ack with ``routed``/``window`` and a detail opening with ``lead``.
     The ``hermes chat -c <title>`` transport is a gateway client (``hermes_cli/gateway_chat.py``),
     so the side window runs in the profile authority too, never a competing runtime."""
-    from tools.bot_mode_probe import _handle
+    from bots.roster_probe import _handle
     from tools.bot_relay import _hermes_cli
 
     label = f"@{_handle(profile, roster)}"
@@ -444,7 +444,7 @@ def _open_self_tab(sender: Sender, raw_target: str, body: str, *, reply: bool) -
     behind its running turn when busy. The ack waits up to ``SELF_TAB_WAIT_SECONDS`` for a new tab's stamp to name its
     session id; ``tab_pending`` says it was not stamped yet (the tab still opens when its turn starts)."""
     from tools import bot_mode_dm_side_window as side
-    from tools.bot_mode_probe import _handle
+    from bots.roster_probe import _handle
 
     roster = list(sender.roster_homes)
     handle = _handle(sender.me, roster)
@@ -584,7 +584,7 @@ def _delivery_lock(argv: list[str], *, stdin_file: bool, side_window: bool = Fal
     cli = (argv[0] if argv else "").rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
     if stdin_file or len(argv) < 3 or cli not in ("hermes", "hermes.exe") or argv[1] != "-p":
         return contextlib.nullcontext()
-    from tools.bot_mode_probe import _hermes_root
+    from bots.roster_probe import _hermes_root
     from tools.bot_relay import acquire_turn_lock
 
     key = argv[2]
@@ -808,7 +808,7 @@ def _window_busy(argv: list[str], profile_home: Path | None) -> bool:
     home = profile_home or _local_delivery_home(argv)
     if home is None:
         return False
-    from tools.bot_mode_probe import _profile_name
+    from bots.roster_probe import _profile_name
 
     return window_busy(home, _argv_profile(argv) or _profile_name(Path(home)), window_title(argv))
 
@@ -1093,7 +1093,7 @@ def _normalize_transport_argv(argv: list[str], profile_home: Path | None) -> lis
     contradicts ``--profile-home`` is refused loudly instead of guessed."""
     if not _is_hermes_cli(argv):
         return list(argv)
-    from tools.bot_mode_probe import _profile_name
+    from bots.roster_probe import _profile_name
 
     rest: list[str]
     rest, named = [argv[0]], []
@@ -1127,7 +1127,7 @@ def _normalize_transport_argv(argv: list[str], profile_home: Path | None) -> lis
 def _home_profile_name(profile_home: Path) -> str:
     """The roster name of a profile home (matched on the resolved path, so a symlinked profile dir or
     the runner's resolved ``--profile-home`` still maps), else its directory-shape name."""
-    from tools.bot_mode_probe import _hermes_root, _profile_name, _roster
+    from bots.roster_probe import _hermes_root, _profile_name, _roster
 
     with contextlib.suppress(OSError, RuntimeError):
         want = profile_home.resolve()
