@@ -2227,6 +2227,10 @@ def _dispatch_lane_task(
     if lane == "review":
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), REVIEW_LANE_SKILL]))
     try:
+        # Old rows can predate admission validation. Refuse even for plugin spawners.
+        from hermes_cli.kanban_admission.provider_policy import REFUSAL, is_ai_studio_provider
+        if is_ai_studio_provider(claimed.provider_override):
+            raise ValueError(REFUSAL)
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         _publish_worker_spawn(conn, claimed, workspace, pid, board)
         # consecutive_failures is deliberately NOT reset here: resetting on

@@ -2117,8 +2117,9 @@ def _resolve_api_key_provider() -> tuple[Optional[OpenAI], Optional[str]]:
         logger.debug("Could not import PROVIDER_REGISTRY for API-key fallback")
         return None, None
     from hermes_cli.auth_plugin_providers import canonical_registry_rows
+    from hermes_cli.kanban_admission.provider_policy import denied_at_runtime
     for provider_id, pconfig in canonical_registry_rows():
-        if pconfig.auth_type != "api_key":
+        if pconfig.auth_type != "api_key" or denied_at_runtime(provider_id):
             continue
         if _is_provider_unhealthy(provider_id):
             logger.debug("Auxiliary api-key chain: %s is unhealthy, skipping", provider_id)
@@ -5230,6 +5231,9 @@ def resolve_provider_client(
     # (e.g. "kimi" → "kimi-coding") is still reachable via the named-custom branch.
     original_provider = (provider or "").strip().lower()
     provider = _normalize_aux_provider(provider)
+    from hermes_cli.kanban_admission.provider_policy import denied_at_runtime
+    if denied_at_runtime(provider) or denied_at_runtime(original_provider):
+        return None, None
     api_mode = _canonical_api_mode(str(api_mode or "")).lower() or None
     # MoA chokepoint: "moa" is not an HTTP provider; resolve to the aggregator so direct callers don't
     # dead-end in unknown-provider. Unresolvable preset → leave untouched for the normal diagnostic.

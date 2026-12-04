@@ -87,12 +87,15 @@ def kanban_launch_policy(task, cwd, config, private=None):
     dispatcher's pre-spawn refusal). Refuses ``invalid_params`` (field ``model``) only when nothing
     can name one, before a receipt or a worker exists."""
     from gateway.session_policy import build_policy
+    from hermes_cli.kanban_admission.provider_policy import REFUSAL, is_ai_studio_provider
     from hermes_cli.kanban_worker_preflight import missing_model_detail, task_model
     params = {'source': 'cli', 'cwd': cwd}
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
         if value:
             params[name] = value
     policy = build_policy(params, config, private_secrets={} if private is None else private)
+    if is_ai_studio_provider(task.provider_override) or is_ai_studio_provider(policy.provider):
+        raise AuthorityRefusal('invalid_params', field='provider', detail=REFUSAL)
     if policy.model is None:
         model, unresolved = task_model(task, config)
         if unresolved:

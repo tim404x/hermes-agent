@@ -172,7 +172,11 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
     # Every rung reads the session's FROZEN config, never live config.yaml: a later
     # ``model.base_url`` edit must not carry this route's frozen credential to the new host
     # (R2-M2). The auth-store pool is not config, so refresh/rotation still applies.
-    with frozen_runtime_config(frozen):
+    from hermes_cli.auth import AuthError
+    from hermes_cli.kanban_admission.provider_policy import REFUSAL, denied_at_runtime, guard_runtime
+    with guard_runtime(policy), frozen_runtime_config(frozen):
+        if denied_at_runtime(provider):
+            raise AuthError(REFUSAL, provider=str(provider), code="kanban_provider_blocked")
         runtime = _resolve_named_custom_runtime(requested_provider=provider,
             explicit_api_key=key, explicit_base_url=launch_url,
             target_model=model, config=frozen)

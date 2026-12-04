@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Iterable, Optional
 
+from hermes_cli.kanban_admission.provider_policy import REFUSAL, is_ai_studio_provider
 from toolsets import get_toolset_names
 
 
@@ -15,6 +16,8 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     the mismatch the override exists to kill)."""
     model = (model or "").strip() or None
     provider = (provider or "").strip() or None
+    if is_ai_studio_provider(provider):
+        raise ValueError(REFUSAL)
     if provider and not model:
         raise ValueError("provider_override requires a model_override")
     return model, provider

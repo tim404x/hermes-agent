@@ -118,6 +118,7 @@ def refuse_unresolved_model(task, workspace: str, board: str | None) -> None:
     from hermes_cli import kanban_db_dispatch as dispatch
     from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.config_effective import load_user_config_effective
+    from hermes_cli.kanban_admission.provider_policy import REFUSAL, is_ai_studio_provider
     from hermes_cli.kanban_worker_log import open_task_worker_log
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
 
@@ -130,17 +131,21 @@ def refuse_unresolved_model(task, workspace: str, board: str | None) -> None:
         with dispatch._worker_profile_scope(home):  # the spawn binds it too: an outage defers even a pinned card
             if task.model_override:  # a pinned card runs its own model: no config read
                 return
-            _, unresolved = task_model(task, load_user_config_effective(Path(home) / 'config.yaml', fail_closed=True))
+            cfg = load_user_config_effective(Path(home) / 'config.yaml', fail_closed=True)
+            model = cfg.get('model')
+            blocked = isinstance(model, dict) and is_ai_studio_provider(model.get('provider'))
+            _, unresolved = task_model(task, cfg) if not blocked else ('', False)
     except ConfigBackendUnavailable as exc:
         raise ProfileConfigUnavailable(f"config backend unavailable for profile {profile}: {exc}") from exc
     except Exception:  # health: allow BLE001 -- unreadable config included: the owner decides; logged
         logger.debug("kanban model preflight for %s skipped", task.id, exc_info=True)
         return
-    if not unresolved:
+    if not blocked and not unresolved:
         return
     # A refusal spends the retry budget; once it blocks the card, set-model alone does not re-run it.
     unblock = f"hermes kanban{f' --board {board}' if board else ''} unblock {task.id}"  # from any current board
-    message = f"{missing_model_detail(profile, home)}; then `{unblock}` if it was blocked"
+    detail = REFUSAL if blocked else missing_model_detail(profile, home)
+    message = f"{detail}; then `{unblock}` if it was blocked"
     with open_task_worker_log(task, board) as log:
         log.write(f"Kanban worker refused: {message}\n".encode())
     raise RuntimeError(message)
