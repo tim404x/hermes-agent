@@ -306,7 +306,7 @@ def _deliver_local(profile: str, profile_home: Path, content: str, *, author: di
                                 route_note)
     from tools.bot_mode_dm_side_window import ROUTE_MAIN, ROUTE_SIDE_WINDOW, dm_route
     from bots.roster_probe import _display_name, _handle
-    from tools.bot_relay import _hermes_cli
+    from bots.relay import _hermes_cli
 
     delivery = dict(author=author, roster=roster, task_id=task_id, agent=agent, wake=wake)
     if route_override == ROUTE_MAIN:
@@ -415,7 +415,7 @@ def _launch_side_window(profile: str, profile_home: Path, content: str, window: 
     The ``hermes chat -c <title>`` transport is a gateway client (``hermes_cli/gateway_chat.py``),
     so the side window runs in the profile authority too, never a competing runtime."""
     from bots.roster_probe import _handle
-    from tools.bot_relay import _hermes_cli
+    from bots.relay import _hermes_cli
 
     label = f"@{_handle(profile, roster)}"
     argv = [_hermes_cli(), "-p", profile, "chat", "--in", "~", "-c", window, "--create-if-missing", "-Q"]
@@ -585,7 +585,7 @@ def _delivery_lock(argv: list[str], *, stdin_file: bool, side_window: bool = Fal
     if stdin_file or len(argv) < 3 or cli not in ("hermes", "hermes.exe") or argv[1] != "-p":
         return contextlib.nullcontext()
     from bots.roster_probe import _hermes_root
-    from tools.bot_relay import acquire_turn_lock
+    from bots.relay import acquire_turn_lock
 
     key = argv[2]
     if side_window:
