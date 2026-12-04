@@ -514,7 +514,12 @@ def _authority_for_local_route(runner, session_key, profile):
     from gateway.session_authorities import authority_for_home, serving_authorities
     registry = getattr(runner, 'session_authorities', None)
     if not profile or profile in ('default', 'main'):
-        return registry.launch() if registry is not None else getattr(runner, 'session_authority', None)
+        if registry is None:
+            return getattr(runner, 'session_authority', None)
+        try:
+            return registry.launch
+        except KeyError:
+            return None
     store = getattr(runner, 'session_store', None)
     home_lookup = getattr(store, '_profile_home_for_key', None)
     home = home_lookup(session_key) if callable(home_lookup) else None
