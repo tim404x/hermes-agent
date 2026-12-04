@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from tests.tools import test_async_delegation_failed_surface as surface
 from agent.subagents import background as ad
-from tools import delegation_redaction as redaction
+from agent.subagents import redaction
 from tools.delegate_tool_auto_resume import waiting_on_resume
 
 home = surface.home

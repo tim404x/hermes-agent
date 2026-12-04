@@ -71,7 +71,7 @@ def type_display_row(row: Mapping[str, Any]) -> dict:
     role, kind = row.get("role"), row.get("display_kind")
     meta = row.get("display_metadata") if isinstance(row.get("display_metadata"), Mapping) else None
     if kind == PROCESS_COMPLETE_DISPLAY_KIND and meta and isinstance(meta.get("display_text"), str):
-        from tools.process_registry_notifications import relabel_legacy_process_title
+        from agent.completion_notices.rendering import relabel_legacy_process_title
         title = relabel_legacy_process_title(meta["display_text"])
         if title != meta["display_text"]:
             return {**row, "display_metadata": {**meta, "display_text": title}}
@@ -106,7 +106,7 @@ def _bot_short_name(profile: str) -> str:
     if not profile or "/" in profile:  # a bot on another install: no local profile to read
         return ""
     from hermes_cli.profiles import get_profile_dir
-    from tools.bot_mode_probe import _friendly_names
+    from bots.roster_probe import _friendly_names
 
     try:
         profile_dir = get_profile_dir(profile)
