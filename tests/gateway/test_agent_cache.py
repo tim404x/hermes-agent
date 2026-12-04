@@ -151,6 +151,16 @@ class TestExtractCacheBustingConfig:
         for section, key in GatewayRunner._CACHE_BUSTING_CONFIG_KEYS:
             assert out[f"{section}.{key}"] == cfg_get(DEFAULT_CONFIG, section, key)
 
+    @pytest.mark.parametrize("key", ["default_headers", "extra_headers"])
+    def test_model_header_change_busts_cache(self, key):
+        from gateway.run import GatewayRunner
+
+        def signature(headers):
+            keys = GatewayRunner._extract_cache_busting_config({"model": {key: headers}})
+            return GatewayRunner._agent_config_signature("m", {}, [], "", cache_keys=keys)
+
+        assert signature({"X-Route": "first"}) != signature({"X-Route": "second"})
+
     def test_explicit_cap_differs_from_absent(self):
         """Setting or clearing `threshold_tokens` rebuilds the cached agent (the signature changes), while
         absent and an explicit default build the same agent (the signature matches)."""

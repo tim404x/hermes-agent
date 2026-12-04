@@ -4003,6 +4003,7 @@ class GatewayRunner(
     # _MAX_INTERRUPT_DEPTH = 3  # Cap recursive interrupt handling (#816)
     # apexfix: compression.prepare_ahead busts the cached agent (it is baked in at construction)
     _CACHE_BUSTING_CONFIG_KEYS: tuple = (
+        ("model", "default_headers"), ("model", "extra_headers"),
         ("model", "context_length"), ("compression", "enabled"),
         ("compression", "progress_notices"), ("compression", "threshold"),
         ("compression", "model_thresholds"), ("compression", "threshold_tokens"),
