@@ -124,13 +124,24 @@ def _get_in_process_children_limits() -> tuple[int, float]:
     threads of this process at once, across every profile and parent it serves (0 = no cap); a child over it
     waits for a slot, at most the wait seconds (0 = until one frees), then is refused. See
     tools/delegate_tool_process_slots.py."""
-    cap = _knob(
-        "max_in_process_children", "DELEGATION_MAX_IN_PROCESS_CHILDREN", lambda v: max(0, int(v)),
-        _DEFAULT_MAX_IN_PROCESS_CHILDREN,
-        f"delegation.max_in_process_children=%r is not a valid integer; using {_DEFAULT_MAX_IN_PROCESS_CHILDREN}",
-    )
+    env_cap = os.environ.get("DELEGATION_MAX_IN_PROCESS_CHILDREN")
+    if env_cap is not None:
+        try:
+            cap = max(0, int(env_cap))
+        except (TypeError, ValueError):
+            logger.warning(
+                f"delegation.max_in_process_children=%r is not a valid integer; using {_DEFAULT_MAX_IN_PROCESS_CHILDREN}",
+                env_cap,
+            )
+            cap = _DEFAULT_MAX_IN_PROCESS_CHILDREN
+    else:
+        cap = _knob(
+            "max_in_process_children", lambda v: max(0, int(v)),
+            _DEFAULT_MAX_IN_PROCESS_CHILDREN,
+            f"delegation.max_in_process_children=%r is not a valid integer; using {_DEFAULT_MAX_IN_PROCESS_CHILDREN}",
+        )
     wait_s = _knob(
-        "in_process_wait_seconds", None, lambda v: max(0.0, float(v)), _DEFAULT_IN_PROCESS_WAIT_SECONDS,
+        "in_process_wait_seconds", lambda v: max(0.0, float(v)), _DEFAULT_IN_PROCESS_WAIT_SECONDS,
         f"delegation.in_process_wait_seconds=%r is not a number; using {_DEFAULT_IN_PROCESS_WAIT_SECONDS:g}",
     )
     return cap, wait_s
