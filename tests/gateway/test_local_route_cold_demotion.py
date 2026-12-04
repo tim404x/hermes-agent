@@ -1318,48 +1318,76 @@ def test_restore_completion_route_uses_launch_authority_for_main_and_handles_col
     tmp_path, monkeypatch,
 ):
     """restore_completion_route must resolve agent:main:local:dm:<id:with:colon> to the launch
-    authority explicitly (not ambient active_authority) and enter its owner_scope."""
+    authority explicitly (not ambient active_authority) against the real SessionAuthorities
+    registry (where ``launch`` is a property, not a method) and enter its owner_scope."""
+    from types import SimpleNamespace
+    from gateway.session_authorities import SessionAuthorities
     from gateway.session_local_recovery import _authority_for_local_route, restore_completion_route
+    from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 
     class _FakeAuthority:
-        def __init__(self, name, home_path):
+        def __init__(self, name, home_path, runner_ref):
             self.name = name
             self.home = home_path
             self.profile_id = str(home_path)
+            self.runner = runner_ref
             self.sessions = {}
 
-    launch_auth = _FakeAuthority("launch", tmp_path / "launch")
-    sec_auth = _FakeAuthority("secondary", tmp_path / "profiles" / "secondary")
+    launch_home = tmp_path / "launch"
+    sec_home = tmp_path / "profiles" / "secondary"
+    launch_home.mkdir(parents=True)
+    sec_home.mkdir(parents=True)
 
-    class _FakeRegistry:
-        def launch(self):
-            return launch_auth
-
-        def active(self):
-            return sec_auth  # ambient scope points at secondary!
-
-        def serving(self):
-            return [launch_auth, sec_auth]
-
-        def profile_name(self, auth):
-            return None if auth is launch_auth else "secondary"
+    registry = SessionAuthorities(launch_home, multiplexed=True)
 
     class _FakeRunner:
-        session_authorities = _FakeRegistry()
+        config = SimpleNamespace(multiplex_profiles=True)
+        session_authorities = registry
         session_store = None
 
     runner = _FakeRunner()
+    launch_auth = _FakeAuthority("launch", launch_home, runner)
+    sec_auth = _FakeAuthority("secondary", sec_home, runner)
+    registry.add(launch_home, launch_auth, name="default")
+    registry.add(sec_home, sec_auth, name="secondary")
+
     colon_sid = "local-owner:part2:part3"
     key = f"agent:main:local:dm:{colon_sid}"
-    assert _authority_for_local_route(runner, key, None) is launch_auth
+    sec_key = "agent:secondary:local:dm:local-sec:1"
 
-    restored_calls: list[tuple[object, str]] = []
+    restored_calls: list[tuple[object, str, Path]] = []
     monkeypatch.setattr(
         "gateway.session_local_recovery.restore_local_session",
-        lambda auth, sid: restored_calls.append((auth, sid)),
+        lambda auth, sid: restored_calls.append((auth, sid, get_hermes_home().resolve())),
     )
-    restore_completion_route(runner, key)
-    assert restored_calls == [(launch_auth, colon_sid)]
+
+    # Even while ambient HERMES_HOME points at secondary (so registry.active() is sec_auth),
+    # agent:main and agent:default routes resolve to registry.launch (property, not callable)
+    # and restore_local_session runs inside the owning authority's owner_scope.
+    token = set_hermes_home_override(sec_home)
+    try:
+        assert registry.active() is sec_auth
+        assert _authority_for_local_route(runner, key, None) is launch_auth
+        assert _authority_for_local_route(runner, key, "main") is launch_auth
+        assert _authority_for_local_route(runner, key, "default") is launch_auth
+        assert _authority_for_local_route(runner, sec_key, "secondary") is sec_auth
+
+        restore_completion_route(runner, key)
+        restore_completion_route(runner, sec_key)
+    finally:
+        reset_hermes_home_override(token)
+
+    assert restored_calls == [
+        (launch_auth, colon_sid, launch_home.resolve()),
+        (sec_auth, "local-sec:1", sec_home.resolve()),
+    ]
+
+    # An unpopulated SessionAuthorities registry returns None instead of raising KeyError.
+    empty_runner = type("_EmptyRunner", (), {
+        "session_authorities": SessionAuthorities(launch_home, multiplexed=True),
+        "session_store": None,
+    })()
+    assert _authority_for_local_route(empty_runner, key, None) is None
 
 
 def test_legacy_schema_db_row_demotes_via_routing_original_and_rehydrates(tmp_path, monkeypatch):
