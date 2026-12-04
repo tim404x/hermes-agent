@@ -191,7 +191,7 @@ def test_read_line_cap_cannot_expose_a_value_missing_only_its_closing_quote(tmp_
     path = tmp_path / "capped.json"
     prefix = '{"secret": "'
     path.write_text(prefix + value + '"}')
-    monkeypatch.setattr("tools.tool_output_limits.get_max_line_length", lambda: len(prefix + value))
+    monkeypatch.setattr("tools.results.get_max_line_length", lambda: len(prefix + value))
     content = json.loads(read_file_tool(str(path)))["content"]
     assert content.startswith("1|" + prefix + "«redacted-secret»")
     assert value not in content
@@ -215,7 +215,7 @@ def test_bearer_is_masked_before_read_and_search_clip_to_twenty_chars(tmp_path, 
     prefix = " /link?t=".rjust(480, ".")
     path = tmp_path / ("preview" + suffix)
     path.write_text(prefix + value + "&r=ok")
-    monkeypatch.setattr("tools.tool_output_limits.get_max_line_length", lambda: 500)
+    monkeypatch.setattr("tools.results.get_max_line_length", lambda: 500)
     if producer == "read":
         assert json.loads(read_file_tool(str(path)))["content"] == "1|" + prefix + "***&r=ok"
     else:
