@@ -575,7 +575,7 @@ class _Resume:
         return _resume_child_history(self.persistence, self.target, repair=repair)
 
     def messages(self, display: list) -> list:
-        from tools.bot_mode_probe import BOT_CHAT_TITLE
+        from bots.roster_probe import BOT_CHAT_TITLE
         return [] if self.omit_messages else _history_to_messages(
             display, profile_home=self.profile_home, image_urls=self.inline_images,
             silence_ok_session=((self.found or {}).get("title") or "").strip() == BOT_CHAT_TITLE)
