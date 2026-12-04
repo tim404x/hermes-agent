@@ -1030,7 +1030,7 @@ class TestHostArchiveModes:
     def test_spilled_result_is_owner_only_under_every_name(self, permissive_umask):
         spill_dir = get_spillover_dir()
         spill_dir.mkdir(parents=True, exist_ok=True)
-        dir_mode = spill_dir.stat().st_mode
+        os.chmod(spill_dir, 0o755)
         content = "token=tok-TEST\n" * 20_000
         names = set()
         for _ in range(3):  # the plain name, then the two fallbacks for a name that holds another result
@@ -1043,7 +1043,7 @@ class TestHostArchiveModes:
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write("another result")
         assert len(names) == 3
-        assert spill_dir.stat().st_mode == dir_mode  # sandboxes mount the folder
+        assert spill_dir.stat().st_mode & 0o777 == 0o700  # host-only archive directory
 
     @pytest.mark.parametrize("backend, mode", [("local", 0o600), ("ssh", 0o600), ("docker", 0o644)])
     def test_spilled_result_is_owner_only_unless_a_container_user_must_read_it(
@@ -1072,7 +1072,7 @@ class TestHostArchiveModes:
         refused = []
 
         def refuse(name, *_args, **_kwargs):
-            refused.append(str(name))
+            refused.append(os.fstat(name))
             raise PermissionError("no modes here")
 
         def save():
@@ -1081,9 +1081,10 @@ class TestHostArchiveModes:
         path = save()
         assert path is not None
         os.chmod(path, 0o644)
-        monkeypatch.setattr("tools.results.os.chmod", refuse)
+        monkeypatch.setattr("tools.results.os.fchmod", refuse)
         assert save() == path
-        assert path in refused
+        assert any(os.path.samestat(os.stat(path), item) for item in refused)
+        assert os.stat(path).st_mode & 0o777 == 0o644
 
     @pytest.mark.parametrize("backend, mode", [("local", 0o600), ("ssh", 0o600), ("docker", 0o644)])
     def test_prune_original_is_owner_only_unless_a_container_user_must_read_it(

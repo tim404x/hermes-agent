@@ -405,7 +405,7 @@ def _archive_files_private() -> bool:
         backend = _archive_backend()
         if backend != "docker":
             return True
-        from tools.terminal_tool_config import _tenv_bool
+        from terminal_backends.config import _tenv_bool
         return _tenv_bool("TERMINAL_DOCKER_RUN_AS_HOST_USER", "false")
     except Exception:  # health: allow BLE001 -- fail closed to private perms on any policy/env error
         return True
@@ -591,7 +591,7 @@ def _write_to_spillover(content: str, filename: str, subdir: str = SPILLOVER_SUB
                         if existing.read(len(data) + 1) == data:
                             if private and (current := os.fstat(read_fd).st_mode) & 0o077:
                                 try:
-                                    os.chmod(path, current & 0o600)
+                                    os.fchmod(read_fd, current & 0o600)
                                 except OSError as exc:  # a filesystem without modes: the saved result still counts
                                     logger.debug("Could not make %s owner-only: %s", path, exc)
                             # Renew before cleanup: this turn has not recorded its reference yet.
