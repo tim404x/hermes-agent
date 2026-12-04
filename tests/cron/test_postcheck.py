@@ -306,7 +306,7 @@ def test_detached_worker_and_waiter_do_not_book_the_refusal_twice(
         return GatewayChildDispatch("degraded", command)
 
     monkeypatch.setattr(
-        "terminal_backends.process_registry.restart_safe_gateway_child_argv", dispatch
+        "gateway.systemd_scope.restart_safe_gateway_child_argv", dispatch
     )
     monkeypatch.setattr(S, "_maybe_run_worktree_maintenance", lambda: None)
     for n in (1, 2):

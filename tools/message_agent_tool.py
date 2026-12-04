@@ -56,7 +56,8 @@ def message_agent_tool_schema() -> dict:
                 "private 1:1 content. Targets: a roster name ('researcher'), '<peer>/<agent>' or '<peer>' for "
                 "a peer gateway, '<handle>@<connection>' when a handle exists on several machines. "
                 "The message usually opens in a side window (a tab under that teammate) titled `topic`; "
-                "reuse the same topic to keep one conversation in one tab. "
+                "reuse the same topic to keep one conversation in one tab. Pass `new_tab=true` with `target='me'` "
+                "to open a new task tab of your own and run the brief in the background. "
                 "Set route='main' only when the user explicitly told you, in this turn, to put it in the "
                 "teammate's MAIN chat (e.g. 'handoff to Neo in main chat')."
             ),
