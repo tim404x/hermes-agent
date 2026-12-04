@@ -292,7 +292,7 @@ def test_detached_worker_and_waiter_do_not_book_the_refusal_twice(
     cron_home, monkeypatch
 ):
     import os
-    from terminal_backends.process_registry import GatewayChildDispatch
+    from gateway.systemd_scope import GatewayChildDispatch
     from cron import scheduler_authority
 
     jid, due = make_due("every 30m", timedelta(seconds=10))

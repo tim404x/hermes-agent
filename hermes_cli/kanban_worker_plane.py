@@ -344,7 +344,7 @@ def launch_isolated_worker_service(
     """
     from gateway.drain_control import current_instantiation_epoch
     from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
-    from terminal_backends.process_registry import RestartSafeScopeUnavailable, _worker_memory_max_bytes
+    from gateway.systemd_scope import RestartSafeScopeUnavailable, _worker_memory_max_bytes
 
     if task.current_run_id is None:
         raise RuntimeError(
