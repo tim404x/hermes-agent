@@ -33,7 +33,7 @@ def resolve_assignee(assignee: Optional[str]) -> tuple[Optional[str], bool]:
         return canon, True
     try:
         from hermes_constants import get_default_hermes_root
-        from tools.bot_mode_dm import _resolve_local_name
+        from bots.dm_delivery import _resolve_local_name
 
         resolved = _resolve_local_name(assignee, installed, get_default_hermes_root())
     except Exception:

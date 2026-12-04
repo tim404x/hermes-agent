@@ -342,7 +342,7 @@ def test_the_inline_executor_passes_new_tab_through(monkeypatch):
     from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS, InlineToolContext
 
     seen = {}
-    monkeypatch.setattr(bot_mode_dm, "message_agent_tool", lambda **kwargs: seen.update(kwargs) or "{}")
+    monkeypatch.setattr(_mat, "message_agent_tool", lambda **kwargs: seen.update(kwargs) or "{}")
     INLINE_TOOL_EXECUTORS["message_agent"](object(), {"target": "me", "message": "brief", "new_tab": True},
                                            InlineToolContext(effective_task_id="t"))
 
