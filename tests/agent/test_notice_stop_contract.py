@@ -27,10 +27,10 @@ def _tools(*calls, content=""):
 
 
 def test_duplicate_call_settles_after_one_execution(real_loop, monkeypatch):
-    import model_tools
+    import tools.calls as tool_calls
 
-    dispatch = Mock(wraps=model_tools.handle_function_call)
-    monkeypatch.setattr(model_tools, "handle_function_call", dispatch)
+    dispatch = Mock(wraps=tool_calls.handle_function_call)
+    monkeypatch.setattr(tool_calls, "handle_function_call", dispatch)
     first = recovery._write_file_call(real_loop.ledger)
     duplicate = recovery._write_file_call(real_loop.ledger)
     duplicate.id = "call_duplicate"
