@@ -316,7 +316,7 @@ def test_inline_executor_forwards_the_topic(tmp_path, monkeypatch):
     from agent import inline_tool_executors
 
     seen = {}
-    monkeypatch.setattr(bot_mode_dm, "message_agent_tool", lambda **kw: seen.update(kw) or "{}")
+    monkeypatch.setattr(_mat, "message_agent_tool", lambda **kw: seen.update(kw) or "{}")
     ctx = type("Ctx", (), {"effective_task_id": "t1"})()
     inline_tool_executors._RAW_INLINE_TOOL_EXECUTORS["message_agent"](
         object(), {"target": "researcher", "message": "hi", "topic": "micro1"}, ctx)
