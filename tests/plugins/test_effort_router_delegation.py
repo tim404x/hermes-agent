@@ -16,6 +16,7 @@ import pytest
 from hermes_cli import plugins as plugins_mod
 from hermes_cli.plugins import PluginManager
 from agent.subagents.child_run import _route_report
+import tools.delegate_task_tool  # noqa: F401 - registers delegate_task in tool registry
 
 REPO_PLUGINS = Path(__file__).resolve().parents[2] / "plugins"
 
