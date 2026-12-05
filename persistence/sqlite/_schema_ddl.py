@@ -583,6 +583,12 @@ AFTER UPDATE OF {_LIST_REVISION_FIELDS} ON sessions
 WHEN {_LIST_REVISION_CHANGES}
 BEGIN
 {_LIST_REVISION_BUMP}END;
+DROP TRIGGER IF EXISTS sessions_list_revision_model_config_update;
+CREATE TRIGGER IF NOT EXISTS sessions_list_revision_model_config_update
+AFTER UPDATE OF model_config ON sessions
+WHEN old.model_config IS NOT new.model_config
+BEGIN
+{_LIST_REVISION_BUMP}END;
 """
 
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
@@ -621,6 +627,8 @@ BEGIN
 END;
 CREATE INDEX IF NOT EXISTS idx_messages_session_active
     ON messages(session_id, active, timestamp);
+CREATE INDEX IF NOT EXISTS idx_messages_session_active_compacted
+    ON messages(session_id, active, compacted);
 CREATE INDEX IF NOT EXISTS idx_messages_display_page
     ON messages(session_id, display_order, active DESC, id DESC)
     WHERE active = 1 OR compacted = 1;

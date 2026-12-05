@@ -8,10 +8,12 @@ them over the ids ``prune_sessions`` and ``prune_empty_ghost_sessions`` return."
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -418,6 +420,204 @@ def _change_digest_plan(available: set[str], fields: tuple[str, ...], include_su
     )
 
 
+_WATCHER_REVISION_TRIGGERS = (
+    *SESSIONS_LIST_REVISION_TRIGGERS,
+    "sessions_list_revision_model_config_update",
+)
+
+
+def sessions_list_revision_on_conn(conn: sqlite3.Connection) -> Optional[tuple[int, int]]:
+    """Read ``(sessions_list_revision, schema_version)`` on an existing SQLite connection when all
+    four watcher revision triggers (projected columns + ``model_config``) are installed on
+    ``sessions``, else None."""
+    own_snapshot = not conn.in_transaction
+    if own_snapshot:
+        conn.execute("BEGIN")
+    try:
+        if conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'"
+        ).fetchone() is None:
+            return None
+        row = conn.execute(
+            "SELECT COALESCE((SELECT value FROM state_meta WHERE key=?), '0') "
+            "WHERE (SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='sessions' "
+            "AND name IN (?, ?, ?, ?)) = ?",
+            (SESSIONS_LIST_REVISION_KEY, *_WATCHER_REVISION_TRIGGERS, len(_WATCHER_REVISION_TRIGGERS)),
+        ).fetchone()
+        if row is None:
+            return None
+        cookie = conn.execute("PRAGMA main.schema_version").fetchone()[0]
+        return int(row[0]), int(cookie)
+    finally:
+        if own_snapshot and conn.in_transaction:
+            conn.rollback()
+
+
+_watcher_conn_lock = threading.Lock()
+_watcher_conn_gen = itertools.count(1)
+# path_str -> (identity, conn_gen, tracked_sqlite_conn)
+_watcher_ro_conns: dict[str, tuple[tuple[int, int], int, sqlite3.Connection]] = {}
+
+
+def close_watcher_ro_conn(db_path: Path | str) -> None:
+    key = str(db_path)
+    with _watcher_conn_lock:
+        entry = _watcher_ro_conns.pop(key, None)
+    if entry is not None:
+        try:
+            entry[2].close()
+        except Exception:
+            pass
+
+
+def _get_tracked_watcher_conn(db_path: Path, identity: tuple[int, int]) -> tuple[int, sqlite3.Connection]:
+    """Return ``(conn_gen, tracked_ro_conn)`` registered with ``sqlite_safe_read`` so
+    ``has_live_connection(db_path)`` stays True and raw preopen header probes never cancel POSIX locks."""
+    from urllib.parse import quote
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    key = str(db_path)
+    with _watcher_conn_lock:
+        existing = _watcher_ro_conns.get(key)
+        if existing is not None:
+            if existing[0] == identity:
+                return existing[1], existing[2]
+            _watcher_ro_conns.pop(key, None)
+            old_conn = existing[2]
+        else:
+            old_conn = None
+    if old_conn is not None:
+        try:
+            old_conn.close()
+        except Exception:
+            pass
+    uri = f"file:{quote(key, safe='/:')}?mode=ro"
+    conn = connect_tracked(
+        uri, tracking_path=db_path, uri=True, timeout=0.05, check_same_thread=False,
+    )
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 50")
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    gen = next(_watcher_conn_gen)
+    with _watcher_conn_lock:
+        prev = _watcher_ro_conns.get(key)
+        if prev is not None and prev[0] == identity:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return prev[1], prev[2]
+        _watcher_ro_conns[key] = (identity, gen, conn)
+        replaced = prev[2] if prev is not None else None
+    if replaced is not None:
+        try:
+            replaced.close()
+        except Exception:
+            pass
+    return gen, conn
+
+
+def watcher_probe_data_version(db_path: Path, identity: tuple[int, int]) -> Optional[tuple[int, int]]:
+    """Read ``(conn_gen, PRAGMA data_version)`` on the tracked read-only connection (~0.06 ms).
+    Pairing with ``conn_gen`` guarantees a reopened connection's version never matches a prior one."""
+    try:
+        gen, conn = _get_tracked_watcher_conn(db_path, identity)
+        try:
+            row = conn.execute("PRAGMA data_version").fetchone()
+            return (gen, int(row[0])) if row is not None else None
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+    except Exception:
+        close_watcher_ro_conn(db_path)
+        return None
+
+
+def watcher_session_change_digests(
+    db_path: Path,
+    identity: tuple[int, int],
+    *,
+    include_subagents: bool = False,
+    running_ids: Sequence[str] = (),
+    cached_rev_cookie: Optional[tuple[int, int]] = None,
+    cached_digests: Optional[SessionChangeDigests] = None,
+) -> tuple[Optional[SessionChangeDigests], Optional[tuple[int, int]], Optional[tuple[int, int]]]:
+    """Single-snapshot watcher read: inside ONE ``BEGIN`` read transaction, reads
+    ``(conn_gen, data_version)`` and ``sessions_list_revision`` BEFORE running
+    ``session_change_digests_on_conn``, eliminating both cross-commit version races and
+    reopen overhead. Returns ``(digests, (conn_gen, data_version), rev_cookie)``."""
+    try:
+        gen, conn = _get_tracked_watcher_conn(db_path, identity)
+        conn.execute("BEGIN")
+        try:
+            dv_row = conn.execute("PRAGMA data_version").fetchone()
+            dv_token = (gen, int(dv_row[0])) if dv_row is not None else None
+            rev_cookie = sessions_list_revision_on_conn(conn)
+            if (
+                rev_cookie is not None
+                and cached_rev_cookie is not None
+                and rev_cookie == cached_rev_cookie
+                and cached_digests is not None
+            ):
+                return cached_digests, dv_token, rev_cookie
+            digests = session_change_digests_on_conn(
+                conn, include_subagents=include_subagents, running_ids=running_ids,
+            )
+            return digests, dv_token, rev_cookie
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
+    except Exception:
+        close_watcher_ro_conn(db_path)
+        raise
+
+
+def session_change_digests_on_conn(
+    conn: sqlite3.Connection,
+    *,
+    include_subagents: bool = False,
+    running_ids: Sequence[str] = (),
+) -> Optional[SessionChangeDigests]:
+    """Compute :class:`SessionChangeDigests` directly on an existing read-only connection."""
+    declared = {row[1]: str(row[2] or "").upper() for row in conn.execute("PRAGMA table_info(sessions)")}
+    available = set(declared)
+    fields = tuple(field for field in SESSION_PROJECTION_FIELDS if field in available)
+    if not fields:
+        return None
+    with_sql, plan = _change_digest_plan(available, fields, include_subagents, declared)
+    params = {"running": json.dumps(sorted(str(sid) for sid in running_ids))}
+    if sqlite3.sqlite_version_info >= _CONCAT_WS_SQLITE:
+        aggregates = ", ".join(
+            "CAST(group_concat(CASE " + " ".join(
+                f"WHEN {where} THEN concat_ws(char(31), {', '.join(cells)})" for where, cells in branches)
+            + " END, char(30)) AS BLOB)" for branches in plan)
+        rendered = conn.execute(f"{with_sql}SELECT {aggregates} FROM sessions s", params).fetchone()
+        digests = [hashlib.blake2b(blob or b"", digest_size=16).digest() for blob in rendered]
+    else:
+        flags = ", ".join(
+            "CASE " + " ".join(f"WHEN {where} THEN {index}" for index, (where, _cells) in enumerate(branches, 1))
+            + " ELSE 0 END" for branches in plan)
+        select = ", ".join(cell for branches in plan for _where, cells in branches for cell in cells)
+        hashers = [hashlib.blake2b(digest_size=16) for _ in plan]
+        for row in conn.execute(f"{with_sql}SELECT {flags}, {select} FROM sessions s", params):
+            offset = len(plan)
+            for index, branches in enumerate(plan):
+                for branch, (_where, cells) in enumerate(branches, 1):
+                    if row[index] == branch:
+                        hashers[index].update(
+                            repr(tuple(row[offset:offset + len(cells)])).encode("utf-8", "backslashreplace"))
+                        hashers[index].update(b"\0")
+                    offset += len(cells)
+        digests = [hasher.digest() for hasher in hashers]
+    return SessionChangeDigests(fields, *digests)
+
+
 class SQLiteSessionMaintenance(SessionPortability):
     """Maintenance verbs on the bound profile's ``state.db``."""
 
@@ -495,6 +695,41 @@ class SQLiteSessionMaintenance(SessionPortability):
                 exc.__dict__["committed_ids"] = tuple(SessionId(sid) for sid in removed_ids)
             raise
         return PruneResult(count=len(removed_ids), deleted_ids=tuple(SessionId(sid) for sid in removed_ids))
+
+    def prune_stale_state_meta(
+        self, *, max_age_s: float = 86400.0, keep_recent_per_session: int = 5, batch_size: int = 200,
+    ) -> int:
+        from ._retirement import apply_stale_state_meta_batch, collect_stale_state_meta_candidates
+
+        holder = self._store.holder()
+        with translated():
+            # Phase 1: scan candidates under a read-only transaction (never blocks concurrent writers).
+            with holder._read_ctx() as conn:
+                del_adm, cmp_adm, cmp_lp, del_lp = collect_stale_state_meta_candidates(
+                    conn, max_age_s=max_age_s, keep_recent_per_session=keep_recent_per_session,
+                )
+            delete_keys = del_adm + del_lp
+            if not delete_keys and not cmp_adm and not cmp_lp:
+                return 0
+            # Phase 2: apply in bounded batches so concurrent turns never wait behind a large sweep.
+            step = max(1, int(batch_size))
+            total = 0
+            for i in range(0, len(delete_keys), step):
+                chunk = delete_keys[i:i + step]
+                total += int(holder._execute_write(
+                    lambda conn, c=chunk: apply_stale_state_meta_batch(conn, delete_keys=c)
+                ) or 0)
+            for i in range(0, len(cmp_adm), step):
+                chunk = cmp_adm[i:i + step]
+                total += int(holder._execute_write(
+                    lambda conn, c=chunk: apply_stale_state_meta_batch(conn, compact_adm_ids=c)
+                ) or 0)
+            for i in range(0, len(cmp_lp), step):
+                chunk = cmp_lp[i:i + step]
+                total += int(holder._execute_write(
+                    lambda conn, c=chunk: apply_stale_state_meta_batch(conn, compact_lp_keys=c)
+                ) or 0)
+            return total
 
     def prune_empty_ghost_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:
         cutoff = time.time() - 86400
@@ -845,40 +1080,9 @@ class SQLiteSessionMaintenance(SessionPortability):
         self, *, include_subagents: bool = False, running_ids: Sequence[str] = (), busy_timeout_s: float = 0.05,
     ) -> Optional[SessionChangeDigests]:
         with translated(), self._store.holder()._read_ctx_with_timeout(busy_timeout_s) as conn:
-            declared = {row[1]: str(row[2] or "").upper() for row in conn.execute("PRAGMA table_info(sessions)")}
-            available = set(declared)
-            fields = tuple(field for field in SESSION_PROJECTION_FIELDS if field in available)
-            if not fields:
-                return None
-            with_sql, plan = _change_digest_plan(available, fields, include_subagents, declared)
-            params = {"running": json.dumps(sorted(str(sid) for sid in running_ids))}
-            if sqlite3.sqlite_version_info >= _CONCAT_WS_SQLITE:
-                # One pass inside SQLite (GIL released), as session_projection_digest: each partition's rows joined
-                # into one buffer that hashlib digests (it releases the GIL too for a large one).
-                aggregates = ", ".join(
-                    "CAST(group_concat(CASE " + " ".join(
-                        f"WHEN {where} THEN concat_ws(char(31), {', '.join(cells)})" for where, cells in branches)
-                    + " END, char(30)) AS BLOB)" for branches in plan)
-                rendered = conn.execute(f"{with_sql}SELECT {aggregates} FROM sessions s", params).fetchone()
-                digests = [hashlib.blake2b(blob or b"", digest_size=16).digest() for blob in rendered]
-            else:
-                # Older library (no concat_ws): each digest's branch flagged in SQL, its cells hashed per row in Python.
-                flags = ", ".join(
-                    "CASE " + " ".join(f"WHEN {where} THEN {index}" for index, (where, _cells) in enumerate(branches, 1))
-                    + " ELSE 0 END" for branches in plan)
-                select = ", ".join(cell for branches in plan for _where, cells in branches for cell in cells)
-                hashers = [hashlib.blake2b(digest_size=16) for _ in plan]
-                for row in conn.execute(f"{with_sql}SELECT {flags}, {select} FROM sessions s", params):
-                    offset = len(plan)
-                    for index, branches in enumerate(plan):
-                        for branch, (_where, cells) in enumerate(branches, 1):
-                            if row[index] == branch:
-                                hashers[index].update(
-                                    repr(tuple(row[offset:offset + len(cells)])).encode("utf-8", "backslashreplace"))
-                                hashers[index].update(b"\0")
-                            offset += len(cells)
-                digests = [hasher.digest() for hasher in hashers]
-            return SessionChangeDigests(fields, *digests)
+            return session_change_digests_on_conn(
+                conn, include_subagents=include_subagents, running_ids=running_ids,
+            )
 
     def retained_tree_is_live(self, worktree_path: str, *, pending_only: bool = False) -> bool:
         inside = _inside_tree(worktree_path)
