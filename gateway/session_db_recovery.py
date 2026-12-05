@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from persistence.core.io_guard import StorageIOUnderMemoryLock
 
 from hermes_constants import hermes_home_key
 from home_retirement import in_use, on_retire
@@ -199,8 +200,12 @@ class RecoverableHandleCache:
             self._registry_backed.clear()
             self._unavailable.clear()
         for handle in handles:
-            with contextlib.suppress(Exception):
+            try:
                 close(handle)
+            except StorageIOUnderMemoryLock:
+                raise
+            except Exception:
+                pass
         self._forget_health(paths)
 
     def _forget_health(self, paths: Iterable[Path]) -> None:
