@@ -857,8 +857,9 @@ def test_projection_column_guard_covers_all_read_columns(tmp_path):
         assert expected_exercised <= accessed, f"fixture did not exercise: {expected_exercised - accessed}"
         assert accessed <= allowed, f"projection read columns missing from _DIGEST_COLUMNS: {accessed - allowed}"
         # Non-projection columns must stay out of _DIGEST_COLUMNS so live-turn writes do not invalidate it.
+        # ``api_content`` is conditionally read by _display_dedupe_key on steer user rows only, so it is in
+        # _DIGEST_COLUMNS but normalized to None for non-steer rows in _digest_update / _tip_digest.
         non_projection = {
-            "api_content",
             "codex_reasoning_items",
             "codex_message_items",
             "reasoning",
