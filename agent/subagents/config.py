@@ -173,6 +173,13 @@ def _get_independent_completions() -> bool:
 # "auto". Read from the gateway turn's own (profile-scoped) user config, not from this process's config.
 _GATEWAY_MODES = {"inline": True, "background": False, "async": False}
 
+def explicit_gateway_delegation_inline(user_config: Any) -> Optional[bool]:
+    """Return True/False when ``delegation.gateway_mode`` is explicitly set to ``inline`` /
+    ``background`` / ``async``, or None when ``auto`` / unset."""
+    section = user_config.get("delegation") if isinstance(user_config, dict) else None
+    mode = str(section.get("gateway_mode") or "auto").strip().lower() if isinstance(section, dict) else "auto"
+    return _GATEWAY_MODES.get(mode)
+
 def gateway_delegation_inline(user_config: Any, platform_key: str, *, interim_enabled: bool) -> bool:
     """Whether a gateway session joins its top-level delegations inside the turn (``delegation.gateway_mode``).
 
@@ -181,24 +188,30 @@ def gateway_delegation_inline(user_config: Any, platform_key: str, *, interim_en
     the background path asks for would be delivered as the turn's answer, then the real answer as a second message.
     API, local and webhook surfaces keep the background path under ``auto``."""
     from gateway.session_context import NON_MESSAGING_SESSION_SURFACES
-    section = user_config.get("delegation") if isinstance(user_config, dict) else None
-    mode = str(section.get("gateway_mode") or "auto").strip().lower() if isinstance(section, dict) else "auto"
-    if mode in _GATEWAY_MODES:
-        return _GATEWAY_MODES[mode]
+    explicit = explicit_gateway_delegation_inline(user_config)
+    if explicit is not None:
+        return explicit
     return not interim_enabled and str(platform_key or "").lower() not in NON_MESSAGING_SESSION_SURFACES
 
 # Set by the gateway around building a session's agent; read once by that agent's first tool build.
 _GATEWAY_DELEGATION_INLINE: ContextVar[bool] = ContextVar("hermes_gateway_delegation_inline", default=False)
+_GATEWAY_DELEGATION_INLINE_EXPLICIT: ContextVar[Optional[bool]] = ContextVar(
+    "hermes_gateway_delegation_inline_explicit", default=None,
+)
 
 @contextmanager
-def gateway_delegation_inline_scope(inline: bool) -> Iterator[None]:
+def gateway_delegation_inline_scope(inline: bool, *, explicit: bool = False) -> Iterator[None]:
     """Build an agent whose tools carry the joined ``delegate_task`` variant (frozen on the agent by
-    :func:`agent_joins_delegation`). Dispatch reads the variant the session carries, not this flag."""
-    token = _GATEWAY_DELEGATION_INLINE.set(bool(inline))
+    :func:`agent_joins_delegation`). Dispatch reads the variant the session carries, not this flag.
+    When *explicit* is True (``delegation.gateway_mode`` set to ``background`` / ``async`` / ``inline``),
+    the configured mode also overrides a stale pinned ``delegate_task`` variant on session resume."""
+    t_inline = _GATEWAY_DELEGATION_INLINE.set(bool(inline))
+    t_explicit = _GATEWAY_DELEGATION_INLINE_EXPLICIT.set(bool(inline) if explicit else None)
     try:
         yield
     finally:
-        _GATEWAY_DELEGATION_INLINE.reset(token)
+        _GATEWAY_DELEGATION_INLINE_EXPLICIT.reset(t_explicit)
+        _GATEWAY_DELEGATION_INLINE.reset(t_inline)
 
 def agent_joins_delegation(agent: Any) -> bool:
     """The gateway's inline decision, frozen on *agent* at its first tool build (like ``agent_is_oneshot``) and
@@ -209,7 +222,14 @@ def agent_joins_delegation(agent: Any) -> bool:
     if not isinstance(cached, bool):
         cached = _GATEWAY_DELEGATION_INLINE.get()
         agent._delegation_inline = cached
+        agent._delegation_inline_explicit = _GATEWAY_DELEGATION_INLINE_EXPLICIT.get()
     return cached
+
+def agent_explicit_delegation_inline(agent: Any) -> Optional[bool]:
+    """The explicit ``delegation.gateway_mode`` override (True for ``inline``, False for ``background``/``async``)
+    frozen on *agent* at build time, or None when ``auto`` / unset."""
+    val = getattr(agent, "_delegation_inline_explicit", None)
+    return val if isinstance(val, bool) else None
 
 def _get_worktree_isolation() -> bool:
     """delegation.worktree_isolation (bool, default False): each child gets its own

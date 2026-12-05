@@ -354,6 +354,68 @@ def pinned_tool_defs(saved) -> list:
     return _pinned_tool_defs(saved, {}, keep_bytes=True)[2]
 
 
+def _explicit_delegation_override(agent) -> Optional[bool]:
+    """Return True/False when an explicit ``delegation.gateway_mode`` (``inline`` / ``background`` /
+    ``async``) frozen on *agent* at gateway build time should override a stale pinned ``delegate_task``
+    variant, or None when ``auto`` / unset / one-shot."""
+    from agent.oneshot_footprint import agent_is_oneshot
+    from agent.subagents.config import agent_explicit_delegation_inline
+    if agent_is_oneshot(agent):
+        return None
+    return agent_explicit_delegation_inline(agent)
+
+
+def _apply_explicit_delegation_mode_override(
+    agent, merged: list, fresh: dict, *, saved_backend: Optional[str] = None, pinned_delegate: Optional[dict] = None,
+) -> tuple[list, bool]:
+    """When an explicit ``delegation.gateway_mode`` disagrees with a restored ``delegate_task`` pin,
+    replace ``delegate_task`` in-place with the configured variant while preserving the session's
+    pinned delegation backend. Returns ``(merged, overridden)``."""
+    explicit = _explicit_delegation_override(agent)
+    if explicit is None:
+        return merged, False
+    from tools.delegate_task_tool import (
+        DELEGATE_TASK_SCHEMA, _build_dynamic_schema_overrides, delegate_tool_is_inline, oneshot_delegate_function,
+    )
+    # Deferred delegate_task (tool_search.defer) resolves through tool_describe as background;
+    # keep any carried copy in background so it never contradicts tool_describe.
+    target = False if "delegate_task" not in fresh else explicit
+    for idx, tool in enumerate(merged):
+        if _def_name(tool) != "delegate_task":
+            continue
+        source_tool = pinned_delegate if pinned_delegate is not None else tool
+        fresh_backend = getattr(agent, "_delegation_backend", None)
+        backend_changed = bool(saved_backend and saved_backend != fresh_backend)
+        mode_changed = delegate_tool_is_inline(source_tool) != target
+        if delegate_tool_is_inline(tool) == target and not (mode_changed and backend_changed):
+            return merged, False
+        replacement = None
+        if target:
+            fn = source_tool.get("function") if isinstance(source_tool, dict) else None
+            if isinstance(fn, dict):
+                replacement = {**source_tool, "function": oneshot_delegate_function(fn)}
+        else:
+            candidate = fresh.get("delegate_task") if not backend_changed else None
+            if candidate is not None and not delegate_tool_is_inline(candidate):
+                replacement = candidate
+            else:
+                from tools.schema_sanitizer import sanitize_tool_schemas
+                from tools.schemas import _DYNAMIC_SCHEMA_REWRITERS
+                fn = {**DELEGATE_TASK_SCHEMA, **_build_dynamic_schema_overrides(backend_override=saved_backend or None)}
+                entry = {"type": "function", "function": fn}
+                rewrite = _DYNAMIC_SCHEMA_REWRITERS.get("delegate_task")
+                if rewrite is not None:
+                    entry = rewrite(entry, {_def_name(t) for t in merged})
+                if entry is not None:
+                    replacement = sanitize_tool_schemas([entry])[0]
+        if replacement is not None and delegate_tool_is_inline(replacement) == target:
+            updated = list(merged)
+            updated[idx] = replacement
+            return updated, True
+        return merged, False
+    return merged, False
+
+
 def restore_agent_tool_prefix(agent, saved) -> bool:
     """Fold a freshly built agent's ``tools`` onto the session's pin; True if changed.
     A fresh AIAgent (gateway cache eviction, ``--resume`` in a new process, a surface hop) has no
@@ -386,15 +448,23 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
     merged_names = {_def_name(t) for t in merged}
     _reinject_authorized_dynamic_tools(agent, merged, merged_names)
     merged, merged_names = _drop_session_tools(agent, merged, merged_names)
+    pinned_delegate = next((d for d in pinned_defs if _def_name(d) == "delegate_task"), None)
     merged = _refresh_name_dependent_defs(merged, {_def_name(d) for d in pinned_defs} - merged_names, fresh)
+    saved_backend = saved.get("delegation_backend") if isinstance(saved, dict) else None
+    merged, mode_overridden = _apply_explicit_delegation_mode_override(
+        agent, merged, fresh, saved_backend=saved_backend, pinned_delegate=pinned_delegate,
+    )
     changed = merged != fresh_defs
     if changed:
         with _agent_tools_lock:
             agent.tools = merged
             agent.valid_tool_names = merged_names
-    if isinstance(saved, dict) and saved.get("delegation_backend"):
-        from agent.delegation_backends import adopt_built_backend
-        adopt_built_backend(agent, pinned, saved["delegation_backend"])
+    if saved_backend:
+        if mode_overridden:
+            agent._delegation_backend = saved_backend
+        else:
+            from agent.delegation_backends import adopt_built_backend
+            adopt_built_backend(agent, pinned, saved_backend)
     from tools.delegate_task_tool import adopt_session_delegation_mode
     adopt_session_delegation_mode(agent)  # the restored delegate_task decides joined vs background from here on
     if not same_code or merged != list(pinned):
