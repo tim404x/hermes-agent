@@ -16,6 +16,7 @@ critical section.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import os
 import sys
@@ -81,11 +82,17 @@ class MemoryLock:
         return acquired
 
     def release(self) -> None:
+        skip = getattr(_held, "skip_release", None)
+        lock_id = id(self)
+        if skip and skip.get(lock_id, 0) > 0:
+            skip[lock_id] -= 1
+            if skip[lock_id] == 0:
+                del skip[lock_id]
+            return
         self._inner.release()
         entries = getattr(_held, "entries", None)
         if not entries:
             return
-        lock_id = id(self)
         if entries[-1][0] == lock_id:
             entries.pop()
             return
@@ -96,6 +103,56 @@ class MemoryLock:
 
     def locked(self) -> bool:
         return self._inner.locked()
+
+    def held_by_current_thread(self) -> bool:
+        entries = getattr(_held, "entries", None)
+        if not entries:
+            return False
+        lock_id = id(self)
+        return any(entry[0] == lock_id for entry in entries)
+
+    @contextmanager
+    def temporarily_released(self):
+        """Genuinely release this lock around blocking I/O, then re-acquire and restore caller sections.
+
+        Only releases ``self`` when it is at the top of this thread's held-lock stack (never
+        releases an outer lock while holding an inner ``MemoryLock``, avoiding lock-order
+        inversion). Any outer held ``MemoryLock`` (such as ``SessionEvents.lock``) stays held and
+        continues to trigger ``check_storage_io``. If re-acquisition is interrupted, the enclosing
+        ``__exit__`` skips releasing the underlying primitive so another thread's critical section
+        is never unlocked.
+        """
+        entries = getattr(_held, "entries", None)
+        lock_id = id(self)
+        if not entries or entries[-1][0] != lock_id:
+            yield
+            return
+        released = []
+        try:
+            while entries and entries[-1][0] == lock_id:
+                entry = entries[-1]
+                self.release()
+                released.append(entry)
+            yield
+        finally:
+            reacquired = 0
+            try:
+                for entry in reversed(released):
+                    self._inner.acquire()
+                    current = getattr(_held, "entries", None)
+                    if current is None:
+                        current = []
+                        _held.entries = current
+                    current.append(entry)
+                    reacquired += 1
+            finally:
+                missing = len(released) - reacquired
+                if missing > 0:
+                    skip = getattr(_held, "skip_release", None)
+                    if skip is None:
+                        skip = {}
+                        _held.skip_release = skip
+                    skip[lock_id] = skip.get(lock_id, 0) + missing
 
     __enter__ = acquire
 
