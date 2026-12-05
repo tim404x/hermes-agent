@@ -101,21 +101,21 @@ def test_the_detector_sees_the_regression(tmp_path):
 
 def test_legacy_shim_check_includes_canonical_implementation():
     resolved = [p.relative_to(REPO).as_posix() for p in _resolve_module_paths("tools.mcp_oauth")]
-    assert resolved == ["tools/mcp_oauth.py", "tools/mcp/oauth.py"]
+    assert resolved == ["tools/mcp_oauth.py", "tools/mcp/auth/flows.py"]
 
 
 @pytest.mark.parametrize(
     "module",
     [
         "tools.mcp_oauth",
-        "tools.mcp.oauth",
+        "tools.mcp.auth.flows",
         "tools.mcp_oauth_manager",
         "tools.mcp.auth.coordinator",
+        "tools.mcp.auth.storage",
         "tools.mcp_tool",
-        "tools.mcp.client",
-        "tools.mcp.oauth_provider",
-        "tools.mcp.auth.device",
-        "tools.mcp.auth.flows",
+        "tools.mcp.connection",
+        "tools.mcp_tool_discovery",
+        "tools.mcp.manager",
     ],
 )
 def test_mcp_oauth_modules_evaluate_no_lock_union_at_import(module):
@@ -129,9 +129,9 @@ def test_mcp_oauth_modules_evaluate_no_lock_union_at_import(module):
 @pytest.mark.parametrize(
     ("legacy_module", "canonical_module"),
     [
-        ("tools.mcp_oauth", "tools.mcp.oauth"),
+        ("tools.mcp_oauth", "tools.mcp.auth.flows"),
         ("tools.mcp_oauth_manager", "tools.mcp.auth.coordinator"),
-        ("tools.mcp_tool", "tools.mcp.client"),
+        ("tools.mcp_tool", "tools.mcp.connection"),
     ],
 )
 def test_legacy_and_canonical_mcp_module_paths_resolve_identically(legacy_module, canonical_module, monkeypatch):
