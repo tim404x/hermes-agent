@@ -10,7 +10,7 @@ import threading
 from copy import deepcopy
 from pathlib import Path
 
-from persistence.core.io_guard import MemoryLock
+from persistence.core.io_guard import MemoryLock, StorageIOUnderMemoryLock
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field, fields
 from typing import Dict, List, Optional, Any
@@ -859,6 +859,7 @@ class SessionStore(
         # A fallback-only initial load is reconciled with state.db once the handle recovers.
         self._routing_db_loaded: bool | None = None
         self._lock = MemoryLock('session_store', threading.Lock())  # guards _entries / _loaded only
+        self._load_lock = threading.Lock()  # serializes startup load & recovery reconciliation outside _lock
         self._save_lock = threading.Lock()  # whole-index persistence, never held with _lock
         # Fast (single-entry) and full saves share one generation counter so they are totally
         # ordered; _fast_persisted_entries: key -> (revision, entry_json) since the last rewrite.
@@ -960,10 +961,12 @@ class SessionStore(
         if store is not None:
             try:
                 return store.sessions.count_at_least(2)
+            except StorageIOUnderMemoryLock:
+                raise
             except Exception:
                 pass  # fall through to heuristic
+        self._ensure_loaded()
         with self._lock:
-            self._ensure_loaded_locked()
             return len(self._entries) > 1
 
     def get_or_create_session(
