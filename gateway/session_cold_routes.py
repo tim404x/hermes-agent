@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.session_routing_state import SessionStoreHost
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
+from persistence.core.io_guard import StorageIOUnderMemoryLock
 from persistence.gateway.routing import cold_routing_scope
 
 if TYPE_CHECKING:
@@ -121,6 +122,8 @@ class SessionColdRoutesMixin(SessionStoreHost):
             return False
         try:
             return bool(fn(session_key, owner_sid))
+        except StorageIOUnderMemoryLock:
+            raise
         except Exception as exc:
             logger.warning(
                 "is_route_pinned_fn raised during cold demotion for %s; keeping route hot: %s",
@@ -391,6 +394,7 @@ class SessionColdRoutesMixin(SessionStoreHost):
         fail_closed: bool,
     ) -> Optional[SessionEntry]:
         """Promote a validated cold local route into hot SQLite scope and in-memory ``_entries``."""
+        self._ensure_loaded()
         with self._lock:
             self._ensure_loaded_locked()
             existing = self._entries.get(session_key)
@@ -544,6 +548,7 @@ class SessionColdRoutesMixin(SessionStoreHost):
         next_cursor = cursor
         more_unchecked = False
         state = self._state
+        self._ensure_loaded()
         with self._lock:
             self._ensure_loaded_locked()
             if state.routing_db_loaded is False or state.pending_routing_edits:
