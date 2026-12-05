@@ -749,19 +749,31 @@ def _bot_chat_prompt_stale(agent, stored_prompt: str | None) -> bool:
 
 
 def _persist_system_prompt(agent, failure_message: str, *, persist_tools: bool = False) -> None:
-    """Persist ``agent._cached_system_prompt`` to the session row; failures log at WARNING
-    (with ``failure_message``) because the gateway path (fresh AIAgent per turn) reads
-    this row every turn, so a silent failure breaks prefix-cache reuse."""
+    """Persist ``agent._cached_system_prompt`` (and optionally ``tools[]`` pin in the same write)
+    to the session row; failures log at WARNING (with ``failure_message``) because the gateway path
+    (fresh AIAgent per turn) reads this row every turn, so a silent failure breaks prefix-cache reuse."""
     if not agent._session_db:
         return
     try:
         from agent.agent_init_session import agent_interface
         store = agent_interface(agent)
-        (store.sessions if store is not None else agent._session_db).update_system_prompt(
-            agent.session_id, agent._cached_system_prompt)
+        target = store.sessions if store is not None else agent._session_db
         if persist_tools:
-            from agent.tool_snapshot import persist_agent_tool_names
+            from agent.tool_snapshot import (
+                _record_pinned_snapshot,
+                build_agent_tool_pin,
+                persist_agent_tool_names,
+            )
+            combined = getattr(target, "update_system_prompt_and_tool_pin", None)
+            if callable(combined) and agent.session_id:
+                pin = build_agent_tool_pin(agent)
+                combined(agent.session_id, agent._cached_system_prompt, pin)
+                _record_pinned_snapshot(agent, agent.session_id)
+                return
+            target.update_system_prompt(agent.session_id, agent._cached_system_prompt)
             persist_agent_tool_names(agent)
+        else:
+            target.update_system_prompt(agent.session_id, agent._cached_system_prompt)
     except Exception as exc:
         logger.warning(failure_message, agent.session_id, exc)
 

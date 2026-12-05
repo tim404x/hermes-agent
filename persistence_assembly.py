@@ -29,6 +29,7 @@ __all__ = [
     "Persistence",
     "close_all_stores",
     "close_stores_under",
+    "close_watcher_reader",
     "live_stores",
     "open_long_read",
     "open_persistence",
@@ -43,6 +44,8 @@ __all__ = [
     "store_owner_name",
     "store_schema_version",
     "transcript_write_patience_s",
+    "watcher_probe_data_version",
+    "watcher_session_change_digests",
 ]
 
 _KNOWN_PROVIDERS = ("sqlite",)
@@ -66,6 +69,42 @@ def transcript_write_patience_s() -> float:
     ``agent.runtime_session_store._worker_rpc_patience_s``)."""
     from persistence.sqlite._holder import StoreHolder
     return StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S
+
+
+def close_watcher_reader(db_path: Path | str) -> None:
+    """Release any cached tracked read-only watcher connection for *db_path*."""
+    from persistence.sqlite.housekeeping.maintenance import close_watcher_ro_conn
+
+    close_watcher_ro_conn(db_path)
+
+
+def watcher_probe_data_version(db_path: Path, identity: tuple[int, int]) -> Optional[tuple[int, int]]:
+    """Read ``(conn_gen, PRAGMA data_version)`` on the tracked watcher reader for *db_path*."""
+    from persistence.sqlite.housekeeping.maintenance import watcher_probe_data_version as _probe
+
+    return _probe(db_path, identity)
+
+
+def watcher_session_change_digests(
+    db_path: Path,
+    identity: tuple[int, int],
+    *,
+    include_subagents: bool = False,
+    running_ids: tuple[str, ...] | list[str] = (),
+    cached_rev_cookie: Optional[tuple[int, int]] = None,
+    cached_digests: Any = None,
+):
+    """Single-snapshot tracked watcher read for ``session_change_digests``."""
+    from persistence.sqlite.housekeeping.maintenance import watcher_session_change_digests as _read
+
+    return _read(
+        db_path,
+        identity,
+        include_subagents=include_subagents,
+        running_ids=running_ids,
+        cached_rev_cookie=cached_rev_cookie,
+        cached_digests=cached_digests,
+    )
 
 # The names a handle forwards to its bound store: the storage interface's attributes and the eager open.
 _FORWARDED = frozenset(inspect.get_annotations(PersistenceStore)) | {"ready"}

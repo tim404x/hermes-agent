@@ -1356,6 +1356,7 @@ def build_turn_context(
         _turn_fmt += " origin=%s"
         _turn_args.append(_turn_origin)
     logger.info(_turn_fmt, *_turn_args)
+    _t_ctx_start = time.monotonic()
 
     # Before this turn's message is appended and compaction rebinds the history.
     previous_user_message = _previous_user_message_text(conversation_history) if agent._memory_manager else ""
@@ -1398,6 +1399,7 @@ def build_turn_context(
 
     # System prompt is cached per session for prefix caching. A warm agent (kept across turns)
     # first adopts any `hermes sessions refresh-prompts` request recorded since it set its prompt.
+    _t_prompt_start = time.monotonic()
     refresh_warm_prompt(agent, system_message, conversation_history)
     if agent._cached_system_prompt is None:
         restore_or_build_system_prompt(agent, system_message, conversation_history)
@@ -1414,8 +1416,10 @@ def build_turn_context(
         ensure_message_agent_tool(agent)
     except Exception:
         logger.debug("message_agent injection skipped", exc_info=True)
+    _t_prompt_end = time.monotonic()
 
     _ensure_session_row(agent, pending_cli_message)
+    _t_row_end = time.monotonic()
 
     # A turn interrupted before admission could not write its accepted input because
     # it did not own the session lease. Persist that carried-forward row now, before
@@ -1436,6 +1440,7 @@ def build_turn_context(
         original_user_message=original_user_message, messages=messages,
         conversation_history=conversation_history, blocks=_blocks,
     )
+    _t_hooks_end = time.monotonic()
     plugin_block_message = _blocks[0] if _blocks else ""  # first veto wins
     compaction = CompactionOutcome(
         messages=messages, active_system_prompt=active_system_prompt,
@@ -1446,6 +1451,7 @@ def build_turn_context(
         current_turn_user_idx=current_turn_user_idx, user_message=user_message,
         effective_task_id=effective_task_id,
     )
+    _t_compact_end = time.monotonic()
     messages = compaction.messages
     active_system_prompt = compaction.active_system_prompt
     conversation_history = compaction.conversation_history
@@ -1485,7 +1491,20 @@ def build_turn_context(
                 plugin_user_context, preflight_compressed=compaction.compressed,
             )
 
+    _t_persist_start = time.monotonic()
     _persist_turn_start(agent, messages, conversation_history, pending_cli_message)
+    _t_ctx_end = time.monotonic()
+    logger.info(
+        "turn_context timing: session=%s total_ms=%.1f prompt_ms=%.1f session_row_ms=%.1f "
+        "hooks_ms=%.1f compact_ms=%.1f persist_ms=%.1f",
+        agent.session_id or "none",
+        (_t_ctx_end - _t_ctx_start) * 1000.0,
+        (_t_prompt_end - _t_prompt_start) * 1000.0,
+        (_t_row_end - _t_prompt_end) * 1000.0,
+        (_t_hooks_end - _t_row_end) * 1000.0,
+        (_t_compact_end - _t_hooks_end) * 1000.0,
+        (_t_ctx_end - _t_persist_start) * 1000.0,
+    )
 
     return TurnContext(
         user_message=user_message, original_user_message=original_user_message, messages=messages,
