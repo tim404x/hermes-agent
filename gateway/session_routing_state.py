@@ -93,7 +93,7 @@ class RoutingIndexState:
 
     def next_generation_locked(self) -> int:
         self.routing_generation += 1
-        if self.routing_db_loaded is False:
+        if not self.loaded or self.routing_db_loaded is False:
             self.last_unreconciled_generation = self.routing_generation
         return self.routing_generation
 
