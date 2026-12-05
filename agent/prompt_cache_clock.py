@@ -63,12 +63,20 @@ from typing import Any, Callable, Optional
 
 from agent.prompt_caching import TTL_SECONDS, route_ttl_ceiling
 
+from urllib.parse import urlsplit
+
 logger = logging.getLogger(__name__)
 
 PROVEN, DECLARED, ASSUMED, UNKNOWN = "proven", "declared", "assumed", "unknown"
 STORAGE_UNAVAILABLE = -1  # a generation read that failed: never equal to a real (>= 0) generation
 _CONFIDENCE_RANK = {UNKNOWN: 0, ASSUMED: 1, DECLARED: 2, PROVEN: 3}
 _OPENAI_READ_FLOOR = "30m"
+_GEMINI_IMPLICIT_TIER = "12h"
+_GEMINI_IMPLICIT_PROVIDERS = frozenset({
+    "vertex", "vertex-ai", "google-vertex", "gemini", "google", "google-ai",
+    "solstice", "antigravity-subscription-directsdk",
+})
+_GEMINI_IMPLICIT_HOSTS = ("aiplatform.googleapis.com", "generativelanguage.googleapis.com")
 #: ``prompt_cache_retention`` values a request can ask for, as the entry's estimated lifetime.
 _RETENTION_SECONDS = {"24h": 86_400}
 #: Route classes saved by earlier builds, read as the API spec they were sent on.
@@ -183,12 +191,31 @@ def record_attempt_sent(agent: Any, api_kwargs: Any) -> None:
 # ── Route classes and rules ─────────────────────────────────────────────────
 
 
+_GEMINI_PRE_IMPLICIT_PREFIXES = ("gemini-1.", "gemini-1-", "gemini-2.0")
+
+
+def _is_gemini_implicit_route(*, provider: str, base_url: str, model: str) -> bool:
+    """Google Vertex / Gemini implicit prefix caching (#164198): Gemini 2.5+/3+/4+ SSD implicit
+    cache lives up to 12h, not OpenAI's 30m eviction clock."""
+    model_l = (model or "").strip().lower()
+    if "gemini" not in model_l or any(old in model_l for old in _GEMINI_PRE_IMPLICIT_PREFIXES):
+        return False
+    prov_l = (provider or "").strip().lower()
+    if prov_l in _GEMINI_IMPLICIT_PROVIDERS:
+        return True
+    host = (urlsplit((base_url or "").strip()).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in _GEMINI_IMPLICIT_HOSTS)
+
+
 def classify_route(*, provider: str, base_url: str, api_mode: str, model: str,
                    has_markers: bool, retention: Optional[str]) -> str:
-    """Which cache spec governs the request: the API spec it was sent on, not the vendor. A request
-    with ``cache_control`` markers is Anthropic spec on any wire or gateway (Claude anywhere, MiniMax /
-    Kimi / z.ai Anthropic endpoints, Qwen's explicit cache); every other cached request is OpenAI spec."""
-    return "anthropic_spec" if has_markers else "openai_spec"
+    """Which cache spec governs the request: Anthropic ``cache_control`` markers, Google Vertex /
+    Gemini implicit 12h SSD cache (#164198), or OpenAI-spec 30m automatic prefix cache."""
+    if has_markers:
+        return "anthropic_spec"
+    if _is_gemini_implicit_route(provider=provider, base_url=base_url, model=model):
+        return "gemini_implicit"
+    return "openai_spec"
 
 
 def _written_tiers(tiers: dict[str, int]) -> tuple[str, ...]:
@@ -218,9 +245,16 @@ def _rule_openai_spec(ctx: _Ctx) -> _Verdict:
     return _Verdict((_OPENAI_READ_FLOOR,), DECLARED, "openai_spec_30m")
 
 
+def _rule_gemini_implicit(ctx: _Ctx) -> _Verdict:
+    """Google Vertex / Gemini implicit SSD prefix cache (#164198): up to 12h best-effort retention,
+    never treated as expired at minute 31 by OpenAI's 30m clock."""
+    return _Verdict((_GEMINI_IMPLICIT_TIER,), ASSUMED, "gemini_implicit_12h")
+
+
 _RULES: dict[str, Callable[[_Ctx], _Verdict]] = {
     "anthropic_spec": _rule_anthropic_spec,
     "openai_spec": _rule_openai_spec,
+    "gemini_implicit": _rule_gemini_implicit,
 }
 
 
@@ -232,9 +266,15 @@ def _refresh_openai(deadline: float, tier: str, at: float) -> float:
     return max(deadline, at + TTL_SECONDS[_OPENAI_READ_FLOOR])
 
 
+def _refresh_gemini_implicit(deadline: float, tier: str, at: float) -> float:
+    return max(deadline, at + TTL_SECONDS[_GEMINI_IMPLICIT_TIER])
+
+
 # How a read moves a covered tier's deadline; route classes absent here never hold coverage.
 _REFRESH: dict[str, Callable[[float, str, float], float]] = {
-    "anthropic_spec": _refresh_restart, "openai_spec": _refresh_openai,
+    "anthropic_spec": _refresh_restart,
+    "openai_spec": _refresh_openai,
+    "gemini_implicit": _refresh_gemini_implicit,
 }
 
 
@@ -529,7 +569,9 @@ def record_cache_response(agent: Any, usage: Any, *, model: str, provider: str, 
     at = float(attempt.get("sent_at") or time.time())
     _learn(previous, provider, base_url, model, attempt, read, write, at, upstream=upstream, session_id=session_id)
     coverage, carried = _fold_coverage(previous, verdict, ctx.route_class, at, read, write)
-    guaranteed = _ends(coverage)[0]
+    # Implicit best-effort caches (Google Vertex / Gemini SSD implicit cache) carry no SLA guarantee,
+    # only an estimated retention ceiling so cold-prune never fires early and warmer never assumes a guarantee.
+    guaranteed = None if verdict.confidence == ASSUMED else _ends(coverage)[0]
     estimated = _estimated_end(coverage, base_url=base_url, retention=ctx.retention, at=at, previous=previous,
                                carried=carried, idle_from=time.time())
     if guaranteed is not None and estimated is not None:

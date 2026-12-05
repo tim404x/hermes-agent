@@ -19,6 +19,7 @@ import {
   storedStringRecord
 } from '@/lib/storage'
 import { withTimeout } from '@/lib/with-timeout'
+import { readCurrentFreshDraftOwner, writeCurrentFreshDraftOwner } from '@/store/composer-draft-stash'
 import { registryConnectionKind } from '@/store/connection-registry-state'
 import { beginProfilePick } from '@/store/default-profile'
 import {
@@ -353,16 +354,32 @@ export async function switchProfile(name: string): Promise<void> {
 // leave this naming a profile the active socket no longer serves (#89206).
 export const $activeGatewayProfile = atom<string>(initialGatewayProfile())
 
+const restoredFreshDraftOwner = readCurrentFreshDraftOwner()
+
 // Profile for the NEXT new chat (chosen via the new-chat picker). null = primary
-// / default, so single-profile users are unaffected.
-export const $newChatProfile = atom<string | null>(null)
+// / default, so single-profile users are unaffected. Restored across reload when
+// the active `__new__` draft still holds unsent text so relaunches never silently
+// route a named-bot draft back to `default`.
+export const $newChatProfile = atom<string | null>(
+  restoredFreshDraftOwner ? normalizeProfileKey(restoredFreshDraftOwner.profile) : null
+)
 /** The draft's exact owner — the same shape every session-scoped surface
  *  routes by (store/session-request-router SessionOwnerRoute). */
 export type AgentProfileRoute = SessionOwnerRoute
 
 // A draft remembers the source it was created for. The active gateway may
 // change before the first Send; the draft's owner must not change with it.
-export const $newChatRoute = atom<AgentProfileRoute | null>(null)
+export const $newChatRoute = atom<AgentProfileRoute | null>(
+  restoredFreshDraftOwner?.routeExplicit && restoredFreshDraftOwner.connectionId
+    ? {
+        connectionId: restoredFreshDraftOwner.connectionId,
+        profile: normalizeProfileKey(restoredFreshDraftOwner.profile),
+        ...(restoredFreshDraftOwner.targetProfile
+          ? { targetProfile: normalizeProfileKey(restoredFreshDraftOwner.targetProfile) }
+          : {})
+      }
+    : null
+)
 
 // The registry source captured TOGETHER with a $newChatProfile intent
 // (selectProfile / newSessionInProfile / a connection switch / `/profile`).
@@ -375,12 +392,54 @@ export const $newChatRoute = atom<AgentProfileRoute | null>(null)
 // and 4001'd "session not found" (#94071). null = the intent dials the legacy
 // profile-only path (a v1 primary with no registry identity, or a named
 // profile pick on the explicit `local` source — see profilePickConnectionId).
-export const $newChatConnectionId = atom<null | string>(null)
+export const $newChatConnectionId = atom<null | string>(restoredFreshDraftOwner?.connectionId ?? null)
+
+function persistFreshDraftOwner(): void {
+  const route = $newChatRoute.get()
+
+  if (route) {
+    writeCurrentFreshDraftOwner({
+      connectionId: route.connectionId,
+      profile: normalizeProfileKey(route.profile),
+      routeExplicit: true,
+      ...(route.targetProfile ? { targetProfile: normalizeProfileKey(route.targetProfile) } : {})
+    })
+
+    return
+  }
+
+  const profile = $newChatProfile.get()
+
+  if (!profile) {
+    writeCurrentFreshDraftOwner(null)
+
+    return
+  }
+
+  const target = normalizeProfileKey(profile)
+
+  writeCurrentFreshDraftOwner({
+    connectionId: $newChatConnectionId.get(),
+    ...(legacyNewChatProfile === target && $newChatConnectionId.get() === null ? { legacy: true } : {}),
+    profile: target
+  })
+}
 
 // A saved null default explicitly chooses the legacy profile door even while
 // a remote source is still active. Ordinary profile picks retain their existing
 // source policy; only this pinned intent suppresses the ambient fallback.
-let legacyNewChatProfile: null | string = null
+let legacyNewChatProfile: null | string = restoredFreshDraftOwner?.legacy
+  ? normalizeProfileKey(restoredFreshDraftOwner.profile)
+  : null
+
+// Keep persisted fresh-draft owner synced when callers clear $newChatProfile directly
+// (e.g. plain sidebar "New session" click) so a cleared draft never inherits an old owner.
+$newChatProfile.listen((value: string | null) => {
+  if (value === null) {
+    legacyNewChatProfile = null
+    writeCurrentFreshDraftOwner(null)
+  }
+})
 
 // Bumped by every new-chat owner intent (each one captures its source). Async
 // work that re-homes the draft late compares it to tell a newer intent from
@@ -408,6 +467,7 @@ export function captureNewChatSource(connectionId: null | string = activeGateway
   invalidateNewChatIntent()
   legacyNewChatProfile = null
   $newChatConnectionId.set(connectionId)
+  persistFreshDraftOwner()
 }
 
 export function pinLegacyNewChatProfile(profile: string): void {
@@ -416,6 +476,7 @@ export function pinLegacyNewChatProfile(profile: string): void {
   $newChatRoute.set(null)
   captureNewChatSource(null)
   legacyNewChatProfile = target
+  persistFreshDraftOwner()
 }
 
 export function isLegacyNewChatProfile(profile: string): boolean {

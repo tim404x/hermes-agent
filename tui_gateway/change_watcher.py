@@ -437,6 +437,11 @@ def _pet_changed_payload() -> dict:
 # actually commits (and for ``utils.RACY_MTIME_WINDOW_NS`` after it, see _settled_mtime).
 _sessions_db_sig_cache: dict[str, tuple[object, tuple | None, bool]] = {}
 
+# Per-cache, per-path version tracking: (identity, (conn_gen, data_version), rev_cookie, salt).
+# Actual tracked sqlite3 connections live in persistence_assembly (sqlite_safe_read.connect_tracked)
+# so POSIX lock tracking and backend-import boundaries remain intact.
+_watcher_dv_cache: dict[tuple[int, str], tuple[tuple[int, int], tuple[int, int], object, object]] = {}
+
 
 _MTIME_FALLBACK = "mtime-fallback"
 
@@ -451,32 +456,77 @@ def _db_identity(db_path: Path):
     return info.st_dev, info.st_ino
 
 
+def _db_stat_sig(db_path: Path) -> tuple[int | None, tuple]:
+    """``(newest_mtime_ns, ((db_mtime, db_size), (wal_mtime, wal_size)))`` for db and WAL."""
+    wal_path = db_path.with_name(f"{db_path.name}-wal")
+    mtimes: list[int] = []
+    parts = []
+    for p in (db_path, wal_path):
+        try:
+            st = p.stat()
+            mtimes.append(st.st_mtime_ns)
+            parts.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            parts.append(None)
+    return (max(mtimes) if mtimes else None), tuple(parts)
+
+
 def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: None, salt=None):
-    """``read(db_path, mtime)``, cached behind the DB/WAL mtime so a watch pass stays stat-only until another
-    process commits. ``read`` returns ``(signature, is_fallback)``. A failed read after a good answer keeps it and
-    leaves the cached mtime stale so the next pass re-reads (answer -> fallback -> answer would broadcast twice);
-    otherwise the answer is ``fallback(mtime)``. A ``salt`` (anything else the answer depends on) joins the cache key:
-    when it moves the store is read again although nothing committed."""
+    """``read(db_path, mtime)``, cached behind DB/WAL mtime+size and ``(conn_gen, PRAGMA data_version)``
+    so a watch pass stays stat-only when settled and ~0.06 ms during the racy mtime window when no
+    commit occurred. ``read`` returns ``(signature, is_fallback)``."""
+    from persistence_assembly import close_watcher_reader, watcher_probe_data_version
+
     identity = _db_identity(db_path)
-    mtime = _newest_mtime_ns((db_path, db_path.with_name(f"{db_path.name}-wal")))
+    mtime, file_sig = _db_stat_sig(db_path)
     cache_key = str(db_path)
+    dv_key = (id(cache), cache_key)
     cached = cache.get(cache_key)
-    key = (identity, mtime) if salt is None else (identity, mtime, salt)
+    key = (identity, file_sig) if salt is None else (identity, file_sig, salt)
     if cached is not None and cached[0] == key:
         return cached[1]
     if identity is None:
+        close_watcher_reader(db_path)
+        _watcher_dv_cache.pop(dv_key, None)
         cache[cache_key] = (key, None, True)
         return None
-    # Judge the tick before reading: a same-tick commit may be absent from the
-    # read's snapshot even if the timestamp has settled by the time it returns.
-    settled = _settled_mtime(mtime)
+    settled_mtime = _settled_mtime(mtime)
+    settled_sig = _RACY_MTIME if settled_mtime is _RACY_MTIME else file_sig
+    settled_key = (identity, settled_sig) if salt is None else (identity, settled_sig, salt)
+    # Fast path: check (conn_gen, PRAGMA data_version) on the tracked read-only connection before
+    # running a full digest. A reopened connection gets a new conn_gen and never matches an old dv.
+    dv_before = watcher_probe_data_version(db_path, identity)
+    prev_dv = _watcher_dv_cache.get(dv_key)
+    if (
+        dv_before is not None
+        and cached is not None
+        and not cached[2]
+        and prev_dv is not None
+        and prev_dv[0] == identity
+        and prev_dv[1] == dv_before
+        and prev_dv[3] == salt
+    ):
+        cache[cache_key] = (settled_key, cached[1], False)
+        return cached[1]
     try:
         signature, is_fallback = read(db_path, mtime)
     except Exception:  # health: allow BLE001 -- any failed read (busy, locked, foreign schema) falls back like a busy one
+        _watcher_dv_cache.pop(dv_key, None)
         if cached is not None and not cached[2]:
             return cached[1]
         signature, is_fallback = fallback(mtime), True
-    cache[cache_key] = ((identity, settled) if salt is None else (identity, settled, salt), signature, is_fallback)
+    cache[cache_key] = (settled_key, signature, is_fallback)
+    if not is_fallback:
+        recorded = _watcher_dv_cache.get(dv_key)
+        if recorded is prev_dv:
+            # Non-session readers (e.g. rooms): record dv_before only if it did not advance during read().
+            dv_after = watcher_probe_data_version(db_path, identity) if dv_before is not None else None
+            if dv_before is not None and dv_after == dv_before:
+                _watcher_dv_cache[dv_key] = (identity, dv_before, None, salt)
+            else:
+                _watcher_dv_cache.pop(dv_key, None)
+    else:
+        _watcher_dv_cache.pop(dv_key, None)
     return signature
 
 
@@ -495,11 +545,37 @@ def _running_session_ids() -> frozenset:
 
 
 def _session_rows_sig(db_path: Path, mtime, *, include_subagents=False, running_ids=frozenset()):
-    """``session_change_digests`` of one store: its listed rows (what a human session list can show) apart from
-    the rows only workers write (one-shot runs, kanban workers, tool integrations and the delegate runs they start;
-    a chat's delegate runs while that profile's ``sessions.show_subagents`` is off are watched), counters apart from
-    structure (tui_gateway/change_watcher.py ``_CHANGE_WATCHES``)."""
-    from persistence_assembly import open_persistence_reader
+    """``session_change_digests`` of one store: uses a single-snapshot tracked read-only connection
+    through ``persistence_assembly`` to verify ``(conn_gen, PRAGMA data_version)`` and
+    ``sessions_list_revision`` (including ``model_config`` trigger) before running the full digest."""
+    from persistence_assembly import open_persistence_reader, watcher_session_change_digests
+
+    identity = _db_identity(db_path)
+    cache_key = str(db_path)
+    dv_key = (id(_sessions_db_sig_cache), cache_key)
+    salt = (running_ids, include_subagents)
+    cached = _sessions_db_sig_cache.get(cache_key)
+    prev_dv = _watcher_dv_cache.get(dv_key)
+    cached_rev = prev_dv[2] if (prev_dv is not None and prev_dv[0] == identity and prev_dv[3] == salt) else None
+    cached_digests = cached[1] if (cached is not None and not cached[2]) else None
+
+    if identity is not None:
+        try:
+            digests, dv_token, rev_cookie = watcher_session_change_digests(
+                db_path,
+                identity,
+                include_subagents=include_subagents,
+                running_ids=sorted(running_ids),
+                cached_rev_cookie=cached_rev,
+                cached_digests=cached_digests,
+            )
+            if digests is None:
+                return (_MTIME_FALLBACK, mtime), True
+            if dv_token is not None:
+                _watcher_dv_cache[dv_key] = (identity, dv_token, rev_cookie, salt)
+            return digests, False
+        except Exception:
+            pass
 
     with open_persistence_reader(db_path) as persistence:
         digests = persistence.maintenance.session_change_digests(
