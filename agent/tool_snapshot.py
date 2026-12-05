@@ -317,6 +317,17 @@ def tool_pin_version() -> str:
     return identity.get("sha") or identity.get("version") or __version__
 
 
+def build_agent_tool_pin(agent) -> dict:
+    """Construct the JSON-serializable ``tools[]`` freeze pin for *agent*."""
+    pin: dict = {"version": tool_pin_version(), "tools": _agent_tool_defs(agent)}
+    if isinstance(backend := getattr(agent, "_delegation_backend", None), str) and backend:
+        pin["delegation_backend"] = backend  # what its delegate_task was built from: the session routes on it
+    claimed = getattr(agent, "_memory_provider_tool_names", None)
+    if isinstance(claimed, (set, frozenset)):
+        pin["memory_provider_tool_names"] = sorted(claimed)
+    return pin
+
+
 def persist_agent_tool_names(agent) -> None:
     """Best-effort: write ``agent.tools`` to the session row (freeze pin). One thread writes an agent's pin at
     a time, so an older pin never lands on a newer one. A caller that finds a write in flight leaves its pin to
@@ -365,6 +376,7 @@ def _write_tool_pin(agent) -> None:
         if mem_pin is not None:
             pin["memory_provider_tool_names"] = mem_pin
         if (store := agent_init_session.agent_interface(agent)) is not None:
+
             store.sessions.update_tool_pin(session_id, pin)
         else:
             db.update_session_tool_names(session_id, pin)
