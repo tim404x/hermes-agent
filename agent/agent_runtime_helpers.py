@@ -1038,10 +1038,11 @@ def extract_reasoning(agent, assistant_message) -> Optional[str]:
             _add(detail.get('summary') or detail.get('thinking') or detail.get('content') or detail.get('text'))
     # Fall back to reasoning embedded in content only when no structured field was found.
     content = getattr(assistant_message, "content", None)
-    from agent.reasoning_carriers import is_google_thought
+    from agent.reasoning_carriers import is_google_thought, split_google_thought_content
 
     if is_google_thought(assistant_message):
-        _add(content)
+        _, google_thought = split_google_thought_content(content)
+        _add(google_thought)
     if not parts and isinstance(content, list):
         # DeepSeek V4 Pro returns typed content blocks ({"type": "thinking", ...}); dropping them
         # makes the next turn fail with HTTP 400 "thinking must be passed back".

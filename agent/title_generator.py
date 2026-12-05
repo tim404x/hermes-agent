@@ -420,6 +420,15 @@ def _extract_title_text(content: str) -> str:
     if not content:
         return ""
     raw = content.strip()
+    # Scrub <think> blocks BEFORE JSON extraction so private candidate JSON inside reasoning
+    # never beats the public title JSON.
+    try:
+        from agent.agent_runtime_helpers import strip_think_blocks
+        raw = strip_think_blocks(None, raw).strip()
+    except Exception:
+        logger.debug("strip_think_blocks unavailable for title output", exc_info=True)
+    if not raw:
+        return ""
     fenced = re.match(r"^```(?:json)?\s*(.*?)\s*```$", raw, re.DOTALL)
     if fenced:
         raw = fenced.group(1).strip()
@@ -428,12 +437,6 @@ def _extract_title_text(content: str) -> str:
         return title
     if _is_truncated_structured_output(raw):
         return ""
-    # Prose fallback: scrub <think> blocks so reasoning can't leak into a title.
-    try:
-        from agent.agent_runtime_helpers import strip_think_blocks
-        raw = strip_think_blocks(None, raw).strip()
-    except Exception:
-        logger.debug("strip_think_blocks unavailable for title output", exc_info=True)
     return _strip_title_prefix(_first_line(raw)).strip("\"'").strip()
 
 
@@ -668,7 +671,13 @@ def generate_title(
             reasoning_config={"enabled": False},
         )
         message = response.choices[0].message
-        raw_title = _extract_title_text(message.content or "") or _title_from_reasoning(message)
+        from agent.reasoning_carriers import is_google_thought, split_google_thought_content
+
+        raw_msg_content = message.content or ""
+        google_flagged = is_google_thought(message)
+        if google_flagged:
+            raw_msg_content, _ = split_google_thought_content(raw_msg_content)
+        raw_title = _extract_title_text(raw_msg_content) or ("" if google_flagged else _title_from_reasoning(message))
         title = _clean_title(raw_title, user_snippet)
         if title is None and getattr(response.choices[0], "finish_reason", None) == "length":
             # e.g. thinking spent the output budget, or the cut left only text cleanup drops ("...");

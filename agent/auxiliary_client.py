@@ -8031,24 +8031,24 @@ def extract_content_or_reasoning(
     msg = _coerce_llm_message(response)
     if msg is None:
         return ""
+    from agent.agent_runtime_helpers import strip_think_blocks
     if isinstance(msg, str):
-        return msg.strip()
-    from agent.agent_runtime_helpers import _REASONING_BLOCK_PATTERNS, strip_think_blocks
-    from agent.reasoning_carriers import is_google_thought
+        return strip_think_blocks(None, msg).strip()
+    from agent.reasoning_carriers import is_google_thought, split_google_thought_content, split_typed_content_blocks
 
     raw = _message_field(msg, "content")
-    if not isinstance(raw, str):
-        raw = str(raw) if raw else ""
-    content = raw.strip()
     thought_content = ""
     if is_google_thought(msg):
-        thought_content, content = content, ""
+        content, thought_content = split_google_thought_content(raw)
+    elif isinstance(raw, list):
+        content, thought_content = split_typed_content_blocks(raw)
+    elif isinstance(raw, str):
+        content = raw
+    else:
+        content = str(raw) if raw else ""
+    content = content.strip()
     if content:
-        # Same precompiled closed-pair patterns as strip_think_blocks.
-        cleaned = content
-        for pattern in _REASONING_BLOCK_PATTERNS:
-            cleaned = pattern.sub("", cleaned)
-        cleaned = cleaned.strip()
+        cleaned = strip_think_blocks(None, content).strip()
         if cleaned:
             return cleaned
     raw_refusal = _message_field(msg, "refusal")
