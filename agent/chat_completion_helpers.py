@@ -1570,11 +1570,18 @@ def _assistant_content_for_storage(agent, assistant_message):
     # strip inline <think> tags at the storage boundary (they leaked to platforms and
     # polluted titles), then redact inlined credentials before the message enters
     # history / state.db / gateway delivery (no-op with HERMES_REDACT_SECRETS off).
-    from agent.reasoning_carriers import is_google_thought
+    from agent.reasoning_carriers import is_google_thought, split_google_thought_content, split_typed_content_blocks
 
+    raw_content = getattr(assistant_message, "content", None)
     if is_google_thought(assistant_message):
-        return ""
-    content = _sanitize_surrogates(flatten_message_text(getattr(assistant_message, "content", None)))
+        raw_content, _ = split_google_thought_content(raw_content)
+        if not raw_content:
+            return ""
+    elif isinstance(raw_content, list):
+        raw_content, _ = split_typed_content_blocks(raw_content)
+        if not raw_content:
+            return ""
+    content = _sanitize_surrogates(flatten_message_text(raw_content))
     if isinstance(content, str) and content:
         content = agent._strip_think_blocks(content).strip()
         if content:
@@ -2437,19 +2444,21 @@ def _split_typed_content_blocks(raw_content: Any) -> tuple[str, str]:
 
 def _stream_final_text(response) -> str:
     from agent.agent_runtime_helpers import strip_think_blocks
-    from agent.reasoning_carriers import is_google_thought
+    from agent.reasoning_carriers import is_google_thought, split_google_thought_content
 
     with contextlib.suppress(Exception):
         choices = getattr(response, "choices", None)
         first_choice = choices[0] if isinstance(choices, (list, tuple)) and choices else None
         msg = getattr(first_choice, "message", None)
         if msg is not None:
+            raw_content = getattr(msg, "content", None)
             if is_google_thought(msg):
-                return ""
-            visible, _ = _split_typed_content_blocks(getattr(msg, "content", None))
+                visible, _ = split_google_thought_content(raw_content)
+            else:
+                visible, _ = _split_typed_content_blocks(raw_content)
             if visible:
                 return strip_think_blocks(None, visible)
-            if getattr(msg, "content", None) is not None:
+            if raw_content is not None:
                 return ""
     with contextlib.suppress(Exception):
         content = getattr(response, "content", None)
@@ -3237,6 +3246,7 @@ class _StreamingCall(StreamingWaitMonitor):
             from agent.reasoning_carriers import replay_message_parts
             text, reasoning_text = replay_message_parts(message)
             if reasoning_text:
+
                 self._emit_reasoning(reasoning_text)
             if text:
                 self._fire_first_delta()
