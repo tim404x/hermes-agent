@@ -284,3 +284,35 @@ def test_the_live_cold_indicator_ends_with_the_window_and_reads_cold_once_the_pr
     agent.context_compressor.compression_count = 0
     agent.base_url = "https://proxy.example/v1"  # another endpoint has never seen this prefix
     assert prompt_cache_warm_until(agent) == 0.0
+
+
+def test_vertex_gemini_4_implicit_cache_uses_12h_ssd_window_not_openai_30m(monkeypatch):
+    """#164198: Google Vertex Gemini 4 implicit prefix cache lives up to 12h on SSD and must not
+    be classified as openai_spec_30m or destructively cold-pruned at minute 31."""
+    from agent.prompt_cache_clock import prompt_cache_is_cold
+
+    agent = _agent(
+        "vertex",
+        "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/endpoints/openapi",
+        "google/gemini-4-neon",
+        api_mode="chat_completions",
+    )
+    agent._use_prompt_caching = False
+    usage = {"prompt_tokens": 38000, "completion_tokens": 34, "prompt_tokens_details": {"cached_tokens": 36000}}
+    request = {"messages": [{"role": "user", "content": "hi"}]}
+    _turn(agent, request, usage, sent_at=1_000.0, monkeypatch=monkeypatch)
+
+    window = cache_window(agent)
+    assert window is not None
+    assert window.tier == "12h"
+    assert window.confidence == "assumed"
+    assert window.reason == "gemini_implicit_12h"
+    assert window.guaranteed_until is None
+    assert window.estimated_until == 1_000.0 + 43_200.0
+    # Minute 31 (1860s after send): MUST NOT be treated as cold, nor falsely guaranteed warm!
+    assert not cache_certainly_warm(window, now=1_000.0 + 1_860.0)
+    assert not cache_certainly_cold(window, now=1_000.0 + 1_860.0)
+    assert not prompt_cache_is_cold(agent, now=1_000.0 + 1_860.0)
+    # A subsequent cache read extends the 12h implicit window.
+    _turn(agent, request, usage, sent_at=5_000.0, monkeypatch=monkeypatch)
+    assert cache_window(agent).estimated_until == 5_000.0 + 43_200.0
