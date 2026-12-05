@@ -30,7 +30,7 @@ def worker_prompt(holder, conn, session_id, payload):
         raise AuthorityRefusal('invalid_params')
     from ..conversation._store.prompt_refs import point_session_at_stored_text
     point_session_at_stored_text(conn, session_id, 'system_prompt_hash',
-                                  holder._store_system_prompt(conn, payload['system_prompt']))
+                                 holder._store_system_prompt(conn, payload['system_prompt']))
     return {'value': None}
 
 

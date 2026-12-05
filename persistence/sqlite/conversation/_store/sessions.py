@@ -717,6 +717,17 @@ def update_session_tool_names(holder: StoreHolder, session_id: str, pin: Any) ->
     holder._execute_write(_do)
 
 
+def update_system_prompt_and_tool_names(
+    holder: StoreHolder, session_id: str, system_prompt: Optional[str], pin: Any,
+) -> None:
+    """Store both the system prompt snapshot and the ``tools[]`` pin in ONE write transaction."""
+    payload = json.dumps(pin) if pin is not None else None
+    def _do(conn):
+        point_session_at_stored_text(conn, session_id, "system_prompt_hash", holder._store_system_prompt(conn, system_prompt))
+        point_session_at_stored_text(conn, session_id, "tool_names", holder._store_system_prompt(conn, payload))
+    holder._execute_write(_do)
+
+
 def update_session_model(
     holder: StoreHolder, session_id: str, model: str, provider: Optional[str] = None, *,
     base_url: Optional[str] = None, api_mode: Optional[str] = None,
