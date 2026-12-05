@@ -195,6 +195,16 @@ class TestExtractCacheBustingConfig:
         for section, key in GatewayRunner._CACHE_BUSTING_CONFIG_KEYS:
             assert out[f"{section}.{key}"] == cfg_get(DEFAULT_CONFIG, section, key)
 
+    @pytest.mark.parametrize("key", ["default_headers", "extra_headers"])
+    def test_model_header_change_busts_cache(self, key):
+        from gateway.run import GatewayRunner
+
+        def signature(headers):
+            keys = GatewayRunner._extract_cache_busting_config({"model": {key: headers}})
+            return GatewayRunner._agent_config_signature("m", {}, [], "", cache_keys=keys)
+
+        assert signature({"X-Route": "first"}) != signature({"X-Route": "second"})
+
     def test_explicit_cap_differs_from_absent(self):
         """Setting or clearing `threshold_tokens` rebuilds the cached agent (the signature changes), while
         absent and an explicit default build the same agent (the signature matches)."""
@@ -883,3 +893,44 @@ class TestAgentCacheMessageCountRebaseline:
         assert self._guard_would_reuse(runner, "telegram:s1", "s1") is True
         with runner._agent_cache_lock:
             assert runner._agent_cache["telegram:s1"][0] is agent
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    (("auto", False, True), ("background", False, False)),
+    (("auto", True, False), ("auto", False, True)),
+    (("auto", False, True), ("inline", True, True)),
+    (("background", False, False), ("async", True, False)),
+], ids=["auto-to-background", "auto-tracks-interim", "equivalent-inline", "background-alias"])
+def test_cached_agent_follows_resolved_delegation_mode(monkeypatch, first, second):
+    from types import SimpleNamespace
+    from gateway.config import Platform
+    from gateway.run_turn_runner import TurnRunner
+    from gateway.session import SessionSource
+    from gateway.turn_context import TurnContext
+    from tools.delegate_tool_config import agent_joins_delegation
+
+    runner = _make_runner()
+    runner._session_db_pinned = None
+    monkeypatch.setattr(runner, "_refresh_fallback_model", lambda: None)
+    ctx = TurnContext(source=SessionSource(platform=Platform.TELEGRAM, chat_id="c1"),
+                      session_id="s1", session_key="telegram:c1", enabled_toolsets=["delegation"])
+    turn = TurnRunner(runner, ctx)
+    monkeypatch.setattr(turn, "_release_evicted_agent", lambda agent: None)
+
+    def build(*args):
+        agent = SimpleNamespace()
+        agent_joins_delegation(agent)  # freeze the decision just as tool construction does
+        return agent
+
+    monkeypatch.setattr(turn, "_build_fresh_agent", build)
+
+    def resolve(setting):
+        mode, interim, expected_inline = setting
+        ctx.user_config = {"delegation": {"gateway_mode": mode}}
+        ctx.interim_assistant_messages_enabled = interim
+        agent, _ = turn._resolve_turn_agent({"model": "m", "runtime": {}}, "telegram", "", 5, None, {})
+        assert agent_joins_delegation(agent) is expected_inline
+        return agent
+
+    before, after = resolve(first), resolve(second)
+    assert (after is before) == (first[2] == second[2])

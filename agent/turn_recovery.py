@@ -426,6 +426,80 @@ _AUTH_REFRESH_NOTES = {
 }
 
 
+_GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+
+
+def _strip_gemini_text_signature(owner: dict) -> int:
+    """Strip only the signature from extra_content; its nested dicts can be shared with other messages."""
+    extra = owner.get("extra_content")
+    if not isinstance(extra, dict):
+        return 0
+    google = extra.get("google")
+    flat = "thought_signature" in extra
+    nested = isinstance(google, dict) and "thought_signature" in google
+    if not (flat or nested):
+        return 0
+    cleaned = extra.copy()
+    cleaned.pop("thought_signature", None)
+    if isinstance(google, dict) and nested:
+        remaining = google.copy()
+        del remaining["thought_signature"]
+        if remaining:
+            cleaned["google"] = remaining
+        else:
+            del cleaned["google"]
+    if cleaned:
+        owner["extra_content"] = cleaned
+    else:
+        del owner["extra_content"]
+    return int(flat) + int(nested)
+
+
+def _repair_gemini_thought_signatures(messages: list[dict]) -> int:
+    """Repair rejected Gemini replay metadata, not function arguments, results, or foreign carriers."""
+    from agent.reasoning_carriers import CARRIER_TYPE
+
+    changed = 0
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        calls = msg.get("tool_calls")
+        for call in calls if isinstance(calls, list) else ():
+            if not isinstance(call, dict):
+                continue
+            extra = call.get("extra_content")
+            google = extra.get("google") if isinstance(extra, dict) else None
+            for fields in (google, extra, call.get("function")):
+                if not isinstance(fields, dict) or "thought_signature" not in fields:
+                    continue
+                if fields["thought_signature"] != _GEMINI_SKIP_THOUGHT_SIGNATURE:
+                    fields["thought_signature"] = _GEMINI_SKIP_THOUGHT_SIGNATURE
+                    changed += 1
+        changed += _strip_gemini_text_signature(msg)
+        details = msg.get("reasoning_details")
+        if not isinstance(details, list):
+            continue
+        # A resumed wire message can reference the canonical carrier's extra_content directly.
+        # Rebuild changed entries so both copies get their empty containers pruned.
+        kept = []
+        stripped = 0
+        for entry in details:
+            if isinstance(entry, dict) and entry.get("type") == CARRIER_TYPE:
+                entry = entry.copy()
+                removed = _strip_gemini_text_signature(entry)
+                stripped += removed
+                if removed and len(entry) == 1:
+                    continue
+            kept.append(entry)
+        if stripped:
+            changed += stripped
+            if kept:
+                msg["reasoning_details"] = kept
+            else:
+                del msg["reasoning_details"]
+    return changed
+
+
 def _recover_format_errors(
     agent: Any, api_error: Exception, classified: Any, _retry: TurnRetryState,
     messages: list[dict[str, Any]], api_messages: Any,
@@ -435,15 +509,28 @@ def _recover_format_errors(
     the request was repaired and should be retried."""
     # Upstream mutation can invalidate a thinking signature. Native Anthropic has multiple replay
     # carriers and preserved historical blocks, so suppress the rejected opaque blocks across all
-    # carriers and persist that suppression. Other transports keep their established one-request
-    # repair: drop reasoning_details only.
+    # carriers and persist that suppression. Gemini/Vertex routes replace existing tool-call
+    # signatures with Google's migration sentinel and strip message-level / native-carrier
+    # signatures on both wire and canonical copies. Other transports keep their established
+    # one-request repair: drop reasoning_details only.
     if classified.reason == FailoverReason.thinking_signature and not _retry.thinking_sig_retry_attempted:
         _retry.thinking_sig_retry_attempted = True
         from agent.anthropic_thinking_replay import remember_rejected_thinking, tracks_rejected_thinking
+        from agent.transports.chat_completions import _model_consumes_thought_signature
 
         if tracks_rejected_thinking(agent):
             removed = remember_rejected_thinking(agent, api_messages)
             detail = "suppressed rejected Anthropic replay blocks"
+        elif _model_consumes_thought_signature(agent.model, agent.base_url, agent.provider):
+            # The immediate retry reuses api_messages; later iterations rebuild from messages.
+            changed = _repair_gemini_thought_signatures(api_messages)
+            changed += _repair_gemini_thought_signatures(messages)
+            if not changed:
+                return False
+            _vlines(agent, "⚠️  Gemini rejected a thought signature; repaired the history and retrying...")
+            logger.warning("%sGemini thought signature recovery: repaired %d replay field(s); retrying same route",
+                           agent.log_prefix, changed)
+            return True
         else:
             removed = 0
             for message in api_messages:

@@ -895,10 +895,16 @@ class TestClassifyApiError:
         e = MockAPIError("Error code: 400 - {'detail': 'Unsupported content type'}", status_code=400, body=body)
         assert classify_api_error(e, provider=provider, model="gpt-5.5").reason == expected
 
-    def test_thinking_signature_invalid_uses_encrypted_replay_recovery(self):
-        """#70595: the OpenAI code contains "thinking" + "signature", so it must beat the Anthropic
-        thinking-block heuristic and reach the one-shot encrypted-replay strip (retry, no fallback)."""
-        body = {"error": {"code": "thinking_signature_invalid", "message": "The reasoning signature is no longer valid."}}
+    @pytest.mark.parametrize("message", ["Invalid thought signature.", "Corrupted thought signature"])
+    def test_vertex_thought_signature_rejection(self, message):
+        body = [{"error": {"code": 400, "message": message, "status": "INVALID_ARGUMENT"}}]
+        error = MockAPIError("Bad Request", status_code=400, body=body)
+        assert classify_api_error(error, provider="vertex").reason == FailoverReason.thinking_signature
+
+    @pytest.mark.parametrize("message", ["The reasoning signature is no longer valid.", "Invalid thought signature."])
+    def test_thinking_signature_invalid_uses_encrypted_replay_recovery(self, message):
+        """An explicit OpenAI code must win over both the Anthropic and Gemini message heuristics."""
+        body = {"error": {"code": "thinking_signature_invalid", "message": message}}
         e = MockAPIError(f"Error code: 400 - {body}", status_code=400, body=body)
         result = classify_api_error(e, provider="openai", model="gpt-5.5")
         assert result.reason == FailoverReason.invalid_encrypted_content

@@ -3821,10 +3821,12 @@ class GatewayRunner(
         return sum(1 for worker in workers if worker.is_alive())
 
     # (section, key) config values baked into the agent at construction: a change MUST invalidate the
-    # cached agent or a mid-gateway edit is silently ignored. Add new baked-in settings here.
+    # cached agent or a mid-gateway edit is silently ignored. TurnRunner adds the resolved
+    # delegation mode separately: unlike these raw settings, it also depends on the chat.
     # _MAX_INTERRUPT_DEPTH = 3  # Cap recursive interrupt handling (#816)
     # apexfix: compression.prepare_ahead busts the cached agent (it is baked in at construction)
     _CACHE_BUSTING_CONFIG_KEYS: tuple = (
+        ("model", "default_headers"), ("model", "extra_headers"),
         ("model", "context_length"), ("compression", "enabled"),
         ("compression", "progress_notices"), ("compression", "threshold"),
         ("compression", "model_thresholds"), ("compression", "threshold_tokens"),
