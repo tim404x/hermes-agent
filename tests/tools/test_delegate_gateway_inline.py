@@ -18,6 +18,7 @@ import pytest
 
 from gateway.session_context import set_session_vars
 from terminal_backends.process_registry import process_registry
+from tests.agent.test_delegation_switch_next_session import options_backend
 
 LIVE_CONTROL = {"action", "subagent_id", "message"}
 
@@ -185,3 +186,127 @@ def test_live_control_degrades_to_plain_answers_in_an_inline_session(fast_childr
     assert isinstance(listed, dict)
     stopped = json.loads(fast_children.delegate_task(action="stop", subagent_id="nope", parent_agent=parent))
     assert "error" in stopped
+
+
+def _built_explicit(inline: bool):
+    from agent.agent_init import _load_tools
+    from agent.subagents.config import gateway_delegation_inline_scope
+
+    agent = SimpleNamespace(platform="telegram", quiet_mode=True)
+    with gateway_delegation_inline_scope(inline, explicit=True):
+        _load_tools(agent, ["hermes-cli"], None)
+    return agent
+
+
+@pytest.mark.parametrize("refresh", [
+    {"content_aware": True},  # compaction boundary
+    {},  # /reload-mcp
+], ids=["compaction-refresh", "reload-mcp"])
+@pytest.mark.parametrize(("pinned_inline", "explicit_inline"), [
+    (True, False),  # stale inline pin overridden by explicit delegation.gateway_mode=background
+    (False, True),  # stale background pin overridden by explicit delegation.gateway_mode=inline
+], ids=["stale-inline-to-background", "stale-background-to-inline"])
+def test_explicit_gateway_mode_overrides_stale_pin_and_survives_refresh(
+    monkeypatch, refresh, pinned_inline, explicit_inline,
+):
+    """An explicit ``delegation.gateway_mode`` (``background`` / ``inline``) overrides a stale pinned
+    ``delegate_task`` variant on session resume, re-pins the refreshed schema, and stays authoritative across
+    later compaction / ``/reload mcp`` rebuilds."""
+    from agent import tool_snapshot
+    from agent.subagents.config import agent_joins_delegation
+    from tools.delegate_task_tool import session_joins_delegation
+
+    persisted = []
+    monkeypatch.setattr(tool_snapshot, "persist_agent_tool_names", lambda a: persisted.append(list(a.tools)))
+
+    stale = _built(inline=pinned_inline)
+    fresh = _built_explicit(inline=explicit_inline)
+    expected_delegate = _delegate(fresh)
+    pinned_order = [t["function"]["name"] for t in stale.tools]
+
+    tool_snapshot.restore_agent_tool_prefix(fresh, {"version": tool_snapshot.tool_pin_version(), "tools": stale.tools})
+    assert session_joins_delegation(fresh) is explicit_inline
+    assert agent_joins_delegation(fresh) is explicit_inline
+    assert _delegate(fresh) == expected_delegate
+    assert [t["function"]["name"] for t in fresh.tools] == pinned_order  # slot preserved
+    assert len(persisted) == 1  # stale pin refreshed in DB
+
+    tool_snapshot.refresh_agent_mcp_tools(fresh, quiet_mode=True, **refresh)
+    assert session_joins_delegation(fresh) is explicit_inline
+    assert agent_joins_delegation(fresh) is explicit_inline
+    assert _delegate(fresh) == expected_delegate
+
+
+@pytest.mark.parametrize("drop_unrelated", [False, True], ids=["same-tools", "with-dropped-tool"])
+def test_explicit_mode_override_preserves_pinned_delegation_backend(options_backend, drop_unrelated):
+    """Overriding a stale inline pin with explicit ``background`` preserves the session's pinned
+    ``delegation_backend`` and its per-task parameters — even when resume also drops an unrelated tool."""
+    from agent import tool_snapshot
+    from agent.delegation_backends import set_global_backend
+    from tests.agent.test_delegation_switch_next_session import _routed_on
+    from tools import schemas as tool_schemas
+    from tools.delegate_task_tool import session_joins_delegation
+
+    before = _built(inline=True)
+    assert _routed_on(before) == "probe-options"
+    task_fields = lambda a: set(_delegate(a)["parameters"]["properties"]["tasks"]["items"]["properties"])
+    assert "option" in task_fields(before)
+    pinned_tools = list(before.tools)
+    if drop_unrelated:
+        pinned_tools.append({"type": "function", "function": {"name": "retired_tool_removed_at_resume", "parameters": {}}})
+    old_pin = {
+        "version": tool_snapshot.tool_pin_version(),
+        "tools": pinned_tools,
+        "delegation_backend": before._delegation_backend,
+    }
+
+    set_global_backend("default")
+    tool_schemas._clear_tool_defs_cache()
+    after = _built_explicit(inline=False)
+    assert "option" not in task_fields(after)
+
+    tool_snapshot.restore_agent_tool_prefix(after, old_pin)
+    assert session_joins_delegation(after) is False
+    assert _routed_on(after) == "probe-options"
+    assert "option" in task_fields(after)
+    assert LIVE_CONTROL <= set(_delegate(after)["parameters"]["properties"])
+
+
+@pytest.mark.parametrize("pinned_inline", [False, True], ids=["pinned-background", "pinned-inline"])
+def test_explicit_inline_aligns_carried_delegate_with_deferred_tool_describe(monkeypatch, pinned_inline):
+    """When ``delegate_task`` is deferred via ``tool_search.defer``, ``tool_describe`` serves the background
+    schema; explicit ``inline`` must keep any carried eager pin in background (both from background and from
+    inline pins) so it never contradicts ``tool_describe``."""
+    from agent import tool_snapshot
+    from hermes_cli.config import atomic_config_write, get_config_path, read_user_config_raw
+    from tools import deferral as ts, schemas as tool_schemas
+    from tools.delegate_task_tool import session_joins_delegation
+
+    monkeypatch.delenv("HERMES_IGNORE_USER_CONFIG", raising=False)
+    old = _built(inline=pinned_inline)
+    path = get_config_path()
+    conf = read_user_config_raw(path)
+    conf["tools"] = {"tool_search": {"enabled": "on", "defer": ["delegate_task"], "listing": "off"}}
+    atomic_config_write(path, conf)
+    monkeypatch.setattr(ts, "estimate_tokens_from_schemas", lambda d: 100)
+    tool_schemas._clear_tool_defs_cache()
+
+    fresh = _built_explicit(inline=True)
+    assert "delegate_task" not in fresh.valid_tool_names
+    tool_snapshot.restore_agent_tool_prefix(fresh, {"version": tool_snapshot.tool_pin_version(), "tools": old.tools})
+    assert session_joins_delegation(fresh) is False
+
+
+def test_oneshot_session_keeps_inline_even_with_explicit_background_scope():
+    """Explicit ``delegation.gateway_mode: background`` never overrides a true one-shot session."""
+    from agent import tool_snapshot
+
+    oneshot = _built(inline=True)
+    oneshot._oneshot_session = True
+    oneshot._delegation_inline_explicit = False
+    expected = _delegate(oneshot)
+
+    tool_snapshot.restore_agent_tool_prefix(oneshot, {"version": tool_snapshot.tool_pin_version(), "tools": oneshot.tools})
+    assert _delegate(oneshot) == expected
+    tool_snapshot.refresh_agent_mcp_tools(oneshot, quiet_mode=True, content_aware=True)
+    assert _delegate(oneshot) == expected

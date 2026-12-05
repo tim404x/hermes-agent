@@ -716,13 +716,16 @@ display:
       long_running_notifications: false
 ```
 
-The mode is part of a session's tool schema, which is pinned with the conversation. A
-change to `gateway_mode` or to `interim_assistant_messages` applies from the next session
-(`/new`). A running chat keeps the mode it started with across gateway restarts, agent
-cache evictions, context compaction and `/reload mcp`. A scheduled heartbeat turn mutes
-interim messages only for itself and does not change the chat's mode. One exception: the
-first turn after a Hermes update rebuilds the session's tool definitions from the new
-code, so the chat adopts the current setting at that turn.
+The mode is part of a session's tool schema, which is pinned with the conversation. Under
+`auto`, a change to `display.interim_assistant_messages` applies from the next session
+(`/new`): a running chat keeps the mode it started with across gateway restarts, agent
+cache evictions, context compaction and `/reload mcp`. Setting `delegation.gateway_mode`
+explicitly (`background`, `async`, or `inline`) overrides a stale pinned `delegate_task`
+variant on the next turn (or session resume) and refreshes the pin without resetting the
+chat. A scheduled heartbeat turn mutes interim messages only for itself and does not change
+the chat's mode. One exception under `auto`: the first turn after a Hermes update rebuilds
+the session's tool definitions from the new code, so the chat adopts the current setting at
+that turn.
 
 Listing `delegate_task` in `tools.tool_search.defer` turns inline off for that session:
 the model loads the regular (background) `delegate_task` schema through `tool_describe`,

@@ -213,10 +213,13 @@ class GatewaySessionAgentMixin:
         runner = self._runner
         skip_context_files = self._skip_context_files(platform_key)
         from gateway.session_api_turn import api_turn_narrowed
-        from agent.subagents.config import gateway_delegation_inline, gateway_delegation_inline_scope
+        from agent.subagents.config import (
+            explicit_gateway_delegation_inline, gateway_delegation_inline, gateway_delegation_inline_scope,
+        )
         # The delegate schema is frozen at build time. Key on what the chat resolves to,
         # not the mode spelling or whether this particular turn muted interim messages.
-        inline = gateway_delegation_inline(
+        explicit = explicit_gateway_delegation_inline(ctx.user_config)
+        inline = explicit if explicit is not None else gateway_delegation_inline(
             ctx.user_config, platform_key, interim_enabled=ctx.interim_assistant_messages_enabled)
         cache_keys = runner._extract_cache_busting_config(ctx.user_config)
         cache_keys["delegation.gateway_inline"] = inline
@@ -243,12 +246,28 @@ class GatewaySessionAgentMixin:
             found.evicted, found.reused, agent = agent, False, None
             with cache_lock:
                 cache.pop(ctx.session_key, None)
+        if found.reused and agent is not None and explicit is not None and getattr(agent, "_oneshot_session", None) is not True:
+            from agent.subagents.config import agent_explicit_delegation_inline
+            from tools.delegate_task_tool import session_joins_delegation
+            has_delegate = any(
+                isinstance(t, dict) and (t.get("function") or {}).get("name") == "delegate_task"
+                for t in (getattr(agent, "tools", None) or ())
+            )
+            if (
+                agent_explicit_delegation_inline(agent) != explicit
+                and has_delegate
+                and session_joins_delegation(agent) != explicit
+            ):
+                found.evicted, found.reused, agent = agent, False, None
+                if cache_lock and cache is not None:
+                    with cache_lock:
+                        cache.pop(ctx.session_key, None)
         if found.reused and agent is not None:
             self._runner._apply_fallback_chain_to_agent(agent, None if locked else runner._refresh_fallback_model())
         if found.evicted is not None:
             self._release_evicted_agent(found.evicted)
         if agent is None:
-            with gateway_delegation_inline_scope(inline):
+            with gateway_delegation_inline_scope(inline, explicit=explicit is not None):
                 agent = self._build_fresh_agent(
                     turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
                     skip_context_files,
