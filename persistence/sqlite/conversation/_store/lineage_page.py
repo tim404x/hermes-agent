@@ -59,6 +59,7 @@ _DIGEST_COLUMN_ORDER = (
     "session_id",
     "role",
     "content",
+    "api_content",
     "timestamp",
     "tool_call_id",
     "tool_calls",
@@ -192,11 +193,16 @@ def _digest_update(hasher, rows, cols: tuple[str, ...], *, positional: bool = Fa
     Non-user rows feed ``display_metadata`` only to ``_is_model_only_row`` (truthiness of
     ``MODEL_ONLY_DISPLAY_METADATA_KEY``); user rows also pass it into ``split_user_originated_turn``,
     so user rows digest the raw stored value while non-user rows digest ``bool(model_only)``.
+    ``api_content`` is read by ``_display_dedupe_key`` only on ``steer`` user rows, so non-steer rows
+    digest ``None`` (mid-turn ``api_content`` backfills on ordinary user rows never bust the cache).
     """
     role_idx = cols.index("role") + 1 if "role" in cols else -1
+    kind_idx = cols.index("display_kind") + 1 if "display_kind" in cols else -1
+    api_idx = cols.index("api_content") + 1 if "api_content" in cols else -1
     meta_idx = cols.index("display_metadata") + 1 if "display_metadata" in cols else -1
     decode_meta = _messages._decode_display_metadata
     model_only_key = _messages.MODEL_ONLY_DISPLAY_METADATA_KEY
+    steer_kind = _messages.STEER_DISPLAY_KIND
     for row in rows:
         values = list(row) if positional else [row["id"], *(row[col] for col in cols)]
         if meta_idx >= 0 and (role_idx < 0 or values[role_idx] != "user"):
@@ -204,6 +210,10 @@ def _digest_update(hasher, rows, cols: tuple[str, ...], *, positional: bool = Fa
             values[meta_idx] = bool(
                 raw_meta is not None and (decode_meta(raw_meta) or {}).get(model_only_key)
             )
+        if api_idx >= 0 and (
+            role_idx < 0 or kind_idx < 0 or values[role_idx] != "user" or values[kind_idx] != steer_kind
+        ):
+            values[api_idx] = None
         hasher.update(repr(tuple(values)).encode("utf-8", "surrogatepass"))
         hasher.update(b"\n")
 
@@ -217,7 +227,14 @@ def _tip_digest(conn, tip: str, top_id: int, cols: tuple[str, ...]):
     if count > _MAX_VERIFY_ROWS:
         return None
     hasher = hashlib.blake2b(digest_size=16)
-    select_cols = ", ".join(("id", *cols))
+    has_role_and_kind = "role" in cols and "display_kind" in cols
+    steer_kind = _messages.STEER_DISPLAY_KIND
+    select_exprs = [
+        (f"CASE WHEN role = 'user' AND display_kind = '{steer_kind}' THEN api_content END AS api_content"
+         if col == "api_content" and has_role_and_kind else col)
+        for col in ("id", *cols)
+    ]
+    select_cols = ", ".join(select_exprs)
     with closing(conn.execute(
         f"SELECT {select_cols} FROM messages WHERE session_id = ? AND id <= ? ORDER BY id ASC",
         (tip, top_id),
