@@ -66,7 +66,7 @@ class FailoverReason(enum.Enum):
     reasoning_configuration = "reasoning_configuration"  # Workspace refused the effort; requires a configuration change
 
     # Provider-specific
-    thinking_signature = "thinking_signature"  # Anthropic thinking block sig invalid
+    thinking_signature = "thinking_signature"  # Rejected Anthropic thinking block or Gemini thought signature
     long_context_tier = "long_context_tier"    # Anthropic "extra usage" tier gate
     oauth_long_context_beta_forbidden = "oauth_long_context_beta_forbidden"  # Anthropic OAuth rejects 1M beta — disable beta and retry
     llama_cpp_grammar_pattern = "llama_cpp_grammar_pattern"  # llama.cpp grammar rejects regex `pattern`/`format` — strip from tools and retry
@@ -1088,6 +1088,10 @@ def _provider_special_cases(c: _Ctx) -> Optional[Verdict]:
     # strips Anthropic thinking blocks and resends the same encrypted item forever.
     if status == 400 and (c.code == "thinking_signature_invalid" or "thinking_signature_invalid" in msg):
         return _V_INVALID_ENCRYPTED
+    # Gemini/Vertex and gateways relaying their signature rejection. Only a stale signature
+    # is repairable here; a missing signature or an unrelated INVALID_ARGUMENT is not.
+    if status == 400 and ("invalid thought signature" in msg or "corrupted thought signature" in msg):
+        return _v(_R.thinking_signature)
     # Anthropic thinking-block 400s (signature mismatch after transcript mutation, or a sealed blob
     # the upstream cannot open). Not gated on provider — OpenRouter proxies Anthropic errors.
     if status == 400 and _is_anthropic_thinking_rejection(msg):
@@ -1896,16 +1900,23 @@ def _status_of(exc: Any) -> Optional[int]:
     return code if isinstance(code, int) and not isinstance(code, bool) and 100 <= code < 600 else None
 
 
+def _as_error_body(body: Any) -> Optional[dict]:
+    # Vertex's OpenAI-compatible endpoint can wrap the error object in a one-element array.
+    match body:
+        case [{"error": dict()} as envelope]:
+            return envelope
+    return body if isinstance(body, dict) else None
+
+
 def _body_of(exc: Any) -> Optional[dict]:
-    body = getattr(exc, "body", None)
-    if isinstance(body, dict):
+    body = _as_error_body(getattr(exc, "body", None))
+    if body is not None:
         return body
     response = getattr(exc, "response", None)
     try:
-        json_body = response.json() if response is not None else None
+        return _as_error_body(response.json()) if response is not None else None
     except Exception:
         return None
-    return json_body if isinstance(json_body, dict) else None
 
 
 def _headers_of(exc: Any) -> Any:
