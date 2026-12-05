@@ -213,9 +213,16 @@ class GatewaySessionAgentMixin:
         runner = self._runner
         skip_context_files = self._skip_context_files(platform_key)
         from gateway.session_api_turn import api_turn_narrowed
+        from agent.subagents.config import gateway_delegation_inline, gateway_delegation_inline_scope
+        # The delegate schema is frozen at build time. Key on what the chat resolves to,
+        # not the mode spelling or whether this particular turn muted interim messages.
+        inline = gateway_delegation_inline(
+            ctx.user_config, platform_key, interim_enabled=ctx.interim_assistant_messages_enabled)
+        cache_keys = runner._extract_cache_busting_config(ctx.user_config)
+        cache_keys["delegation.gateway_inline"] = inline
         sig = runner._agent_config_signature(
             turn_route["model"], turn_route["runtime"], ctx.enabled_toolsets, combined_ephemeral,
-            cache_keys=runner._extract_cache_busting_config(ctx.user_config),
+            cache_keys=cache_keys,
             user_id=getattr(ctx.source, "user_id", None),
             user_id_alt=getattr(ctx.source, "user_id_alt", None),
             skip_context_files=skip_context_files,
@@ -241,12 +248,6 @@ class GatewaySessionAgentMixin:
         if found.evicted is not None:
             self._release_evicted_agent(found.evicted)
         if agent is None:
-            from agent.subagents.config import gateway_delegation_inline, gateway_delegation_inline_scope
-            # delegation.gateway_mode from this turn's own (profile-scoped) config and the chat's resolved interim
-            # setting (never muted for a heartbeat turn, which shares the user's session and its cached agent);
-            # read once, by the agent's first tool build, then carried by its delegate_task schema and pin.
-            inline = gateway_delegation_inline(
-                ctx.user_config, platform_key, interim_enabled=ctx.interim_assistant_messages_enabled)
             with gateway_delegation_inline_scope(inline):
                 agent = self._build_fresh_agent(
                     turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
