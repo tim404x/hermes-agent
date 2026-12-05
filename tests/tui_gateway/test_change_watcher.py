@@ -781,3 +781,57 @@ def test_a_skill_installed_in_another_sessions_repo_broadcasts_skills_changed(wa
         assert "/workspace-only" in sc.get_skill_commands()
     finally:
         reset_session_cwd(token)
+
+
+def test_change_watcher_skips_full_digest_via_data_version_and_list_revision(watcher_home, monkeypatch):
+    """PRAGMA data_version skips full-table session_change_digests scans during the 2s racy mtime
+    window when nothing committed, and sessions_list_revision skips them when only unrelated tables
+    (e.g. gateway_heartbeats / state_meta) commit, while real sessions updates still broadcast."""
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_holder import raw_holder
+    import persistence.sqlite.housekeeping.maintenance as maint
+
+    home, events = watcher_home
+    with open_persistence(profile_scope(home=home)) as handle:
+        holder = raw_holder(handle)
+        holder._execute_write(
+            lambda conn: conn.execute(
+                "INSERT INTO sessions (id, source, title, started_at, message_count) VALUES ('s1', 'desktop', 'init', 1.0, 1)"
+            )
+        )
+
+    calls = [0]
+    real_digest = maint.session_change_digests_on_conn
+
+    def counting_digest(*args, **kwargs):
+        calls[0] += 1
+        return real_digest(*args, **kwargs)
+
+    monkeypatch.setattr(maint, "session_change_digests_on_conn", counting_digest)
+    # Seed baseline (1 full digest)
+    server._broadcast_watched_changes(now=0.0)
+    assert calls[0] == 1
+
+    # Next tick inside the 2s racy mtime window with ZERO commits -> PRAGMA data_version hits!
+    server._broadcast_watched_changes(now=1.5)
+    assert calls[0] == 1
+
+    # Commit to an unrelated table (state_meta): moves data_version, NOT sessions_list_revision!
+    with open_persistence(profile_scope(home=home)) as handle:
+        raw_holder(handle)._execute_write(
+            lambda conn: conn.execute(
+                "INSERT OR REPLACE INTO state_meta (key, value) VALUES ('unrelated_heartbeat', '1')"
+            )
+        )
+    server._broadcast_watched_changes(now=5.0)
+    assert calls[0] == 1
+    assert not [e for e in events if e[0] == "sessions.changed"]
+
+    # Real sessions change bumps sessions_list_revision -> runs digest and broadcasts sessions.changed
+    with open_persistence(profile_scope(home=home)) as handle:
+        raw_holder(handle)._execute_write(
+            lambda conn: conn.execute("UPDATE sessions SET title = 'renamed' WHERE id = 's1'")
+        )
+    server._broadcast_watched_changes(now=10.0)
+    assert calls[0] == 2
+    assert ("sessions.changed", {}) in events

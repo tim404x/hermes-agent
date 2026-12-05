@@ -125,6 +125,19 @@ def _delete_unreferenced_system_prompts(conn) -> None:
     )
 
 
+def _delete_if_unreferenced_system_prompts(conn, hashes) -> None:
+    """O(1) orphan reclaim for specific replaced content hashes on hot paths (Turn-1 prompt/tool pin),
+    avoiding a whole-table scan of ``system_prompts`` while keeping replacement reclamation exact."""
+    candidates = {h for h in hashes if isinstance(h, str) and h}
+    for prompt_hash in candidates:
+        conn.execute(
+            "DELETE FROM system_prompts WHERE hash = ? "
+            "AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.system_prompt_hash = ?) "
+            "AND NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.tool_names = ?)",
+            (prompt_hash, prompt_hash, prompt_hash),
+        )
+
+
 def _session_row_dict(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     for column in ("system_prompt", "tool_names"):

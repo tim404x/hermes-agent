@@ -16,8 +16,10 @@ import {
   nextStashStamp,
   readDraftStash,
   readLegacyDrafts,
+  rekeyFreshDraftOwner,
   type StashEntries,
   type StashEntry,
+  writeCurrentFreshDraftOwner,
   writeDraftStash
 } from './composer-draft-stash'
 import { recordDislike, recordFriction } from './desktop-metrics'
@@ -281,9 +283,11 @@ export const $freshDraftKey = atom<string>(storedString(FRESH_DRAFT_STORAGE_KEY)
 export const freshDraftScope = (): string => $freshDraftKey.get()
 
 export const rotateFreshDraftKey = (): string => {
+  const previous = $freshDraftKey.get()
   const key = createFreshDraftKey()
   $freshDraftKey.set(key)
   persistString(FRESH_DRAFT_STORAGE_KEY, key)
+  rekeyFreshDraftOwner(previous, key)
 
   return key
 }
@@ -569,7 +573,14 @@ export function takeSessionDraft(scope: string | null | undefined): SessionDraft
 export const savedDraftAt = (scope: string | null | undefined): number | undefined =>
   persistedDrafts.get(draftKey(scope))?.at
 
-export const clearSessionDraft = (scope: string | null | undefined) => stashSessionDraft(scope, '', [])
+export const clearSessionDraft = (scope: string | null | undefined) => {
+  const key = draftKey(scope)
+  stashSessionDraft(scope, '', [])
+
+  if (key === freshDraftScope()) {
+    writeCurrentFreshDraftOwner(null)
+  }
+}
 
 /**
  * Stored draft scopes that hold content, excluding any fresh new-chat draft scope (`__new__` or
