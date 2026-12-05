@@ -215,6 +215,14 @@ def tool_pin_version() -> str:
     return identity.get("sha") or identity.get("version") or __version__
 
 
+def build_agent_tool_pin(agent) -> dict:
+    """Construct the JSON-serializable ``tools[]`` freeze pin for *agent*."""
+    pin: dict = {"version": tool_pin_version(), "tools": _agent_tool_defs(agent)}
+    if isinstance(backend := getattr(agent, "_delegation_backend", None), str) and backend:
+        pin["delegation_backend"] = backend  # what its delegate_task was built from: the session routes on it
+    return pin
+
+
 def persist_agent_tool_names(agent) -> None:
     """Best-effort: write ``agent.tools`` to the session row (freeze pin) through the agent's storage
     interface, else through its store. The full definitions, keyed by the code that built them: another
@@ -226,9 +234,7 @@ def persist_agent_tool_names(agent) -> None:
     if not db or not session_id:
         return
     try:
-        pin = {"version": tool_pin_version(), "tools": _agent_tool_defs(agent)}
-        if isinstance(backend := getattr(agent, "_delegation_backend", None), str) and backend:
-            pin["delegation_backend"] = backend  # what its delegate_task was built from: the session routes on it
+        pin = build_agent_tool_pin(agent)
         if (store := agent_interface(agent)) is not None:
             store.sessions.update_tool_pin(session_id, pin)
         else:

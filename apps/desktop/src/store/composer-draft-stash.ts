@@ -34,6 +34,133 @@
  */
 
 export const DRAFT_STASH_STORAGE_KEY = 'hermes:composer-drafts:v4'
+export const FRESH_DRAFT_KEY_STORAGE_KEY = 'hermes.desktop.freshDraftKey'
+export const FRESH_DRAFT_OWNER_STORAGE_KEY = 'hermes.desktop.freshDraftOwner'
+
+export interface PersistedFreshDraftOwner {
+  connectionId: string | null
+  draftKey: string
+  legacy?: boolean
+  profile: string
+  routeExplicit?: boolean
+  targetProfile?: string
+}
+
+/** Read the persisted owner for the active `__new__` draft across reloads, ONLY when a
+ *  non-empty unsent draft text exists for that exact draft key and this is not a
+ *  profile-pinned peer window (`?profile=...`). */
+export function readCurrentFreshDraftOwner(legacyKey = 'hermes:composer-drafts:v3'): PersistedFreshDraftOwner | null {
+  if (typeof window === 'undefined') {
+    return null
+  }
+
+  try {
+    const search = window.location?.search ?? ''
+
+    if (search && new URLSearchParams(search).get('profile')) {
+      return null
+    }
+
+    const raw = window.localStorage.getItem(FRESH_DRAFT_OWNER_STORAGE_KEY)
+
+    if (!raw) {
+      return null
+    }
+
+    const parsed = JSON.parse(raw) as Partial<PersistedFreshDraftOwner> | null
+
+    if (!parsed || typeof parsed !== 'object') {
+      return null
+    }
+
+    const profile = typeof parsed.profile === 'string' ? parsed.profile.trim() : ''
+    const draftKey = typeof parsed.draftKey === 'string' ? parsed.draftKey.trim() : ''
+
+    if (!profile || !draftKey) {
+      return null
+    }
+
+    const activeKey = (window.localStorage.getItem(FRESH_DRAFT_KEY_STORAGE_KEY) ?? '').trim() || '__new__'
+
+    if (draftKey !== activeKey) {
+      return null
+    }
+
+    const stash = hasDraftStash() ? readDraftStash() : readLegacyDrafts(legacyKey)
+    const entry = stash.get(draftKey)
+
+    if (!entry || typeof entry.text !== 'string' || !entry.text) {
+      return null
+    }
+
+    return {
+      connectionId: typeof parsed.connectionId === 'string' && parsed.connectionId.trim() ? parsed.connectionId.trim() : null,
+      draftKey,
+      ...(parsed.legacy ? { legacy: true } : {}),
+      profile,
+      ...(parsed.routeExplicit ? { routeExplicit: true } : {}),
+      ...(typeof parsed.targetProfile === 'string' && parsed.targetProfile.trim()
+        ? { targetProfile: parsed.targetProfile.trim() }
+        : {})
+    }
+  } catch {
+    return null
+  }
+}
+
+export function writeCurrentFreshDraftOwner(
+  owner: Omit<PersistedFreshDraftOwner, 'draftKey'> | null
+): void {
+  if (typeof window === 'undefined') {
+    return
+  }
+
+  try {
+    if (!owner || !owner.profile.trim()) {
+      window.localStorage.removeItem(FRESH_DRAFT_OWNER_STORAGE_KEY)
+
+      return
+    }
+
+    const activeKey = (window.localStorage.getItem(FRESH_DRAFT_KEY_STORAGE_KEY) ?? '').trim() || '__new__'
+    const payload: PersistedFreshDraftOwner = {
+      connectionId: owner.connectionId?.trim() || null,
+      draftKey: activeKey,
+      ...(owner.legacy ? { legacy: true } : {}),
+      profile: owner.profile.trim(),
+      ...(owner.routeExplicit ? { routeExplicit: true } : {}),
+      ...(owner.targetProfile?.trim() ? { targetProfile: owner.targetProfile.trim() } : {})
+    }
+
+    window.localStorage.setItem(FRESH_DRAFT_OWNER_STORAGE_KEY, JSON.stringify(payload))
+  } catch {
+    // Storage full/disabled: best effort only.
+  }
+}
+
+export function rekeyFreshDraftOwner(previousKey: string, nextKey: string): void {
+  if (typeof window === 'undefined' || !nextKey) {
+    return
+  }
+
+  try {
+    const raw = window.localStorage.getItem(FRESH_DRAFT_OWNER_STORAGE_KEY)
+
+    if (!raw) {
+      return
+    }
+
+    const parsed = JSON.parse(raw) as Partial<PersistedFreshDraftOwner> | null
+
+    if (!parsed || typeof parsed !== 'object' || parsed.draftKey !== previousKey) {
+      return
+    }
+
+    window.localStorage.setItem(FRESH_DRAFT_OWNER_STORAGE_KEY, JSON.stringify({ ...parsed, draftKey: nextKey }))
+  } catch {
+    // Ignore unreadable storage.
+  }
+}
 
 /** `text: null` marks a draft cleared at `at` (sent, emptied). */
 export interface StashEntry {
