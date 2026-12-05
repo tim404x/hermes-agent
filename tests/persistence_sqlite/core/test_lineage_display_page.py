@@ -233,3 +233,62 @@ def test_a_store_without_the_stamp_columns_reads_the_whole_lineage(tmp_path, pro
         assert _page(db, tip, 4, 0, True) == expected
         assert _page(db, tip, 4, 0, True) == expected
         assert len(projections) == 2
+
+
+def test_cursor_pagination_reuses_kept_projection_and_matches_full_lineage(tmp_path, projections):
+    """``read_transcript_page`` backward cursor walk reuses the kept projection across pages and live growth."""
+    from persistence.conversation.messages import TranscriptRead, TranscriptView
+    from persistence.core.identity import SessionId
+
+    with StoreHolder(tmp_path / 'state.db') as db:
+        tip = _lineage(db)
+        full = _full(db, tip)
+        store = lent_store(db)
+        del projections[:]
+
+        # Walk the entire lineage backward in 4-row pages via before_cursor: only the first page rebuilds.
+        collected = []
+        cursor = None
+        while True:
+            page = store.messages.read_transcript_page(
+                SessionId(tip),
+                TranscriptRead(
+                    view=TranscriptView.DISPLAY, limit=4, latest=True,
+                    before_cursor=cursor, include_lineage=True,
+                ),
+            )
+            collected.insert(0, _view([row.as_wire_row() for row in page.rows]))
+            if not page.has_more:
+                assert page.next_cursor is None
+                break
+            assert page.next_cursor is not None
+            cursor = page.next_cursor
+
+        flat = [item for chunk in collected for item in chunk]
+        assert flat == full
+        assert len(projections) == 1
+
+        # Live growth extends the projection without rebuilding, and cursor walk covers the new rows too.
+        append_messages_batch(db, tip, [
+            {'role': 'user', 'content': 'live ask'},
+            {'role': 'assistant', 'content': 'live reply'},
+        ])
+        del projections[:]
+        p1 = store.messages.read_transcript_page(
+            SessionId(tip),
+            TranscriptRead(view=TranscriptView.DISPLAY, limit=3, latest=True, include_lineage=True),
+        )
+        assert p1.has_more and p1.next_cursor is not None
+        assert [row.as_wire_row()['content'] for row in p1.rows][-2:] == ['live ask', 'live reply']
+        assert projections == [2]  # only the 2 newly appended rows were deduped
+
+        del projections[:]
+        p2 = store.messages.read_transcript_page(
+            SessionId(tip),
+            TranscriptRead(
+                view=TranscriptView.DISPLAY, limit=3, latest=True,
+                before_cursor=p1.next_cursor, include_lineage=True,
+            ),
+        )
+        assert projections == []
+        assert _view([row.as_wire_row() for row in (*p2.rows, *p1.rows)]) == _full(db, tip)[-6:]
