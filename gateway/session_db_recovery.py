@@ -9,6 +9,7 @@ import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from persistence.core.io_guard import StorageIOUnderMemoryLock
 
 _INITIAL_RETRY_DELAY_SECONDS = 1.0
 _MAX_RETRY_DELAY_SECONDS = 60.0
@@ -169,8 +170,12 @@ class RecoverableHandleCache:
             self._registry_backed.clear()
             self._unavailable.clear()
         for handle in handles:
-            with contextlib.suppress(Exception):
+            try:
                 close(handle)
+            except StorageIOUnderMemoryLock:
+                raise
+            except Exception:
+                pass
         with _health_lock:
             states = _health_states.get(self._health_source, {})
             for path in paths:
