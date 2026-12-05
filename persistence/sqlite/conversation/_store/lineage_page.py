@@ -86,6 +86,8 @@ class _Projection(NamedTuple):
     revisions: tuple[int, ...]    # per-session transcript_revision in lineage ids order
     digest_cols: tuple[str, ...]  # store-present subset of _DIGEST_COLUMN_ORDER hashed into digest
     digest: Optional[Any]         # running blake2b hash over tip rows <= stamp[_TOP] (never mutate)
+    first_ids: array              # durable first row id per shown row, aligned with order
+    sort_positions: array         # lineage sort position per shown row, aligned with order
 
 
 # (store file identity, lineage ids) -> _Projection
@@ -100,6 +102,8 @@ class _PageHit(NamedTuple):
     initial_kept: Optional[_Projection]
     grown: Optional[_Projection]
     page: list[Any]
+    has_more: bool
+    oldest_meta: Optional[tuple[int, int]]
 
 
 class _RebuildInput(NamedTuple):
@@ -153,6 +157,49 @@ def _marks(values) -> str:
 
 def _page(order, limit: int, offset: int, latest: bool):
     return order[::-1][offset:][:limit][::-1] if latest else order[offset:][:limit]
+
+
+def _slice_indices(
+    order: array,
+    first_ids: array,
+    sort_positions: array,
+    *,
+    limit: Optional[int],
+    offset: int,
+    latest: bool,
+    before_cursor: Optional[Any] = None,
+) -> tuple[list[int], bool, Optional[tuple[int, int]]]:
+    """Slice indices matching ``transcript_paging._slice_lineage_rows`` plus ``(sort_pos, durable_id)`` of oldest."""
+    n = len(order)
+    if before_cursor is not None:
+        durable_target = int(before_cursor.durable_id)
+        exact = next((idx for idx, fid in enumerate(first_ids) if fid == durable_target), None)
+        if exact is not None:
+            end = exact
+        else:
+            end = next(
+                (idx for idx, pos in enumerate(sort_positions) if pos >= before_cursor.position),
+                n,
+            )
+        start = 0 if limit is None else max(0, end - limit)
+        sel = list(range(start, end))
+        has_more = start > 0
+    elif (limit is not None and limit < 0) or offset < 0:
+        idxs = list(range(n))
+        sel = idxs[::-1][offset:][:limit][::-1] if latest else idxs[offset:][:limit]
+        has_more = False
+    elif latest:
+        end = max(0, n - offset)
+        start = 0 if limit is None else max(0, end - limit)
+        sel = list(range(start, end))
+        has_more = start > 0
+    else:
+        start = min(offset, n)
+        end = n if limit is None else min(n, offset + limit)
+        sel = list(range(start, end))
+        has_more = limit is not None and (offset + limit) < n
+    oldest_meta = (int(sort_positions[sel[0]]), int(first_ids[sel[0]])) if sel else None
+    return sel, has_more, oldest_meta
 
 
 def _store_identity(holder: StoreHolder) -> Optional[tuple]:
@@ -346,7 +393,8 @@ def _extended(holder: StoreHolder, conn, kept: _Projection, stamp: tuple, ids: t
         if revisions is None:
             return None
         return _Projection(
-            stamp, kept.order, kept.timestamps, kept.uids, kept.tip, revisions, kept.digest_cols, kept.digest
+            stamp, kept.order, kept.timestamps, kept.uids, kept.tip, revisions, kept.digest_cols, kept.digest,
+            kept.first_ids, kept.sort_positions,
         )
     if not _appended_within_limit(conn, old, stamp, ids):
         return None
@@ -384,8 +432,19 @@ def _extended(holder: StoreHolder, conn, kept: _Projection, stamp: tuple, ids: t
     for uid in {uid for row in new for uid in _row_uids(row)}:
         insort(uids, uid)
     order = array("q", kept.order)
-    order.extend(row["id"] for row in _messages._dedupe_display_generations(holder, new, drop_removed=True))
-    return _Projection(stamp, order, timestamps, uids, kept.tip, revisions, kept.digest_cols, digest)
+    first_arr = array("q", kept.first_ids)
+    sort_arr = array("q", kept.sort_positions)
+    new_first_ids: dict[int, int] = {}
+    new_sort_positions: dict[int, int] = {}
+    added = _messages._dedupe_display_generations(
+        holder, new, drop_removed=True, first_ids=new_first_ids, sort_positions=new_sort_positions,
+    )
+    order.extend(row["id"] for row in added)
+    first_arr.extend(new_first_ids.get(row["id"], row["id"]) for row in added)
+    sort_arr.extend(new_sort_positions.get(row["id"], row["id"]) for row in added)
+    return _Projection(
+        stamp, order, timestamps, uids, kept.tip, revisions, kept.digest_cols, digest, first_arr, sort_arr,
+    )
 
 
 def _publish(key: tuple, projection: _Projection) -> None:
@@ -428,9 +487,9 @@ def _fetch_page_rows(conn, wanted: list[int]) -> Optional[list[Any]]:
 
 def _try_fast_page(
     holder: StoreHolder, conn, key: tuple, stamp: tuple, ids: tuple[str, ...],
-    *, limit: int, offset: int, latest: bool,
-) -> tuple[Optional[_Projection], Optional[_Projection], Optional[list[Any]]]:
-    """Return ``(initial_kept, grown, page)``; *page* is None when a full rebuild is needed."""
+    *, limit: Optional[int], offset: int, latest: bool, before_cursor: Optional[Any] = None,
+) -> tuple[Optional[_Projection], Optional[_Projection], Optional[list[Any]], bool, Optional[tuple[int, int]]]:
+    """Return ``(initial_kept, grown, page, has_more, oldest_meta)``; *page* is None when a full rebuild is needed."""
     with _lock:
         kept = _projections.get(key)
         if kept is not None:
@@ -440,8 +499,13 @@ def _try_fast_page(
     if kept is not None and kept.stamp != stamp:
         kept = grown = _extended(holder, conn, kept, stamp, ids)
     if kept is None:
-        return initial_kept, None, None
-    return initial_kept, grown, _fetch_page_rows(conn, list(_page(kept.order, limit, offset, latest)))
+        return initial_kept, None, None, False, None
+    sel, has_more, oldest_meta = _slice_indices(
+        kept.order, kept.first_ids, kept.sort_positions,
+        limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
+    )
+    wanted = [kept.order[i] for i in sel]
+    return initial_kept, grown, _fetch_page_rows(conn, wanted), has_more, oldest_meta
 
 
 def _ensure_flight(
@@ -482,11 +546,19 @@ def _release_flight(key: tuple, flight: Optional[threading.Event]) -> None:
     flight.set()
 
 
-def lineage_display_page(holder: StoreHolder, sql: str, session_ids: list[str], *, limit: int, offset: int,
-                         latest: bool) -> Optional[list[Any]]:
-    """One page of the lineage's deduped display rows (``messages.get_messages`` multi-segment semantics:
-    *sql* is its full-lineage display read). None when this store cannot be stamped: the caller reads
-    the whole lineage as before."""
+def lineage_display_page_with_cursor(
+    holder: StoreHolder,
+    sql: str,
+    session_ids: list[str],
+    *,
+    limit: Optional[int],
+    offset: int,
+    latest: bool,
+    before_cursor: Optional[Any] = None,
+) -> Optional[tuple[list[Any], bool, Optional[tuple[int, int]]]]:
+    """One page of the lineage's deduped display rows with ``(rows, has_more, oldest_meta)``
+    where *oldest_meta* is ``(sort_position, durable_first_id)`` of ``rows[0]`` (or None when empty).
+    Returns None when this store cannot be stamped: the caller reads the whole lineage as before."""
     store = _store_identity(holder)
     if store is None:
         return None
@@ -507,11 +579,12 @@ def lineage_display_page(holder: StoreHolder, sql: str, session_ids: list[str], 
         try:
             # The stamp and the rows below are one snapshot: the stamp names exactly these rows.
             stamp = tuple(conn.execute(stamp_sql, ids * _STAMP_PARTS).fetchone())
-            initial_kept, grown, page = _try_fast_page(
-                holder, conn, key, stamp, ids, limit=limit, offset=offset, latest=latest,
+            initial_kept, grown, page, has_more, oldest_meta = _try_fast_page(
+                holder, conn, key, stamp, ids,
+                limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
             )
             if page is not None:
-                return _PageHit(initial_kept, grown, page)
+                return _PageHit(initial_kept, grown, page, has_more, oldest_meta)
             if began:
                 # Register our flight BEFORE waiting for a rebuild slot so same-key callers queue on us.
                 own_flight, wait_action = _ensure_flight(key, initial_kept, own_flight)
@@ -541,18 +614,29 @@ def lineage_display_page(holder: StoreHolder, sql: str, session_ids: list[str], 
             if isinstance(result, _PageHit):
                 if result.grown is not None:
                     _publish_if_unchanged(key, result.grown, result.initial_kept)
-                return result.page
+                return result.page, result.has_more, result.oldest_meta
             if isinstance(result, _RebuildInput):
-                shown = _messages._dedupe_display_generations(holder, result.rows, drop_removed=True)
+                first_ids: dict[int, int] = {}
+                sort_positions: dict[int, int] = {}
+                shown = _messages._dedupe_display_generations(
+                    holder, result.rows, drop_removed=True, first_ids=first_ids, sort_positions=sort_positions,
+                )
+                order = array("q", (row["id"] for row in shown))
+                first_arr = array("q", (first_ids.get(row["id"], row["id"]) for row in shown))
+                sort_arr = array("q", (sort_positions.get(row["id"], row["id"]) for row in shown))
                 projection = _Projection(
-                    result.stamp, array("q", (row["id"] for row in shown)), *_identities(result.rows),
-                    ids[-1], result.revisions, result.digest_cols, result.digest,
+                    result.stamp, order, *_identities(result.rows),
+                    ids[-1], result.revisions, result.digest_cols, result.digest, first_arr, sort_arr,
                 )
                 if own_flight is not None:
                     _publish_for_flight(key, projection, own_flight)
                 else:
                     _publish_if_unchanged(key, projection, result.initial_kept)
-                return _page(shown, limit, offset, latest)
+                sel, has_more, oldest_meta = _slice_indices(
+                    order, first_arr, sort_arr,
+                    limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
+                )
+                return [shown[i] for i in sel], has_more, oldest_meta
             if isinstance(result, _WaitFlight):
                 if has_slot:
                     has_slot = False
@@ -568,3 +652,12 @@ def lineage_display_page(holder: StoreHolder, sql: str, session_ids: list[str], 
         if own_flight is not None:
             _release_flight(key, own_flight)
             own_flight = None
+
+
+def lineage_display_page(holder: StoreHolder, sql: str, session_ids: list[str], *, limit: int, offset: int,
+                         latest: bool) -> Optional[list[Any]]:
+    """One page of the lineage's deduped display rows (``messages.get_messages`` multi-segment semantics:
+    *sql* is its full-lineage display read). None when this store cannot be stamped: the caller reads
+    the whole lineage as before."""
+    res = lineage_display_page_with_cursor(holder, sql, session_ids, limit=limit, offset=offset, latest=latest)
+    return None if res is None else res[0]
