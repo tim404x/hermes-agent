@@ -122,7 +122,37 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
                 logger.debug("SessionStore cold demote failed: %s", e, exc_info=True)
                 self._local_route_cold_demote_backlog = False
             self._last_local_route_cold_demote_ts = time.time()
+        # Periodic TTL eviction for expired gateway.admission.result.v1.* & stale finite-worker
+        # gateway.local_policy.v1:* rows in state_meta (#163521), every 6 hours.
+        sm_ts = getattr(self, "_last_state_meta_prune_ts", 0.0)
+        if time.time() - sm_ts > 21600.0:
+            self._last_state_meta_prune_ts = time.time()
+            try:
+                await asyncio.to_thread(self._prune_stale_state_meta_all_stores)
+            except Exception as e:
+                logger.debug("Periodic state_meta TTL prune failed: %s", e)
         await self._warn_expiring_nous_grants()
+
+    def _prune_stale_state_meta_all_stores(self) -> int:
+        """Evict/compact >24h stale admission results and ended worker policies in state_meta (#163521)."""
+        from pathlib import Path
+
+        from hermes_constants import get_process_hermes_home
+        from persistence_assembly import open_persistence, profile_scope
+
+        served = self._served_profile_homes or {}
+        served_paths = served.values() if isinstance(served, dict) else served
+        homes = {Path(h) for h in (get_process_hermes_home(), *served_paths) if h}
+        total = 0
+        for home in sorted(homes):
+            try:
+                with open_persistence(profile_scope(home=home)) as handle:
+                    total += int(handle.maintenance.prune_stale_state_meta() or 0)
+            except Exception:
+                logger.debug("state_meta prune skipped for %s", home, exc_info=True)
+        if total:
+            logger.info("Periodic state_meta TTL prune: updated/evicted %d stale row(s)", total)
+        return total
 
     async def _warn_expiring_nous_grants(self) -> None:
         """Hourly: warn home channels before a served profile's Nous Portal sign-in expires (#135518)."""
