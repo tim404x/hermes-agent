@@ -157,13 +157,13 @@ def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str], **ext
 
 # --- Auxiliary-model speech-tag rewrites ---
 def _auxiliary_reply_text(response: Any) -> str:
-    """The first choice's message content with any ```fence``` unwrapped ("" when unreadable)."""
+    """The first choice's visible message content with any ```fence``` unwrapped ("" when unreadable)."""
     try:
-        message = getattr(response.choices[0], "message", None)
-        content = message.get("content") if isinstance(message, dict) else getattr(message, "content", "")
+        from agent.auxiliary_client import extract_content_or_reasoning
+
+        clean = extract_content_or_reasoning(response, allow_reasoning_fallback=False).strip()
     except Exception:
         return ""
-    clean = str(content or "").strip()
     fence = re.fullmatch(r"```(?:[A-Za-z0-9_-]+)?\s*(.*?)\s*```", clean, flags=re.DOTALL)
     return fence.group(1).strip() if fence else clean
 

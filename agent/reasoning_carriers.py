@@ -17,11 +17,29 @@ plugin is no longer installed.
 
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 from typing import Any, NamedTuple, Optional
 
+from agent.think_scrubber import THINK_TAG_NAMES
+
 CARRIER_TYPE = "hermes.native_assistant"
 _GEMINI_KEY = "extra_content"
+_THINK_TAG_ALT = "|".join(re.escape(name) for name in THINK_TAG_NAMES)
+_THINK_OPEN_RE = re.compile(
+    rf"^\s*<(?P<tag>{_THINK_TAG_ALT})(?:\s+[^>]*)?>",
+    re.IGNORECASE,
+)
+_POST_CLOSE_SEP_RE = re.compile(r"^[ \t]*(?:\r?\n[ \t]*(?=\r?\n))*\r?\n|^[ \t]+")
+_TAG_PAIR_RES: dict[str, re.Pattern[str]] = {
+    name.lower(): re.compile(
+        rf"<(?P<close>/?){re.escape(name)}(?(close)|(?:\s+[^>]*)?)>",
+        re.IGNORECASE,
+    )
+    for name in THINK_TAG_NAMES
+}
+_TYPED_THINKING_BLOCK_TYPES = frozenset({"thinking", "reasoning", "thought", "redacted_thinking"})
+_TYPED_TEXT_BLOCK_TYPES = frozenset({None, "text", "output_text"})
 
 
 def declared_carrier_keys() -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -105,6 +123,153 @@ def strip_google_thought_flag(extra: Any) -> Any:
     if remaining_google:
         cleaned["google"] = remaining_google
     return cleaned or None
+
+
+def _split_typed_content_blocks_with_flag(raw_content: Any) -> tuple[str, str, bool]:
+    """Split typed content blocks into ``(visible_text, thinking_text, saw_typed_thinking)``."""
+    if isinstance(raw_content, str):
+        return raw_content, "", False
+    if not isinstance(raw_content, list):
+        return "", "", False
+    text_bits: list[str] = []
+    think_bits: list[str] = []
+    saw_typed_thinking = False
+    for block in raw_content:
+        if isinstance(block, str):
+            text_bits.append(block)
+            continue
+        if isinstance(block, dict):
+            btype = block.get("type")
+            btype_norm = btype.strip().lower() if isinstance(btype, str) else (None if btype is None else "")
+            if btype_norm in _TYPED_THINKING_BLOCK_TYPES:
+                saw_typed_thinking = True
+                val = block.get("thinking") or block.get("reasoning") or block.get("text")
+                if isinstance(val, str) and val:
+                    think_bits.append(val)
+            elif btype_norm in _TYPED_TEXT_BLOCK_TYPES:
+                val = block.get("text")
+                if isinstance(val, str) and val:
+                    text_bits.append(val)
+            continue
+        btype = getattr(block, "type", None)
+        btype_norm = btype.strip().lower() if isinstance(btype, str) else (None if btype is None else "")
+        if btype_norm in _TYPED_THINKING_BLOCK_TYPES:
+            saw_typed_thinking = True
+            val = getattr(block, "thinking", None) or getattr(block, "reasoning", None) or getattr(block, "text", None)
+            if isinstance(val, str) and val:
+                think_bits.append(val)
+        elif btype_norm in _TYPED_TEXT_BLOCK_TYPES:
+            val = getattr(block, "text", None)
+            if isinstance(val, str) and val:
+                text_bits.append(val)
+    return "".join(text_bits), "\n\n".join(think_bits), saw_typed_thinking
+
+
+def split_typed_content_blocks(raw_content: Any) -> tuple[str, str]:
+    """Split a response ``content`` value into ``(visible_text, thinking_text)``."""
+    visible, thinking, _ = _split_typed_content_blocks_with_flag(raw_content)
+    return visible, thinking
+
+
+def _scan_leading_think_blocks(raw: str) -> tuple[bool, str, list[str]]:
+    """Consume one or more leading inline think blocks using nesting-depth and orphan-close tracking.
+
+    Preserves leading indentation on the first visible answer line (only blank separator lines
+    after ``</tag>`` are stripped). An unclosed leading think block consumes the remainder so
+    truncated thoughts never leak.
+    """
+    rest = raw
+    thought_parts: list[str] = []
+    matched_tag = False
+    while True:
+        open_match = _THINK_OPEN_RE.match(rest)
+        if open_match is None:
+            break
+        matched_tag = True
+        tag = open_match.group("tag")
+        body_start = open_match.end()
+        tag_re = _TAG_PAIR_RES.get(tag.lower())
+        if tag_re is None:
+            tag_re = re.compile(rf"<(?P<close>/?){re.escape(tag)}(?(close)|(?:\s+[^>]*)?)>", re.IGNORECASE)
+        depth = 1
+        close_match = None
+        for match in tag_re.finditer(rest, body_start):
+            if match.group("close"):
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0:
+                        close_match = match
+                else:
+                    # Another closing tag before any new opening tag: the earlier close was
+                    # quoted inside the thought, so extend through this outer close.
+                    close_match = match
+            else:
+                if depth == 0:
+                    # Break only for a genuinely separate consecutive leading think block
+                    # (whitespace-only between the prior close and this opening tag). If
+                    # prose sits between them, the earlier close was quoted inside the thought.
+                    if close_match is not None and not rest[close_match.end():match.start()].strip():
+                        break
+                    close_match = None
+                depth += 1
+        if close_match is None:
+            body = rest[body_start:].strip()
+            if body:
+                thought_parts.append(body)
+            rest = ""
+            break
+        body = rest[body_start:close_match.start()].strip()
+        if body:
+            thought_parts.append(body)
+        rest = rest[close_match.end():]
+        sep = _POST_CLOSE_SEP_RE.match(rest)
+        if sep is not None:
+            rest = rest[sep.end():]
+    visible = rest if rest.strip() else ""
+    return matched_tag, visible, thought_parts
+
+
+def split_google_thought_content(content: Any) -> tuple[str, str]:
+    """Split a non-streaming ``extra_content.google.thought=True`` message's ``content`` into
+    ``(visible_text, thought_text)``.
+
+    Vertex AI's non-streaming OpenAI-compat endpoint returns BOTH ``extra_content.google.thought: true``
+    AND ``content = "<think>...</think>\\n\\n<answer>"`` on the same message. When ``content`` is a
+    typed content list, thinking/reasoning blocks stay strictly private and text blocks are scanned
+    for leading inline think tags. When ``content`` begins with inline think tags (closed, nested,
+    or truncated-unclosed), extract the inner thought text and preserve the visible answer that
+    follows (including leading indentation). When ``content`` has neither typed thinking blocks nor
+    leading think tags, treat the entire payload as private thought so nothing leaks even if the
+    thought mentions ``<think>`` in prose.
+    """
+    if content is None:
+        return "", ""
+    typed_thinking = ""
+    saw_typed_thinking = False
+    if isinstance(content, list):
+        raw, typed_thinking, saw_typed_thinking = _split_typed_content_blocks_with_flag(content)
+    elif isinstance(content, str):
+        raw = content
+    else:
+        from session_rules.turns import flatten_message_text
+
+        raw = flatten_message_text(content, sep="")
+    thought_parts: list[str] = []
+    if not raw:
+        if typed_thinking:
+            thought_parts.append(typed_thinking)
+        return "", "\n\n".join(thought_parts)
+    matched_tag, visible, tag_thoughts = _scan_leading_think_blocks(raw)
+    if matched_tag:
+        thought_parts.extend(tag_thoughts)
+        if typed_thinking:
+            thought_parts.append(typed_thinking)
+        return visible, "\n\n".join(thought_parts)
+    if saw_typed_thinking:
+        if typed_thinking:
+            thought_parts.append(typed_thinking)
+        return (raw if raw.strip() else ""), "\n\n".join(thought_parts)
+    return "", raw
 
 
 def carrier_record(assistant_message: Any) -> Optional[dict]:

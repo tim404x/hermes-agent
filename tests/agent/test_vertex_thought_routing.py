@@ -21,11 +21,14 @@ from types import SimpleNamespace
 import pytest
 from openai import OpenAI
 
+from agent.agent_runtime_helpers import extract_reasoning
 from agent.auxiliary_client import _ChatStreamAccumulator, extract_content_or_reasoning
-from agent.chat_completion_helpers import _StreamingCall, _stream_final_text
+from agent.chat_completion_helpers import _StreamingCall, _assistant_content_for_storage, _stream_final_text
 from agent.chat_completion_helpers_relay import RelayChatAccumulator
 from agent.oneshot import run_oneshot
-from agent.reasoning_carriers import carrier_record, is_google_thought, strip_google_thought_flag, thought_signature
+from agent.reasoning_carriers import (
+    carrier_record, is_google_thought, split_google_thought_content, strip_google_thought_flag, thought_signature,
+)
 from agent.transports.chat_completions import ChatCompletionsTransport
 from agent.turn_truncation import handle_content_policy_refusal
 from agent.turn_retry_state import TurnRetryState
@@ -701,3 +704,313 @@ def test_relay_and_auxiliary_helpers_route_google_thought():
         "google": {"thought_signature": TEXT_SIG}
     }
     assert strip_google_thought_flag({"google": {"thought": True}}) is None
+
+
+def test_non_streaming_vertex_thought_flag_with_inline_think_preserves_answer(tmp_path, monkeypatch):
+    """Live Vertex ``stream=False`` sends BOTH ``extra_content.google.thought: true`` AND
+    ``<think>...</think>\\n\\n<answer>`` on the same message; the answer must survive everywhere."""
+    combined_content = f"<think>\n{PRIVATE_HEADING}\n\n{PRIVATE_MARKER}\n</think>\n\n391"
+    resp = _non_stream_resp({
+        "role": "assistant",
+        "content": combined_content,
+        "extra_content": {"google": {"thought": True, "thought_signature": TEXT_SIG}},
+    })
+    server, thread, base_url, requests = _start_fake_server(lambda _i, _b: ("json", resp))
+    reasoning_events: list[str] = []
+    try:
+        agent = _make_agent(
+            tmp_path,
+            monkeypatch,
+            base_url,
+            streaming=False,
+            reasoning_callback=reasoning_events.append,
+        )
+        result = agent.run_conversation(user_message="What is 17 * 23?")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert requests and not requests[0].get("stream")
+    assert result["final_response"] == "391"
+    assert PRIVATE_MARKER not in result["final_response"]
+    joined_reasoning = "\n".join(reasoning_events)
+    assert PRIVATE_MARKER in joined_reasoning
+    assert "<think>" not in joined_reasoning
+    assert "391" not in joined_reasoning
+
+    assistant_msgs = [m for m in result["messages"] if m.get("role") == "assistant"]
+    assert len(assistant_msgs) == 1
+    assert assistant_msgs[0]["content"] == "391"
+    assert PRIVATE_MARKER in (assistant_msgs[0].get("reasoning") or "")
+    assert "<think>" not in (assistant_msgs[0].get("reasoning") or "")
+    assert "391" not in (assistant_msgs[0].get("reasoning") or "")
+    assert assistant_msgs[0].get("extra_content") == {"google": {"thought_signature": TEXT_SIG}}
+
+    assert "391" in _telegram_prepend(monkeypatch, result, result["final_response"], show_reasoning=False)
+    assert PRIVATE_MARKER not in _telegram_prepend(monkeypatch, result, result["final_response"], show_reasoning=False)
+    shown = _telegram_prepend(monkeypatch, result, result["final_response"], show_reasoning=True)
+    assert "391" in shown and PRIVATE_MARKER in shown
+
+    # Direct unit checks on raw unnormalized message across every non-streaming boundary.
+    raw_msg = SimpleNamespace(
+        content=combined_content,
+        tool_calls=None,
+        model_extra={"extra_content": {"google": {"thought": True, "thought_signature": TEXT_SIG}}},
+    )
+    raw_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=raw_msg, finish_reason="stop")],
+        usage=None,
+        model="google/gemini-4-neon",
+    )
+
+    norm = ChatCompletionsTransport().normalize_response(raw_resp)
+    assert norm.content == "391"
+    assert norm.provider_data is not None
+    assert norm.provider_data["reasoning_content"] == f"{PRIVATE_HEADING}\n\n{PRIVATE_MARKER}"
+    assert norm.provider_data["extra_content"] == {"google": {"thought_signature": TEXT_SIG}}
+    assert not is_google_thought(norm)
+
+    replayed_text: list[str] = []
+    replayed_reasoning: list[str] = []
+    replay_agent = SimpleNamespace(
+        _fire_stream_delta=replayed_text.append,
+        _fire_reasoning_delta=replayed_reasoning.append,
+        stream_delta_callback=replayed_text.append,
+        reasoning_callback=replayed_reasoning.append,
+    )
+    _StreamingCall(replay_agent, {}, None)._replay_final_response(raw_resp)
+    assert replayed_text == ["391"]
+    assert replayed_reasoning == [f"{PRIVATE_HEADING}\n\n{PRIVATE_MARKER}"]
+
+    assert _stream_final_text(raw_resp) == "391"
+    assert _assistant_content_for_storage(agent, raw_msg) == "391"
+    assert extract_reasoning(agent, raw_msg) == f"{PRIVATE_HEADING}\n\n{PRIVATE_MARKER}"
+    assert extract_content_or_reasoning(raw_resp, allow_reasoning_fallback=False) == "391"
+    assert extract_content_or_reasoning(raw_resp, allow_reasoning_fallback=True) == "391"
+    monkeypatch.setattr("agent.oneshot.call_llm", lambda **_kw: raw_resp)
+    assert run_oneshot(instructions="compute", user_input="17*23") == "391"
+
+
+def test_streaming_vertex_exact_three_chunk_sequence_routes_thought_and_keeps_signature(tmp_path, monkeypatch):
+    """Exact live Vertex 3-chunk stream: thought chunk -> answer chunk ('391') -> empty signature chunk."""
+    chunks = [
+        _sse_chunk({
+            "role": "assistant",
+            "content": f"{PRIVATE_HEADING}\n\n{PRIVATE_MARKER}",
+            "extra_content": {"google": {"thought": True}},
+        }),
+        _sse_chunk({"content": "391"}),
+        _sse_chunk(
+            {"content": "", "extra_content": {"google": {"thought_signature": TEXT_SIG}}},
+            finish_reason="stop",
+        ),
+    ]
+    server, thread, base_url, _requests = _start_fake_server(lambda _i, _b: ("sse", chunks))
+    stream_deltas: list[str] = []
+    reasoning_deltas: list[str] = []
+    try:
+        agent = _make_agent(
+            tmp_path,
+            monkeypatch,
+            base_url,
+            streaming=True,
+            stream_delta_callback=stream_deltas.append,
+            reasoning_callback=reasoning_deltas.append,
+        )
+        result = agent.run_conversation(user_message="What is 17 * 23?")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert result["final_response"] == "391"
+    assert "".join(stream_deltas) == "391"
+    assert PRIVATE_MARKER not in "".join(stream_deltas)
+    assert PRIVATE_MARKER in "".join(reasoning_deltas)
+    saved = next(m for m in result["messages"] if m.get("role") == "assistant")
+    assert saved["content"] == "391"
+    assert PRIVATE_MARKER in (saved.get("reasoning") or "")
+    assert saved.get("extra_content") == {"google": {"thought_signature": TEXT_SIG}}
+
+
+def test_split_google_thought_content_edge_cases():
+    """Cover truncated/unclosed think tags, empty tags, multiple blocks, and untagged prose mentions."""
+    # Closed think block + whitespace-only tail (live max_tokens=20 / tool-call shape)
+    assert split_google_thought_content(f"<think>\n{PRIVATE_MARKER}\n\n</think>\n\n") == ("", PRIVATE_MARKER)
+    # Truncated unclosed think block never leaks
+    assert split_google_thought_content(f"<think>\n{PRIVATE_MARKER} cut off") == ("", f"{PRIVATE_MARKER} cut off")
+    # Multiple leading think blocks followed by answer
+    assert split_google_thought_content("<think>step 1</think>\n\n<think>step 2</think>\n\n391") == (
+        "391",
+        "step 1\n\nstep 2",
+    )
+    # Empty think block followed by answer
+    assert split_google_thought_content("<think></think>\n\n391") == ("391", "")
+    # Untagged thought that mentions <think> in prose must NOT leak the surrounding prose
+    prose_mention = f"User asked how to parse <think>foo</think>bar ({PRIVATE_MARKER})"
+    assert split_google_thought_content(prose_mention) == ("", prose_mention)
+    # Closed think block followed by truncated second think block never leaks
+    assert split_google_thought_content("<think>step 1</think>\n<think>step 2 cut") == (
+        "",
+        "step 1\n\nstep 2 cut",
+    )
+    # None / empty
+    assert split_google_thought_content(None) == ("", "")
+    assert split_google_thought_content("") == ("", "")
+    # Nested <think> inside a thought block must NOT close early and leak tail
+    nested = f"<think>outer <think>inner</think> {PRIVATE_MARKER}</think>\n\n{PUBLIC_MARKER}"
+    assert split_google_thought_content(nested) == (PUBLIC_MARKER, f"outer <think>inner</think> {PRIVATE_MARKER}")
+    # Quoted </think> inside a thought block must NOT leak PRIVATE_TAIL
+    quoted_close = f"<think>the tag </think> closes it. {PRIVATE_MARKER}</think>\n\n{PUBLIC_MARKER}"
+    assert split_google_thought_content(quoted_close) == (
+        PUBLIC_MARKER,
+        f"the tag </think> closes it. {PRIVATE_MARKER}",
+    )
+    # Leading indentation on the first line of the visible answer is preserved
+    indented = f"<think>{PRIVATE_MARKER}</think>\n\n    return x\n    return y"
+    assert split_google_thought_content(indented) == ("    return x\n    return y", PRIVATE_MARKER)
+    # Typed content lists preserve privacy labels both ways
+    wrapped_plus_reasoning = [
+        {"type": "text", "text": f"<think>{PRIVATE_HEADING}</think>\n\n{PUBLIC_MARKER}"},
+        {"type": "reasoning", "text": PRIVATE_MARKER},
+    ]
+    assert split_google_thought_content(wrapped_plus_reasoning) == (
+        PUBLIC_MARKER,
+        f"{PRIVATE_HEADING}\n\n{PRIVATE_MARKER}",
+    )
+    typed_thinking_then_text = [
+        {"type": "thinking", "thinking": PRIVATE_MARKER},
+        {"type": "text", "text": PUBLIC_MARKER},
+    ]
+    assert split_google_thought_content(typed_thinking_then_text) == (PUBLIC_MARKER, PRIVATE_MARKER)
+
+
+def test_critic_nonstream_regressions_lists_moa_tts_and_titles(monkeypatch):
+    """Cover critic P1 findings: typed lists in /btw, unclosed think in aux, MoA adapter, TTS, and titles."""
+    from agent.moa_loop import _completed_response_as_stream_chunk, _extract_text
+    from agent.title_generator import _extract_title_text
+    from speech.synthesis.providers import _auxiliary_reply_text
+
+    # 1. /btw & extract_content_or_reasoning handle list content without str(list) leaks
+    flagged_list_resp = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(
+                content=[{"type": "text", "text": f"<think>{PRIVATE_MARKER}</think>\n\n{PUBLIC_MARKER}"}],
+                model_extra={"extra_content": {"google": {"thought": True}}},
+            ),
+        )]
+    )
+    assert extract_content_or_reasoning(flagged_list_resp, allow_reasoning_fallback=False) == PUBLIC_MARKER
+
+    unflagged_typed_list = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(
+                content=[
+                    {"type": "thinking", "thinking": PRIVATE_MARKER},
+                    {"type": "text", "text": PUBLIC_MARKER},
+                ],
+            ),
+        )]
+    )
+    out = extract_content_or_reasoning(unflagged_typed_list, allow_reasoning_fallback=False)
+    assert out == PUBLIC_MARKER
+    assert PRIVATE_MARKER not in out
+
+    # Unclosed <think> after public text must not leak into extract_content_or_reasoning
+    unclosed_tail = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(content=f"{PUBLIC_MARKER}\n<think>{PRIVATE_MARKER}"),
+        )]
+    )
+    assert extract_content_or_reasoning(unclosed_tail, allow_reasoning_fallback=False) == PUBLIC_MARKER
+
+    # 2. MoA _extract_text must NOT fall back to raw <think> when normalized content is None
+    thought_only_moa = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(
+                content=f"<think>{PRIVATE_MARKER}</think>\n\n",
+                tool_calls=None,
+                model_extra={"extra_content": {"google": {"thought": True, "thought_signature": TEXT_SIG}}},
+            ),
+            finish_reason="stop",
+        )],
+        usage=None,
+    )
+    assert _extract_text(thought_only_moa) == ""
+
+    # MoA _completed_response_as_stream_chunk strips thought flag, splits thought, and keeps signature
+    chunk = _completed_response_as_stream_chunk(thought_only_moa)
+    delta = chunk.choices[0].delta
+    assert delta.content is None
+    assert delta.reasoning_content == PRIVATE_MARKER
+    assert delta.extra_content == {"google": {"thought_signature": TEXT_SIG}}
+
+    # 3. TTS auxiliary rewrite never passes <think> to speech synthesis
+    tts_resp = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(
+                content=f"<think>{PRIVATE_MARKER}</think>\n\n{PUBLIC_MARKER}",
+                model_extra={"extra_content": {"google": {"thought": True}}},
+            ),
+        )]
+    )
+    assert _auxiliary_reply_text(tts_resp) == PUBLIC_MARKER
+
+    # 4. Title generator strips <think> BEFORE JSON scan so private JSON never beats public title
+    title_raw = f'<think>{{"title": "{PRIVATE_MARKER}"}}</think>\n\n{{"title": "{PUBLIC_MARKER}"}}'
+    assert _extract_title_text(title_raw) == PUBLIC_MARKER
+
+    # 5. Quoted </think> followed by quoted <think> inside a thought never leaks middle prose
+    quoted_both = f"<think>a </think> {PRIVATE_MARKER} <think> b</think>\n\n{PUBLIC_MARKER}"
+    assert split_google_thought_content(quoted_both) == (
+        PUBLIC_MARKER,
+        f"a </think> {PRIVATE_MARKER} <think> b",
+    )
+
+    # 6. Bare-string response in extract_content_or_reasoning still scrubs <think>
+    assert extract_content_or_reasoning(f"<think>{PRIVATE_MARKER}</think>\n\n{PUBLIC_MARKER}", allow_reasoning_fallback=False) == PUBLIC_MARKER
+
+    # 7. Malformed list-valued block type in TTS does not raise or fall back to str(list)
+    bad_tts_resp = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(
+                content=[
+                    {"type": ["bad"], "text": "x"},
+                    {"type": "thinking", "thinking": PRIVATE_MARKER},
+                    {"type": "text", "text": PUBLIC_MARKER},
+                ],
+            ),
+        )]
+    )
+    assert _auxiliary_reply_text(bad_tts_resp) == PUBLIC_MARKER
+
+    # 8. Dict-shaped MoA choice.message with valid public content is preserved
+    dict_moa = SimpleNamespace(
+        choices=[SimpleNamespace(message={"content": PUBLIC_MARKER}, finish_reason="stop")],
+        usage=None,
+    )
+    assert _extract_text(dict_moa) == PUBLIC_MARKER
+
+    # 9. Unflagged typed reasoning block never leaks through normalize_response or MoA stream adapter
+    unflagged_reasoning_resp = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(
+                content=[
+                    {"type": "reasoning", "text": PRIVATE_MARKER},
+                    {"type": "text", "text": PUBLIC_MARKER},
+                ],
+                tool_calls=None,
+            ),
+            finish_reason="stop",
+        )],
+        usage=None,
+        model="google/gemini-4-neon",
+    )
+    norm_unflagged = ChatCompletionsTransport().normalize_response(unflagged_reasoning_resp)
+    assert norm_unflagged.content == PUBLIC_MARKER
+    assert norm_unflagged.provider_data is not None
+    assert norm_unflagged.provider_data["reasoning_content"] == PRIVATE_MARKER
+    moa_unflagged_delta = _completed_response_as_stream_chunk(unflagged_reasoning_resp).choices[0].delta
+    assert moa_unflagged_delta.content == PUBLIC_MARKER
+    assert moa_unflagged_delta.reasoning_content == PRIVATE_MARKER
