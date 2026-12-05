@@ -140,3 +140,37 @@ it('an unreadable legacy list leaves the stash drafts alone', async () => {
 
   expect((await reopen()).takeSessionDraft(ALPHA).text).toBe('kept')
 })
+
+it('persists the __new__ draft owner profile & connectionId across reload only while unsent text exists', async () => {
+  window.localStorage.clear()
+  const { readCurrentFreshDraftOwner, rekeyFreshDraftOwner, writeCurrentFreshDraftOwner } = await import(
+    './composer-draft-stash'
+  )
+  const store = await reopen()
+  const key = store.rotateFreshDraftKey()
+  writeCurrentFreshDraftOwner({ connectionId: '127-0-0-1-7777', profile: 'delta' })
+  // No unsent text yet: clean launch must not hijack startup profile
+  expect(readCurrentFreshDraftOwner()).toBeNull()
+
+  // User types unsent text in Delta's fresh draft
+  store.stashSessionDraft(key, 'Hey Delta', [])
+  expect(readCurrentFreshDraftOwner()).toEqual({
+    connectionId: '127-0-0-1-7777',
+    draftKey: key,
+    profile: 'delta'
+  })
+
+  // Rotating draft key keeps the pinned owner bound to the new key
+  const nextKey = store.rotateFreshDraftKey()
+  rekeyFreshDraftOwner(key, nextKey)
+  store.stashSessionDraft(nextKey, 'Hey Delta again', [])
+  expect(readCurrentFreshDraftOwner()).toEqual({
+    connectionId: '127-0-0-1-7777',
+    draftKey: nextKey,
+    profile: 'delta'
+  })
+
+  // Clearing the draft text drops the restored owner on next boot
+  store.clearSessionDraft(nextKey)
+  expect(readCurrentFreshDraftOwner()).toBeNull()
+})
