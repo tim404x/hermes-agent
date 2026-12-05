@@ -863,11 +863,11 @@ async def _call_vision_llm(call_kwargs: dict, empty_log: str, response=None):
     _load_auxiliary_client()
     if response is None:
         response = await async_call_llm(**call_kwargs)
-    analysis = extract_content_or_reasoning(response)
+    analysis = extract_content_or_reasoning(response, allow_reasoning_fallback=False)
     if not analysis or not analysis.strip():
         logger.warning(empty_log)
         response = await async_call_llm(**call_kwargs)
-        analysis = extract_content_or_reasoning(response)
+        analysis = extract_content_or_reasoning(response, allow_reasoning_fallback=False)
     choices = getattr(response, "choices", None) or [None]
     cut = normalize_finish_reason(getattr(choices[0], "finish_reason", None)) == "length"
     if cut:
@@ -880,6 +880,7 @@ async def _call_vision_llm(call_kwargs: dict, empty_log: str, response=None):
         return ""
     # A reply cut at the output limit reads like a finished one: say so, keep the partial text.
     return analysis + _LENGTH_CUT_NOTE if cut else analysis
+
 
 
 async def _run_analysis(
