@@ -648,7 +648,10 @@ class ChatCompletionsTransport(ProviderTransport):
             provider_data["reasoning_details"] = msg.reasoning_details
         # Message-level carriers (Gemini text-turn signature, profile-declared reasoning keys):
         # agent/reasoning_carriers.py.
-        from agent.reasoning_carriers import declared_carrier_keys, is_google_thought, strip_google_thought_flag
+        from agent.reasoning_carriers import (
+            declared_carrier_keys, is_google_thought, split_google_thought_content,
+            split_typed_content_blocks, strip_google_thought_flag,
+        )
 
         opaque_keys, text_keys = declared_carrier_keys()
         for key in dict.fromkeys(("extra_content", *opaque_keys, *text_keys)):
@@ -657,21 +660,27 @@ class ChatCompletionsTransport(ProviderTransport):
 
         content = getattr(msg, "content", None)
         if is_google_thought(msg):
-            from session_rules.turns import flatten_message_text
-
-            thought_text = flatten_message_text(content, sep="")
+            visible_text, thought_text = split_google_thought_content(content)
             if thought_text:
                 existing = provider_data.get("reasoning_content")
                 provider_data["reasoning_content"] = (
                     f"{existing}\n\n{thought_text}" if isinstance(existing, str) and existing else thought_text
                 )
-            content = None
+            content = visible_text or None
             if "extra_content" in provider_data:
                 cleaned_extra = strip_google_thought_flag(provider_data["extra_content"])
                 if cleaned_extra is None:
                     provider_data.pop("extra_content", None)
                 else:
                     provider_data["extra_content"] = cleaned_extra
+        elif isinstance(content, list):
+            visible_text, typed_thinking = split_typed_content_blocks(content)
+            if typed_thinking:
+                existing = provider_data.get("reasoning_content")
+                provider_data["reasoning_content"] = (
+                    f"{existing}\n\n{typed_thinking}" if isinstance(existing, str) and existing else typed_thinking
+                )
+                content = visible_text or None
 
         # OpenAI structured refusal (``message.refusal`` set, ``content`` empty or think-only);
         # without promotion the loop retries a deterministic refusal as an empty response.

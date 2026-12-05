@@ -876,17 +876,25 @@ def _reference_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _extract_text(response: Any) -> str:
-    """Assistant text of a completed response: transport-normalized, else ``choices[0]``."""
-    with contextlib.suppress(Exception):
-        text = (get_transport("chat_completions").normalize_response(response).content or "").strip()
-        if text:
-            return text
+    """Assistant text of a completed response: transport-normalized, else scrubbed ``choices[0]``."""
+    choices = getattr(response, "choices", None)
+    first_choice = choices[0] if isinstance(choices, (list, tuple)) and choices else None
+    raw_msg = getattr(first_choice, "message", None)
+    if raw_msg is not None and not isinstance(raw_msg, dict):
+        try:
+            normalized = get_transport("chat_completions").normalize_response(response)
+            text = (normalized.content or "").strip()
+            if text:
+                from agent.agent_runtime_helpers import strip_think_blocks
+
+                return strip_think_blocks(None, text).strip()
+            return ""
+        except Exception:
+            pass
     try:
-        message = response.choices[0].message
-        content = message.get("content") if isinstance(message, dict) else getattr(message, "content", message)
-        if not isinstance(content, str):
-            content = str(content) if content else ""
-        return content.strip()
+        from agent.auxiliary_client import extract_content_or_reasoning
+
+        return extract_content_or_reasoning(response, allow_reasoning_fallback=False).strip()
     except Exception:
         return ""
 
@@ -1036,6 +1044,11 @@ def aggregate_moa_context(
 
 def _completed_response_as_stream_chunk(response: Any) -> Any:
     """Adapt a completed response into one delta stream chunk (facade boundary only)."""
+    from agent.reasoning_carriers import (
+        field as _carrier_field, is_google_thought, split_google_thought_content,
+        split_typed_content_blocks, strip_google_thought_flag,
+    )
+
     choices = getattr(response, "choices", None)
     first_choice = choices[0] if isinstance(choices, (list, tuple)) and choices else None
     message = getattr(first_choice, "message", None)
@@ -1049,12 +1062,38 @@ def _completed_response_as_stream_chunk(response: Any) -> Any:
                     name=getattr(getattr(tc, "function", None), "name", None),
                     arguments=getattr(getattr(tc, "function", None), "arguments", None),
                 ),
+                extra_content=_carrier_field(tc, "extra_content"),
             )
             for index, tc in enumerate(raw_tool_calls)
         ]
+    content = getattr(message, "content", None)
+    reasoning_content = getattr(message, "reasoning_content", None)
+    extra_content = _carrier_field(message, "extra_content")
+    if is_google_thought(message):
+        visible_text, thought_text = split_google_thought_content(content)
+        content = visible_text or None
+        if thought_text:
+            reasoning_content = (
+                f"{reasoning_content}\n\n{thought_text}"
+                if isinstance(reasoning_content, str) and reasoning_content
+                else thought_text
+            )
+        extra_content = strip_google_thought_flag(extra_content)
+    elif isinstance(content, list):
+        visible_text, typed_thinking = split_typed_content_blocks(content)
+        if typed_thinking:
+            content = visible_text or None
+            reasoning_content = (
+                f"{reasoning_content}\n\n{typed_thinking}"
+                if isinstance(reasoning_content, str) and reasoning_content
+                else typed_thinking
+            )
     delta = SimpleNamespace(
-        content=getattr(message, "content", None), tool_calls=tool_call_deltas,
-        **{k: getattr(message, k, None) for k in ("reasoning_content", "reasoning", "reasoning_details")},
+        content=content, tool_calls=tool_call_deltas,
+        reasoning_content=reasoning_content,
+        reasoning=getattr(message, "reasoning", None),
+        reasoning_details=getattr(message, "reasoning_details", None),
+        extra_content=extra_content,
     )
     choice = SimpleNamespace(
         index=getattr(first_choice, "index", 0), delta=delta, finish_reason=getattr(first_choice, "finish_reason", None) or "stop",
