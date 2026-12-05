@@ -738,16 +738,7 @@ class StoreHolder:
         ``fresh``: a write preparing an optimistic commit must not reuse an outer transcript snapshot."""
         return self._read_ctx_gen(reopen=reopen, pooled_only=pooled_only, fresh=fresh)
 
-    def _release_thread_read_conn(self) -> None:
-        depth = getattr(self._thread_read_conn, "depth", 0) - 1
-        if depth > 0:
-            self._thread_read_conn.depth = depth
-            return
-        conn = getattr(self._thread_read_conn, "conn", None)
-        self._thread_read_conn.depth = 0
-        self._thread_read_conn.conn = None
-        if conn is None:
-            return
+    def _return_read_conn(self, conn: sqlite3.Connection) -> None:
         self._read_budget.note_return()  # the lease ends here, before another thread can borrow the reader
         returned = False
         with self._read_conns_lock:
@@ -764,6 +755,18 @@ class StoreHolder:
             # permits == maxsize, load-bearing if they drift): surplus.
             self._close_read_conn(conn)
 
+    def _release_thread_read_conn(self) -> None:
+        depth = getattr(self._thread_read_conn, "depth", 0) - 1
+        if depth > 0:
+            self._thread_read_conn.depth = depth
+            return
+        conn = getattr(self._thread_read_conn, "conn", None)
+        self._thread_read_conn.depth = 0
+        self._thread_read_conn.conn = None
+        if conn is None:
+            return
+        self._return_read_conn(conn)
+
     @contextmanager
     def _read_ctx_gen(self, *, reopen: bool = True, pooled_only: bool = False,
                       fresh: bool = False) -> Generator[Optional[sqlite3.Connection], None, None]:
@@ -774,7 +777,8 @@ class StoreHolder:
             return
         # Nested _read_ctx() on the same thread reuses its already-checked-out pooled connection
         # with an independent lease refcount so overlapping exits only return the connection on the last exit.
-        active = getattr(self._thread_read_conn, "conn", None)
+        # ``fresh=True`` bypasses this reuse so optimistic write preparation never sees an outer snapshot.
+        active = None if fresh else getattr(self._thread_read_conn, "conn", None)
         if active is not None:
             self._thread_read_conn.depth = getattr(self._thread_read_conn, "depth", 0) + 1
             try:
@@ -784,17 +788,24 @@ class StoreHolder:
             return
         self._log_reopen_notice("read")
         if pooled_only:
+            prev_no_wait = getattr(self._thread_read_conn, "no_wait", False)
             self._thread_read_conn.no_wait = True
             try:
                 conn = self._checkout_read_conn()
             finally:
-                self._thread_read_conn.no_wait = False
+                self._thread_read_conn.no_wait = prev_no_wait
         else:
             conn = self._checkout_read_conn()
         if conn is not None:
+            self._read_budget.note_borrow()
+            if fresh:
+                try:
+                    yield conn
+                finally:
+                    self._return_read_conn(conn)
+                return
             self._thread_read_conn.conn = conn
             self._thread_read_conn.depth = 1
-            self._read_budget.note_borrow()
             try:
                 yield conn
             finally:
