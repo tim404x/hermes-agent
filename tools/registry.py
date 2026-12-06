@@ -653,9 +653,49 @@ class ToolRegistry:
         self._lock = threading.RLock()
         # Bumped on every mutation; get_tool_definitions memoizes against it.
         self._generation: int = 0
+        # Agent-cache / top-level tools[] freeze generation (Wave 4A): advances on
+        # structural / explicit registrations, reloads, and plugin changes, but NOT
+        # during lazy MCP first-use activation (where deferred tools are served live
+        # via tool_search/tool_describe/tool_call without mutating active sessions'
+        # top-level tools[] prefix or nuking Vertex prompt caches).
+        self._non_lazy_generation: int = 0
+        self._expected_generation: int = 0
+        self._lazy_suppress_tls = threading.local()
         # The tools every platform's base toolset carries; ``tools/toolsets.py`` assigns them when it is
         # imported. A check that drops one is logged as a warning, since a core tool is never searchable.
         self.core_tool_names: frozenset[str] = frozenset()
+
+    @contextmanager
+    def suppress_agent_cache_invalidation(self):
+        """Suppress ``agent_cache_generation()`` bumps on this thread (used during lazy
+        MCP first-use activation so active ``AIAgent`` caches and top-level ``tools[]``
+        prompt-cache prefixes are never evicted or mutated)."""
+        depth = getattr(self._lazy_suppress_tls, "depth", 0)
+        self._lazy_suppress_tls.depth = depth + 1
+        try:
+            yield
+        finally:
+            self._lazy_suppress_tls.depth = depth
+
+    def _is_agent_cache_suppressed(self) -> bool:
+        return getattr(self._lazy_suppress_tls, "depth", 0) > 0
+
+    def _bump_generation(self) -> None:
+        self._generation += 1
+        if not self._is_agent_cache_suppressed():
+            self._non_lazy_generation += 1
+        self._expected_generation = self._generation
+
+    def agent_cache_generation(self) -> int:
+        """Generation token for ``AIAgent`` caching and active-session ``tools[]`` freeze.
+
+        Reads under ``self._lock`` so callers never observe a torn update between
+        ``_generation`` and ``_expected_generation`` while still honoring direct test
+        monkeypatches to ``registry._generation``."""
+        with self._lock:
+            if self._generation != self._expected_generation:
+                return self._generation
+            return self._non_lazy_generation
 
     @staticmethod
     def current_scope_key() -> str:
@@ -741,12 +781,14 @@ class ToolRegistry:
         """Register an explicit alias for a canonical toolset name."""
         with self._lock:
             existing = self._toolset_aliases.get(alias)
+            if existing == toolset:
+                return
             if existing and existing != toolset:
                 logger.warning(
                     "Toolset alias collision: '%s' (%s) overwritten by %s", alias, existing, toolset
                 )
             self._toolset_aliases[alias] = toolset
-            self._generation += 1
+            self._bump_generation()
 
     def get_registered_toolset_aliases(self) -> dict[str, str]:
         with self._lock:
@@ -950,7 +992,7 @@ class ToolRegistry:
                         "replacement is intentional, or deregister the existing tool first.",
                         name, toolset, existing.toolset)
                     return
-            target[name] = ToolEntry(
+            new_entry = ToolEntry(
                 name=name, toolset=toolset, schema=schema, handler=handler, check_fn=check_fn,
                 requires_env=requires_env or [], is_async=is_async,
                 description=description or schema.get("description", ""), emoji=emoji,
@@ -958,7 +1000,38 @@ class ToolRegistry:
                 dynamic_schema_overrides=dynamic_schema_overrides, compat_args=frozenset(compat_args),
                 self_checked_args=frozenset(self_checked_args),
                 deadline_floor=deadline_floor, default_platforms=frozenset(map(str, default_platforms)))
-            self._generation += 1
+            lazy_noop = False
+            if (
+                self._is_agent_cache_suppressed()
+                and existing is not None
+                and existing.toolset == toolset
+                and existing.description == new_entry.description
+                and existing.compat_args == new_entry.compat_args
+                and existing.self_checked_args == new_entry.self_checked_args
+                and existing.default_platforms == new_entry.default_platforms
+            ):
+                try:
+                    # Canonical JSON comparison is type-sensitive (True != 1, False != 0)
+                    # unlike Python dict equality.
+                    lazy_noop = (
+                        json.dumps(existing.schema, sort_keys=True) == json.dumps(new_entry.schema, sort_keys=True)
+                        and json.dumps(existing.dynamic_schema_overrides, sort_keys=True)
+                        == json.dumps(new_entry.dynamic_schema_overrides, sort_keys=True)
+                    )
+                except (TypeError, ValueError):
+                    lazy_noop = False
+            target[name] = new_entry
+            if lazy_noop:
+                # Pure lazy-stub -> live-handler promotion with identical schema/metadata:
+                # drop only matching (check_fn, scope) probe entries if check_fn changed,
+                # without invalidating schema/catalog memos or active agent caches.
+                if existing.check_fn is not None and existing.check_fn is not check_fn:
+                    with _check_fn_cache_lock:
+                        stale_keys = [k for k in _check_fn_cache if k[0] is existing.check_fn]
+                        for k in stale_keys:
+                            _check_fn_cache.pop(k, None)
+            else:
+                self._bump_generation()
 
     def deregister(self, name: str, *, scope: Optional[str] = None) -> None:
         """Remove a tool; drops the toolset check/aliases if it was the last in its toolset.
@@ -1014,7 +1087,7 @@ class ToolRegistry:
                 self._scoped_tools.pop(scope, None)
             if not self._toolset_entries(entry.toolset, scope):
                 self._drop_toolset_aliases(entry.toolset)
-            self._generation += 1
+            self._bump_generation()
         logger.debug("Deregistered tool: %s", name)
 
     def move_to_scope(self, names, scope: str) -> None:
@@ -1025,7 +1098,7 @@ class ToolRegistry:
             moved = {name: self._tools.pop(name) for name in names if name in self._tools}
             if moved:
                 self._slot(norm_scope, create=True).update(moved)
-                self._generation += 1
+                self._bump_generation()
 
     def restore_registration(
         self, name: str, current: ToolEntry, previous: Optional[ToolEntry], *,
@@ -1053,7 +1126,7 @@ class ToolRegistry:
                 in_overlays = (e for m in self._scoped_tools.values() for e in m.values())
                 if not surviving and not any(e.toolset == toolset for e in in_overlays):
                     self._drop_toolset_aliases(toolset)
-            self._generation += 1
+            self._bump_generation()
         logger.debug("Restored tool registration: %s", name)
         return True
 
