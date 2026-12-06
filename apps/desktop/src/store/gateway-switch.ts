@@ -4,6 +4,7 @@ import { resetLiveRuntimeTracking } from '@/app/contrib/hooks/use-background-syn
 import { resetSidebarBatchCapability } from '@/hermes'
 import { invalidateProfileScopedQueries } from '@/lib/query-client'
 import { clearArtifactRegistry } from '@/store/artifacts'
+import { clearBotSyncStore } from '@/store/bot-sync-store'
 import { invalidateCronJobsRequests, setCronJobs } from '@/store/cron'
 import { resetDeadSessionPrune } from '@/store/dead-session-prune'
 import { resetSessionsLimit } from '@/store/layout'
@@ -303,6 +304,7 @@ export function wipeSessionListsForGatewaySwitch(): void {
   // persisted cache and the in-memory paging entries — the latter are keyed by
   // owner, so a survivor from the old backend would sit beside the new one and
   // fail the unique-match lookup that shows "Show earlier".
+  clearBotSyncStore()
   clearTranscriptTails()
   clearTranscriptTailPaging()
   clearToolOutputExpansions()

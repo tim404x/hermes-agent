@@ -31,6 +31,45 @@ export function setBotRosterCanonicalRows(entries: BotRosterCanonicalEntry[]): v
   $botRosterCanonicalRows.set(entries)
 }
 
+/** Canonical activity fingerprint for a single roster entry, or null when the
+ *  entry lacks strict owner identity or any activity signal. */
+export function botRosterCanonicalFingerprint(entry: BotRosterCanonicalEntry): string | null {
+  const entryConn = (entry.connectionId ?? '').trim()
+  const rawEntryProfile = (entry.targetProfile ?? entry.profile ?? '').trim()
+  const canonicalId = (entry.canonicalId ?? '').trim()
+  const resolvedId = (entry.resolvedId ?? '').trim()
+
+  if (!entryConn || !rawEntryProfile || (!canonicalId && !resolvedId)) {
+    return null
+  }
+
+  const hasActivitySignal =
+    entry.lastActive !== undefined ||
+    entry.updatedAt !== undefined ||
+    entry.messageCount !== undefined ||
+    entry.liveMessageCount !== undefined ||
+    entry.preview !== undefined
+
+  if (!hasActivitySignal) {
+    return null
+  }
+
+  const entryProfile = normalizeProfileKey(rawEntryProfile)
+
+  return [
+    'roster',
+    entryConn,
+    entryProfile,
+    canonicalId,
+    resolvedId,
+    entry.messageCount ?? '',
+    entry.liveMessageCount ?? '',
+    entry.lastActive ?? '',
+    entry.updatedAt ?? '',
+    entry.preview ?? ''
+  ].join(':')
+}
+
 /** Live roster fingerprint for a hidden Bot Chat tile whose session has no
  *  sidebar `listRow`. Strictly scoped by `(connectionId, targetProfile, storedId)`:
  *  missing owner fields on EITHER the tile or the roster entry NEVER act as
@@ -79,29 +118,7 @@ export function findBotRosterCanonicalFingerprint(tile: {
       continue
     }
 
-    const hasActivitySignal =
-      entry.lastActive !== undefined ||
-      entry.updatedAt !== undefined ||
-      entry.messageCount !== undefined ||
-      entry.liveMessageCount !== undefined ||
-      entry.preview !== undefined
-
-    if (!hasActivitySignal) {
-      return null
-    }
-
-    return [
-      'roster',
-      entryConn,
-      entryProfile,
-      canonicalId,
-      resolvedId,
-      entry.messageCount ?? '',
-      entry.liveMessageCount ?? '',
-      entry.lastActive ?? '',
-      entry.updatedAt ?? '',
-      entry.preview ?? ''
-    ].join(':')
+    return botRosterCanonicalFingerprint(entry)
   }
 
   return null
