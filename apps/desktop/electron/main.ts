@@ -155,9 +155,12 @@ import { composerImageTimestamp } from './composer-image-name'
 import { writeComposerPaste } from './composer-paste'
 import { applyConnectionChange, cancelSshStateForward, teardownSshState } from './connection-apply'
 import {
+  commitSshProbeInventory,
+  connectionCacheGeneration,
   connectionInstallIds,
   evictConnectionCaches,
   rosterSourceErrors,
+  sameSshProbeTarget,
   sshInventoryAttemptedAt,
   sshRosterCache
 } from './connection-caches'
@@ -520,6 +523,7 @@ import { prepareProfileRenameLifecycle, profileRenameFromRequest } from './profi
 import {
   applyRemoteProfileSessionOutcomes,
   buildSidebarSessionSliceParams,
+  canPassthroughBatchedSidebarRequest,
   composeUnifiedSessionResponse,
   fetchPrimaryProfileSessions,
   fetchProfileRemoteSessionList,
@@ -535,6 +539,7 @@ import {
   remoteProfileQueryScope,
   settleRemoteProfileSessions,
   shouldIncludeLocalRegistrySessionSource,
+  sidebarBackendEndpointKey,
   tagPrimaryAggregateRows,
   tagRegistrySessionResponse,
   uncoveredRegistryConnections,
@@ -609,6 +614,7 @@ import { missingRendererAssets, presentRendererIndexes } from './renderer-bundle
 import { applyLaunchSwitches, readDesktopLaunchConfig } from './renderer-heap-flags'
 import { loadRendererLoadErrorPage } from './renderer-load-error-page'
 import { attachRendererConsoleCapture, formatRendererBoundaryReport } from './renderer-log'
+import { createRosterEnumerationCache } from './roster-enumeration-cache'
 import { fetchRosterSourceData } from './roster-source-fetch'
 import { rosterSourceStatus } from './roster-source-status'
 import { registerSaveDialogIpc } from './save-text-file'
@@ -6906,6 +6912,7 @@ function _nativeTokenStoreIo(): NativeTokenStoreIo {
 
 // Cache by normalized URL. A refresh checks the shared sign-in before
 // publishing a rotation, even when it can keep it only in memory.
+let _nativeTokenRevision = 0
 const _nativeTokenCache = createNativeTokenCache(_nativeTokenStoreIo(), normalizeRemoteBaseUrl)
 const isCloudLogin = (url: string) => isHermesCloudAgentRequestUrl(url) || hermesCloud.tokenRoute.isCloudAgentUrl(url)
 const loginsFor = windowLogins({ load: url => isCloudLogin(url) ? null : _nativeTokenCache.load(url) })
@@ -6921,11 +6928,26 @@ function _loadNativeTokens(baseUrl: string): NativeTokenSet | null {
 
 function _storeNativeTokens(baseUrl: string, tokens: NativeTokenSet) {
   _nativeTokenCache.store(baseUrl, tokens)
+  _nativeTokenRevision += 1
+  invalidateRosterEnumerationCache()
 }
 
 function _clearNativeTokens(baseUrl: string) {
   _nativeTokenCache.clear(baseUrl)
+  _nativeTokenRevision += 1
+  invalidateRosterEnumerationCache()
 }
+
+const _commitNativeTokenRefresh = _nativeTokenCache.commitRefresh
+  ? (baseUrl: string, expected: NativeTokenSet | null, next: NativeTokenSet | null) => {
+      try {
+        _nativeTokenCache.commitRefresh!(baseUrl, expected, next)
+      } finally {
+        _nativeTokenRevision += 1
+        invalidateRosterEnumerationCache()
+      }
+    }
+  : undefined
 
 // True when we hold native bearer tokens for this gateway (the native-flow
 // analogue of hasLiveOauthSession's cookie check).
@@ -6959,7 +6981,7 @@ function postJsonNoAuth(url: string, body: unknown, opts: any = {}) {
 const nativeAccessTokenCoordinator: ReturnType<typeof createNativeAccessTokenCoordinator> =
   createNativeAccessTokenCoordinator(
     createNativeTokenCoordinatorDeps({
-      commitRefresh: _nativeTokenCache.commitRefresh,
+      commitRefresh: _commitNativeTokenRefresh,
       clearTokens: _clearNativeTokens,
       loadTokens: _loadNativeTokens,
       normalizeBaseUrl: normalizeRemoteBaseUrl,
@@ -7760,6 +7782,7 @@ function readDesktopConnectionConfig() {
 
 function writeDesktopConnectionConfig(config) {
   writeConnectionConfigFile(DESKTOP_CONNECTION_CONFIG_PATH, config)
+  bumpRosterEnumerationRevision()
   connectionConfigCache = config
   connectionConfigCacheMtime = fs.statSync(DESKTOP_CONNECTION_CONFIG_PATH).mtimeMs
 }
@@ -7798,6 +7821,8 @@ function writeDesktopConnectionsRegistry(...args: Parameters<typeof gatewayConne
   const snapshots = gatewayConnectionsStore.write(...args)
   // A remove or re-point drops that entry's sign-in on disk; the URL-keyed cache follows.
   _nativeTokenCache.forgetMemory()
+  _nativeTokenRevision += 1
+  bumpRosterEnumerationRevision()
   return snapshots
 }
 
@@ -9362,6 +9387,7 @@ function invalidatePrimaryConnection() {
 // startHermes() spawns fresh instead of racing the dying one. Shared by the
 // connection-config and profile switch flows.
 async function teardownPrimaryBackendAndWait({ soft = false }: { soft?: boolean } = {}): Promise<void> {
+  bumpRosterEnumerationRevision()
   const stopping = backendConnectionState.stopProcess(localBackendLifecycle.stop)
 
   if (soft) {
@@ -10538,6 +10564,7 @@ async function restartAttachedLocalGateway(profile: string): Promise<void> {
 // funnels through here so the verb stays in one place.
 async function stopPoolBackend(profile: string) {
   backendPool.delete(profile)
+  bumpRosterEnumerationRevision()
 }
 
 // Profile delete/rename also drops a per-profile SSH remote's tunnel/server
@@ -10560,6 +10587,7 @@ async function teardownPoolBackendAndWait(profile) {
 
 async function stopAllPoolBackends() {
   backendPool.clear()
+  bumpRosterEnumerationRevision()
 }
 
 /**
@@ -13773,6 +13801,9 @@ async function probeSshProfileInventory(connection) {
     return
   }
 
+  const capturedCacheGeneration = rosterEnumerationCache.getGeneration()
+  const capturedConnGeneration = connectionCacheGeneration(connection.id)
+
   const ssh = createSshProbeConnection(
     { host: sshConfig.host, user: sshConfig.user, port: sshConfig.port, keyPath: sshConfig.keyPath },
     { rememberLog: sshRememberLog, sshBinary: desktopSshBinary(), ...desktopSshBudgets }
@@ -13781,17 +13812,22 @@ async function probeSshProfileInventory(connection) {
   try {
     const platform = await ssh.open().then(() => detectRemotePlatform(ssh, sshConfig.remoteHermesPath || ''))
     const profiles = await remoteLifecycle.listRemoteHermesProfiles(ssh, platform)
-
-    if (profiles.length > 0) {
-      sshRosterCache.set(connection.id, profiles)
-    }
-
     // Backend identity, on the session we already have open: without it an ssh connection has no
     // install id at all, so two addresses for one machine never collapse into one roster row
     // (#88828 wired this for remote/local only, through /api/status).
-    connectionInstallIds.set(connection.id, {
-      id: await remoteLifecycle.readRemoteInstallId(ssh, platform),
-      ts: Date.now()
+    const installId = await remoteLifecycle.readRemoteInstallId(ssh, platform)
+
+    // Guard write-back with BOTH cache generation and current registry target
+    // identity so a stale late SSH probe after a connection remove/re-point can
+    // NEVER overwrite the updated connection's `profiles` or `installId`.
+    commitSshProbeInventory({
+      capturedCacheGeneration,
+      capturedConnGeneration,
+      connection,
+      currentCacheGeneration: rosterEnumerationCache.getGeneration(),
+      currentConnection: readDesktopConnectionsRegistry().connections.find((c: { id: string }) => c.id === connection.id),
+      installId,
+      profiles
     })
   } catch (error: any) {
     sshRememberLog(`[ssh] profile inventory failed for ${connection.id}: ${error?.message || error}`)
@@ -13816,7 +13852,7 @@ const rosterSourceDeferred = async connection =>
     cloud: () => hermesCloud.machines.shouldDeferRoster(connection)
   })[rosterSourceKind(connection)]?.() ?? false
 
-async function enumerateRegistryAgentSources(registry = readAvailableConnections()) {
+async function enumerateRegistryAgentSourcesUncached(registry = readAvailableConnections()) {
   // One dead source must not wedge the whole roster: ensureRegistryBackend on
   // an unreachable remote can block up to the 45s readiness timeout, and the
   // Bot Mode poll runs every 5s — each poll queued behind the dead dial, so
@@ -13824,9 +13860,12 @@ async function enumerateRegistryAgentSources(registry = readAvailableConnections
   // hung >30s in live repro). Bound each source's enumeration; a timeout is
   // reported like any other unreachable source and retried on the next poll.
 
+  const capturedCacheGeneration = rosterEnumerationCache.getGeneration()
+
   return withoutInteractiveOauthLogin(() =>
     Promise.all(
       registry.connections.map(async connection => {
+        const capturedConnGeneration = connectionCacheGeneration(connection.id)
         let sourceFailureDetail = ''
 
         let raw: {
@@ -13935,7 +13974,17 @@ async function enumerateRegistryAgentSources(registry = readAvailableConnections
           rememberLog(`[fleet-roster] ${connection.id}: connection recovered`)
         }
 
-        if (raw.profiles && raw.profiles.length > 0) {
+        if (
+          raw.profiles &&
+          raw.profiles.length > 0 &&
+          rosterEnumerationCache.getGeneration() === capturedCacheGeneration &&
+          connectionCacheGeneration(connection.id) === capturedConnGeneration &&
+          (connection.kind !== 'ssh' ||
+            sameSshProbeTarget(
+              connection,
+              readDesktopConnectionsRegistry().connections.find((c: { id: string }) => c.id === connection.id)
+            ))
+        ) {
           sshRosterCache.set(connection.id, raw.profiles)
         }
 
@@ -13951,6 +14000,28 @@ async function enumerateRegistryAgentSources(registry = readAvailableConnections
       })
     )
   )
+}
+
+// Coalesce concurrent / same-tick roster enumerations (hermes:plugin-profile-routes +
+// hermes:agents:roster on every 5s Bot Mode poll) into a single GET /api/profiles.
+let rosterEnumerationRevision = 0
+
+function invalidateRosterEnumerationCache(): void {
+  rosterEnumerationCache.invalidate()
+}
+
+function bumpRosterEnumerationRevision(): void {
+  rosterEnumerationRevision += 1
+  invalidateRosterEnumerationCache()
+}
+
+const rosterEnumerationCache = createRosterEnumerationCache(enumerateRegistryAgentSourcesUncached, {
+  revision: () => `${rosterEnumerationRevision}:${connectionConfigCacheMtime ?? ''}:${_nativeTokenRevision}`,
+  ttlMs: 2_000
+})
+
+function enumerateRegistryAgentSources(registry = readAvailableConnections()) {
+  return rosterEnumerationCache.run(registry)
 }
 
 ipcMain.handle('hermes:agents:roster', async () => {
@@ -14544,17 +14615,18 @@ async function interceptSessionRequestForRemote(request, registryConnectionId = 
     return mergeRemoteProfileSessions(searchParams, remoteProfiles, registrySources, registryConnectionId)
   }
 
-  // Batched sidebar slices. With no remote profiles the local batched endpoint
-  // (one DB open per profile) serves it directly — take the fast path. When
-  // remotes exist, fan the three slices back out to the per-slice
-  // /api/profiles/sessions path (which already merges remote rows correctly) and
-  // reassemble; local profiles fall back to three primary reads there, but
-  // remote correctness is preserved.
+  // Batched sidebar slices. When every profile lives on ONE backend (local fast
+  // path, or single global remote with no per-profile remote overrides and no
+  // multi-host registry fan-out), let the single batched
+  // /api/profiles/sessions/sidebar request pass directly through instead of
+  // un-batching into three separate /api/profiles/sessions calls. Only fan out
+  // and reassemble when multiple distinct backends must be merged.
   if (method === 'GET' && pathname === '/api/profiles/sessions/sidebar') {
     const remoteProfiles = configuredRemoteProfileNames()
+    const isGlobalRemote = globalRemoteActive()
 
     const registrySources = await pooledRegistrySessionSources(
-      shouldIncludeLocalRegistrySessionSource(registryConnectionId, !globalRemoteActive())
+      shouldIncludeLocalRegistrySessionSource(registryConnectionId, !isGlobalRemote)
     )
 
     if (remoteProfiles.length === 0 && registrySources.length === 0) {
@@ -14562,8 +14634,63 @@ async function interceptSessionRequestForRemote(request, registryConnectionId = 
     }
 
     if (
-      !hasPinnedRegistrySessionSource(registryConnectionId, request?.profile, registrySources, !globalRemoteActive())
+      !hasPinnedRegistrySessionSource(registryConnectionId, request?.profile, registrySources, !isGlobalRemote)
     ) {
+      return undefined
+    }
+
+    const registry = readDesktopConnectionsRegistry()
+    const isSingleGlobalRemoteCandidate =
+      isGlobalRemote && remoteProfiles.length === 0 && registrySources.length === 1
+    const effectivePrimaryDescriptor = isSingleGlobalRemoteCandidate
+      ? await globalRemoteSessions.aggregateBackend().catch(() => null)
+      : null
+    const primaryBackendId = isSingleGlobalRemoteCandidate ? await primaryBackendInstallId() : undefined
+    const effectivePrimaryConnectionId = isSingleGlobalRemoteCandidate
+      ? String((effectivePrimaryDescriptor as { connectionId?: string } | null)?.connectionId ?? '').trim() ||
+        undefined
+      : undefined
+    const effectivePrimaryEndpointKey = isSingleGlobalRemoteCandidate
+      ? sidebarBackendEndpointKey(effectivePrimaryDescriptor)
+      : undefined
+
+    if (
+      canPassthroughBatchedSidebarRequest({
+        effectivePrimaryConnectionId,
+        effectivePrimaryEndpointKey,
+        globalRemote: isGlobalRemote,
+        isAllProfiles: isAllProfilesSessionListRequest(method, request.path),
+        primaryBackendId,
+        primaryConnectionId: registry.primary,
+        registryConnectionId,
+        registrySources,
+        remoteProfiles
+      })
+    ) {
+      // Pinned to that single remote source: dispatchRegistryApiRequest sends
+      // the single batched sidebar request directly and withUncoveredConnections
+      // already excludes registryConnectionId.
+      if (registryConnectionId) {
+        return undefined
+      }
+
+      // Unpinned global-remote primary: issue ONE batched request directly to
+      // the global remote backend, tag rows with its connectionId, and attach
+      // `uncovered_connections` ONLY to all-profiles slices via
+      // `withUncoveredConnections` (never to a single named-profile slice).
+      const onlySource = registrySources[0]
+      const descriptor = onlySource?.backends?.[0]?.descriptor
+
+      if (descriptor) {
+        const batched = await fetchJsonForBackend(descriptor, request.path, {
+          timeoutMs: resolveTimeoutMs(request?.timeoutMs, DEFAULT_FETCH_TIMEOUT_MS)
+        })
+
+        const tagged = tagRegistrySessionResponse(request.path, batched, onlySource.connectionId)
+
+        return withUncoveredConnections(request, tagged, registry.connections, onlySource.connectionId)
+      }
+
       return undefined
     }
 
@@ -15929,6 +16056,7 @@ registerMachineUiPreferences(HERMES_HOME, snapshot => {
 // Another writer (the Webapp) changed the shared list: same teardown as a local save/remove.
 gatewayConnectionsStore.watch({
   onRegistry: async (changes, { after, before }) => {
+    bumpRosterEnumerationRevision()
     const primaryGone = keepLightPrimary(before, after)
     if (changes.some(change => change.reason === 'removed')) {
       forgetDesktopGlobalRouteIfRemoved()
@@ -15950,7 +16078,11 @@ gatewayConnectionsStore.watch({
       broadcastConnectionsChanged(change)
     }
   },
-  onTokens: () => _nativeTokenCache.forgetMemory()
+  onTokens: () => {
+    _nativeTokenCache.forgetMemory()
+    _nativeTokenRevision += 1
+    bumpRosterEnumerationRevision()
+  }
 })
 
 // Renderer error toasts (notifyError): the toast shows the summarized copy,

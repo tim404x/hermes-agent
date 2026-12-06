@@ -15,7 +15,6 @@ hop before the batch is authorized.
 """
 from __future__ import annotations
 
-import asyncio
 from dataclasses import asdict, dataclass
 
 from gateway.session_contract import SessionHandle, SessionRef
@@ -111,6 +110,7 @@ def _mounts(authority, chunk, read):
 
 async def live_entries(authority, actor) -> list[LiveEntry]:
     """Every live session *actor* may read, with its handle, picker row and closed-and-unviewed verdict."""
+    from gateway.read_executor import read_to_thread
     from gateway.session_history_mount import LISTED_BINDINGS
     from gateway.session_local_close import closed_idle_unviewed
     from gateway.session_persistence import authority_persistence
@@ -123,7 +123,7 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
         # A retired authority skips the read: ``authorize`` refuses it (``runtime_retired``) as before. A
         # session mounted during a hop is read in the next one, so no binding is read on the loop.
         while not authority.retired and (mounts := _mounts(authority, chunk, bindings)):
-            bindings |= await asyncio.to_thread(store.bindings.history_bindings, mounts)
+            bindings |= await read_to_thread(store.bindings.history_bindings, mounts)
             if authority.retiring or authority.retired:
                 return []
         token = LISTED_BINDINGS.set(bindings)
@@ -134,14 +134,14 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
         if not batch:
             continue
         lives = {sid: authority.sessions[sid] for sid in batch}
-        rows, pending, shown, masked_by_sid = await asyncio.to_thread(_read_batch, store, lives)
+        rows, pending, shown, masked_by_sid = await read_to_thread(_read_batch, store, lives)
         if authority.retiring or authority.retired:
             return []  # parked or unserved during the read: nothing here is this profile's to list any more
         # Retired and restored anew during the read: mask by the new entry's stream, as before the hop.
         renewed = {sid: live for sid in batch
                    if (live := authority.sessions.get(sid)) is not None and live is not lives[sid]}
         if renewed:
-            masked_by_sid |= await asyncio.to_thread(_masks, renewed, pending, shown)
+            masked_by_sid |= await read_to_thread(_masks, renewed, pending, shown)
             if authority.retiring or authority.retired:
                 return []
             lives |= renewed

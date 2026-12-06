@@ -401,13 +401,17 @@ class TestOptimizeFts:
         create_session(db, session_id="s1", source="cli")
         for i in range(3):
             append_message(db, session_id="s1", role="user", content=f"needle {i}")
+        assert db.flush_maintenance() is True
         assert calls == []  # Four successful writes are below the boundary.
         append_message(db, session_id="s1", role="user", content="needle 3")
+        assert db.flush_maintenance() is True
         assert calls == [500]  # The fifth write gets the production page budget.
         for i in range(4, 8):
             append_message(db, session_id="s1", role="user", content=f"needle {i}")
+        assert db.flush_maintenance() is True
         assert calls == [500]
         append_message(db, session_id="s1", role="user", content="needle 8")
+        assert db.flush_maintenance() is True
         assert calls == [500, 500]  # The tenth write is the next boundary.
         assert len(search_messages(db, "needle")) == 9
 
