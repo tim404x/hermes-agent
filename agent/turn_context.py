@@ -1464,17 +1464,20 @@ def build_turn_context(
     plugin_user_context = _merge_gateway_notes(
         agent, messages, current_turn_user_idx, plugin_user_context, spoken_reply_note
     )
+    _t_skills_delta_end = time.monotonic()
 
     _bind_interrupt_scope(agent, ra)
     # A vetoed prompt never leaves the host: no external-memory prefetch, no titling call.
     ext_prefetch_cache = "" if plugin_block_message else _memory_turn_start_and_prefetch(
         agent, original_user_message, turn_author, previous_user_message)
+    _t_memory_end = time.monotonic()
 
     # Title the session now: titling depends only on the user's ask (before any injected
     # context lands on list content), so it runs concurrently with the turn. Daemon thread,
     # no-op once titled; it ensures the session row itself.
     if not plugin_block_message:
         _maybe_title_session_at_turn_start(agent, messages, title_user_message)
+    _t_title_end = time.monotonic()
 
     # Sidecar skipped for codex_app_server/MoA; list content carries its context as a part in every mode.
     if 0 <= current_turn_user_idx < len(messages) and messages[current_turn_user_idx].get("role") == "user":
@@ -1495,14 +1498,20 @@ def build_turn_context(
     _persist_turn_start(agent, messages, conversation_history, pending_cli_message)
     _t_ctx_end = time.monotonic()
     logger.info(
-        "turn_context timing: session=%s total_ms=%.1f prompt_ms=%.1f session_row_ms=%.1f "
-        "hooks_ms=%.1f compact_ms=%.1f persist_ms=%.1f",
+        "turn_context timing: session=%s total_ms=%.1f pre_prompt_ms=%.1f prompt_ms=%.1f "
+        "session_row_ms=%.1f hooks_ms=%.1f compact_ms=%.1f skills_delta_ms=%.1f "
+        "memory_ms=%.1f title_ms=%.1f sidecar_ms=%.1f persist_ms=%.1f",
         agent.session_id or "none",
         (_t_ctx_end - _t_ctx_start) * 1000.0,
+        (_t_prompt_start - _t_ctx_start) * 1000.0,
         (_t_prompt_end - _t_prompt_start) * 1000.0,
         (_t_row_end - _t_prompt_end) * 1000.0,
         (_t_hooks_end - _t_row_end) * 1000.0,
         (_t_compact_end - _t_hooks_end) * 1000.0,
+        (_t_skills_delta_end - _t_compact_end) * 1000.0,
+        (_t_memory_end - _t_skills_delta_end) * 1000.0,
+        (_t_title_end - _t_memory_end) * 1000.0,
+        (_t_persist_start - _t_title_end) * 1000.0,
         (_t_ctx_end - _t_persist_start) * 1000.0,
     )
 

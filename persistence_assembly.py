@@ -45,6 +45,7 @@ __all__ = [
     "store_schema_version",
     "transcript_write_patience_s",
     "watcher_probe_data_version",
+    "watcher_room_change_rows",
     "watcher_session_change_digests",
 ]
 
@@ -83,6 +84,18 @@ def watcher_probe_data_version(db_path: Path, identity: tuple[int, int]) -> Opti
     from persistence.sqlite.housekeeping.maintenance import watcher_probe_data_version as _probe
 
     return _probe(db_path, identity)
+
+
+def watcher_room_change_rows(
+    db_path: Path,
+    identity: tuple[int, int],
+    *,
+    statuses: Optional[tuple[str, ...]] = None,
+) -> Optional[dict]:
+    """Read hosted-room change rows on the tracked read-only watcher reader for *db_path*."""
+    from persistence.sqlite.housekeeping.maintenance import watcher_room_change_rows as _read
+
+    return _read(db_path, identity, statuses=statuses)
 
 
 def watcher_session_change_digests(

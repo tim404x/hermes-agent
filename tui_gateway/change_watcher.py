@@ -925,12 +925,22 @@ def _bot_relay_outbox_sig():
 
 def _room_rows_sig(target, placement, _path, _mtime) -> tuple[dict, bool]:
     """Per live room in one store: what ``groups.log`` and ``groups.state`` read from it. ``target`` is a live
-    store handle, or the ``state.db`` a read-only handle opens."""
+    store handle, or the ``state.db`` a read-only handle opens. ``_path`` is always the exact file being
+    watched (which for ``placement == "shared"`` is the shared room DB, NOT the profile ``state.db``)."""
     from gateway.hosted_room_driver import room_change_rows
     if not isinstance(target, Path):
         return room_change_rows(target, placement=placement), False
-    from persistence_assembly import open_persistence_reader
+    from persistence_assembly import open_persistence_reader, watcher_room_change_rows
 
+    watched_db = _path if isinstance(_path, Path) else target
+    identity = _db_identity(watched_db)
+    if identity is not None:
+        try:
+            rows = watcher_room_change_rows(watched_db, identity)
+            if rows is not None:
+                return rows, False
+        except Exception:
+            pass
     with open_persistence_reader(target) as persistence:
         return room_change_rows(persistence, placement=placement), False
 

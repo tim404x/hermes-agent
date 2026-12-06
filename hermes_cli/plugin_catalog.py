@@ -415,11 +415,47 @@ def resolved_removed_entries() -> list[RemovedEntry]:
     return load_removed_list() + live_removed_list()
 
 
+_REMOVED_CACHE_LOCK = threading.Lock()
+# (removed_yaml_path, live_cache_path) -> (combined_stat_sig, entries_tuple)
+_CACHED_REMOVED_ENTRIES: dict[tuple[str, str], tuple[tuple, tuple[RemovedEntry, ...]]] = {}
+
+
+def _file_stat_sig(path: Path) -> tuple | None:
+    try:
+        st = path.stat()
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def cached_removed_entries() -> list[RemovedEntry]:
     """In-tree list UNION the last fetched live copy, with NO network round-trip — for the load-time and
-    ``enable`` checks that run in every process and must never block on a dead catalog host."""
-    cached = _stale_live_cache(_live_cache_path()) or {}
-    return load_removed_list() + _removed_from_list(cached.get("removed"))
+    ``enable`` checks that run in every process and must never block on a dead catalog host.
+
+    Stat-cached across BOTH bundled ``removed.yaml`` and live ``plugin-catalog.json`` (including
+    inode + ctime so atomic/mtime-preserving replacements invalidate immediately). Transient
+    failed reads of an existing live file are never cached."""
+    removed_path = get_catalog_dir() / "removed.yaml"
+    cache_path = _live_cache_path()
+    key = (str(removed_path), str(cache_path))
+    removed_sig = _file_stat_sig(removed_path)
+    live_sig = _file_stat_sig(cache_path)
+    combined_sig = (removed_sig, live_sig)
+    with _REMOVED_CACHE_LOCK:
+        hit = _CACHED_REMOVED_ENTRIES.get(key)
+        if hit is not None and hit[0] == combined_sig:
+            return list(hit[1])
+    live_data = _stale_live_cache(cache_path)
+    # If the live cache file exists on disk but failed to read/parse transiently, do not pin
+    # an incomplete recall list in memory.
+    can_cache = not (live_sig is not None and live_data is None)
+    entries = tuple(load_removed_list() + _removed_from_list((live_data or {}).get("removed")))
+    if can_cache:
+        with _REMOVED_CACHE_LOCK:
+            if len(_CACHED_REMOVED_ENTRIES) > 16:
+                _CACHED_REMOVED_ENTRIES.clear()
+            _CACHED_REMOVED_ENTRIES[key] = (combined_sig, entries)
+    return list(entries)
 
 
 def match_removed(

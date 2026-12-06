@@ -1576,16 +1576,18 @@ def task_graph_contexts(conn: sqlite3.Connection, task_ids: Iterable[str]) -> di
     if not ordered_ids:
         return contexts
 
-    placeholders = ",".join("?" for _ in ordered_ids)
-    for bucket, own, other in (("parents", "child_id", "parent_id"), ("children", "parent_id", "child_id")):
-        for row in conn.execute(
-            f"SELECT l.{own} AS owner_id, t.id, t.title, t.status "
-            f"FROM task_links l JOIN tasks t ON t.id = l.{other} "
-            f"WHERE l.{own} IN ({placeholders}) ORDER BY l.{own}, t.id", tuple(ordered_ids),
-        ).fetchall():
-            contexts[row["owner_id"]][bucket].append(
-                {"id": row["id"], "title": row["title"], "status": row["status"]}
-            )
+    for start in range(0, len(ordered_ids), 400):
+        chunk = ordered_ids[start:start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        for bucket, own, other in (("parents", "child_id", "parent_id"), ("children", "parent_id", "child_id")):
+            for row in conn.execute(
+                f"SELECT l.{own} AS owner_id, t.id, t.title, t.status "
+                f"FROM task_links l JOIN tasks t ON t.id = l.{other} "
+                f"WHERE l.{own} IN ({placeholders}) ORDER BY l.{own}, t.id", tuple(chunk),
+            ).fetchall():
+                contexts[row["owner_id"]][bucket].append(
+                    {"id": row["id"], "title": row["title"], "status": row["status"]}
+                )
     return contexts
 
 
@@ -4059,44 +4061,54 @@ def latest_summary(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
 
 
 def latest_summaries(conn: sqlite3.Connection, task_ids: Iterable[str]) -> dict[str, str]:
-    """``{task_id: newest non-empty run summary}`` in one query (window function,
-    SQLite >= 3.25); tasks without a summary are omitted."""
+    """``{task_id: newest non-empty run summary}`` in chunked window-function queries
+    (SQLite >= 3.25); tasks without a summary are omitted."""
     ids = list(task_ids)
     if not ids:
         return {}
-    placeholders = ",".join("?" for _ in ids)
-    rows = conn.execute(
-        f"""
-        SELECT task_id, summary FROM (
-            SELECT task_id, summary,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY task_id
-                       ORDER BY COALESCE(ended_at, started_at) DESC, id DESC
-                   ) AS rn
-              FROM task_runs
-             WHERE task_id IN ({placeholders})
-               AND summary IS NOT NULL AND summary != ''
-        ) WHERE rn = 1
-        """,
-        ids,
-    ).fetchall()
-    return {r["task_id"]: r["summary"] for r in rows}
+    out: dict[str, str] = {}
+    for start in range(0, len(ids), 400):
+        chunk = ids[start:start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT task_id, summary FROM (
+                SELECT task_id, summary,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY task_id
+                           ORDER BY COALESCE(ended_at, started_at) DESC, id DESC
+                       ) AS rn
+                  FROM task_runs
+                 WHERE task_id IN ({placeholders})
+                   AND summary IS NOT NULL AND summary != ''
+            ) WHERE rn = 1
+            """,
+            chunk,
+        ).fetchall()
+        for r in rows:
+            out[r["task_id"]] = r["summary"]
+    return out
 
 
 def current_run_started_ats(conn: sqlite3.Connection, task_ids: Iterable[str]) -> dict[str, int]:
     """``{task_id: started_at of the run ``tasks.current_run_id`` points at}``
-    in one query; tasks with no active run (NULL or dangling pointer) are omitted."""
+    in chunked queries; tasks with no active run (NULL or dangling pointer) are omitted."""
     ids = list(task_ids)
     if not ids:
         return {}
-    placeholders = ",".join("?" for _ in ids)
-    rows = conn.execute(
-        "SELECT t.id AS task_id, r.started_at AS started_at FROM tasks t "
-        "JOIN task_runs r ON r.id = t.current_run_id "
-        f"WHERE t.id IN ({placeholders})",
-        ids,
-    ).fetchall()
-    return {r["task_id"]: r["started_at"] for r in rows}
+    out: dict[str, int] = {}
+    for start in range(0, len(ids), 400):
+        chunk = ids[start:start + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            "SELECT t.id AS task_id, r.started_at AS started_at FROM tasks t "
+            "JOIN task_runs r ON r.id = t.current_run_id "
+            f"WHERE t.id IN ({placeholders})",
+            chunk,
+        ).fetchall()
+        for r in rows:
+            out[r["task_id"]] = r["started_at"]
+    return out
 
 
 # --- Split modules (imported at the tail: they import this module as ``_kb``) ---

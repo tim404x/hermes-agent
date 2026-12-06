@@ -1214,7 +1214,7 @@ def _skill_should_show(
 
 def _plugin_skill_prompt_rows(
     disabled: set[str], available_tools: set[str] | None, available_toolsets: set[str] | None,
-    session_platform: str | None,
+    session_platform: str | None, *, allow_plugin_discovery: bool = True,
 ) -> list[tuple[str, str]]:
     """``(qualified_name, description)`` for every skill registered by an ENABLED plugin
     (``ctx.register_skill``), filtered through the same offer-time gates as on-disk skills.
@@ -1224,9 +1224,16 @@ def _plugin_skill_prompt_rows(
     or unloading a plugin removes its registry entries, so enablement gating is inherent."""
     rows: list[tuple[str, str]] = []
     try:
-        from hermes_cli.plugins import discover_plugins, get_plugin_manager
-        discover_plugins()  # idempotent; joins an in-flight discovery (same call skills_list makes)
-        for meta in get_plugin_manager().list_plugin_skill_metadata():
+        from hermes_cli.plugins import discover_plugins, get_plugin_manager, start_background_plugin_discovery
+        manager = get_plugin_manager()
+        if allow_plugin_discovery:
+            discover_plugins()  # idempotent; joins an in-flight discovery (same call skills_list makes)
+        elif not getattr(manager, "_discovery_completed", False):
+            # Non-blocking path (turn-start skills-index delta check): warm in background
+            # instead of stalling the resumed turn prologue for ~2-3s of cold plugin loading.
+            start_background_plugin_discovery()
+            return rows
+        for meta in manager.list_plugin_skill_metadata():
             name = str(meta.get("name") or "")
             if not name or name in disabled:
                 continue
@@ -1259,6 +1266,7 @@ def _current_session_platform_hint() -> str:
 def build_skills_system_prompt(
     available_tools: set[str] | None = None, available_toolsets: set[str] | None = None,
     compact_categories: frozenset[str] | None = None, skills_dir_override: Path | None = None,
+    *, allow_plugin_discovery: bool = True,
 ) -> str:
     """Compact skill index for the system prompt.
 
@@ -1286,7 +1294,8 @@ def build_skills_system_prompt(
         if not skills_dir.exists() and not extra_roots:
             return ""
         return _build_skills_system_prompt_inner(
-            skills_dir, extra_roots, available_tools, available_toolsets, compact_categories)
+            skills_dir, extra_roots, available_tools, available_toolsets, compact_categories,
+            allow_plugin_discovery=allow_plugin_discovery)
     finally:
         if _home_token is not None:
             reset_hermes_home_override(_home_token)
@@ -1394,13 +1403,17 @@ def _oneshot_prompt_variant() -> bool:
 def _build_skills_system_prompt_inner(
     skills_dir: Path, extra_roots: list[tuple[int, Path]], available_tools: set[str] | None,
     available_toolsets: set[str] | None, compact_categories: frozenset[str] | None,
+    *, allow_plugin_discovery: bool = True,
 ) -> str:
     # The resolved platform is part of the key: per-platform disabled-skill lists need distinct cache entries.
     _platform_hint = _current_session_platform_hint()
     disabled = get_disabled_skill_names(_platform_hint or None)
     # Plugin-registered skills (ctx.register_skill) are registry state, not files under any scanned
     # root — the snapshot manifest can't see them change, so they participate in the cache key.
-    plugin_rows = _plugin_skill_prompt_rows(disabled, available_tools, available_toolsets, _platform_hint or None)
+    plugin_rows = _plugin_skill_prompt_rows(
+        disabled, available_tools, available_toolsets, _platform_hint or None,
+        allow_plugin_discovery=allow_plugin_discovery,
+    )
     # Skill files are part of the key: another process (a hub install in a second terminal, the curator
     # inside the gateway, a git pull of an external dir) never clears this process's LRU, so a key of
     # config alone served the pre-change index to every running session until restart (#92313).

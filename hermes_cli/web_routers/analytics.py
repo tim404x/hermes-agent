@@ -5,6 +5,7 @@ Extracted from ``hermes_cli.web_server``; app state and helpers are late-bound t
 """
 
 import asyncio
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -77,8 +78,54 @@ async def update_config_raw(body: RawConfigUpdate, profile: Optional[str] = None
         return await asyncio.to_thread(_run)
 
 
+_USAGE_ANALYTICS_LOCK = threading.Lock()
+# (db_path_str, days) -> (build_started_at, built_at_monotonic, file_id, stat_sig, payload)
+_USAGE_ANALYTICS_CACHE: dict[tuple[str, int], tuple[float, float, tuple | None, tuple | None, dict]] = {}
+_USAGE_ANALYTICS_TTL_SECONDS = 30.0
+_USAGE_ANALYTICS_LARGE_DB_BYTES = 50 * 1024 * 1024
+
+
+def _usage_db_stat(db_path) -> tuple[int | None, tuple | None, tuple | None]:
+    if not db_path:
+        return None, None, None
+    try:
+        st = db_path.stat()
+        wal_path = db_path.with_name(f"{db_path.name}-wal")
+        try:
+            wst = wal_path.stat()
+            wal_sig = (wst.st_mtime_ns, wst.st_size)
+        except OSError:
+            wal_sig = None
+        file_id = (st.st_dev, st.st_ino)
+        return st.st_size, file_id, (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, wal_sig)
+    except OSError:
+        return None, None, None
+
+
 def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
     from agent.insights import InsightsEngine
+
+    db_path = _session_db_path_for_profile(profile)
+    db_size, file_id, stat_sig = _usage_db_stat(db_path)
+    cache_key = (str(db_path) if db_path else f"profile:{profile or 'default'}", int(days))
+    build_started_at = time.monotonic()
+    with _USAGE_ANALYTICS_LOCK:
+        cached = _USAGE_ANALYTICS_CACHE.get(cache_key)
+        if cached is not None:
+            age = build_started_at - cached[1]
+            # Small/test DBs require exact stat match; large production DBs reuse a 30s TTL
+            # snapshot ONLY while file identity (st_dev, st_ino) is unchanged (restoring/replacing
+            # the DB file invalidates immediately).
+            if age < _USAGE_ANALYTICS_TTL_SECONDS and (
+                cached[3] == stat_sig
+                or (
+                    db_size is not None
+                    and db_size >= _USAGE_ANALYTICS_LARGE_DB_BYTES
+                    and file_id is not None
+                    and cached[2] == file_id
+                )
+            ):
+                return cached[4]
 
     persistence = _open_session_db_for_profile(profile, read_only=True)
     try:
@@ -99,7 +146,7 @@ def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
         totals = analytics.session_usage_totals(started_after=cutoff)
         usage = InsightsEngine(None, persistence=persistence).get_usage_breakdown(days=days)
 
-        return {
+        result = {
             "daily": daily,
             "by_model": by_model,
             "by_task": _aux_task_summary(aux_rows),  # "what is compression costing me"
@@ -108,6 +155,14 @@ def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
             "skills": usage["skills"],
             "tools": usage["tools"],  # per-tool-name counts; desktop aggregates per toolset
         }
+        with _USAGE_ANALYTICS_LOCK:
+            if len(_USAGE_ANALYTICS_CACHE) > 24:
+                _USAGE_ANALYTICS_CACHE.clear()
+            existing = _USAGE_ANALYTICS_CACHE.get(cache_key)
+            # Never let a slower, older concurrent builder overwrite a newer snapshot.
+            if existing is None or existing[0] <= build_started_at:
+                _USAGE_ANALYTICS_CACHE[cache_key] = (build_started_at, time.monotonic(), file_id, stat_sig, result)
+        return result
     finally:
         persistence.close()
 

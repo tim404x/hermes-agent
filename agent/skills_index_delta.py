@@ -99,6 +99,27 @@ def _announced(conversation_history: Any) -> _Delta:
     return frozenset(), frozenset()
 
 
+def _agent_plugins_discovered(agent: Any) -> bool:
+    """Whether the plugin manager for ``agent``'s profile home has COMPLETED discovery."""
+    try:
+        from agent.system_prompt import _agent_skills_dir
+        from hermes_cli.plugins import get_plugin_manager
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        skills_dir = _agent_skills_dir(agent)
+        token = set_hermes_home_override(str(skills_dir.parent)) if skills_dir is not None else None
+        try:
+            mgr = get_plugin_manager()
+            # Check _discovery_completed (set AFTER all plugins register) rather than
+            # _discovered (which flips up-front as a re-entrancy guard).
+            return bool(getattr(mgr, "_discovery_completed", False))
+        finally:
+            if token is not None:
+                reset_hermes_home_override(token)
+    except Exception:
+        return True
+
+
 def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) -> bool:
     """Stage a one-shot note when the skills this session can load differ from ``prompt``'s index
     by something the model has not been told yet. Returns whether it staged.
@@ -112,23 +133,43 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) 
     stored = index_entries(prompt)
     if not stored:
         return False
+    plugins_ready = _agent_plugins_discovered(agent)
     try:
         from agent.system_prompt import _skills_prompt
-        current = index_entries(_skills_prompt(agent))
+        # Never block a resumed turn for ~2.6s on cold synchronous plugin discovery just to
+        # diff the skills index; if the profile's plugin manager has not finished discovery yet,
+        # _plugin_skill_prompt_rows starts background discovery and we defer plugin-qualified
+        # comparisons until completion.
+        rendered = _skills_prompt(agent, allow_plugin_discovery=False)
+        if not rendered:
+            return False
+        current = index_entries(rendered)
     except Exception:
         logger.debug("skills index delta: current index unavailable", exc_info=True)
         return False
     told = getattr(agent, "_skills_index_told", None)
     key = hash(prompt)
     told_added, told_removed = told[1] if isinstance(told, tuple) and told[0] == key else _announced(conversation_history)
+    if not plugins_ready:
+        # Exclude plugin-qualified (``plugin:skill``) names from all sets until discovery
+        # completes so in-flight sweeps never announce false removals or superseding notes.
+        stored_cmp = {k: v for k, v in stored.items() if ":" not in k}
+        current_cmp = {k: v for k, v in current.items() if ":" not in k}
+        told_added_cmp = frozenset(n for n in told_added if ":" not in n)
+        told_removed_cmp = frozenset(n for n in told_removed if ":" not in n)
+    else:
+        stored_cmp, current_cmp = stored, current
+        told_added_cmp, told_removed_cmp = told_added, told_removed
     # What the model believes it can load: the prompt's index as amended by the newest note. A rebuilt
     # prompt (compaction) that now lists what an earlier note announced needs no further note.
-    if (set(stored) | told_added) - told_removed == set(current):
-        agent._skills_index_told = (key, (told_added, told_removed))
+    if (set(stored_cmp) | told_added_cmp) - told_removed_cmp == set(current_cmp):
+        if plugins_ready:
+            agent._skills_index_told = (key, (told_added, told_removed))
         return False
-    added = {name: row for name, row in current.items() if name not in stored}
-    removed = set(stored) - set(current)
-    agent._skills_index_told = (key, (frozenset(added), frozenset(removed)))
+    added = {name: row for name, row in current_cmp.items() if name not in stored_cmp}
+    removed = set(stored_cmp) - set(current_cmp)
+    if plugins_ready:
+        agent._skills_index_told = (key, (frozenset(added), frozenset(removed)))
     agent._skills_index_note = _render(added, removed)
     logger.info(
         "Session %s: skills changed (+%d/-%d) since the system prompt was built; delivering the "

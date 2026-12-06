@@ -503,11 +503,13 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             if env_var_enabled("HERMES_SAFE_MODE"):
                 logger.info("HERMES_SAFE_MODE=1 — plugin discovery skipped")
                 self._discovered = True
+                self._discovery_completed = True
                 return
             # Flag set up front as a re-entrancy guard (register() can trigger discovery again) but
             # reset on failure so a failed scan is NOT cached as "discovered with an empty registry"
             # — callers swallow the exception and would be stranded on the early return above.
             self._discovered = True
+            self._discovery_completed = False
             try:
                 self._discover_and_load_inner()
                 # Now that plugins have had their chance to re-register, dispose the ones whose plugin did
@@ -529,8 +531,10 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
                     # process that never imported providers has nothing stale to reload.
                     if (providers := sys.modules.get("providers")) is not None:
                         providers.refresh_bound_home()
+                self._discovery_completed = True
             except BaseException:
                 self._discovered = False
+                self._discovery_completed = False
                 raise
             loaded_after = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
             reloaded_keys = [
@@ -1017,16 +1021,21 @@ def start_background_plugin_discovery() -> None:
         return
     global _background_discovery_thread
     manager = get_plugin_manager()
-    if manager._discovered:
+    if getattr(manager, "_discovery_completed", False):
         return
+    caller_home = get_hermes_home()
     with _background_discovery_lock:
         if _background_discovery_thread is not None and _background_discovery_thread.is_alive():
             return
 
         def _run() -> None:
             try:
-                manager.discover_and_load()
-                _persist_plugin_toolset_keys()
+                # Preserve the initiating profile's HERMES_HOME context across both discovery
+                # and toolset-key persistence so a profile-scoped resume never overwrites the
+                # default profile's cache file.
+                with _plugin_home_scope(caller_home):
+                    manager.discover_and_load()
+                    _persist_plugin_toolset_keys()
             except Exception:
                 logger.warning("background plugin discovery failed", exc_info=True)
 
