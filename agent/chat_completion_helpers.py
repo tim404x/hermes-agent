@@ -1326,9 +1326,16 @@ def _reasoning_config_for_wire(agent):
         return cfg
     if ephemeral_off:
         cfg = {**(cfg or {}), "enabled": False, "effort": "none"}
+    else:
+        adaptive_override = getattr(agent, "_adaptive_hop_reasoning_override", None)
+        if isinstance(adaptive_override, dict):
+            cfg = adaptive_override
     # What actually went out: the reasoning-rejection rung reads it to tell a rejected
     # disable (drop the disable) from a rejected level (drop the reasoning fields).
     agent._wire_reasoning_config = cfg
+    if isinstance(cfg, dict):
+        from agent.adaptive_effort import record_warm_effort_level
+        record_warm_effort_level(agent, cfg)
     return cfg
 
 

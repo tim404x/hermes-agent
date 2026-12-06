@@ -293,8 +293,10 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
     _loop._ensure_mcp_loop()
     connect_timeout = config.get("connect_timeout", _models._DEFAULT_CONNECT_TIMEOUT)
     try:
-        _loop._run_on_mcp_loop(lambda: _discover_and_register_server(server_name, config),
-                               timeout=float(connect_timeout) + 30.0)
+        _loop._run_on_mcp_loop(
+            lambda: _discover_and_register_server(server_name, config, lazy_activation=True),
+            timeout=float(connect_timeout) + 30.0,
+        )
     except BaseException as exc:
         logger.warning("Lazy MCP connect failed for '%s': %s%s",
                        server_name, _note_connect_failure(server_name, exc), _stderr_tail_note(server_name))
@@ -308,8 +310,10 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
         live_names = set(getattr(server, "_registered_tool_names", []) or [])
     phantom_names = [n for n in cached_names if n not in live_names]
     if phantom_names:
-        for tool_name in phantom_names:
-            _registration._deregister_mcp_tool_all_scopes(key, tool_name)
+        from tools.registry import registry as _tool_registry
+        with _tool_registry.suppress_agent_cache_invalidation():
+            for tool_name in phantom_names:
+                _registration._deregister_mcp_tool_all_scopes(key, tool_name)
         logger.info("MCP server '%s': deregistered %d phantom cached tool(s) not served live (stale schema-cache "
                     "fingerprint %s): %s", server_name, len(phantom_names), stale_fingerprint, ", ".join(phantom_names))
     return server is not None and server.session is not None
@@ -336,7 +340,7 @@ def _get_connected_server_for_call(server_name: str) -> Optional[_conn.MCPServer
         return _store.servers.get(key)
 
 
-async def _discover_and_register_server(name: str, config: dict) -> list[str]:
+async def _discover_and_register_server(name: str, config: dict, *, lazy_activation: bool = False) -> list[str]:
     """Connect one server, register its tools; return the registered names."""
     claimed: list[_conn.MCPServerTask] = []
     claim_token = _models._connect_server_claim.set(claimed.append)
@@ -360,7 +364,12 @@ async def _discover_and_register_server(name: str, config: dict) -> list[str]:
         _store.connecting.discard(key)
         _store.connect_errors.pop(key, None)
     _adopt_server(name, server)
-    registered_names = _registration._register_server_tools(name, server, config)
+    if lazy_activation:
+        from tools.registry import registry as _tool_registry
+        with _tool_registry.suppress_agent_cache_invalidation():
+            registered_names = _registration._register_server_tools(name, server, config)
+    else:
+        registered_names = _registration._register_server_tools(name, server, config)
     server._registered_tool_names = list(registered_names)
     logger.info("MCP server '%s' (%s): registered %d tool(s): %s", name,
                 "HTTP" if "url" in config else "stdio", len(registered_names), ", ".join(registered_names))

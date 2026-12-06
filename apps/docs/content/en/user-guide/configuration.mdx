@@ -2215,6 +2215,23 @@ agent:
 
 The dict form is set by editing `config.yaml` directly: the `/reasoning` menus, `hermes model`, and the dashboard's auxiliary-model pickers only offer the standard ladder (the TUI status and setup wizard still show the custom tier name once it is configured).
 
+#### Adaptive per-hop reasoning effort
+
+When `agent.reasoning_effort` is `high` or `xhigh`, you can opt into `agent.adaptive_effort` to step down reasoning effort on verified trivial Hop-0 status/lookup turns and mechanical read-only tool-continuation hops while preserving full configured effort on planning, coding/writes, comparisons/synthesis, error recovery, external sends, money/legal/security turns, and mid-turn high-stakes steers:
+
+```yaml
+agent:
+  adaptive_effort:
+    enabled: false             # opt-in; set true to enable per-hop step-down
+    min_effort: medium         # hard floor ("medium" default; "low" allowed only for pure read-only hops)
+    readonly_hop_effort: medium # effort on pure read-only continuation hops (clamped >= min_effort)
+    max_complex_read_hops: 4   # max read-only continuation hops stepped down per turn (0 disables hop step-downs)
+```
+
+- `enabled` must be boolean `true` to activate (string values fail closed).
+- `min_effort` and `readonly_hop_effort` never drop below `medium` unless **both** are explicitly set to `low`, and `low` is strictly restricted to pure mechanical read-only tool-continuation hops (never Hop 0, never writes/sends/synthesis, and never when a provider's wire mapping would downgrade below the required floor).
+- `max_complex_read_hops` caps how many consecutive read-only continuation hops in a turn may step down before restoring the full configured effort (`0` disables continuation-hop step-downs while still allowing trivial Hop-0 status turns at `medium`).
+
 :::note
 Model ids contain dots (`claude-opus-4.5`, `qwen3.6:27b`), which `hermes config set` treats as nesting separators. Escape them with a backslash to write the literal key — `hermes config set 'agent.reasoning_overrides.ollama-local/qwen3\.6:27b-q4_k_m' low` — or edit the YAML directly. See [Dots inside key names](../reference/cli-commands.md#dots-inside-key-names).
 :::

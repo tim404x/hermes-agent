@@ -992,6 +992,10 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     from agent.delegation_backends import saved_backend
     from tools.registry import registry as _snapshot_registry
     agent._tool_snapshot_generation, agent._delegation_backend = _snapshot_registry._generation, saved_backend()
+    _acg = getattr(_snapshot_registry, "agent_cache_generation", None)
+    agent._tool_snapshot_agent_cache_generation = (
+        _acg() if callable(_acg) else _snapshot_registry._generation
+    )
     from tools import schemas as tool_schemas
     from agent.oneshot_footprint import agent_is_oneshot
     from tools.toolsets import agent_tool_surface, session_disabled_toolsets, tool_selection_key

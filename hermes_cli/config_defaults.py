@@ -268,6 +268,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Model name (any reasonable spelling) -> effort level; overrides agent.reasoning_effort
         # when the current model matches. Edit in config.yaml (no CLI support: dots in keys).
         "reasoning_overrides": {},
+        # Adaptive per-hop reasoning effort (agent/adaptive_effort.py): steps down configured
+        # high/xhigh effort on mechanical read-only tool-continuation hops and trivial Hop-0
+        # status turns while keeping full effort on planning, writes/edits, errors, sends,
+        # money/legal/security, and final synthesis. Opt-in by default; hard default floor = medium.
+        "adaptive_effort": {
+            "enabled": False,
+            "min_effort": "medium",
+            "readonly_hop_effort": "medium",
+            "max_complex_read_hops": 4,
+        },
         # Stored reasoning is replayed to every provider that can read it by default. This flag
         # only adds the must-echo " " pad on reasoning-less tool-call turns, which DeepSeek,
         # Kimi/Moonshot and Xiaomi MiMo require (auto-detected by provider name/host). Set

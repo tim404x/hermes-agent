@@ -403,8 +403,17 @@ def launch_isolated_worker_service(
         ro_bind_args.extend(["--property", f"BindReadOnlyPaths={proj.bind_spec}"])
 
     no_expand = ["--expand-environment=no"] if _PROBE_NO_EXPAND else []
+    from gateway.systemd_scope import (
+        HERMES_BATCH_SLICE,
+        _DEFAULT_BATCH_CPU_WEIGHT,
+        _DEFAULT_BATCH_IO_WEIGHT,
+        _DEFAULT_BATCH_NICE,
+    )
+    # Unlike transient --scope units, a systemd --user service is started by systemd --user
+    # at nice 0 regardless of the caller's process niceness, so always stamp Nice= on the unit.
     argv = [
         run_bin, "--user", "--quiet",
+        f"--slice={HERMES_BATCH_SLICE}",
         "--unit", unit_name,
         "--service-type=exec",
         "--collect",
@@ -416,6 +425,9 @@ def launch_isolated_worker_service(
         "--property", "TimeoutStopSec=15",
         "--property", "MemoryAccounting=yes",
         "--property", f"MemoryMax={_worker_memory_max_bytes()}",
+        "--property", f"Nice={_DEFAULT_BATCH_NICE}",
+        "--property", f"CPUWeight={_DEFAULT_BATCH_CPU_WEIGHT}",
+        "--property", f"IOWeight={_DEFAULT_BATCH_IO_WEIGHT}",
         *ro_bind_args,
         *no_expand,
         "--", sys.executable, "-IS", str(Path(__file__).with_name('kanban_isolation') / 'clean_exec.py'),

@@ -1766,6 +1766,8 @@ def _run_conversation_turn(
     agent._last_persistence_error_cause = None
     agent._compression_adoption_failed = False
     agent._ephemeral_reasoning_off = False
+    agent._adaptive_hop_reasoning_override = None
+    agent._cached_adaptive_effort_config = None
     agent._auth_pool_refresh_counts = {}
     agent._last_turn_usage = None
 
@@ -1799,7 +1801,18 @@ def _run_conversation_turn(
         s._retry, s.finish_reason, s.response, s.api_kwargs = TurnRetryState(), "stop", None, None
         s.api_request_id = agent._current_api_request_id = f"{s.turn_id}:api:{s.api_call_count}"
 
-        early_result = _run_api_retry_loop(agent, s)
+        from agent.adaptive_effort import resolve_adaptive_hop_effort
+        agent._adaptive_hop_reasoning_override = resolve_adaptive_hop_effort(
+            agent,
+            messages=s.messages,
+            current_turn_user_idx=s.current_turn_user_idx,
+            original_user_message=s.original_user_message,
+            approx_tokens=int(s.request_pressure_tokens or s.approx_tokens or 0),
+        )
+        try:
+            early_result = _run_api_retry_loop(agent, s)
+        finally:
+            agent._adaptive_hop_reasoning_override = None
         if early_result is not None:
             return early_result
 

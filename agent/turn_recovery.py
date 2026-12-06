@@ -856,6 +856,34 @@ def recover_after_classification(
             "messages with image parts found; surfacing original error."
         )
 
+    if (
+        classified.reason == FailoverReason.reasoning_mandatory
+        and _retry.reasoning_mandatory_retry_visit != route_visit(agent)
+    ):
+        sent = getattr(agent, "_wire_reasoning_config", None)
+        adaptive_override = getattr(agent, "_adaptive_hop_reasoning_override", None)
+        if (
+            isinstance(adaptive_override, dict)
+            and isinstance(sent, dict)
+            and sent.get("effort") == adaptive_override.get("effort")
+            and sent.get("enabled") is not False
+        ):
+            rejected_set = getattr(agent, "_rejected_adaptive_efforts", None)
+            if not isinstance(rejected_set, set):
+                rejected_set = set()
+                agent._rejected_adaptive_efforts = rejected_set
+            rejected_effort = str(adaptive_override.get("effort") or "").strip().lower()
+            if rejected_effort:
+                rejected_set.add(rejected_effort)
+            agent._adaptive_hop_reasoning_override = None
+            logger.warning(
+                "%sAdaptive reasoning effort %r rejected by %s — retrying with configured effort",
+                agent.log_prefix,
+                rejected_effort,
+                agent.model,
+            )
+            return True, recovered_with_pool
+
     if classified.reason == FailoverReason.reasoning_mandatory and _recover_reasoning_rejection(agent, api_error, _retry):
         return True, recovered_with_pool
 
