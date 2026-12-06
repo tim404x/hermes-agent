@@ -128,12 +128,13 @@ def _managed_oauth_env_host(provider: str) -> str:
 
 
 def _session_override_uses_managed_oauth(override: Optional[dict]) -> bool:
-    """Only official Codex/xAI/Anthropic routes borrow the profile's current OAuth credential.
+    """Only official Codex/xAI/Anthropic/Vertex routes borrow the profile's current OAuth credential.
 
     A direct alias can retain the provider label but owns its endpoint/key. Never refresh a
     custom host's credential from the official provider's store (or the reverse).
     """
     from agent.anthropic_credentials import is_native_anthropic_host
+    from agent.vertex_adapter import is_vertex_base_url
     from hermes_cli.auth import PROVIDER_REGISTRY
 
     if not override or override.get("owns_credentials"):
@@ -144,6 +145,12 @@ def _session_override_uses_managed_oauth(override: Optional[dict]) -> bool:
         # a turn that ran on the pool's Console-key backup must still return to the subscription.
         base_url = override.get("base_url") or ""
         return bool(base_url) and is_native_anthropic_host(base_url)
+    if provider == "vertex":
+        # Vertex OAuth2 bearer tokens (~1h TTL) are minted from GCP ADC / service account.
+        # Only official Vertex hosts (aiplatform.googleapis.com / <region>-aiplatform.googleapis.com)
+        # borrow GCP OAuth; custom non-Vertex proxy hosts keep their own credential.
+        base_url = override.get("base_url") or ""
+        return bool(base_url) and is_vertex_base_url(base_url)
     if provider not in ("openai-codex", "xai-oauth"):
         return False
     # The managed host is the registry default OR its documented override (HERMES_CODEX_BASE_URL /
@@ -163,6 +170,10 @@ def _resolve_session_override_runtime(override: dict, *, managed_oauth: bool) ->
                 or (runtime.get("base_url") or "").rstrip("/") != override["base_url"].rstrip("/")
                 or not runtime.get("api_key")):
             raise RuntimeError("Managed OAuth resolution no longer matches the session route")
+        if override["provider"] == "vertex" and isinstance(runtime.get("api_key"), str):
+            from agent.credential_source import VERTEX_OAUTH, get_credential_source, tag_credential_str
+            if get_credential_source(runtime["api_key"]) != VERTEX_OAUTH:
+                runtime["api_key"] = tag_credential_str(runtime["api_key"], VERTEX_OAUTH)
         # _apply_session_model_override reads this dict again: replacing only the returned
         # runtime would re-overlay the switch-time key and its obsolete pool.
         override.update(api_key=runtime["api_key"], credential_pool=runtime.get("credential_pool"))
@@ -186,6 +197,8 @@ def _session_override_snapshot(override: dict) -> dict:
         "max_tokens", "credential_pool", "request_overrides", "capabilities",
     )}
     runtime["capabilities"] = dict(runtime["capabilities"] or {})
+    if override.get("owns_credentials"):
+        runtime["owns_credentials"] = True
     return runtime
 
 
@@ -338,6 +351,8 @@ class GatewayTurnPrepareMixin:
         }
         runtime["args"] = list(runtime["args"] or [])
         runtime["capabilities"] = dict(runtime["capabilities"] or {})
+        if runtime_kwargs.get("owns_credentials"):
+            runtime["owns_credentials"] = True
         base_request_overrides = dict(runtime_kwargs.get("request_overrides") or {})
         route = {
             "model": model,

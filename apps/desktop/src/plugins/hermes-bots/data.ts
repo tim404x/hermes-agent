@@ -38,6 +38,11 @@ import type {
 } from './types'
 
 export const ROSTER_KEY = [ID, 'roster']
+export const ROSTER_POLL_INTERVAL_MS = 5000
+/** Maximum roster snapshot age eligible for paint-first in-place bot switches:
+ *  one 5s poll cycle plus 4s slack. Older snapshots (e.g. after window hide or
+ *  a cold launch before the first poll settles) stay registry-first. */
+export const ROSTER_SNAPSHOT_FRESH_MAX_AGE_MS = ROSTER_POLL_INTERVAL_MS + 4000
 // Bounded retries. `retry: true` keeps React Query in isLoading until the
 // first success, so a stalled profiles.list (live state.db write lock, SSH
 // flap) leaves the Bots sidebar on a spinner with no error card. The 5s
@@ -908,7 +913,9 @@ function traceRosterSnapshot(
 /** One roster snapshot for `activeConnectionId` — the pane's query and the
  *  composer's cold-cache prime (`primeRoster`) share it, so both see the same
  *  cross-connection rows. */
-async function fetchRosterSnapshot(activeConnectionId: null | string | undefined): Promise<RosterSnapshot> {
+const inflightRosterSnapshots = new Map<string, Promise<RosterSnapshot>>()
+
+async function fetchRosterSnapshotUncached(activeConnectionId: null | string | undefined): Promise<RosterSnapshot> {
   // Stamp the ISSUE time on the snapshot: mergeServerMeta compares it
   // against each bot's last local meta write, and a fetch issued before
   // a write can only carry pre-write ui_meta. (Issue time is the
@@ -924,13 +931,29 @@ async function fetchRosterSnapshot(activeConnectionId: null | string | undefined
   // keep its configured friendly identity after activation (#89131).
   // Best-effort and feature-detected — a failed read keeps the last
   // good index rather than dropping identities mid-session.
+  //
+  // Start `host.agents()` IN PARALLEL with `host.profileRoutes()` and pass
+  // `{ reuseCachedProfiles: true }` so both IPCs hit Electron main's
+  // single-flight roster enumeration cache in the same tick instead of
+  // issuing two (or three, via refreshProfiles) duplicate `GET /api/profiles`
+  // requests on every 5s poll.
+  const unionPromise: Promise<{ ok: true; value: UnionRoster } | { ok: false }> | null =
+    typeof host.agents === 'function'
+      ? Promise.resolve(host.agents()).then(
+          value => ({ ok: true as const, value }),
+          () => ({ ok: false as const })
+        )
+      : null
+
   let routes: ProfileRoute[] = []
 
   if (typeof host.profileRoutes === 'function') {
     const epoch = beginAliasRouteIndex()
 
     try {
-      routes = await host.profileRoutes()
+      routes = await (host.profileRoutes as (options?: { reuseCachedProfiles?: boolean }) => Promise<ProfileRoute[]>)(
+        { reuseCachedProfiles: true }
+      )
       indexAliasRoutes(routes, epoch)
     } catch {
       /* keep the previous alias index */
@@ -971,9 +994,11 @@ async function fetchRosterSnapshot(activeConnectionId: null | string | undefined
   // OTHER sources in as additional rows. Feature-detected + best-effort:
   // an older Desktop build (no host.agents) or a roster hiccup leaves
   // the local list exactly as it was.
-  if (typeof host.agents === 'function') {
-    try {
-      const union = await host.agents()
+  if (unionPromise) {
+    const unionOutcome = await unionPromise
+
+    if (unionOutcome.ok) {
+      const union = unionOutcome.value
       const previous: RosterRow[] = $lastRoster.get().filter(row => !row?.ghost)
       const merged = mergeMultiSourceRoster(local, union, activeConnectionId, previous)
       const sources = Array.isArray(union?.sources) ? union.sources : []
@@ -987,26 +1012,26 @@ async function fetchRosterSnapshot(activeConnectionId: null | string | undefined
         sources,
         fetchedAt: issuedAt
       }
-    } catch {
-      /* Aggregate-roster failure, not a registry change: keep the
-       * previously painted remote rows on the roster as unreachable
-       * instead of repainting Bot Mode local-only (#98844). `sources`
-       * stays absent so the pane falls back to its remembered source
-       * snapshot rather than clearing it. */
-      const previous: RosterRow[] = $lastRoster.get().filter(row => !row?.ghost)
-      const merged = mergeMultiSourceRoster(local, null, activeConnectionId, previous)
+    }
 
-      const profiles = (merged?.profiles || []).map(row =>
-        row?.remoteSource ? { ...row, sourceReachable: false } : row
-      )
+    /* Aggregate-roster failure, not a registry change: keep the
+     * previously painted remote rows on the roster as unreachable
+     * instead of repainting Bot Mode local-only (#98844). `sources`
+     * stays absent so the pane falls back to its remembered source
+     * snapshot rather than clearing it. */
+    const previous: RosterRow[] = $lastRoster.get().filter(row => !row?.ghost)
+    const merged = mergeMultiSourceRoster(local, null, activeConnectionId, previous)
 
-      await reconcileBotMeta(profiles, issuedAt)
+    const profiles = (merged?.profiles || []).map(row =>
+      row?.remoteSource ? { ...row, sourceReachable: false } : row
+    )
 
-      return {
-        ...merged,
-        profiles,
-        fetchedAt: issuedAt
-      }
+    await reconcileBotMeta(profiles, issuedAt)
+
+    return {
+      ...merged,
+      profiles,
+      fetchedAt: issuedAt
     }
   }
 
@@ -1018,6 +1043,25 @@ async function fetchRosterSnapshot(activeConnectionId: null | string | undefined
     ...(Array.isArray(local?.profiles) ? { profiles } : {}),
     fetchedAt: issuedAt
   }
+}
+
+function fetchRosterSnapshot(activeConnectionId: null | string | undefined): Promise<RosterSnapshot> {
+  const inflightKey = String(activeConnectionId || '')
+  const existing = inflightRosterSnapshots.get(inflightKey)
+
+  if (existing) {
+    return existing
+  }
+
+  const flight = fetchRosterSnapshotUncached(activeConnectionId).finally(() => {
+    if (inflightRosterSnapshots.get(inflightKey) === flight) {
+      inflightRosterSnapshots.delete(inflightKey)
+    }
+  })
+
+  inflightRosterSnapshots.set(inflightKey, flight)
+
+  return flight
 }
 
 /** Every fresh snapshot corrects the cached names before anyone reads them —
@@ -1040,11 +1084,107 @@ export function rosterQueryOptions(activeConnectionId: null | string | undefined
   return {
     queryKey: [...ROSTER_KEY, activeConnectionId],
     queryFn: () => fetchRosterSnapshot(activeConnectionId),
-    refetchInterval: 5000,
-    staleTime: 5000,
+    refetchInterval: ROSTER_POLL_INTERVAL_MS,
+    staleTime: ROSTER_POLL_INTERVAL_MS,
     retry: ROSTER_QUERY_RETRY,
     retryDelay: (attempt: number) => Math.min(15000, 1000 * 2 ** attempt)
   }
+}
+
+/** Exact current-connection roster snapshot (NEVER falls back across
+ *  connections). Used for paint-first freshness gating so switching windows
+ *  from connection A to connection B can never authorize paint-first on B from
+ *  A's cached snapshot. */
+export function cachedRosterForCurrentConnection(): RosterSnapshot | null {
+  if (typeof queryClient === 'undefined' || !queryClient || typeof queryClient.getQueryData !== 'function') {
+    return null
+  }
+
+  try {
+    const rawStateConn = host.state.connectionId?.get?.()
+    const explicitConn =
+      typeof rawStateConn === 'string' && rawStateConn.trim()
+        ? rawStateConn.trim()
+        : typeof host.activeConnectionId === 'function'
+          ? String(host.activeConnectionId() || '').trim()
+          : ''
+
+    if (explicitConn) {
+      const exact = queryClient.getQueryData<RosterSnapshot>([...ROSTER_KEY, explicitConn])
+
+      return Array.isArray(exact?.profiles) ? exact : null
+    }
+
+    const unscoped =
+      queryClient.getQueryData<RosterSnapshot>([...ROSTER_KEY, rawStateConn]) ??
+      queryClient.getQueryData<RosterSnapshot>([...ROSTER_KEY, 'local'])
+
+    return Array.isArray(unscoped?.profiles) ? unscoped : null
+  } catch {
+    return null
+  }
+}
+
+/** Age in ms of the current connection's cached roster snapshot, or Infinity
+ *  when none is cached yet. Never falls back to another connection's snapshot. */
+export function rosterSnapshotAgeMs(): number {
+  const fetchedAt = cachedRosterForCurrentConnection()?.fetchedAt
+
+  if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt) || fetchedAt <= 0) {
+    return Number.POSITIVE_INFINITY
+  }
+
+  return Math.max(0, Date.now() - fetchedAt)
+}
+
+/** Strict paint-first eligibility check: requires a fresh roster snapshot for
+ *  the EXACT current `connectionId` containing the EXACT clicked owner row and
+ *  matching `(canonicalId, paintedId)` tip. */
+export function hasFreshRosterCanonicalHint(
+  bot: RosterRow,
+  canonicalId: string,
+  paintedId: string,
+  maxAgeMs = ROSTER_SNAPSHOT_FRESH_MAX_AGE_MS
+): boolean {
+  const snapshot = cachedRosterForCurrentConnection()
+  if (!snapshot || !Array.isArray(snapshot.profiles)) {
+    return false
+  }
+
+  const fetchedAt = snapshot.fetchedAt
+
+  if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt) || fetchedAt <= 0) {
+    return false
+  }
+
+  if (Math.max(0, Date.now() - fetchedAt) > maxAgeMs) {
+    return false
+  }
+
+  const targetKey = botRosterKey(bot)
+  const targetConn = (bot.connectionId ?? '').trim()
+
+  return snapshot.profiles.some(row => {
+    if (!row || row.ghost) {
+      return false
+    }
+
+    if (botRosterKey(row) !== targetKey || row.name !== bot.name) {
+      return false
+    }
+
+    if ((row.connectionId ?? '').trim() !== targetConn) {
+      return false
+    }
+
+    const rowCanonical = row.canonical_session
+
+    if (!rowCanonical?.id || String(rowCanonical.id) !== canonicalId) {
+      return false
+    }
+
+    return String(rowCanonical.resolved_id || rowCanonical.id) === paintedId
+  })
 }
 
 export function useRoster() {

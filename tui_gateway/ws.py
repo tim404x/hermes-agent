@@ -49,11 +49,19 @@ _WS_RPC_DISPATCH_WORKERS = 32
 _ws_rpc_dispatch_pool = concurrent.futures.ThreadPoolExecutor(
     max_workers=_WS_RPC_DISPATCH_WORKERS, thread_name_prefix="ws-rpc-dispatch")
 
+# Dedicated bounded executor for concurrent WS read projections: saturating slow reads can never
+# consume the event loop's default executor or the serial control RPC pool (interrupts, submits).
+_WS_READ_DISPATCH_WORKERS = 8
+_ws_read_dispatch_pool = concurrent.futures.ThreadPoolExecutor(
+    max_workers=_WS_READ_DISPATCH_WORKERS, thread_name_prefix="ws-read-dispatch")
+
 
 async def _dispatch_in_rpc_thread(func: Callable[..., Any], *args: Any) -> Any:
     """``asyncio.to_thread`` on the RPC dispatch pool: the same context copy, never the default executor."""
+    from gateway.read_executor import active_read_executor
+    pool = active_read_executor() or _ws_rpc_dispatch_pool
     run = functools.partial(contextvars.copy_context().run, func, *args)
-    return await asyncio.get_running_loop().run_in_executor(_ws_rpc_dispatch_pool, run)
+    return await asyncio.get_running_loop().run_in_executor(pool, run)
 
 
 def _touch_dashboard_client_marker(path) -> None:
@@ -116,14 +124,38 @@ _WS_LOG_PAYLOAD_PREVIEW = 240
 # handler latency (#108325). A full queue parks the reader — the old serial behaviour.
 _WS_DISPATCH_QUEUE_MAX = 256
 # These handlers only project already-owned state.  They may take seconds for a large stored
-# transcript, so running them through the serial control lane turns an inexpensive interrupt or
-# control read behind them into a client timeout.  Keep the exception deliberately narrow: mutating
-# RPCs still retain arrival order, and no more than two expensive reads consume a connection.
+# transcript or multi-profile listing, so running them through the serial control lane turns an
+# inexpensive interrupt, click, or prompt.submit behind them into a client timeout.  Keep the
+# exception deliberately narrow: mutating RPCs (including ``model.options``, which probes custom
+# providers and can rewrite config.yaml, and ``session.list(title=...)``, which can commit legacy
+# adoption) stay on the serial lane in arrival order, and concurrent reads remain bounded per
+# connection and isolated onto ``_ws_read_dispatch_pool``.
 # ``session.account_usage`` waits on a provider's usage API (a plugin hook up to its deadline).
-_WS_CONCURRENT_READ_METHODS = frozenset({"session.context_breakdown", "session.transcript", "session.account_usage"})
-_WS_CONCURRENT_READ_LIMIT = 2
+_WS_CONCURRENT_READ_METHODS = frozenset({
+    "session.context_breakdown", "session.transcript", "session.account_usage",
+    "profiles.list", "session.list",
+})
+_WS_CONCURRENT_READ_LIMIT = 4
 # Reads admitted beyond the running ones; one more parks the reader (as the serial lane did).
 _WS_WAITING_READ_LIMIT = 8
+
+
+def _is_concurrent_read_request(req: Any) -> bool:
+    """True only for strictly read-only projections safe to run off the serial control lane.
+
+    ``session.list`` with ``title`` invokes titled-session resolution which may commit legacy
+    adoption, so it stays serialized. ``model.options`` is excluded from ``_WS_CONCURRENT_READ_METHODS``.
+    """
+    if not isinstance(req, dict):
+        return False
+    method = req.get("method")
+    if method not in _WS_CONCURRENT_READ_METHODS:
+        return False
+    if method == "session.list":
+        params = req.get("params")
+        if isinstance(params, dict) and "title" in params:
+            return False
+    return True
 # A shared socket's frame naming a profile hot-serve is still starting (a chat opened on a profile
 # created a moment ago) waits for that start in a lane of its own: on the serial lane every later
 # control on the socket, other profiles' prompts and interrupts included, would queue behind it.
@@ -754,10 +786,12 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                          "ws response send failed peer=%s id=%s method=%s", peer, req_id, req_method)
 
     async def _dispatch_concurrent_read(req: Any) -> None:
+        from gateway.read_executor import use_read_executor
         async with concurrent_read_slots:
             started_reads.add(asyncio.current_task())
             try:
-                await _dispatch_one(req)
+                with use_read_executor(_ws_read_dispatch_pool):
+                    await _dispatch_one(req)
             except _SendFailed:
                 # A failed response ends the reader even from the concurrent lane, never by
                 # cancelling the serial lane's in-flight handler.
@@ -792,7 +826,14 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                     held_room.release()
                 frames.clear()
             while frames:
-                await _dispatch_one(frames[0])
+                frame = frames[0]
+                if _is_concurrent_read_request(frame):
+                    from gateway.read_executor import use_read_executor
+                    async with read_admission, concurrent_read_slots:
+                        with use_read_executor(_ws_read_dispatch_pool):
+                            await _dispatch_one(frame)
+                else:
+                    await _dispatch_one(frame)
                 frames.popleft()
                 held_room.release()
         except _SendFailed:
@@ -848,13 +889,17 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
     async def _dispatch_loop() -> None:
         """Dispatch controls in arrival order; bounded expensive read-only projections run alongside them."""
         while (req := await _next_request()) is not stop:
-            req_method = req.get("method") if isinstance(req, dict) else None
-            if req_method in _WS_CONCURRENT_READ_METHODS:
+            concurrent = _is_concurrent_read_request(req)
+            # Profile-start holding runs BEFORE branching to the concurrent read lane so a
+            # profile-targeted read never overtakes a profile start or earlier held frames.
+            if await _hold_for_profile_start(req):
+                if concurrent:
+                    read_admission.release()
+                continue
+            if concurrent:
                 task = asyncio.create_task(_dispatch_concurrent_read(req))
                 concurrent_reads.add(task)
                 task.add_done_callback(_finish_concurrent_read)
-                continue
-            if await _hold_for_profile_start(req):
                 continue
             await _dispatch_one(req)
 
@@ -862,9 +907,10 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         if _answers_open_request(req):
             await _dispatch_one(req)
             return
-        if isinstance(req, dict) and req.get("method") in _WS_CONCURRENT_READ_METHODS:
+        if _is_concurrent_read_request(req):
             # A read past the waiting cap parks the reader, as the serial lane did; released
-            # when its task ends (a read cancelled before it ran releases it too).
+            # when its task ends (a read cancelled before it ran, or transferred to a held start
+            # lane, releases it too).
             await _unless_dispatch_failed(read_admission.acquire())
         await _unless_dispatch_failed(pending.put(req))
 
