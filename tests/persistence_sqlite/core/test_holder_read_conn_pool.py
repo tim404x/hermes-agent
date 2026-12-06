@@ -766,6 +766,106 @@ def test_closed_handles_do_not_count_toward_duplicate_writer_warning(db, caplog)
         survivor.close()
 
 
+def test_read_pool_ceilings_match_multiplex_budget():
+    """Per-file and process-wide read-pool ceilings support multiplexed profiles."""
+    assert readpool_module._READ_POOL_MAX == 16
+    assert readpool_module._READ_POOL_PROCESS_MAX == 96
+
+
+@pytest.mark.requires_wal
+def test_fd_headroom_burst_debits_cached_usage_during_cache_window(tmp_path, monkeypatch):
+    """A burst of up to _READ_POOL_PROCESS_MAX (96) concurrent opens inside the 0.25s
+    _fd_usage_cache window must not blow past _FD_HEADROOM_RESERVE; each permitted open
+    debits cached FD usage under _fd_usage_lock, and closing refunds it within the window."""
+    soft = 256
+    baseline_open = 180  # spare above _FD_HEADROOM_RESERVE (64) is 256 - 180 - 64 = 12 FDs
+    max_expected_opens = (soft - baseline_open - readpool_module._FD_HEADROOM_RESERVE) // readpool_module._READ_CONN_FD_COST
+    assert max_expected_opens == 6
+
+    n_files = readpool_module._READ_POOL_PROCESS_MAX // readpool_module._READ_POOL_MAX  # 6 files x 16 = 96
+    dbs = []
+    try:
+        for i in range(n_files):
+            d = StoreHolder(tmp_path / f"burst-{i}" / "state.db")
+            create_session(d, "s1", "cli", model="m")
+            dbs.append(d)
+
+        # Drain any idle pooled conns before starting the cold burst
+        for d in dbs:
+            while True:
+                try:
+                    d._close_read_conn(d._read_pool.get_nowait())
+                except queue.Empty:
+                    break
+
+        probe_calls = []
+
+        def _fake_open_fd_count():
+            probe_calls.append(1)
+            return baseline_open
+
+        monkeypatch.setattr(readpool_module, "_fd_soft_limit", lambda: soft)
+        monkeypatch.setattr(readpool_module, "_open_fd_count", _fake_open_fd_count)
+        monkeypatch.setattr(readpool_module, "_FD_USAGE_CACHE_SECONDS", 10.0)
+        monkeypatch.setattr(readpool_module, "_fd_usage_cache", (0.0, None))
+        monkeypatch.setattr(readpool_module, "_fd_usage_measured", (0.0, None))
+        denied_before = readpool_module._read_open_denied_fd_headroom
+
+        n_threads = readpool_module._READ_POOL_PROCESS_MAX
+        start_barrier = threading.Barrier(n_threads)
+        hold_barrier = threading.Barrier(n_threads + 1)
+        release = threading.Event()
+        opened = []
+        denied = []
+        lock = threading.Lock()
+
+        def worker(idx):
+            holder = dbs[idx % n_files]
+            start_barrier.wait(timeout=30)
+            conn = holder._checkout_read_conn()
+            with lock:
+                if conn is not None:
+                    opened.append((holder, conn))
+                else:
+                    denied.append(idx)
+            hold_barrier.wait(timeout=30)
+            release.wait(timeout=30)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+        for t in threads:
+            t.start()
+
+        hold_barrier.wait(timeout=30)
+        peak_opened = len(opened)
+        peak_denied = len(denied)
+        release.set()
+        for t in threads:
+            t.join(timeout=30)
+
+        assert peak_opened == max_expected_opens, (
+            f"burst opened {peak_opened} conns (expected at most {max_expected_opens} for "
+            f"{soft - baseline_open - readpool_module._FD_HEADROOM_RESERVE} spare FDs at "
+            f"{readpool_module._READ_CONN_FD_COST} FDs/conn)"
+        )
+        assert peak_denied == n_threads - max_expected_opens
+        assert readpool_module._read_open_denied_fd_headroom >= denied_before + peak_denied
+        # Probe ran once (serialized under _fd_usage_lock), not 96 times
+        assert len(probe_calls) == 1
+
+        # Closing releases permits AND refunds the debited FDs within the same cache window,
+        # so sequential opens still succeed without false starvation.
+        for holder, conn in opened:
+            holder._close_read_conn(conn)
+
+        for _ in range(max_expected_opens * 2):
+            conn = dbs[0]._get_read_conn()
+            assert conn is not None, "sequential open+close within cache window was falsely starved"
+            dbs[0]._close_read_conn(conn)
+    finally:
+        for d in dbs:
+            d.close()
+
+
 def test_failed_initialization_does_not_register_duplicate_writer_handle(db, monkeypatch):
     """A constructor that raises before opening must never join the handle budget."""
     budget = readpool_module._read_budget_for(db.db_path)

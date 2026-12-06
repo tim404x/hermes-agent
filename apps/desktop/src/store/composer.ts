@@ -4,21 +4,23 @@ import { atom } from 'nanostores'
 import type { HermesStagedUpload } from '@/global'
 import { deriveDraftTitle } from '@/lib/draft-title'
 import { triggerHaptic } from '@/lib/haptics'
-import { persistString, storedString } from '@/lib/storage'
 
 import {
   adoptLegacyEdits,
   compactDraftStash,
+  createFreshDraftKey,
   DRAFT_STASH_STORAGE_KEY,
   hasDraftStash,
   healLegacyMirror,
   newerEntry,
   nextStashStamp,
+  readActiveFreshDraftKey,
   readDraftStash,
   readLegacyDrafts,
   rekeyFreshDraftOwner,
   type StashEntries,
   type StashEntry,
+  writeActiveFreshDraftKey,
   writeCurrentFreshDraftOwner,
   writeDraftStash
 } from './composer-draft-stash'
@@ -271,14 +273,12 @@ export interface SessionDraft {
 // Stable only for the lifetime of the current sessionless chat (#66662). The
 // legacy behavior mapped every unsaved chat onto the single NEW_SESSION_DRAFT_KEY
 // bucket, so a second New Chat inherited the first one's unsent text. Persisting
-// the key (rather than just its text) lets a reload restore that exact fresh
-// draft; starting another new chat rotates the key so abandoned unsent drafts
-// cannot bleed into the next lifecycle.
-const FRESH_DRAFT_STORAGE_KEY = 'hermes.desktop.freshDraftKey'
-
-const createFreshDraftKey = (): string => `__new__:${randomUuid()}`
-
-export const $freshDraftKey = atom<string>(storedString(FRESH_DRAFT_STORAGE_KEY) ?? NEW_SESSION_DRAFT_KEY)
+// the key per-window in sessionStorage (with primary-only localStorage fallback
+// for cold restarts, while peer/HUD windows mint private keys) lets a reload
+// restore that exact fresh draft without letting peer windows see or overwrite
+// another window's unsent text; starting another new chat rotates the key so
+// abandoned unsent drafts cannot bleed into the next lifecycle.
+export const $freshDraftKey = atom<string>(readActiveFreshDraftKey() || NEW_SESSION_DRAFT_KEY)
 
 export const freshDraftScope = (): string => $freshDraftKey.get()
 
@@ -286,7 +286,7 @@ export const rotateFreshDraftKey = (): string => {
   const previous = $freshDraftKey.get()
   const key = createFreshDraftKey()
   $freshDraftKey.set(key)
-  persistString(FRESH_DRAFT_STORAGE_KEY, key)
+  writeActiveFreshDraftKey(key)
   rekeyFreshDraftOwner(previous, key)
 
   return key
@@ -578,7 +578,7 @@ export const clearSessionDraft = (scope: string | null | undefined) => {
   stashSessionDraft(scope, '', [])
 
   if (key === freshDraftScope()) {
-    writeCurrentFreshDraftOwner(null)
+    writeCurrentFreshDraftOwner(null, key)
   }
 }
 
