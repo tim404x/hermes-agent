@@ -1037,13 +1037,9 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 return False
             if not done:
                 # complete_task returns structured reasons when with_reason=True;
-                # name open parents or brief_changed instead of claiming unknown id.
-                blockers = kb.unsatisfied_parents(conn, tid)
-                if blockers:
-                    detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
-                    fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
-                                     f"complete the parents first, or `hermes kanban unlink <parent> {tid}`.")
-                elif fail_reason == "brief_changed":
+                # inspect explicit reasons first so a reopened parent after a
+                # brief_changed refusal does not mask the actual cause.
+                if fail_reason == "brief_changed":
                     fail_msg[tid] = (
                         f"cannot complete {tid}: brief_changed (task brief or unacknowledged "
                         f"operator instructions changed since this run started; inspect with "
@@ -1053,6 +1049,14 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     fail_msg[tid] = (
                         f"cannot complete {tid}: unwitnessed_run (reclaim and re-claim before completing)"
                     )
+                elif fail_reason in (None, "unsatisfied_parents"):
+                    blockers = kb.unsatisfied_parents(conn, tid)
+                    if blockers:
+                        detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
+                        fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
+                                         f"complete the parents first, or `hermes kanban unlink <parent> {tid}`.")
+                    elif fail_reason == "unsatisfied_parents":
+                        fail_msg[tid] = f"cannot complete {tid}: unsatisfied parent dependencies"
             return done
 
         return _bulk_apply(ids, op, lambda tid: f"Completed {tid}", fail_msg.__getitem__)

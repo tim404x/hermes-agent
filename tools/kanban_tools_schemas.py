@@ -164,6 +164,12 @@ KANBAN_COMPLETE_SCHEMA = _schema(
                 "task in-flight so you can fix the path and retry."
             ),
         },
+        "comment_ack_token": _prop("string", (
+                "Optional read-receipt token returned by ``kanban_show`` after "
+                "inspecting new operator comments on transports that do not "
+                "auto-confirm tool-batch delivery (such as MCP). Pass it when "
+                "retrying ``kanban_complete`` after a ``brief_changed`` refusal."
+        )),
     },
     [],
 )

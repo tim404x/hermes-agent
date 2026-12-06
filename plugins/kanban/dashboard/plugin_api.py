@@ -964,9 +964,16 @@ def _status_refusal_message(conn, task_id: str, s: str, reason: Optional[str]) -
             return f"cannot complete {task_id}: brief_changed (task brief or unacknowledged operator instructions changed since run started)"
         if reason == "unwitnessed_run":
             return f"cannot complete {task_id}: unwitnessed_run (reclaim and re-claim before completing)"
-    refusal = _open_parent_refusal(conn, task_id, s)
-    if refusal:
-        return refusal
+        if reason == "pr_acceptance_failed":
+            return f"cannot complete {task_id}: pr_acceptance_failed (required PR checks have not passed)"
+        if reason == "receipt_exists":
+            return f"cannot complete {task_id}: receipt_exists (immutable receipt already recorded for this input revision)"
+        if reason == "stale_run":
+            return f"cannot complete {task_id}: stale_run (run is no longer active)"
+    if reason in (None, "unsatisfied_parents"):
+        refusal = _open_parent_refusal(conn, task_id, s)
+        if refusal:
+            return refusal
     return None
 
 
@@ -1199,7 +1206,7 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
                   else kanban_db.assign_task(conn, tid, payload.assignee or None))
             if not ok:
                 _fail("assign refused")
-        except RuntimeError as e:
+        except (RuntimeError, ValueError) as e:
             _fail(str(e))
     if payload.priority is not None:
         _set_priority(conn, tid, payload.priority, board)

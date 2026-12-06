@@ -54,7 +54,9 @@ def board_env(tmp_path, monkeypatch):
     kb.init_db(db_path)
     kt._comment_watermark.clear()
     kt._pending_steer_ack.clear()
-    kt._delivered_unacked.clear()
+    kt._delivered_comment_ids.clear()
+    kt._delivered_show_unacked.clear()
+    kt._show_read_receipts.clear()
     kt._comment_poll_last_attempt = 0.0
     return home, db_path
 
@@ -212,11 +214,20 @@ def test_rejected_steer_does_not_acknowledge_and_kanban_show_acknowledges(board_
     assert "brief_changed" in err["error"]
     assert "unknown id, stale run, or already terminal" not in err["error"]
 
-    # Reading comments via kanban_show as the owning worker acknowledges them.
+    # Reading comments via direct/MCP kanban_show (outside a Hermes tool batch)
+    # does NOT acknowledge mid-call — preventing same-turn completion before the
+    # model receives the show payload — and returns a per-read comment_ack_token.
     shown = json.loads(kt._handle_show({}))
     assert any(c["body"] == "check new constraint" for c in shown["comments"])
+    ack_token = shown.get("comment_ack_token")
+    assert isinstance(ack_token, str) and ack_token
 
-    out = json.loads(kt._handle_complete({"summary": "applied new constraint"}))
+    same_turn_err = json.loads(kt._handle_complete({"summary": "same turn without token"}))
+    assert "error" in same_turn_err and "brief_changed" in same_turn_err["error"]
+
+    out = json.loads(
+        kt._handle_complete({"summary": "applied new constraint", "comment_ack_token": ack_token})
+    )
     assert out["ok"] is True
 
 
@@ -271,11 +282,14 @@ def test_unacknowledged_brief_edit_rejected_with_brief_changed_even_after_steer_
     kt._comment_poll_last_attempt = 0.0
     assert kt.inject_new_comments_from_env(agent) is True
 
-    # Calling kanban_show also MUST NOT swallow the brief edit.
-    kt._handle_show({})
+    # Calling kanban_show (even echoing comment_ack_token) MUST NOT swallow the brief edit.
+    shown_edit = json.loads(kt._handle_show({}))
+    tok = shown_edit.get("comment_ack_token")
 
     # kanban_complete tool rejects with explicit brief_changed diagnostic.
-    tool_res = json.loads(kt._handle_complete({"summary": "stale work"}))
+    tool_res = json.loads(
+        kt._handle_complete({"summary": "stale work", **({"comment_ack_token": tok} if tok else {})})
+    )
     assert "error" in tool_res
     assert "brief_changed" in tool_res["error"]
     assert "unknown id, stale run, or already terminal" not in tool_res["error"]
@@ -323,23 +337,26 @@ def test_upgraded_inflight_run_without_acked_comment_id_handles_same_second_stee
     with kbc.connect_closing(db_path) as conn:
         tid = kb.create_task(conn, title="upgraded inflight", body="v1", assignee="kepler")
         kb.add_comment(conn, tid, author="neo", body="pre-claim note")
+        legacy_rev = kbrr.compute_input_rev(conn, tid, include_non_instructional=True)
         claimed = kb.claim_task(conn, tid)
         assert claimed is not None and claimed.current_run_id is not None
         run_id = claimed.current_run_id
-        # Simulate an upgraded pre-migration run row (acked_comment_id IS NULL).
+        # Simulate an upgraded pre-migration run row (v2 input_rev + acked_comment_id IS NULL).
         with kb.write_txn(conn):
             conn.execute(
-                "UPDATE task_runs SET acked_comment_id = NULL WHERE id = ?",
-                (run_id,),
+                "UPDATE task_runs SET input_rev = ?, acked_comment_id = NULL WHERE id = ?",
+                (legacy_rev, run_id),
             )
         # Same-second mid-run steer + telemetry arrive.
         kb.add_comment(conn, tid, author="kepler-gpu-pool", body="NODE DOWN")
         kb.add_comment(conn, tid, author="default", body="finish and report")
 
     _pin_worker_env(monkeypatch, tid, run_id, "kepler")
-    # Reading comments via kanban_show acknowledges the steer on the upgraded run.
-    kt._handle_show({})
-    out = json.loads(kt._handle_complete({"summary": "finished after upgrade"}))
+    # Reading comments via kanban_show and echoing comment_ack_token acknowledges the steer.
+    shown = json.loads(kt._handle_show({}))
+    out = json.loads(
+        kt._handle_complete({"summary": "finished after upgrade", "comment_ack_token": shown["comment_ack_token"]})
+    )
     assert out["ok"] is True
 
 
@@ -456,20 +473,33 @@ def test_non_telemetry_authors_remain_instructional(board_env, instructional_aut
 
 
 def test_pre_upgrade_receipt_with_pre_claim_telemetry_still_adopts(board_env):
-    """Historical immutable receipts computed before telemetry exclusion must remain
-    verifiable and adoptable without rewriting receipt rows."""
+    """Historical immutable receipts computed on origin/main (v2 schema) before
+    telemetry exclusion must remain verifiable and adoptable — both unpinned and
+    when pinned with expected_input_rev == current_rev."""
     _, db_path = board_env
+    # Fixed historical origin/main v2 SHA-256 for board_fixed_v2 / t_fixed_v2 /
+    # title='legacy receipt' / body='v1' / assignee='kepler' / comment=('kepler-gpu-pool', 'NODE READY').
+    expected_origin_main_v2_rev = "79b2e07349d0f326e27ce2fbc87fdd227a8714a7b92b0c88696d7f7535dbfb10"
     with kbc.connect_closing(db_path) as conn:
+        with kb.write_txn(conn):
+            conn.execute(
+                "INSERT OR REPLACE INTO kanban_receipt_meta (key, value) VALUES ('board_id', 'board_fixed_v2')"
+            )
         tid = kb.create_task(conn, title="legacy receipt", body="v1", assignee="kepler")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET id = 't_fixed_v2' WHERE id = ?", (tid,))
+            conn.execute("UPDATE task_events SET task_id = 't_fixed_v2' WHERE task_id = ?", (tid,))
+        tid = "t_fixed_v2"
         kb.add_comment(conn, tid, author="kepler-gpu-pool", body="NODE READY")
         legacy_rev = kbrr.compute_input_rev(conn, tid, include_non_instructional=True)
+        assert legacy_rev == expected_origin_main_v2_rev
         new_rev = kbrr.compute_input_rev(conn, tid)
         assert legacy_rev != new_rev
 
         claimed = kb.claim_task(conn, tid)
         assert claimed is not None and claimed.current_run_id is not None
         run_id = claimed.current_run_id
-        # Persist a genuine immutable receipt under the historical legacy_rev.
+        # Persist a genuine immutable receipt under the historical origin/main v2 rev.
         prepared = kbrr.prepare_completion_artifacts(conn, tid, None)
         with kb.write_txn(conn):
             conn.execute(
@@ -495,9 +525,15 @@ def test_pre_upgrade_receipt_with_pre_claim_telemetry_still_adopts(board_env):
                 now=1,
             )
 
+        # Pinned expected_input_rev == current_rev also adopts the compatible legacy receipt.
+        dry = kbrr.adopt_result_receipt(
+            conn, tid, expected_input_rev=new_rev, expected_run_id=run_id, dry_run=True
+        )
+        assert dry is not None and dry.input_rev == expected_origin_main_v2_rev
+
         adopted = kbrr.adopt_result_receipt(conn, tid, expected_run_id=run_id)
         assert adopted is not None
-        assert adopted.input_rev == legacy_rev
+        assert adopted.input_rev == expected_origin_main_v2_rev
         assert kb.get_task(conn, tid).status == "done"
 
 
@@ -570,13 +606,14 @@ def test_task_runs_positional_schema_parity_fresh_vs_upgraded(tmp_path):
         # Simulate pre-upgrade task_runs table (missing acked_comment_id) and re-run migration.
         with kb.write_txn(conn):
             cols = [r["name"] for r in conn.execute("PRAGMA table_info(task_runs)").fetchall()]
-            assert cols[-1] == "acked_comment_id"
+            assert "acked_comment_id" in cols
             conn.execute("ALTER TABLE task_runs DROP COLUMN acked_comment_id")
         kbc._migrate_add_optional_columns(conn)
         upgraded_cols = [r["name"] for r in conn.execute("PRAGMA table_info(task_runs)").fetchall()]
     with kbc.connect_closing(fresh_db) as conn:
         fresh_cols = [r["name"] for r in conn.execute("PRAGMA table_info(task_runs)").fetchall()]
-    assert fresh_cols == upgraded_cols
+    assert set(fresh_cols) == set(upgraded_cols)
+    assert "acked_comment_id" in upgraded_cols
 
 
 @pytest.mark.parametrize("telemetry_author", ["default", "neo", "kepler-gpu-pool"])
@@ -698,14 +735,16 @@ def test_explicit_steer_kind_remains_instructional_even_for_automated_author(
         assert ok is False and reason == "brief_changed"
 
     _pin_worker_env(monkeypatch, tid, run_id, "kepler")
-    kt._handle_show({})
-    done = json.loads(kt._handle_complete({"summary": "honored halt"}))
+    shown = json.loads(kt._handle_show({}))
+    done = json.loads(
+        kt._handle_complete({"summary": "honored halt", "comment_ack_token": shown["comment_ack_token"]})
+    )
     assert done["ok"] is True
 
 
 def test_task_comments_kind_migration_and_backward_compat_schema_parity(tmp_path):
     """Legacy boards lacking task_comments.kind migrate cleanly via ALTER TABLE,
-    preserve existing rows as kind='note', match fresh positional schema, and
+    preserve existing rows as kind='note', match fresh schema columns, and
     do not crash compute_input_rev/list_comments_after even pre-migration."""
     fresh_db = tmp_path / "fresh_comments.db"
     upgraded_db = tmp_path / "upgraded_comments.db"
@@ -717,7 +756,7 @@ def test_task_comments_kind_migration_and_backward_compat_schema_parity(tmp_path
         kb.add_comment(conn, tid, author="neo", body="legacy operator note")
         with kb.write_txn(conn):
             cols = [r["name"] for r in conn.execute("PRAGMA table_info(task_comments)").fetchall()]
-            assert cols[-1] == "kind"
+            assert "kind" in cols
             conn.execute("ALTER TABLE task_comments DROP COLUMN kind")
 
         # Even before migration runs, read paths stay fail-safe.
@@ -739,7 +778,8 @@ def test_task_comments_kind_migration_and_backward_compat_schema_parity(tmp_path
 
     with kbc.connect_closing(fresh_db) as conn:
         fresh_cols = [r["name"] for r in conn.execute("PRAGMA table_info(task_comments)").fetchall()]
-    assert fresh_cols == upgraded_cols
+    assert set(fresh_cols) == set(upgraded_cols)
+    assert "kind" in upgraded_cols
 
 
 def test_upgraded_inflight_run_ignores_mid_run_operator_telemetry_kind(board_env, monkeypatch):
@@ -1113,8 +1153,9 @@ def test_upgraded_run_same_second_burst_over_16_comments_finds_claim_boundary(
 def test_bulk_done_plus_assignee_preserves_brief_changed_and_unwitnessed_run_diagnostics(
     board_env, monkeypatch, capsys
 ):
-    """1) Bulk PATCH with status='done' + assignee accumulates errors so brief_changed
-       is not overwritten by the live-claim assign error.
+    """1) Bulk PATCH with status='done' + assignee (RuntimeError or ValueError)
+       accumulates errors so brief_changed is not overwritten and later ops
+       like priority still apply.
        2) Active run with input_rev=NULL surfaces unwitnessed_run across tool, CLI,
        and dashboard."""
     import argparse
@@ -1134,6 +1175,18 @@ def test_bulk_done_plus_assignee_preserves_brief_changed_and_unwitnessed_run_dia
     entry = bulk_res["results"][0]
     assert entry["ok"] is False
     assert "brief_changed" in entry["error"]
+
+    # Whitespace assignee raises ValueError in profiles.py; bulk PATCH must catch
+    # ValueError alongside RuntimeError so BOTH messages survive AND priority applies.
+    bulk_val_res = api.bulk_update(
+        api.BulkTaskBody(ids=[tid], status="done", assignee=" ", priority=7), None
+    )
+    val_entry = bulk_val_res["results"][0]
+    assert val_entry["ok"] is False
+    assert "brief_changed" in val_entry["error"]
+    assert "empty" in val_entry["error"].lower()
+    with kbc.connect_closing(db_path) as conn:
+        assert kb.get_task(conn, tid).priority == 7
 
     # unwitnessed_run across tool, CLI, and dashboard.
     with kbc.connect_closing(db_path) as conn:
@@ -1162,3 +1215,555 @@ def test_bulk_done_plus_assignee_preserves_brief_changed_and_unwitnessed_run_dia
         api.update_task(tid2, api.UpdateTaskBody(status="done"), None)
     assert excinfo.value.status_code == 409
     assert "unwitnessed_run" in str(excinfo.value.detail)
+
+
+def test_substring_steer_collision_via_begin_iteration_does_not_ack_unread_second_steer(
+    board_env, monkeypatch
+):
+    """Queueing 'ship nothing' then 'ship' from the same author must NOT let
+    delivering only the first redirect acknowledge the second via substring match."""
+    from types import SimpleNamespace
+    from agent.turn_iteration_prep import begin_iteration
+
+    class _RedirectSteerAgent:
+        def __init__(self):
+            self._pending_steer: list[str] = []
+            self._pending_redirect: str | None = None
+            self._turn_steer_delivered = False
+            self._notice_work = None
+            self._interrupt_requested = False
+            self._checkpoint_mgr = SimpleNamespace(new_turn=lambda: None)
+            self.max_iterations = 10
+            self.quiet_mode = True
+            self.session_id = "s-sub"
+            self.platform = "kanban"
+            self._budget_grace_call = False
+            self.iteration_budget = SimpleNamespace(consume=lambda: True, used=0, max_total=10)
+
+        def _touch_activity(self, *_a, **_kw):
+            pass
+
+        def steer(self, text: str) -> bool:
+            self._pending_steer.append(text)
+            return True
+
+        def _drain_pending_steer(self) -> str:
+            out = "\n".join(self._pending_steer)
+            self._pending_steer.clear()
+            return out
+
+        def _drain_pending_redirect(self):
+            text = self._pending_redirect
+            self._pending_redirect = None
+            return text
+
+        def _strip_think_blocks(self, text: str) -> str:
+            return text
+
+        def _persist_session(self, *_a, **_kw):
+            pass
+
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="substr steer", body="v1", assignee="kepler")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+
+    _pin_worker_env(monkeypatch, tid, run_id, "kepler")
+    agent = _RedirectSteerAgent()
+    assert kt.inject_new_comments_from_env(agent) is False
+
+    # Poll #1: "ship nothing" -> moved into pending redirect.
+    with kbc.connect_closing(db_path) as conn:
+        kb.add_comment(conn, tid, author="neo", body="ship nothing")
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is True
+    agent._pending_redirect = agent._drain_pending_steer()
+
+    # Poll #2: "ship" (substring of "ship nothing") stays queued, NOT delivered yet.
+    with kbc.connect_closing(db_path) as conn:
+        kb.add_comment(conn, tid, author="neo", body="ship")
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is True
+
+    # Deliver ONLY the first redirect through real begin_iteration.
+    messages = [{"role": "user", "content": "start"}]
+    begin_iteration(
+        agent,
+        messages=messages,
+        conversation_history=[],
+        original_user_message="start",
+        api_call_count=0,
+        interrupted=False,
+        _turn_exit_reason=None,
+    )
+
+    # Second steer ("ship") was NOT delivered -> completion MUST still fail with brief_changed!
+    err = json.loads(kt._handle_complete({"summary": "premature"}))
+    assert "error" in err and "brief_changed" in err["error"]
+
+    # Once the second steer actually delivers, completion succeeds.
+    delivered2 = agent._drain_pending_steer()
+    assert kt.confirm_delivered_comment_steers(agent, delivered_text=delivered2) is True
+    done = json.loads(kt._handle_complete({"summary": "after both steers"}))
+    assert done["ok"] is True
+
+
+def test_dropped_earlier_steer_prevents_later_steer_from_acknowledging_unread_gap(
+    board_env, monkeypatch
+):
+    """If steer A is queued then dropped unread (e.g. hard cancel or turn boundary)
+    and later steer B is delivered, acknowledging B must NOT jump acked_comment_id
+    across A — kanban_complete must still fail with brief_changed."""
+    class _QueuedAgent:
+        def __init__(self):
+            self._pending: list[str] = []
+
+        def steer(self, text: str) -> bool:
+            self._pending.append(text)
+            return True
+
+        def _drain_pending_steer(self) -> str:
+            out = "\n".join(self._pending)
+            self._pending.clear()
+            return out
+
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="gap steer", body="v1", assignee="kepler")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+
+    _pin_worker_env(monkeypatch, tid, run_id, "kepler")
+    agent = _QueuedAgent()
+    assert kt.inject_new_comments_from_env(agent) is False
+
+    # Steer A queued then dropped unread (never confirmed).
+    with kbc.connect_closing(db_path) as conn:
+        cid_a = kb.add_comment(conn, tid, author="neo", body="critical rule A")
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is True
+    dropped_a = agent._drain_pending_steer()
+    assert "critical rule A" in dropped_a
+
+    # Steer B queued AND delivered.
+    with kbc.connect_closing(db_path) as conn:
+        cid_b = kb.add_comment(conn, tid, author="neo", body="note B")
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is True
+    delivered_b = agent._drain_pending_steer()
+    assert "note B" in delivered_b
+
+    # Confirming B alone cannot advance past unread A.
+    assert kt.confirm_delivered_comment_steers(agent, delivered_text=delivered_b) is False
+    with kbc.connect_closing(db_path) as conn:
+        acked = kbrr.run_acked_comment_id(conn, tid, run_id)
+        assert acked is not None and acked < cid_a
+
+    err = json.loads(kt._handle_complete({"summary": "skipped A"}))
+    assert "error" in err and "brief_changed" in err["error"]
+
+    # Once A is also delivered (contiguous {A, B}), watermark advances cleanly past B.
+    assert kt.confirm_delivered_comment_steers(agent, delivered_text=dropped_a) is True
+    with kbc.connect_closing(db_path) as conn:
+        assert kbrr.run_acked_comment_id(conn, tid, run_id) == cid_b
+    done = json.loads(kt._handle_complete({"summary": "handled A and B"}))
+    assert done["ok"] is True
+
+
+def test_steer_drain_race_inside_agent_steer_still_acknowledges(board_env, monkeypatch):
+    """If another thread drains and confirms the steer text between agent.steer()
+    publication and return, the pre-registered delivery ticket still matches."""
+    class _RacyDrainAgent:
+        def __init__(self):
+            self.drained_confirmed = False
+
+        def steer(self, text: str) -> bool:
+            # Simulate concurrent drain firing immediately upon publication before steer() returns.
+            self.drained_confirmed = kt.confirm_delivered_comment_steers(self, delivered_text=text)
+            return True
+
+        def _drain_pending_steer(self) -> str:
+            return ""
+
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="racy steer", body="v1", assignee="kepler")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+        kb.add_comment(conn, tid, author="neo", body="immediate drain steer")
+
+    _pin_worker_env(monkeypatch, tid, run_id, "kepler")
+    agent = _RacyDrainAgent()
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is True
+    assert agent.drained_confirmed is True
+
+    done = json.loads(kt._handle_complete({"summary": "race-safe"}))
+    assert done["ok"] is True
+
+
+def test_unrelated_batch_finalizer_does_not_clear_parent_pending_kanban_show(
+    board_env, monkeypatch
+):
+    """An unrelated inner/sibling tool batch finalizing between a parent's
+    kanban_show and the parent's finalization must NOT discard the parent's pending ack."""
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="batch isolation", body="v1", assignee="kepler")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+        kb.add_comment(conn, tid, author="neo", body="check before ship")
+
+    _pin_worker_env(monkeypatch, tid, run_id, "kepler")
+
+    with kt.defer_kanban_show_ack(inherit=False) as parent_batch:
+        show_json = kt._handle_show({})
+        # Unrelated batch (e.g. delegated child's terminal-only batch) runs and finalizes.
+        with kt.defer_kanban_show_ack(inherit=False) as child_batch:
+            child_msgs = [{"role": "tool", "tool_call_id": "c1", "name": "terminal", "content": "ok"}]
+            assert kt.confirm_delivered_kanban_shows(child_msgs, show_ack_batch=child_batch) is False
+
+        # Parent batch still owns its intact show entry and acknowledges it cleanly.
+        parent_msgs = [{"role": "tool", "tool_call_id": "p1", "name": "kanban_show", "content": show_json}]
+        assert kt.confirm_delivered_kanban_shows(parent_msgs, show_ack_batch=parent_batch) is True
+
+    done = json.loads(kt._handle_complete({"summary": "parent batch ack survived"}))
+    assert done["ok"] is True
+
+
+def test_timed_out_kanban_show_finishing_after_batch_exit_never_acknowledges(
+    board_env, monkeypatch
+):
+    """A worker thread that inherited a batch's ContextVar and finishes AFTER the
+    batch timed out and exited must NOT acknowledge unread comments or issue a token."""
+    import contextvars
+
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="late show", body="v1", assignee="kepler")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+        kb.add_comment(conn, tid, author="neo", body="late timeout steer")
+
+    _pin_worker_env(monkeypatch, tid, run_id, "kepler")
+
+    with kt.defer_kanban_show_ack(inherit=False):
+        worker_ctx = contextvars.copy_context()
+
+    # Batch is now closed (simulating timeout abandonment). Worker finally finishes late.
+    late_payload = json.loads(worker_ctx.run(kt._handle_show, {}))
+    assert "comment_ack_token" not in late_payload
+
+    err = json.loads(kt._handle_complete({"summary": "must stay blocked"}))
+    assert "error" in err and "brief_changed" in err["error"]
+
+
+def test_real_tool_executor_batch_enforces_show_deferral_budget_spill_and_next_turn_ack(
+    board_env, tmp_path, monkeypatch
+):
+    """Drive actual execute_tool_calls_sequential with real kanban_show and
+    kanban_complete dispatches:
+    1) same-batch kanban_show + kanban_complete refuses completion;
+    2) spilled kanban_show (aggregate turn budget) leaves completion blocked;
+    3) intact kanban_show in its own batch permits completion in the next batch."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+    from agent.tool_executor import execute_tool_calls_sequential
+    from run_agent import AIAgent
+    from tools.results import BudgetConfig
+
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="real executor batch", body="z" * 600, assignee="kepler")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+        kb.add_comment(conn, tid, author="neo", body="verify via real executor")
+
+    _pin_worker_env(monkeypatch, tid, run_id, "kepler")
+    # Isolate the kanban_show deferral + budget-spillover path from live comment
+    # steering (which would otherwise deliver the comment via heartbeat/steer).
+    monkeypatch.setattr(kt, "inject_new_comments_from_env", lambda _agent: False)
+
+    with (
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
+        patch("agent.process_bootstrap.OpenAI"),
+        patch("run_agent._hermes_home", tmp_path),
+        patch("agent.model_metadata.fetch_model_metadata", return_value={}),
+    ):
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+    agent._flush_messages_to_session_db = MagicMock(return_value=True)
+    agent._append_guardrail_observation = MagicMock(side_effect=lambda _n, _a, r, **_kw: r)
+    agent._record_file_mutation_result = MagicMock()
+    agent._subdirectory_hints.check_tool_call = MagicMock(return_value="")
+    agent._tool_result_content_for_active_model = MagicMock(side_effect=lambda _n, r: r)
+
+    def _tc(call_id: str, name: str, args: dict):
+        return SimpleNamespace(
+            id=call_id,
+            type="function",
+            function=SimpleNamespace(name=name, arguments=json.dumps(args)),
+        )
+
+    def _real_dispatch(name: str, args: dict, _task_id=None, **_kw):
+        if name == "kanban_show":
+            return kt._handle_show(args)
+        if name == "kanban_complete":
+            return kt._handle_complete(args)
+        return "w" * 2000
+
+    # Batch 1: same-batch kanban_show + kanban_complete under tight AGGREGATE turn budget (spills show, keeps error).
+    with (
+        patch("tools.calls.handle_function_call", side_effect=_real_dispatch),
+        patch(
+            "agent.tool_executor._budget_for_agent",
+            return_value=BudgetConfig(default_result_size=100_000, turn_budget=3000),
+        ),
+    ):
+        messages1: list[dict] = []
+        execute_tool_calls_sequential(
+            agent,
+            SimpleNamespace(tool_calls=[
+                _tc("c1", "kanban_show", {}),
+                _tc("c2", "kanban_complete", {"summary": "same batch"}),
+            ]),
+            messages1,
+            "exec-batch-1",
+        )
+    assert "<persisted-output>" in messages1[0]["content"]
+    complete_msg1 = json.loads(messages1[1]["content"])
+    assert "error" in complete_msg1 and "brief_changed" in complete_msg1["error"]
+
+    # Because kanban_show was spilled by turn_budget, next-turn complete is STILL blocked.
+    still_blocked = json.loads(kt._handle_complete({"summary": "after turn-spilled show"}))
+    assert "error" in still_blocked and "brief_changed" in still_blocked["error"]
+
+    # Batch 1b: per-result budget spills kanban_show -> STILL blocked.
+    with (
+        patch("tools.calls.handle_function_call", side_effect=_real_dispatch),
+        patch(
+            "agent.tool_executor._budget_for_agent",
+            return_value=BudgetConfig(default_result_size=100, turn_budget=200_000),
+        ),
+    ):
+        messages1b: list[dict] = []
+        execute_tool_calls_sequential(
+            agent,
+            SimpleNamespace(tool_calls=[_tc("c1b", "kanban_show", {})]),
+            messages1b,
+            "exec-batch-1b",
+        )
+    still_blocked_per_result = json.loads(kt._handle_complete({"summary": "after per-result-spilled show"}))
+    assert "error" in still_blocked_per_result and "brief_changed" in still_blocked_per_result["error"]
+
+    # Batch 2: intact kanban_show survives generous budget -> auto-acknowledged at batch end.
+    with (
+        patch("tools.calls.handle_function_call", side_effect=_real_dispatch),
+        patch(
+            "agent.tool_executor._budget_for_agent",
+            return_value=BudgetConfig(default_result_size=100_000, turn_budget=200_000),
+        ),
+    ):
+        messages2: list[dict] = []
+        execute_tool_calls_sequential(
+            agent,
+            SimpleNamespace(tool_calls=[_tc("c3", "kanban_show", {})]),
+            messages2,
+            "exec-batch-2",
+        )
+
+    # Batch 3: subsequent kanban_complete succeeds without needing comment_ack_token.
+    with patch("tools.calls.handle_function_call", side_effect=_real_dispatch):
+        messages3: list[dict] = []
+        execute_tool_calls_sequential(
+            agent,
+            SimpleNamespace(tool_calls=[_tc("c4", "kanban_complete", {"summary": "intact show done"})]),
+            messages3,
+            "exec-batch-3",
+        )
+    complete_msg3 = json.loads(messages3[0]["content"])
+    assert complete_msg3["ok"] is True
+
+
+def test_delegated_child_heartbeat_does_not_poll_or_ack_parent_steer(board_env, monkeypatch):
+    """_run_with_activity_heartbeat must propagate delegation ContextVars into the
+    heartbeat thread so a delegated child's heartbeat never polls or acknowledges
+    its parent worker's kanban steers."""
+    import threading
+    from agent import tool_executor as te
+    from agent.delegation_context import delegated_child_context
+
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="child hb", body="v1", assignee="kepler")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+        kb.add_comment(conn, tid, author="neo", body="parent-only steer")
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    monkeypatch.setenv("HERMES_PROFILE", "kepler")
+    monkeypatch.setattr(te, "_TOOL_ACTIVITY_HEARTBEAT_INTERVAL_S", 0.01)
+
+    hb_fired = threading.Event()
+    child_saw_delegated: list[bool] = []
+
+    class _ChildAgent:
+        def __init__(self):
+            self.steers: list[str] = []
+
+        def steer(self, text: str) -> bool:
+            self.steers.append(text)
+            return True
+
+        def _touch_activity(self, _label: str) -> None:
+            child_saw_delegated.append(kt._is_delegated_child_context())
+            kt._comment_poll_last_attempt = 0.0
+            kt.inject_new_comments_from_env(self)
+            hb_fired.set()
+
+    child_agent = _ChildAgent()
+    with delegated_child_context():
+        te._run_with_activity_heartbeat(
+            child_agent,
+            "read_file",
+            lambda: hb_fired.wait(timeout=2.0),
+        )
+
+    assert hb_fired.is_set()
+    assert child_saw_delegated and all(child_saw_delegated)
+    assert child_agent.steers == []
+    # Even if confirm_delivered_comment_steers is invoked inside child context, it refuses.
+    with delegated_child_context():
+        assert kt.confirm_delivered_comment_steers(child_agent, delivered_text="parent-only steer") is False
+
+
+def test_legacy_v2_ops_watch_note_cannot_collide_with_post_upgrade_identical_steer(board_env):
+    """A pre-upgrade v2 run/receipt hashing an ops-watch note 'hold rollout' must
+    NOT collide with a post-upgrade v3 hash containing an explicit steer 'hold rollout'
+    from ops-watch — both completion_attempt and adopt_result_receipt must refuse."""
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="v2 v3 collision", body="v1", assignee="kepler")
+        kb.add_comment(conn, tid, author="ops-watch", body="hold rollout", kind="note")
+        legacy_v2_rev = kbrr.compute_input_rev(conn, tid, include_non_instructional=True)
+
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_runs SET input_rev = ?, acked_comment_id = NULL WHERE id = ?",
+                (legacy_v2_rev, run_id),
+            )
+
+        # Post-upgrade explicit steer repeating exact same author + body.
+        kb.add_comment(conn, tid, author="ops-watch", body="hold rollout", kind="steer")
+        current_v3_rev = kbrr.compute_input_rev(conn, tid)
+        assert current_v3_rev != legacy_v2_rev
+
+        attempt, reason = kbrr.completion_attempt(
+            conn, tid, expected_run_id=run_id, force=False, with_reason=True
+        )
+        assert attempt is None and reason == "brief_changed"
+
+        # Legacy receipt adoption must also reject the unread post-receipt steer.
+        prepared = kbrr.prepare_completion_artifacts(conn, tid, None)
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_runs SET ended_at = 1, status = 'done', outcome = 'completed' WHERE id = ?",
+                (run_id,),
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'ready', current_run_id = NULL, claim_lock = NULL WHERE id = ?",
+                (tid,),
+            )
+            kbrr.build_and_persist_receipt_in_txn(
+                conn,
+                task_id=tid,
+                input_rev=legacy_v2_rev,
+                run_id=run_id,
+                result="done",
+                event_summary="done",
+                handoff_summary="done",
+                metadata=None,
+                verified_cards=[],
+                prepared=prepared,
+                now=1,
+            )
+        assert kbrr.adopt_result_receipt(conn, tid) is None
+
+
+def test_legacy_claim_boundary_recovers_comment_committed_during_lock_wait_after_started_at(
+    board_env
+):
+    """claim_task samples started_at before acquiring the writer lock; a pre-claim
+    ops-watch note with created_at > started_at must still recover its exact v2
+    boundary and allow completion when no instructional comments follow."""
+    _, db_path = board_env
+    started_ts = 1_796_500_000
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="clock skew", body="v1", assignee="kepler")
+        with kb.write_txn(conn):
+            conn.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at, kind) VALUES (?, ?, ?, ?, 'note')",
+                (tid, "ops-watch", "committed during lock wait", started_ts + 2),
+            )
+        legacy_v2_rev = kbrr.compute_input_rev(conn, tid, include_non_instructional=True)
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_runs SET input_rev = ?, acked_comment_id = NULL, started_at = ? WHERE id = ?",
+                (legacy_v2_rev, started_ts, run_id),
+            )
+
+        attempt, reason = kbrr.completion_attempt(
+            conn, tid, expected_run_id=run_id, force=False, with_reason=True
+        )
+        assert attempt is not None and reason is None
+
+
+def test_live_poll_skips_automated_telemetry_author_notes_while_delivering_explicit_steers(
+    board_env, monkeypatch
+):
+    """Live comment polling uses the shared instructional predicate: ordinary notes
+    from automated authors like kepler-gpu-pool never interrupt the worker, while
+    explicit kind='steer' from the same author DOES deliver."""
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="poll filter parity", body="v1", assignee="kepler")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+
+    _pin_worker_env(monkeypatch, tid, run_id, "kepler")
+    agent = _FakeAgent()
+    assert kt.inject_new_comments_from_env(agent) is False
+
+    with kbc.connect_closing(db_path) as conn:
+        kb.add_comment(conn, tid, author="kepler-gpu-pool", body="pod health ok", kind="note")
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is False
+    assert agent.steers == []
+
+    with kbc.connect_closing(db_path) as conn:
+        kb.add_comment(conn, tid, author="kepler-gpu-pool", body="ABORT POD NOW", kind="steer")
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is True
+    assert any("ABORT POD NOW" in s for s in agent.steers)

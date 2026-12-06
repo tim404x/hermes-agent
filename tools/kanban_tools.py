@@ -7,13 +7,17 @@ shlex quoting of JSON metadata, structured-JSON failures). Humans use CLI/dashbo
 """
 from __future__ import annotations
 
+import contextvars
 import functools
 import json
 import logging
 import os
+import re
+import secrets
 import threading
 import time
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from agent.delegation_context import owned_kanban_task
@@ -633,43 +637,85 @@ def heartbeat_current_worker_from_env() -> bool:
 _COMMENT_POLL_MIN_INTERVAL_SECONDS = 6.0
 _comment_poll_last_attempt: float = 0.0
 _comment_watermark: dict[str, int] = {}
+_steer_ack_lock = threading.Lock()
 # Steers queued via ``agent.steer()`` that have NOT entered model-visible messages yet.
-# Keyed by (id(agent), task_id) -> list of (run_id, max_comment_id, note_text).
-_pending_steer_ack: dict[tuple[int, str], list[tuple[int, int, str]]] = {}
-# Steers confirmed delivered into model-visible messages whose durable DB
-# acknowledgment has not succeeded yet (retried on next poll / complete).
+# Keyed by (id(agent), task_id) -> list of (run_id, comment_ids, note_text, ticket_obj).
+_pending_steer_ack: dict[tuple[int, str], list[tuple[int, tuple[int, ...], str, object]]] = {}
+# Specific steer comment IDs confirmed delivered into model-visible messages whose
+# durable DB acknowledgment has not yet advanced past them (retried on poll / complete,
+# and held across gaps when an earlier steer was dropped unread).
+# Keyed by (task_id, run_id) -> set of witnessed comment IDs.
+_delivered_comment_ids: dict[tuple[str, int], set[int]] = {}
+# Verified intact kanban_show snapshot watermarks whose durable DB write failed
+# transiently (retried on next poll / complete).
 # Keyed by (task_id, run_id) -> max_comment_id.
-_delivered_unacked: dict[tuple[str, int], int] = {}
-# Deferred kanban_show comment acks: while inside tool_executor batch execution,
-# _handle_show queues (task_id, run_id, max_comment_id, payload_json) here instead
-# of acknowledging mid-batch; _finalize_tool_batch confirms only surviving payloads.
+_delivered_show_unacked: dict[tuple[str, int], int] = {}
+
+
+@dataclass
+class _ShowAckBatch:
+    """Per-tool-batch collector for deferred ``kanban_show`` acknowledgments.
+
+    Scoped via a ContextVar so unrelated batches (e.g. a delegated child's tool
+    batch) never discard a parent batch's pending entries, and closed on batch
+    exit so a timed-out worker thread finishing late can never acknowledge.
+    """
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    closed: bool = False
+    entries: list[tuple[str, int, int, str]] = field(default_factory=list)
+
+
+_current_show_ack_batch: contextvars.ContextVar[Optional[_ShowAckBatch]] = contextvars.ContextVar(
+    "_kanban_show_ack_batch", default=None
+)
+# Per-read unforgeable tokens for direct/MCP kanban_show callers running outside
+# a Hermes tool_executor batch: token -> (task_id, run_id, max_comment_id).
 _show_ack_lock = threading.Lock()
-_defer_show_ack_depth: int = 0
-_pending_show_ack: list[tuple[str, int, int, str]] = []
+_show_read_receipts: dict[str, tuple[str, int, int]] = {}
+_SHOW_READ_RECEIPTS_MAX = 256
 
 
 @contextmanager
-def defer_kanban_show_ack():
-    """Defer ``kanban_show`` comment acknowledgments until the tool batch finishes
-    and survives both per-result and aggregate turn budgets."""
-    global _defer_show_ack_depth
-    with _show_ack_lock:
-        _defer_show_ack_depth += 1
+def defer_kanban_show_ack(*, inherit: bool = False):
+    """Defer ``kanban_show`` comment acknowledgments until THIS tool batch finishes
+    and survives both per-result and aggregate turn budgets.
+
+    Pass ``inherit=True`` for inner segments of a segmented batch so all segments
+    share the outer batch's collector; outer batches (including delegated child
+    agents) pass ``inherit=False`` so they get an isolated collector.
+    """
+    if inherit:
+        existing = _current_show_ack_batch.get()
+        if existing is not None:
+            with existing.lock:
+                is_open = not existing.closed
+            if is_open:
+                yield existing
+                return
+    batch = _ShowAckBatch()
+    token = _current_show_ack_batch.set(batch)
     try:
-        yield
+        yield batch
     finally:
-        with _show_ack_lock:
-            _defer_show_ack_depth = max(0, _defer_show_ack_depth - 1)
-            if _defer_show_ack_depth == 0:
-                _pending_show_ack.clear()
+        with batch.lock:
+            batch.closed = True
+            batch.entries.clear()
+        _current_show_ack_batch.reset(token)
 
 
-def confirm_delivered_kanban_shows(batch: list[dict[str, Any]]) -> bool:
+def confirm_delivered_kanban_shows(
+    batch: list[dict[str, Any]],
+    *,
+    show_ack_batch: Optional[_ShowAckBatch] = None,
+) -> bool:
     """Acknowledge comments from deferred ``kanban_show`` calls ONLY when the full,
     untruncated JSON payload survived both per-result and aggregate turn budgeting."""
-    with _show_ack_lock:
-        pending = list(_pending_show_ack)
-        _pending_show_ack.clear()
+    target = show_ack_batch if show_ack_batch is not None else _current_show_ack_batch.get()
+    if target is None:
+        return False
+    with target.lock:
+        pending = list(target.entries)
+        target.entries.clear()
     if not pending or not batch:
         return False
     show_contents: list[str] = [
@@ -686,54 +732,93 @@ def confirm_delivered_kanban_shows(batch: list[dict[str, Any]]) -> bool:
     for tid, run_id, max_cid, payload_json in pending:
         if not any(payload_json in content for content in show_contents):
             continue
+        rid = int(run_id)
+        cid = int(max_cid)
         try:
             with _board(None, quiet_close=True) as (kb, conn):
-                if kb.acknowledge_run_comments(
-                    conn, tid, run_id=int(run_id), up_to_comment_id=int(max_cid)
-                ):
-                    _comment_watermark[tid] = max(_comment_watermark.get(tid, 0), int(max_cid))
+                if kb.acknowledge_run_comments(conn, tid, run_id=rid, up_to_comment_id=cid):
+                    _comment_watermark[tid] = max(_comment_watermark.get(tid, 0), cid)
                     acked_any = True
         except Exception:
-            logger.debug("kanban_show: deferred acknowledge_run_comments failed", exc_info=True)
+            logger.debug("kanban_show: deferred acknowledge_run_comments failed; queuing retry", exc_info=True)
+            with _steer_ack_lock:
+                dkey = (tid, rid)
+                _delivered_show_unacked[dkey] = max(_delivered_show_unacked.get(dkey, 0), cid)
     return acked_any
 
 
-def _flush_delivered_unacked(tid: str, run_id: int) -> None:
-    """Retry durable acknowledgment for comments already shown to the model."""
-    key = (tid, int(run_id))
-    pending_cid = _delivered_unacked.get(key)
-    if pending_cid is None:
-        return
+def _flush_delivered_unacked(tid: str, run_id: int) -> bool:
+    """Retry durable acknowledgment for comments already shown to the model.
+
+    Returns True when the durable ``acked_comment_id`` covers all pending
+    delivered entries for ``(tid, run_id)``.
+    """
+    rid = int(run_id)
+    key = (tid, rid)
+    with _steer_ack_lock:
+        show_cid = _delivered_show_unacked.get(key)
+        witnessed = set(_delivered_comment_ids.get(key, ()))
+    if show_cid is None and not witnessed:
+        return True
     try:
         with _board(None, quiet_close=True) as (kb, conn):
-            if kb.acknowledge_run_comments(conn, tid, run_id=int(run_id), up_to_comment_id=pending_cid):
-                if _delivered_unacked.get(key, 0) <= pending_cid:
-                    _delivered_unacked.pop(key, None)
+            ok = kb.acknowledge_run_comments(
+                conn,
+                tid,
+                run_id=rid,
+                up_to_comment_id=show_cid,
+                witnessed_comment_ids=witnessed or None,
+            )
+            acked = kb.run_acked_comment_id(conn, tid, rid)
     except Exception:
         logger.debug("comment-inject: acknowledge_run_comments retry failed", exc_info=True)
+        return False
+    with _steer_ack_lock:
+        if acked is not None:
+            _comment_watermark[tid] = max(_comment_watermark.get(tid, 0), acked)
+            if show_cid is not None and acked >= show_cid and _delivered_show_unacked.get(key, 0) <= show_cid:
+                _delivered_show_unacked.pop(key, None)
+            rem = _delivered_comment_ids.get(key)
+            if rem is not None:
+                rem.difference_update({cid for cid in rem if cid <= acked})
+                if not rem:
+                    _delivered_comment_ids.pop(key, None)
+        remaining = key in _delivered_show_unacked or key in _delivered_comment_ids
+    return bool(ok) and not remaining
+
+
+def _note_matches_delivered_text(note: str, delivered_text: str) -> bool:
+    """Match a formatted steer note at exact line boundaries so a shorter note
+    can never match as a substring of a longer steer note."""
+    return bool(re.search(rf"(?:^|\n){re.escape(note)}(?:\n|$)", delivered_text))
 
 
 def confirm_delivered_comment_steers(agent: Any, delivered_text: Optional[str] = None) -> bool:
     """Acknowledge queued kanban comment steers that actually entered model-visible
-    messages for ``agent``. When ``delivered_text`` is provided, only pending steers
-    whose text is present in ``delivered_text`` are acknowledged (so an unrelated
-    redirect never acknowledges an unread kanban steer)."""
-    if agent is None:
+    messages for the owning worker ``agent``. When ``delivered_text`` is provided,
+    only pending steers whose exact line-bounded note (carrying unique comment IDs)
+    is present in ``delivered_text`` are acknowledged."""
+    if agent is None or _is_delegated_child_context() or not _is_dispatcher_owned_worker():
+        return False
+    owned_tid = owned_kanban_task()
+    if not owned_tid:
+        return False
+    owned_rid = _worker_run_id(owned_tid)
+    if owned_rid is None:
         return False
     agent_id = id(agent)
-    matches = [k for k in list(_pending_steer_ack) if k[0] == agent_id]
-    if not matches:
-        return False
-    acked_any = False
-    for key in matches:
+    key = (agent_id, owned_tid)
+    with _steer_ack_lock:
         entries = _pending_steer_ack.get(key)
         if not entries:
-            _pending_steer_ack.pop(key, None)
-            continue
-        matched: list[tuple[int, int, str]] = []
-        remaining: list[tuple[int, int, str]] = []
+            return False
+        matched: list[tuple[int, tuple[int, ...], str, object]] = []
+        remaining: list[tuple[int, tuple[int, ...], str, object]] = []
         for item in entries:
-            if delivered_text is None or item[2] in delivered_text:
+            item_rid, _cids, item_note, _ticket = item
+            if int(item_rid) == owned_rid and (
+                delivered_text is None or _note_matches_delivered_text(item_note, delivered_text)
+            ):
                 matched.append(item)
             else:
                 remaining.append(item)
@@ -742,26 +827,20 @@ def confirm_delivered_comment_steers(agent: Any, delivered_text: Optional[str] =
         else:
             _pending_steer_ack.pop(key, None)
         if not matched:
-            continue
-        _, tid = key
-        max_by_run: dict[int, int] = {}
-        for run_id, max_cid, _ in matched:
-            rid = int(run_id)
-            max_by_run[rid] = max(max_by_run.get(rid, 0), int(max_cid))
-        for rid, max_cid in max_by_run.items():
-            dkey = (tid, rid)
-            _delivered_unacked[dkey] = max(_delivered_unacked.get(dkey, 0), max_cid)
-            _flush_delivered_unacked(tid, rid)
-            if dkey not in _delivered_unacked:
-                acked_any = True
-    return acked_any
+            return False
+        dkey = (owned_tid, owned_rid)
+        delivered_set = _delivered_comment_ids.setdefault(dkey, set())
+        for _rid, cids, _note, _ticket in matched:
+            delivered_set.update(int(cid) for cid in cids)
+    return _flush_delivered_unacked(owned_tid, owned_rid)
 
 
 def inject_new_comments_from_env(agent: Any) -> bool:
     """Steer new operator comments on the worker's task into ``agent``; True iff a
-    steer was injected; never raises. Own-note echo and explicit ``kind='telemetry'``
-    comments are skipped (watermark still advances); explicit ``kind='steer'`` is
-    always delivered even when posted under the worker's profile name."""
+    steer was injected; never raises. Own-note echo, automated telemetry authors,
+    and explicit ``kind='telemetry'`` comments are skipped (watermark still advances);
+    explicit ``kind='steer'`` is always delivered even when posted under the worker's
+    profile name."""
     global _comment_poll_last_attempt
     # Operator notes address the dispatcher-owned worker; a delegate_task child sharing
     # this process must neither receive them nor advance the shared watermark (#112817).
@@ -784,7 +863,22 @@ def inject_new_comments_from_env(agent: Any) -> bool:
                 if acked is not None:
                     seen = acked
                     _comment_watermark[tid] = acked
+            task = kb.get_task(conn, tid)
+            task_assignee = (task.assignee or "").strip() if task else ""
             rows = kb.list_comments_after(conn, tid, after_id=seen or 0)
+            # Same instructional classifier as compute_input_rev so live polling and
+            # receipt validation agree on automated authors and explicit kinds, while
+            # also skipping own-authored non-steer notes when task.assignee is unset.
+            own = _persisted_identity()
+            fresh = [
+                c for c in rows
+                if (c.body or "").strip()
+                and kb.is_instructional_comment(c.author, task_assignee, c.kind)
+                and (
+                    (c.kind or "note").strip().lower() == "steer"
+                    or (c.author or "").strip() != own
+                )
+            ]
     except Exception:
         logger.debug("comment-inject: bridge failed", exc_info=True)
         return False
@@ -793,50 +887,49 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     if seen is None or not rows:
         return False
     max_read_id = max(c.id for c in rows)
-    # Same resolution the write side used, so a worker skips its OWN ordinary notes even
-    # when the dispatcher did not pin HERMES_PROFILE. Explicit kind='telemetry' never
-    # interrupts the worker as an operator steer; explicit kind='steer' always delivers.
-    own = _persisted_identity()
-    fresh = [
-        c for c in rows
-        if (c.body or "").strip()
-        and (c.kind or "note").strip().lower() != "telemetry"
-        and (
-            (c.kind or "note").strip().lower() == "steer"
-            or (c.author or "").strip() != own
-        )
-    ]
     if not fresh:
         _comment_watermark[tid] = max_read_id
         return False
+    fresh_ids = tuple(int(c.id) for c in fresh)
+    id_tag = ", ".join(f"#{cid}" for cid in fresh_ids)
     lines = [f"- {c.author or 'operator'}: {c.body.strip()}" for c in fresh]
     note = ("New note" + ("s" if len(fresh) > 1 else "")
-            + " on your kanban task from the operator (delivered mid-run). "
+            + f" on your kanban task from the operator (delivered mid-run; {id_tag}). "
             + "Take it into account for the work you're doing right now:\n" + "\n".join(lines))
+    is_queued = hasattr(agent, "_drain_pending_steer")
+    ticket_obj: Optional[object] = None
+    pkey = (id(agent), tid)
+    if run_id is not None and is_queued:
+        # Register the delivery ticket BEFORE agent.steer(note) publishes the text,
+        # so a concurrent drain on another thread between steer() publication and
+        # return still finds and acknowledges this exact entry (roll back on failure).
+        ticket_obj = object()
+        with _steer_ack_lock:
+            _pending_steer_ack.setdefault(pkey, []).append((int(run_id), fresh_ids, note, ticket_obj))
     try:
         steered = bool(agent.steer(note))
     except Exception:
         logger.debug("comment-inject: steer failed", exc_info=True)
-        return False
+        steered = False
     if not steered:
+        if ticket_obj is not None:
+            with _steer_ack_lock:
+                cur = _pending_steer_ack.get(pkey)
+                if cur:
+                    kept = [e for e in cur if e[3] is not ticket_obj]
+                    if kept:
+                        _pending_steer_ack[pkey] = kept
+                    else:
+                        _pending_steer_ack.pop(pkey, None)
         return False
     # Advance past everything queued so nothing is re-injected.
-    _comment_watermark[tid] = max_read_id
-    if run_id is not None:
-        # Real AIAgent queues steers until a drain (post-tool batch, pre-API-call,
-        # or steer-upgraded redirect) inserts them into model-visible messages,
-        # where confirm_delivered_comment_steers commits the durable ack. Do NOT
-        # inspect _pending_steer emptiness here: the redirect timer can move the
-        # text into _pending_redirect before insertion. Only acknowledge immediately
-        # for minimal synchronous agents that have no drain queue at all.
-        is_queued = hasattr(agent, "_drain_pending_steer")
-        if is_queued:
-            pkey = (id(agent), tid)
-            _pending_steer_ack.setdefault(pkey, []).append((int(run_id), max_read_id, note))
-        else:
+    _comment_watermark[tid] = max(_comment_watermark.get(tid, 0), max_read_id)
+    if run_id is not None and not is_queued:
+        # Minimal synchronous agent with no drain queue: delivery happened inside steer().
+        with _steer_ack_lock:
             dkey = (tid, int(run_id))
-            _delivered_unacked[dkey] = max(_delivered_unacked.get(dkey, 0), max_read_id)
-            _flush_delivered_unacked(tid, run_id)
+            _delivered_comment_ids.setdefault(dkey, set()).update(fresh_ids)
+        _flush_delivered_unacked(tid, run_id)
     return True
 
 
@@ -860,7 +953,7 @@ def _handle_show(args: dict, **kw) -> str:
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
         comments = kb.list_comments(conn, tid)
-        payload_json = json.dumps({
+        payload: dict[str, Any] = {
             "task": {**_fields(task, _TASK_FIELDS), **task.admission_fields()},
             "parents": kb.parent_ids(conn, tid),
             # Non-terminal parents; on a running card this means the dependency
@@ -873,23 +966,37 @@ def _handle_show(args: dict, **kw) -> str:
             "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
             "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
             # Same string build_worker_context hands the dispatcher at spawn time.
-            "worker_context": kb.build_worker_context(conn, tid)})
-        # Acknowledge comments ONLY after the full JSON payload survives budgeting
-        # AND (inside tool_executor) AFTER the whole batch finishes so a same-batch
-        # kanban_complete cannot slip through before the model reads the show output.
-        if comments and not _is_delegated_child_context() and owned_kanban_task() == tid:
-            run_id = _worker_run_id(tid)
-            if run_id is not None:
-                max_cid = max(c.id for c in comments)
-                with _show_ack_lock:
-                    deferred = _defer_show_ack_depth > 0
-                    if deferred:
-                        _pending_show_ack.append((tid, int(run_id), max_cid, payload_json))
-                if not deferred:
-                    from tools.results import DEFAULT_BUDGET
-                    if len(payload_json) <= DEFAULT_BUDGET.resolve_threshold("kanban_show"):
-                        if kb.acknowledge_run_comments(conn, tid, run_id=run_id, up_to_comment_id=max_cid):
-                            _comment_watermark[tid] = max(_comment_watermark.get(tid, 0), max_cid)
+            "worker_context": kb.build_worker_context(conn, tid),
+        }
+        # Never acknowledge comments mid-call:
+        # - Inside a Hermes tool_executor batch, queue into THIS batch's collector
+        #   so _finalize_tool_batch confirms ONLY if the full untruncated payload
+        #   survives per-result + aggregate turn budgets (and discards late results
+        #   from timed-out batches whose collector is already closed).
+        # - Outside a Hermes batch (e.g. Codex MCP direct dispatch), emit an
+        #   unforgeable per-read ``comment_ack_token`` that the model must echo on
+        #   a subsequent ``kanban_complete`` call — preventing same-turn completion
+        #   before the model receives ``kanban_show``'s output.
+        active_batch = _current_show_ack_batch.get()
+        owning_run_id = (
+            _worker_run_id(tid)
+            if comments and not _is_delegated_child_context() and owned_kanban_task() == tid
+            else None
+        )
+        if owning_run_id is not None and active_batch is None:
+            max_cid = max(c.id for c in comments)
+            ack_token = secrets.token_urlsafe(12)
+            with _show_ack_lock:
+                _show_read_receipts[ack_token] = (tid, int(owning_run_id), max_cid)
+                while len(_show_read_receipts) > _SHOW_READ_RECEIPTS_MAX:
+                    _show_read_receipts.pop(next(iter(_show_read_receipts)))
+            payload["comment_ack_token"] = ack_token
+        payload_json = json.dumps(payload)
+        if owning_run_id is not None and active_batch is not None:
+            max_cid = max(c.id for c in comments)
+            with active_batch.lock:
+                if not active_batch.closed:
+                    active_batch.entries.append((tid, int(owning_run_id), max_cid, payload_json))
         return payload_json
 
 
@@ -949,6 +1056,18 @@ def _handle_complete(args: dict, **kw) -> str:
         expected_run_id = _worker_run_id(tid)
         if expected_run_id is not None:
             _flush_delivered_unacked(tid, expected_run_id)
+            raw_ack_token = args.get("comment_ack_token")
+            if isinstance(raw_ack_token, str) and raw_ack_token.strip():
+                tok = raw_ack_token.strip()
+                with _show_ack_lock:
+                    receipt_entry = _show_read_receipts.get(tok)
+                if receipt_entry is not None and (receipt_entry[0], receipt_entry[1]) == (tid, int(expected_run_id)):
+                    if kb.acknowledge_run_comments(
+                        conn, tid, run_id=int(expected_run_id), up_to_comment_id=int(receipt_entry[2])
+                    ):
+                        with _show_ack_lock:
+                            _show_read_receipts.pop(tok, None)
+                        _comment_watermark[tid] = max(_comment_watermark.get(tid, 0), int(receipt_entry[2]))
         try:
             res = kb.complete_task(
                 conn, tid, result=result, summary=summary, metadata=metadata,
@@ -992,24 +1111,27 @@ def _handle_complete(args: dict, **kw) -> str:
         task = kb.get_task(conn, tid)
         if not ok:
             # complete_task reports structured refusal reasons when with_reason=True;
-            # distinguish unsatisfied parents and brief_changed from generic stale/unknown errors.
-            blockers = kb.unsatisfied_parents(conn, tid)
-            if blockers:
-                detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
-                raise _Reject(
-                    f"could not complete {tid}: unsatisfied parent dependencies: "
-                    f"{detail}; complete the parents first (done or archived)")
+            # inspect explicit reasons first so a parent reopening after brief_changed
+            # cannot mask the real refusal.
             if fail_reason == "brief_changed":
                 raise _Reject(
                     f"could not complete {tid}: brief_changed — task brief or operator "
                     f"instructions changed since this run started. Call kanban_show to "
                     f"inspect the latest brief and comments; if only new operator comments "
-                    f"arrived, reading them acknowledges them before retrying kanban_complete, "
+                    f"arrived, reading them acknowledges them before retrying kanban_complete "
+                    f"(if kanban_show returns comment_ack_token, pass it to kanban_complete), "
                     f"otherwise stop and re-align with the updated brief.")
             if fail_reason == "unwitnessed_run":
                 raise _Reject(
                     f"could not complete {tid}: unwitnessed_run — this run predates "
                     f"input_rev tracking and must be reclaimed before completing.")
+            if fail_reason in (None, "unsatisfied_parents"):
+                blockers = kb.unsatisfied_parents(conn, tid)
+                if blockers:
+                    detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
+                    raise _Reject(
+                        f"could not complete {tid}: unsatisfied parent dependencies: "
+                        f"{detail}; complete the parents first (done or archived)")
             _check(False, (task.last_failure_error if task else None) or
                    f"could not complete {tid} (unknown id, stale run, or already terminal)")
         run = kb.latest_run(conn, tid)
