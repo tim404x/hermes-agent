@@ -8,10 +8,12 @@ accessor; :class:`SingletonSlot` is the manual slot when the instance depends on
 from __future__ import annotations
 
 import functools
+import os
 import threading
-from typing import Callable, Generic, Optional, TypeVar, cast
+from pathlib import Path
+from typing import Callable, Generic, Optional, Sequence, TypeVar, cast
 
-__all__ = ["SingletonSlot", "lazy_singleton"]
+__all__ = ["SingletonSlot", "build_batch_worker_command", "lazy_singleton"]
 
 T = TypeVar("T")
 
@@ -62,3 +64,65 @@ def lazy_singleton(factory: Callable[[], T]) -> Callable[[], T]:
 
     accessor.reset = slot.reset  # type: ignore[attr-defined]
     return accessor
+
+
+def build_batch_worker_command(
+    cmd: Sequence[str],
+    *,
+    target_home: Path,
+    unit_suffix: str,
+    extra_env: Optional[dict[str, str]] = None,
+) -> tuple[list[str], dict[str, str], bool]:
+    """Build ``(argv, env, scoped)`` for an isolated, low-priority background plugin worker.
+
+    Uses ``served_profile_child_env(..., inherit_credentials=False)`` so profile B's worker
+    never inherits profile A's credentials or scratch paths, and wraps ``cmd`` into
+    ``hermes-batch.slice`` via ``gateway.systemd_scope`` when Linux systemd user scopes are
+    available.
+    """
+    resolved_home = Path(target_home).resolve()
+    base_cmd = list(cmd)
+    try:
+        from terminal_backends.local import served_profile_child_env
+
+        env = served_profile_child_env(
+            target_home=resolved_home,
+            inherit_credentials=False,
+        )
+    except Exception:
+        # Minimal safe fallback if local backend is unavailable in stripped environments.
+        # Never forward TMPDIR (which may point at the launching profile's private scratch dir).
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"}
+        }
+        env["HERMES_HOME"] = str(resolved_home)
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    existing_pp = env.get("PYTHONPATH", "")
+    pp_parts = [p for p in existing_pp.split(os.pathsep) if p]
+    if repo_root not in pp_parts:
+        pp_parts.insert(0, repo_root)
+    env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+    if extra_env:
+        env.update(extra_env)
+
+    try:
+        from gateway import systemd_scope
+
+        if systemd_scope._IS_LINUX and systemd_scope._systemd_run_user_scope_available():
+            scoped_argv = systemd_scope._build_systemd_scope_argv(
+                base_cmd,
+                unit_suffix=unit_suffix,
+                slice_name=systemd_scope.HERMES_BATCH_SLICE,
+                nice=systemd_scope._DEFAULT_BATCH_NICE,
+                cpu_weight=systemd_scope._DEFAULT_BATCH_CPU_WEIGHT,
+                io_weight=systemd_scope._DEFAULT_BATCH_IO_WEIGHT,
+            )
+            if scoped_argv != base_cmd:
+                env.update(systemd_scope.systemd_user_bus_env(env))
+                return scoped_argv, env, True
+    except Exception:
+        pass
+    return base_cmd, env, False
