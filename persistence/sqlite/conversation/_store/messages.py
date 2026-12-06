@@ -54,7 +54,9 @@ from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID,
     _sanitize_surrogates, coerce_epoch, lift_data_use,
 )
-from persistence.sqlite.conversation._store.tool_preview import NOT_PLAIN_TOOL_OUTPUT_SQL, build_tool_preview_select
+from persistence.sqlite.conversation._store.tool_preview import (
+    NOT_PLAIN_TOOL_OUTPUT_SQL, _quote_ident, build_tool_preview_select, cached_table_columns, fetch_rows_single_step,
+)
 
 
 def _bump_conversation_generation(holder: StoreHolder, conn, session_id: str, end_reason: str) -> None:
@@ -631,6 +633,7 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
     for msg in messages:
         if display_copies and (ids := display_copies.get(id(msg))):
             _clone_message_rows(holder, conn, ids, archived=True)
+            next_id = _next_message_id(conn)
         role = msg.get("role", "unknown")
         tool_calls = _parse_tool_calls(msg.get("tool_calls"))
         message_timestamp = _coerce_timestamp(msg.get("timestamp"), now_ts)
@@ -1017,12 +1020,8 @@ def _archive_and_compact_on_conn(
 
 
 def _message_column_names(holder: StoreHolder, conn) -> list[str]:
-    """Column names of the messages table, cached per-connection era."""
-    cached = getattr(holder, "_message_columns_cache", None)
-    if not cached:
-        cached = [r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
-        holder._message_columns_cache = cached
-    return cached
+    """Column names of the messages table, keyed live by ``(file_identity, app_id, schema_version)``."""
+    return list(cached_table_columns(conn, "messages", holder=holder))
 
 
 def set_user_message_content(holder: StoreHolder, session_id: str, row_id: int, content: Any,
@@ -1314,18 +1313,22 @@ def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = Non
                             offset: int = 0, latest: bool = False, after: Optional[int] = None,
                             tool_preview_chars: Optional[int] = None,
                             extra_whole_tool_names: frozenset[str] = frozenset(),
-                            omit_tool_outputs: bool = False):
+                            omit_tool_outputs: bool = False,
+                            holder: Optional[StoreHolder] = None):
     """One display-history projection for normal reads and transactional verification. *after*: keyset
     paging past that ``display_order`` (before it when *latest*)."""
     direction = "DESC" if latest else "ASC"
     slot = slot_sql("messages")
     keyset_params = [] if after is None else [int(after)]
     keyset = "" if after is None else f" AND id {'<' if latest else '>'} ?2"
+    base_cols = cached_table_columns(conn, "messages", holder=holder)
     if tool_preview_chars is not None:
         select_cols, preview_params = build_tool_preview_select(
-            conn, "chosen", limit=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names)
+            conn, "chosen", limit=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names, holder=holder)
+        col_names = (*base_cols, "_content_truncated", "_content_bytes", "_content_chars", "_page_position")
     else:
-        select_cols, preview_params = "chosen.*", []
+        select_cols, preview_params = ", ".join(f"chosen.{_quote_ident(c)}" for c in base_cols), []
+        col_names = (*base_cols, "_page_position")
     filters = f"{DISPLAY_VISIBLE_SQL}{not_a_later_copy_sql('messages')}{uid_admit_sql(conn, 'messages')}{keyset} AND {slot} = id"
     if omit_tool_outputs:
         filters += NOT_PLAIN_TOOL_OUTPUT_SQL
@@ -1335,12 +1338,12 @@ def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = Non
         # Seek ordinary slots and include anchors whose forward link crosses the cursor.
         candidates = (source.format("idx_messages_display_page") + " AND display_order < ?2" + filters + " UNION ALL "
                       + source.format("idx_messages_session_id") + " AND display_order >= ?2" + filters)
-    rows = fetch_rows(
+    rows = fetch_rows_single_step(
         conn, f"""WITH page AS (
                    {candidates} ORDER BY position {direction}
                    LIMIT ? OFFSET ?
                )
-               SELECT page.position AS display_order, {select_cols} FROM page
+               SELECT {select_cols}, page.position AS _page_position FROM page
                JOIN messages AS chosen ON chosen.id = (
                    SELECT candidate.id FROM messages AS candidate
                    WHERE candidate.session_id = ?
@@ -1350,8 +1353,15 @@ def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = Non
                )
                ORDER BY page.position ASC""",
         (session_id, *keyset_params, -1 if limit is None else limit, offset, *preview_params, session_id),
+        col_names,
     )
-    return resolve_uid_rows(conn, session_id, rows, lambda ids: {row["id"]: row for chunk in _id_chunks(ids) for row in fetch_rows(
+    page_rows = []
+    for row in rows:
+        item = row if isinstance(row, dict) else dict(row)
+        item["display_order"] = item.pop("_page_position")
+        page_rows.append(item)
+    page_rows.sort(key=lambda row: row["display_order"])
+    return resolve_uid_rows(conn, session_id, page_rows, lambda ids: {row["id"]: row for chunk in _id_chunks(ids) for row in fetch_rows(
         conn, f"SELECT {select_cols} FROM messages AS chosen WHERE chosen.id IN ({_placeholders(chunk)})",
         (*preview_params, *chunk))})
 
@@ -1398,7 +1408,7 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
     ``include_ancestors``: also load the compression lineage (root → tip, branch sessions exempt),
     mirroring ``get_messages_as_conversation(include_ancestors=True)`` — after a compression rotation
     the full transcript spans parent sessions, not just the child continuation (#51058)."""
-    # Multi-segment display pages route through lineage_display_page in transcript_paging._read_lineage_page.
+    # Multi-segment display pages route through lineage_display_page_with_cursor in transcript_paging._read_lineage_page.
     from persistence.sqlite.conversation._store.transcript_paging import get_messages_page
 
     rows, _has_more, _next_cursor = get_messages_page(
@@ -1751,8 +1761,8 @@ def _resume_lineage_ids(holder: ReadHolder, session_id: str, *, display: bool = 
         SELECT id, parent_session_id, end_reason, source, chat_id, model_config FROM ancestors ORDER BY depth"""
 
     def walk(conn):
-        chain = [session_id]
-        with closing(conn.execute(sql, (session_id, display))) as rows:
+        def collect(rows):
+            chain = [session_id]
             row = next(rows, None)
             if row is None:
                 return chain
@@ -1770,7 +1780,17 @@ def _resume_lineage_ids(holder: ReadHolder, session_id: str, *, display: bool = 
                     break
                 chain.append(parent["id"])
                 current = parent
-        return list(reversed(chain))
+            return list(reversed(chain))
+
+        params = (session_id, display)
+        try:
+            fetched = fetch_rows_single_step(
+                conn, sql, params, ("id", "parent_session_id", "end_reason", "source", "chat_id", "model_config"),
+            )
+        except (sqlite3.Error, UnicodeDecodeError):
+            with closing(conn.execute(sql, params)) as rows:
+                return collect(rows)
+        return collect(iter(fetched))
 
     return holder._read_retrying_ioerr(walk)
 
