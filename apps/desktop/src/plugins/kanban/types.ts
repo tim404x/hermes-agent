@@ -46,6 +46,9 @@ export interface KanbanBoard {
   tenants: string[]
   assignees: string[]
   latest_event_id: number
+  done_total?: number
+  done_limit?: number
+  done_has_more?: boolean
   now: number
   /** Set when the gateway answered with drawn fields only (`body` is then a preview). */
   cards?: 'compact'

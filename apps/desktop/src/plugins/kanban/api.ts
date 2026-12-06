@@ -503,8 +503,8 @@ function withBoard(path: string, params: Record<string, string> = {}, slug = $bo
 /** Prefix matching every board query on one connection (all slugs, both
  *  archived views) — the mutation-settled invalidation target. */
 export const boardKeyPrefix = (scope: string) => ['kanban', 'board', scope] as const
-export const boardKey = (scope: string, slug: string, archived: boolean) =>
-  [...boardKeyPrefix(scope), slug, archived] as const
+export const boardKey = (scope: string, slug: string, archived: boolean, doneLimit = 50) =>
+  [...boardKeyPrefix(scope), slug, archived, doneLimit] as const
 export const taskKey = (scope: string, slug: string, id: string) => ['kanban', 'task', scope, slug, id] as const
 export const logKey = (scope: string, slug: string, id: string) => ['kanban', 'log', scope, slug, id] as const
 export const boardsKey = (scope: string) => ['kanban', 'boards', scope] as const
@@ -517,14 +517,25 @@ export const orchestrationKey = (scope: string) => ['kanban', 'orchestration', s
 /** The board: only what its cards draw, or with `whole` every field. A gateway from before `cards=` ignores
  *  it and answers in full. `slug` is the view's own: a failed read is tried again, by when another board may
  *  be selected. */
-export const fetchBoard = (archived: boolean, slug = $boardSlug.get(), whole = false) =>
-  call<KanbanBoard>(
-    withBoard(
-      '/board',
-      { ...(whole ? {} : { cards: 'compact' }), ...(archived ? { include_archived: 'true' } : {}) },
-      slug
-    )
-  )
+export const fetchBoard = (
+  archived: boolean,
+  slug = $boardSlug.get(),
+  limitOrWhole: number | boolean = 50,
+  whole = limitOrWhole === true
+) => {
+  const doneLimit = typeof limitOrWhole === 'number' ? limitOrWhole : whole ? 0 : 50
+  const params: Record<string, string> = { done_limit: String(doneLimit) }
+
+  if (!whole) {
+    params.cards = 'compact'
+  }
+
+  if (archived) {
+    params.include_archived = 'true'
+  }
+
+  return call<KanbanBoard>(withBoard('/board', params, slug))
+}
 
 /** Per-status counts for the status bar. Takes the board from its key: a refetch
  *  racing a board switch must not write the new board's counts under the old one. */
