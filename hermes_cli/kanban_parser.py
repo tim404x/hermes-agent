@@ -288,6 +288,12 @@ _SPECS = [
         _TASK_ID,
         _arg("text", nargs="+", help="Comment body"),
         _arg("--author", help="Author name (default: $HERMES_PROFILE or 'user')"),
+        _arg(
+            "--kind",
+            choices=sorted(kb.VALID_COMMENT_KINDS),
+            default=kb.DEFAULT_COMMENT_KIND,
+            help="Comment kind: note (default), steer (instructional), or telemetry (non-instructional status note)",
+        ),
         _arg("--max-len", type=int, help="Trim the stored comment body to this many characters"),
     ], help="Append a comment"),
     _cmd("attach", [

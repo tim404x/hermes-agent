@@ -718,6 +718,23 @@ class Run:
         )
 
 
+VALID_COMMENT_KINDS = frozenset({"note", "steer", "telemetry"})
+DEFAULT_COMMENT_KIND = "note"
+
+
+def _normalize_comment_kind(kind: Optional[str]) -> str:
+    if kind is None:
+        return DEFAULT_COMMENT_KIND
+    norm = str(kind).strip().lower()
+    if not norm:
+        return DEFAULT_COMMENT_KIND
+    if norm not in VALID_COMMENT_KINDS:
+        raise ValueError(
+            f"invalid comment kind {kind!r}; expected one of {', '.join(sorted(VALID_COMMENT_KINDS))}"
+        )
+    return norm
+
+
 @dataclass
 class Comment:
     id: int
@@ -725,12 +742,17 @@ class Comment:
     author: str
     body: str
     created_at: int
+    kind: str = DEFAULT_COMMENT_KIND
 
     @classmethod
     def from_row(cls, r: sqlite3.Row) -> Comment:
+        keys = r.keys()
+        raw_kind = r["kind"] if "kind" in keys and r["kind"] is not None else DEFAULT_COMMENT_KIND
+        kind_text = _lossy_text(raw_kind).strip().lower() or DEFAULT_COMMENT_KIND
         return cls(
             id=r["id"], task_id=r["task_id"], author=_lossy_text(r["author"]),
             body=_lossy_text(r["body"]), created_at=_to_epoch(r["created_at"]) or 0,
+            kind=kind_text,
         )
 
 
@@ -914,7 +936,8 @@ CREATE TABLE IF NOT EXISTS task_comments (
     task_id    TEXT NOT NULL,
     author     TEXT NOT NULL,
     body       TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    kind       TEXT NOT NULL DEFAULT 'note'
 );
 
 CREATE TABLE IF NOT EXISTS task_events (
@@ -957,7 +980,8 @@ CREATE TABLE IF NOT EXISTS task_runs (
     --          gave_up | reclaimed | (null while still running)
     summary             TEXT,
     metadata            TEXT,
-    error               TEXT
+    error               TEXT,
+    acked_comment_id    INTEGER
 );
 
 -- Files attached to a task (PDFs, images, source documents). The blob
@@ -1598,11 +1622,14 @@ def task_graph_context(conn: sqlite3.Connection, task_id: str) -> dict:
 
 # --- Comments & events ---
 
-def add_comment(conn: sqlite3.Connection, task_id: str, author: str, body: str) -> int:
+def add_comment(
+    conn: sqlite3.Connection, task_id: str, author: str, body: str, *, kind: str = DEFAULT_COMMENT_KIND
+) -> int:
     if not body or not body.strip():
         raise ValueError("comment body is required")
     if not author or not author.strip():
         raise ValueError("comment author is required")
+    norm_kind = _normalize_comment_kind(kind)
     from hermes_cli.kanban_swarm import redact_blackboard_comment
     stripped = body.strip()
     body = redact_blackboard_comment(stripped) or str(redact_review_value(stripped)).strip()
@@ -1610,9 +1637,9 @@ def add_comment(conn: sqlite3.Connection, task_id: str, author: str, body: str) 
     with write_txn(conn, allow_nested=True):
         _require_task(conn, task_id)
         cur = conn.execute(
-            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-            (task_id, author.strip(), body, int(time.time())))
-        _append_event(conn, task_id, "commented", {"author": author, "len": len(body)})
+            "INSERT INTO task_comments (task_id, author, body, created_at, kind) VALUES (?, ?, ?, ?, ?)",
+            (task_id, author.strip(), body, int(time.time()), norm_kind))
+        _append_event(conn, task_id, "commented", {"author": author, "len": len(body), "kind": norm_kind})
         return int(cur.lastrowid or 0)
 
 
@@ -1636,10 +1663,16 @@ def list_comments_after(
 ) -> list[Comment]:
     """Comments with ``id > after_id`` — keyed on rowid, not ``created_at``, so a
     same-second burst is never skipped (live worker comment bridge)."""
-    rows = conn.execute(
-        "SELECT id, task_id, author, body, created_at FROM task_comments "
-        "WHERE task_id = ? AND id > ? ORDER BY id ASC", (task_id, int(after_id)),
-    ).fetchall()
+    try:
+        rows = conn.execute(
+            "SELECT id, task_id, author, body, created_at, kind FROM task_comments "
+            "WHERE task_id = ? AND id > ? ORDER BY id ASC", (task_id, int(after_id)),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = conn.execute(
+            "SELECT id, task_id, author, body, created_at FROM task_comments "
+            "WHERE task_id = ? AND id > ? ORDER BY id ASC", (task_id, int(after_id)),
+        ).fetchall()
     return [Comment.from_row(r) for r in rows]
 
 
@@ -1763,13 +1796,15 @@ def list_events(conn: sqlite3.Connection, task_id: str) -> list[Event]:
 
 
 def _insert_comment(
-    conn: sqlite3.Connection, task_id: str, author: str, body: str, created_at: int,
+    conn: sqlite3.Connection, task_id: str, author: str, body: str, created_at: int, *,
+    kind: str = DEFAULT_COMMENT_KIND,
 ) -> None:
     """Raw comment INSERT for callers already inside a write txn (``add_comment``
     opens its own txn and emits ``commented``)."""
+    norm_kind = _normalize_comment_kind(kind)
     conn.execute(
-        "INSERT INTO task_comments (task_id, author, body, created_at) "
-        "VALUES (?, ?, ?, ?)", (task_id, author, body, created_at),
+        "INSERT INTO task_comments (task_id, author, body, created_at, kind) "
+        "VALUES (?, ?, ?, ?, ?)", (task_id, author, body, created_at, norm_kind),
     )
 
 
@@ -2058,17 +2093,24 @@ def _claim_and_open_run(
         "SELECT assignee, max_runtime_seconds, current_step_key "
         "FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
+    max_cid_row = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) FROM task_comments WHERE task_id = ?",
+        (task_id,),
+    ).fetchone()
+    acked_comment_id = int(max_cid_row[0]) if max_cid_row else 0
+    claim_input_rev = compute_input_rev(conn, task_id, max_comment_id=acked_comment_id)
     run_cur = conn.execute(
         """
         INSERT INTO task_runs (
             task_id, profile, step_key, status,
             claim_lock, claim_expires, max_runtime_seconds,
-            started_at, input_rev
-        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)
+            started_at, input_rev, acked_comment_id
+        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)
         """,
         (
             task_id, trow["assignee"] if trow else None, trow["current_step_key"] if trow else None,
-            lock, expires, trow["max_runtime_seconds"] if trow else None, now, compute_input_rev(conn, task_id),
+            lock, expires, trow["max_runtime_seconds"] if trow else None, now,
+            claim_input_rev, acked_comment_id,
         ),
     )
     run_id = run_cur.lastrowid
@@ -2585,8 +2627,8 @@ def complete_task(
     conn: sqlite3.Connection, task_id: str, *, result: Optional[str] = None,
     summary: Optional[str] = None, metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
-    fire_lifecycle_hook: bool = True, force: bool = False,
-) -> bool:
+    fire_lifecycle_hook: bool = True, force: bool = False, with_reason: bool = False,
+) -> Any:
     """``running|ready|blocked|review -> done``; records ``result``.
 
     ``ready`` is accepted for manual CLI completion, ``review`` for human
@@ -2603,11 +2645,15 @@ def complete_task(
     or ``summary``, or a stripped result already stored on the card. Empty or
     whitespace-only evidence raises :class:`EmptyCompletionError` after an
     auditable event. Approving a card out of ``review`` stays exempt.
+    Returns ``bool``, or ``(ok, reason)`` when ``with_reason=True``.
     """
+    def _ret(ok: bool, reason: Optional[str] = None):
+        return (ok, reason) if with_reason else ok
+
     now = int(time.time())
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
-        return False
+        return _ret(False, "unsatisfied_parents")
     # Post-commit replay of the SAME winning run: if this exact run already
     # committed an immutable receipt for the current logical revision on this
     # board, verify fail-closed, finish idempotent post-commit housekeeping,
@@ -2615,10 +2661,12 @@ def complete_task(
     status = _task_status(conn, task_id)
     if status == 'ready' or (expected_run_id is not None and status == 'done'):
         if adopt_result_receipt(conn, task_id, expected_run_id=expected_run_id) is not None:
-            return True
-    entry = completion_attempt(conn, task_id, expected_run_id=expected_run_id, force=force)
+            return _ret(True, None)
+    entry, fail_reason = completion_attempt(
+        conn, task_id, expected_run_id=expected_run_id, force=force, with_reason=True,
+    )
     if entry is None:
-        return False
+        return _ret(False, fail_reason)
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)
@@ -2629,7 +2677,7 @@ def complete_task(
     handoff_summary = summary if summary is not None else result
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata, attempt=entry)
     if acceptance is False:
-        return False
+        return _ret(False, entry.mismatch_reason(conn, task_id))
     # Hash/stage artifacts OUTSIDE SQLite's writer lock; protect against changing
     # files and fail closed on missing/unreadable/mutating declared artifacts.
     prepared = prepare_completion_artifacts(conn, task_id, metadata)
@@ -2640,11 +2688,11 @@ def complete_task(
             # Hard invariant even for human review approval: a parent may have
             # reopened while this task waited.
             if not entry.matches(conn, task_id):
-                return False
+                return _ret(False, entry.mismatch_reason(conn, task_id))
             if get_receipt_for_input_rev(conn, task_id, input_rev=entry.input_rev) is not None:
-                return False
+                return _ret(False, "receipt_exists")
             if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
-                return False
+                return _ret(False, "pr_acceptance_failed")
             trow = conn.execute(
                 "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
                 (task_id,),
@@ -2675,7 +2723,7 @@ def complete_task(
                 sql += " AND current_run_id = ?"
                 params = (*params, int(expected_run_id))
             if conn.execute(sql, params).rowcount != 1:
-                return False
+                return _ret(False, "stale_run")
             run_id = _end_run(
                 conn, task_id, outcome="completed", status="done", summary=handoff_summary,
                 metadata=metadata,
@@ -2716,7 +2764,7 @@ def complete_task(
     _done_task = get_task(conn, task_id)
     if fire_lifecycle_hook:
         _fire_task_hook("kanban_task_completed", _done_task, task_id, run_id, summary=handoff_summary)
-    return True
+    return _ret(True, None)
 
 
 _REVIEW_APPROVED_NOTE = "Review approved without additional evidence."
@@ -4151,6 +4199,7 @@ from hermes_cli.kanban_result_receipts import (
     CorruptResultReceiptError,
     OutboxEntry,
     ResultReceipt,
+    acknowledge_run_comments,
     adopt_result_receipt,
     build_and_persist_receipt_in_txn,
     completion_attempt,
@@ -4160,11 +4209,15 @@ from hermes_cli.kanban_result_receipts import (
     get_outbox_entry,
     get_receipt_for_input_rev,
     get_result_receipt,
+    infer_run_claim_comment_id,
+    is_instructional_comment,
+    is_non_instructional_comment_author,
     list_pending_outbox,
     list_result_receipts,
     persist_scratch_completion_artifacts,
     prepare_completion_artifacts,
     reopen_task,
+    run_acked_comment_id,
     try_adopt_before_claim,
     validate_declared_outputs,
     verify_result_receipt,
