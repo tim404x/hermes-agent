@@ -313,11 +313,22 @@ def _discover_repos_payload(
         # No handle for a profile whose session store was never initialized (read-only foreign
         # handles never bootstrap it): the scan cache in projects.db is still authoritative.
         cwd_rows = list(persistence.sessions.distinct_session_cwds()) if persistence is not None else []
+        # Skip cwds that have no .git/bare ancestor before spawning git probes (e.g. thousands of
+        # ephemeral outbox/workspace directories under HERMES_HOME), while preserving linked
+        # worktrees located under HERMES_HOME whose common repo root lives outside HERMES_HOME.
+        probe_cwds = [
+            str(r.cwd or "")
+            for r in cwd_rows
+            if r.cwd and os.path.isdir(str(r.cwd)) and git_probe._has_git_ancestor(str(r.cwd))
+        ]
         # Parallel-warm the per-cwd git probes so a cold first paint doesn't serialize them.
-        git_probe.warm_roots(str(r.cwd or "") for r in cwd_rows)
+        git_probe.warm_roots(probe_cwds)
+        probe_set = set(probe_cwds)
         cwd_to_root: dict[str, str] = {}
         for row in cwd_rows:
             cwd = str(row.cwd or "")
+            if not cwd or cwd not in probe_set:
+                continue
             root = git_probe.common_repo_root(cwd)
             if not root:
                 continue

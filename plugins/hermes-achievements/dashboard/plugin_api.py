@@ -6,6 +6,7 @@ Cold scans run on a background thread; ``/achievements`` serves the last snapsho
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
@@ -22,12 +23,38 @@ from hermes_constants import get_hermes_home, mkdir_under_hermes_home
 
 router = APIRouter()
 
-SNAPSHOT_TTL_SECONDS = 120
+# 15-minute TTL prevents continuous background rescans of multi-GB state.db files
+# from saturating the shared gateway GIL every 2 minutes.
+SNAPSHOT_TTL_SECONDS = 900
+_SCAN_COOPERATIVE_YIELD_EVERY = 5
+_SCAN_COOPERATIVE_YIELD_SECONDS = 0.01
 _SCAN_LOCK = threading.Lock()
+# Legacy module-level aliases kept updated for single-home callers/tests;
+# authoritative state is strictly isolated per resolved HERMES_HOME in _HOME_STATES.
 _SNAPSHOT_CACHE: Optional[dict[str, Any]] = None
 _SNAPSHOT_CACHE_AT = 0
-# Key order is part of the /scan-status wire shape.
-_SCAN_STATUS: dict[str, Any] = {"state": "idle", "started_at": None, "finished_at": None, "last_error": None, "last_duration_ms": None, "run_count": 0}
+_HOME_STATE_LOCK = threading.Lock()
+_HOME_STATES: dict[str, dict[str, Any]] = {}
+
+
+def _home_state(home: Optional[Path] = None) -> dict[str, Any]:
+    key = str((home or get_hermes_home()).resolve())
+    with _HOME_STATE_LOCK:
+        st = _HOME_STATES.get(key)
+        if st is None:
+            st = {
+                "snapshot_cache": None,
+                "snapshot_cache_at": 0,
+                "scan_lock": threading.Lock(),
+                "bg_lock": threading.Lock(),
+                "bg_thread": None,
+                "scan_status": {
+                    "state": "idle", "started_at": None, "finished_at": None,
+                    "last_error": None, "last_duration_ms": None, "run_count": 0,
+                },
+            }
+            _HOME_STATES[key] = st
+        return st
 
 ERROR_RE = re.compile(r"\b(error|failed|failure|traceback|exception|permission denied|not found|eaddrinuse|already in use|timed out|blocked)\b", re.IGNORECASE)
 PORT_RE = re.compile(r"\b(port\s+)?(3000|5173|8000|8080|9119)\b.*\b(in use|already|taken|eaddrinuse)\b|\beaddrinuse\b", re.IGNORECASE)
@@ -213,16 +240,24 @@ def load_checkpoint() -> dict[str, Any]:
         data.setdefault("generated_at", 0)
         data.setdefault("sessions", {})
         if isinstance(data.get("sessions"), dict):
+            data["_loaded_valid"] = True
             return data
-    return {"schema_version": _CHECKPOINT_SCHEMA_VERSION, "generated_at": 0, "sessions": {}}
+    return {"schema_version": _CHECKPOINT_SCHEMA_VERSION, "generated_at": 0, "sessions": {}, "_loaded_valid": False}
 
 
 def session_fingerprint(meta: dict[str, Any]) -> dict[str, Any]:
-    return {"last_active": meta.get("last_active"), "started_at": meta.get("started_at"), "model": meta.get("model"), "title": meta.get("title") or meta.get("preview") or "Untitled"}
+    return {
+        "last_active": meta.get("last_active"),
+        "started_at": meta.get("started_at"),
+        "model": meta.get("model"),
+        "source": meta.get("source"),
+        "title": meta.get("title") or meta.get("preview") or "Untitled",
+    }
 
 
 def _cache_is_fresh(now: int) -> bool:
-    return _SNAPSHOT_CACHE is not None and (now - _SNAPSHOT_CACHE_AT) <= SNAPSHOT_TTL_SECONDS
+    st = _home_state()
+    return st["snapshot_cache"] is not None and (now - st["snapshot_cache_at"]) <= SNAPSHOT_TTL_SECONDS
 
 
 def _is_snapshot_stale(snapshot: Optional[dict[str, Any]], now: Optional[int] = None) -> bool:
@@ -232,10 +267,11 @@ def _is_snapshot_stale(snapshot: Optional[dict[str, Any]], now: Optional[int] = 
 
 def _scan_status_payload(now: Optional[int] = None) -> dict[str, Any]:
     current = int(now or time.time())
-    snap = _SNAPSHOT_CACHE if isinstance(_SNAPSHOT_CACHE, dict) else None
+    st = _home_state()
+    snap = st["snapshot_cache"] if isinstance(st["snapshot_cache"], dict) else None
     generated_at = int(snap.get("generated_at") or 0) if snap else 0
     return {
-        **_SCAN_STATUS,
+        **st["scan_status"],
         "ttl_seconds": SNAPSHOT_TTL_SECONDS,
         "snapshot_generated_at": generated_at or None,
         "snapshot_age_seconds": (current - generated_at) if generated_at else None,
@@ -600,6 +636,10 @@ def scan_sessions(limit: Optional[int] = None, progress_callback: Optional[Any] 
                 transcript = store.messages.read_transcript(sid, TranscriptRead(view=TranscriptView.DISPLAY))
                 stats = analyze_messages(sid, title or "Untitled", [r.as_wire_row() for r in transcript])
                 rescanned += 1
+                # Yield the GIL periodically during heavy scans so HTTP/WS handlers in the
+                # shared gateway process are never starved by background achievement scans.
+                if rescanned % _SCAN_COOPERATIVE_YIELD_EVERY == 0:
+                    time.sleep(_SCAN_COOPERATIVE_YIELD_SECONDS)
             stats.update(session_id=sid, title=title or stats.get("title") or "Untitled", started_at=meta.get("started_at"), last_active=meta.get("last_active"), source=meta.get("source"))
             if meta.get("model"):
                 # Checkpoint round-trips turn the set into a list; handle both.
@@ -619,7 +659,14 @@ def scan_sessions(limit: Optional[int] = None, progress_callback: Optional[Any] 
                     progress_callback(list(sessions), idx, total_sessions)
                 except Exception:
                     pass  # Advisory — a broken publisher must never abort the scan.
-        _write_json(CHECKPOINT_FILE, {"schema_version": _CHECKPOINT_SCHEMA_VERSION, "generated_at": int(time.time()), "sessions": checkpoint_sessions})
+        checkpoint_valid = bool(previous_checkpoint.get("_loaded_valid"))
+        if (
+            rescanned > 0
+            or not checkpoint_valid
+            or not checkpoint_is_current
+            or checkpoint_sessions != previous_sessions
+        ):
+            _write_json(CHECKPOINT_FILE, {"schema_version": _CHECKPOINT_SCHEMA_VERSION, "generated_at": int(time.time()), "sessions": checkpoint_sessions})
     finally:
         handles.close()
     return {
@@ -772,82 +819,90 @@ def _build_pending_snapshot(now: int) -> dict[str, Any]:
     return _snapshot(evaluated, {"scan_meta": _scan_meta("pending", 0), "error": None}, now)
 
 
-def _set_cache(snapshot: dict[str, Any], at: int) -> None:
+def _set_cache(snapshot: dict[str, Any], at: int, home: Optional[Path] = None) -> None:
     global _SNAPSHOT_CACHE, _SNAPSHOT_CACHE_AT
-    _SNAPSHOT_CACHE = _json_safe(snapshot)
+    st = _home_state(home)
+    safe = _json_safe(snapshot)
+    st["snapshot_cache"] = safe
+    st["snapshot_cache_at"] = at
+    _SNAPSHOT_CACHE = safe
     _SNAPSHOT_CACHE_AT = at
 
 
-def _run_scan_and_update_cache(publish_partial_snapshots: bool = True) -> None:
-    """Execute a scan + snapshot update (synchronously or from a thread). With
-    ``publish_partial_snapshots`` (background scans) the scanner periodically publishes
-    in-progress snapshots to ``_SNAPSHOT_CACHE`` so a long cold scan unlocks badges
-    incrementally; synchronous /rescan callers pass ``False`` since they block on the result."""
-    with _SCAN_LOCK:
-        started = int(time.time())
-        _SCAN_STATUS.update(state="running", started_at=started, last_error=None)
+def _run_scan_and_update_cache(publish_partial_snapshots: bool = True, home: Optional[Path] = None) -> None:
+    """Execute a scan + snapshot update (synchronously or from a thread) scoped to ``home``."""
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
-        def _publish_partial(partial_sessions, scanned_so_far, total):
+    target_home = (home or get_hermes_home()).resolve()
+    tok = set_hermes_home_override(str(target_home))
+    try:
+        st = _home_state(target_home)
+        scan_status = st["scan_status"]
+        with st["scan_lock"]:
+            started = int(time.time())
+            scan_status.update(state="running", started_at=started, last_error=None)
+
+            def _publish_partial(partial_sessions, scanned_so_far, total):
+                try:
+                    partial_scan = {
+                        "sessions": partial_sessions,
+                        "aggregate": aggregate_stats(partial_sessions),
+                        "scan_meta": _scan_meta("in_progress", scanned_so_far, scanned_so_far=scanned_so_far, expected_total=total),
+                    }
+                    _set_cache(_compute_from_scan(partial_scan, is_partial=True), 0, home=target_home)
+                except Exception:
+                    pass
+
             try:
-                partial_scan = {
-                    "sessions": partial_sessions,
-                    "aggregate": aggregate_stats(partial_sessions),
-                    "scan_meta": _scan_meta("in_progress", scanned_so_far, scanned_so_far=scanned_so_far, expected_total=total),
-                }
-                # _SNAPSHOT_CACHE_AT stays 0 so partials remain in the 'stale' regime: the UI
-                # keeps polling /scan-status and never mistakes an in-flight result for a finished one.
-                _set_cache(_compute_from_scan(partial_scan, is_partial=True), 0)
-            except Exception:
-                pass  # Intermediate publication is best-effort; don't kill the scan.
-
-        try:
-            computed = _json_safe(compute_all(progress_callback=_publish_partial if publish_partial_snapshots else None))
-            _set_cache(computed, int(computed.get("generated_at") or int(time.time())))
-            _write_json(SNAPSHOT_FILE, _SNAPSHOT_CACHE)
-            _SCAN_STATUS["state"] = "idle"
-        except Exception as exc:
-            _SCAN_STATUS.update(state="failed", last_error=str(exc))
-        finally:
-            finished = int(time.time())
-            _SCAN_STATUS.update(finished_at=finished, last_duration_ms=int((finished - started) * 1000), run_count=int(_SCAN_STATUS.get("run_count", 0)) + 1)
+                computed = _json_safe(compute_all(progress_callback=_publish_partial if publish_partial_snapshots else None))
+                _set_cache(computed, int(computed.get("generated_at") or int(time.time())), home=target_home)
+                _write_json(SNAPSHOT_FILE, st["snapshot_cache"])
+                scan_status["state"] = "idle"
+            except Exception as exc:
+                scan_status.update(state="failed", last_error=str(exc))
+            finally:
+                finished = int(time.time())
+                scan_status.update(finished_at=finished, last_duration_ms=int((finished - started) * 1000), run_count=int(scan_status.get("run_count", 0)) + 1)
+    finally:
+        reset_hermes_home_override(tok)
 
 
 def _start_background_scan() -> None:
-    """Kick off a daemon-thread scan unless one is already running (idempotent)."""
+    """Kick off a daemon-thread scan scoped to the current profile home (idempotent)."""
     global _BACKGROUND_SCAN_THREAD
-    with _BACKGROUND_SCAN_LOCK:
-        existing = _BACKGROUND_SCAN_THREAD
+    target_home = get_hermes_home().resolve()
+    st = _home_state(target_home)
+    with st["bg_lock"]:
+        existing = st["bg_thread"]
         if existing is not None and existing.is_alive():
             return
-        thread = threading.Thread(target=_run_scan_and_update_cache, kwargs={"publish_partial_snapshots": True}, name="hermes-achievements-scan", daemon=True)
+        thread = threading.Thread(
+            target=_run_scan_and_update_cache,
+            kwargs={"publish_partial_snapshots": True, "home": target_home},
+            name="hermes-achievements-scan",
+            daemon=True,
+        )
+        st["bg_thread"] = thread
         _BACKGROUND_SCAN_THREAD = thread
         thread.start()
 
 
 def evaluate_all(force: bool = False) -> dict[str, Any]:
-    """Return the current achievements payload: a fresh in-memory cache is returned as is;
-    a stale on-disk snapshot is served while a background rescan runs (UI decorates it with
-    ``is_stale=True``); with no snapshot yet an empty-but-valid "pending" payload is served
-    while the first scan runs; ``force=True`` (manual /rescan) scans synchronously. Cold
-    scans on 8000+ session databases take minutes, hence the background thread."""
-    global _SNAPSHOT_CACHE, _SNAPSHOT_CACHE_AT
+    """Return the current profile's achievements payload."""
     now = int(time.time())
+    st = _home_state()
     if not force and _cache_is_fresh(now):
-        return _SNAPSHOT_CACHE or {}
-    # Lazy-load the persisted snapshot so fresh process starts serve cached data.
-    if _SNAPSHOT_CACHE is None:
+        return st["snapshot_cache"] or {}
+    if st["snapshot_cache"] is None:
         persisted = _read_json(SNAPSHOT_FILE)
         if isinstance(persisted, dict):
-            _SNAPSHOT_CACHE = persisted
-            _SNAPSHOT_CACHE_AT = int(persisted.get("generated_at") or 0) or now
+            st["snapshot_cache"] = persisted
+            st["snapshot_cache_at"] = int(persisted.get("generated_at") or 0) or now
     if force:
-        # No partial publishing: the caller is blocking on the final result.
-        _run_scan_and_update_cache(publish_partial_snapshots=False)
+        _run_scan_and_update_cache(publish_partial_snapshots=False, home=get_hermes_home())
     elif not _cache_is_fresh(now):
-        # Serve what we have (stale is fine) and refresh in the background; on a first-ever
-        # run the UI polls /scan-status and re-fetches when the scan completes.
         _start_background_scan()
-    return _SNAPSHOT_CACHE if _SNAPSHOT_CACHE is not None else _build_pending_snapshot(now)
+    return st["snapshot_cache"] if st["snapshot_cache"] is not None else _build_pending_snapshot(now)
 
 
 # ---- Routes ----
@@ -885,16 +940,17 @@ async def session_badges(session_id: str):
 
 @router.post("/rescan")
 async def rescan():
-    return {"ok": True, **evaluate_all(force=True)}
+    # Offload synchronous rescan (and its cooperative GIL yields) off the asyncio event loop.
+    return {"ok": True, **(await asyncio.to_thread(evaluate_all, True))}
 
 
 @router.post("/reset-state")
 async def reset_state():
-    global _SNAPSHOT_CACHE, _SNAPSHOT_CACHE_AT
+    st = _home_state()
     save_state({"unlocks": {}})
-    _SNAPSHOT_CACHE = None
-    _SNAPSHOT_CACHE_AT = 0
-    _SCAN_STATUS.update(state="idle", started_at=None, finished_at=None, last_error=None, last_duration_ms=None)
+    st["snapshot_cache"] = None
+    st["snapshot_cache_at"] = 0
+    st["scan_status"].update(state="idle", started_at=None, finished_at=None, last_error=None, last_duration_ms=None)
     for name in (SNAPSHOT_FILE, CHECKPOINT_FILE):
         try:
             _data_file(name).unlink(missing_ok=True)
