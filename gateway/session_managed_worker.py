@@ -631,6 +631,8 @@ async def _spawn_registered_worker(authority, ref, row):
         process = await acquire_process(subprocess.Popen, [sys.executable, '-m', 'agent.managed_worker'],
             cwd=cwd, stdin=subprocess.PIPE, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL if log_path is None else subprocess.PIPE, **WORKER_POPEN)
+        from terminal_backends.local import _normalize_child_priority
+        _normalize_child_priority(process.pid, process_group=bool(WORKER_POPEN.get('start_new_session')))
     except asyncio.CancelledError:
         # acquire_process owns late-child cleanup; no bootstrap or reservation was sent.
         spawning.pop(ref.session_id, None)

@@ -238,18 +238,47 @@ def schema_read_probe_statements(home: Path) -> tuple:
     return _READ_PROBE_STATEMENTS
 
 
+_DRIFT_OK_LOCK = threading.Lock()
+_DRIFT_OK_CACHE: set[tuple[int, int, int, int, tuple[str, ...]]] = set()
+_DRIFT_OK_MAX = 128
+
+
 def declared_schema_drift(conn: sqlite3.Connection, home: Path) -> Optional[str]:
     """The read error naming a declared table or column ``conn``'s store lacks, or None. Any other read error
     raises."""
     from persistence.sqlite._state.repair import _schema_not_built
 
+    statements = tuple(schema_read_probe_statements(home))
+    cache_key: Optional[tuple[int, int, int, int, tuple[str, ...]]] = None
     try:
-        for statement in schema_read_probe_statements(home):
+        db_rows = conn.execute("PRAGMA database_list").fetchall()
+        main_path = next((row[2] for row in db_rows if row[1] == "main"), "")
+        if main_path:
+            st = os.stat(main_path)
+            app_row = conn.execute("PRAGMA application_id").fetchone()
+            app_id = int(app_row[0]) if app_row and app_row[0] else 0
+            sv_row = conn.execute("PRAGMA main.schema_version").fetchone()
+            sv = int(sv_row[0]) if sv_row is not None else 0
+            if app_id > 0 and sv > 0:
+                cache_key = (st.st_dev, st.st_ino, app_id, sv, statements)
+    except Exception:
+        cache_key = None
+    if cache_key is not None:
+        with _DRIFT_OK_LOCK:
+            if cache_key in _DRIFT_OK_CACHE:
+                return None
+    try:
+        for statement in statements:
             conn.execute(statement).fetchone()
     except sqlite3.OperationalError as exc:
         if _schema_not_built(exc):
             return str(exc)
         raise
+    if cache_key is not None:
+        with _DRIFT_OK_LOCK:
+            if len(_DRIFT_OK_CACHE) >= _DRIFT_OK_MAX:
+                _DRIFT_OK_CACHE.clear()
+            _DRIFT_OK_CACHE.add(cache_key)
     return None
 
 

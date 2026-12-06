@@ -9,8 +9,13 @@ lane = the worktree path. Linked worktrees fold under their MAIN repo (common-di
 
 from __future__ import annotations
 
+import copy
+import os
 import re
+import threading
+import time
 import unicodedata
+from collections import OrderedDict
 from typing import Any, Callable, Optional
 
 # cwd -> ``{"repo_root", "worktree_root"}`` (COMMON main root / this cwd's checkout root);
@@ -31,6 +36,117 @@ NO_PROJECT_LABEL = "Home"
 
 # Sibling probes when recovering a deleted worktree's parent repo (each miss is a git call).
 _MAX_SIBLING_PROBES = 4
+
+# Process-wide singleflight + revision-keyed memos for repo discovery and project tree builds.
+# Lives here (not in methods_projects.py) because methods_projects is rebound via bind_module().
+_CACHE_LOCK = threading.Lock()
+_CACHE_EPOCH = [0]
+_DISCOVER_CACHE: OrderedDict[tuple, tuple[float, list[dict]]] = OrderedDict()
+_TREE_CACHE: OrderedDict[tuple, tuple[float, tuple[dict, str | None]]] = OrderedDict()
+_INFLIGHT: dict[tuple, threading.Event] = {}
+_CACHE_MAX_ENTRIES = 64
+_DISCOVER_TTL_S = 15.0
+_TREE_TTL_S = 10.0
+_FLIGHT_WAIT_TIMEOUT_S = 15.0
+
+
+def _singleflight_memo(
+    cache: OrderedDict[tuple, tuple[float, Any]],
+    namespace: str,
+    key: tuple,
+    ttl_s: float,
+    compute: Callable[[], Any],
+) -> Any:
+    leader_event: Optional[threading.Event] = None
+    flight_epoch = 0
+    flight_key: tuple = ()
+    while True:
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            hit = cache.get(key)
+            if hit is not None and now < hit[0]:
+                cache.move_to_end(key)
+                return copy.deepcopy(hit[1])
+            flight_epoch = _CACHE_EPOCH[0]
+            flight_key = (flight_epoch, namespace, key)
+            existing = _INFLIGHT.get(flight_key)
+            if existing is None:
+                leader_event = threading.Event()
+                _INFLIGHT[flight_key] = leader_event
+                break
+        if not existing.wait(_FLIGHT_WAIT_TIMEOUT_S):
+            break
+    try:
+        value = compute()
+        expires = time.monotonic() + ttl_s
+        with _CACHE_LOCK:
+            if _CACHE_EPOCH[0] != flight_epoch:
+                return value  # invalidate_cache() ran mid-flight: never republish stale payload
+            cache[key] = (expires, copy.deepcopy(value))
+            cache.move_to_end(key)
+            while len(cache) > _CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
+        return value
+    finally:
+        if leader_event is not None:
+            with _CACHE_LOCK:
+                if _INFLIGHT.get(flight_key) is leader_event:
+                    del _INFLIGHT[flight_key]
+            leader_event.set()
+
+
+def cached_discover_repos(key: Optional[tuple], compute: Callable[[], list[dict]], *, ttl_s: float = _DISCOVER_TTL_S) -> list[dict]:
+    """Reuse ``_discover_repos_payload`` across concurrent/repeated polls while *key* holds."""
+    if key is None or ttl_s <= 0:
+        return compute()
+    return _singleflight_memo(_DISCOVER_CACHE, "discover", key, ttl_s, compute)
+
+
+def cached_project_tree(
+    key: Optional[tuple],
+    compute: Callable[[], tuple[dict, str | None]],
+    *,
+    ttl_s: float = _TREE_TTL_S,
+) -> tuple[dict, str | None]:
+    """Reuse ``_build_project_tree`` across concurrent/repeated polls while *key* holds."""
+    if key is None or ttl_s <= 0:
+        return compute()
+    return _singleflight_memo(_TREE_CACHE, "tree", key, ttl_s, compute)
+
+
+def invalidate_cache() -> None:
+    """Drop cached project-tree and discovered-repo payloads (mutations & tests)."""
+    with _CACHE_LOCK:
+        _CACHE_EPOCH[0] += 1
+        _DISCOVER_CACHE.clear()
+        _TREE_CACHE.clear()
+        _INFLIGHT.clear()
+
+
+def files_signature(*paths: Optional[str]) -> Optional[tuple]:
+    """Compact stat signature for SQLite files (-wal before main) without opening them.
+
+    Stats ``-wal`` BEFORE the main DB (matching ``listing_memo.store_signature``) so a concurrent
+    WAL checkpoint + truncate cannot pair a pre-checkpoint main DB stat with an empty WAL.
+    Returns ``None`` if any present file's mtime/ctime is inside the racy filesystem tick window."""
+    from utils import mtime_is_racy
+
+    parts = []
+    for raw in paths:
+        if not raw:
+            continue
+        for suffix in ("-wal", ""):
+            p = raw + suffix
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if suffix == "-wal" and st.st_size == 0:
+                continue
+            if mtime_is_racy(st.st_mtime_ns) or mtime_is_racy(st.st_ctime_ns):
+                return None
+            parts.append((p, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
+    return tuple(parts) or None
 
 
 def stamp_profile(projects: list[dict], profile: str) -> None:

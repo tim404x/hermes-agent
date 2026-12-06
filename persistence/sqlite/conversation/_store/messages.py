@@ -43,7 +43,9 @@ from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
     _sanitize_surrogates, coerce_epoch, lift_data_use, stamp_message_uid,
 )
-from persistence.sqlite.conversation._store.tool_preview import build_tool_preview_select
+from persistence.sqlite.conversation._store.tool_preview import (
+    _quote_ident, build_tool_preview_select, cached_table_columns, fetch_rows_single_step,
+)
 
 
 def _bump_conversation_generation(holder: StoreHolder, conn, session_id: str, end_reason: str) -> None:
@@ -1032,12 +1034,8 @@ def _archive_and_compact_on_conn(
 
 
 def _message_column_names(holder: StoreHolder, conn) -> list[str]:
-    """Column names of the messages table, cached per-connection era."""
-    cached = getattr(holder, "_message_columns_cache", None)
-    if not cached:
-        cached = [r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
-        holder._message_columns_cache = cached
-    return cached
+    """Column names of the messages table, keyed live by ``(file_identity, app_id, schema_version)``."""
+    return list(cached_table_columns(conn, "messages", holder=holder))
 
 
 def set_user_message_content(holder: StoreHolder, session_id: str, row_id: int, content: Any,
@@ -1359,35 +1357,43 @@ def _row_to_message_dict(holder: StoreHolder, row, *, warn_context: str, summary
 def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = None,
                             offset: int = 0, latest: bool = False, after: Optional[int] = None,
                             tool_preview_chars: Optional[int] = None,
-                            extra_whole_tool_names: frozenset[str] = frozenset()):
+                            extra_whole_tool_names: frozenset[str] = frozenset(),
+                            holder: Optional[StoreHolder] = None):
     """One display-history projection for normal reads and transactional verification. *after*: keyset
     paging past that ``display_order`` (before it when *latest*)."""
     direction = "DESC" if latest else "ASC"
     keyset = "" if after is None else f" AND display_order {'<' if latest else '>'} ?"
     keyset_params = [] if after is None else [int(after)]
+    base_cols = cached_table_columns(conn, "messages", holder=holder)
     if tool_preview_chars is not None:
         select_cols, preview_params = build_tool_preview_select(
-            conn, "chosen", limit=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names)
+            conn, "chosen", limit=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names, holder=holder)
+        col_names = (*base_cols, "_content_truncated", "_content_bytes", "_content_chars")
     else:
-        select_cols, preview_params = "chosen.*", []
-    return conn.execute(
+        select_cols, preview_params = ", ".join(f"chosen.{_quote_ident(c)}" for c in base_cols), []
+        col_names = base_cols
+    rows = fetch_rows_single_step(
+        conn,
         f"""WITH page AS (
                    SELECT display_order FROM messages
                    WHERE session_id = ? AND (active = 1 OR compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql("messages")}{keyset}
-                   GROUP BY display_order ORDER BY display_order {direction}
+                   GROUP BY display_order
+                   ORDER BY display_order {direction}
                    LIMIT ? OFFSET ?
                )
                SELECT {select_cols} FROM page
                JOIN messages AS chosen ON chosen.id = (
                    SELECT candidate.id FROM messages AS candidate
-                   WHERE candidate.session_id = ?
-                     AND candidate.display_order = page.display_order
+                   WHERE candidate.session_id = ? AND candidate.display_order = page.display_order
                      AND (candidate.active = 1 OR candidate.compacted = 1){DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql("candidate")}
                    ORDER BY {display_copy_order_sql("candidate")} LIMIT 1
                )
                ORDER BY page.display_order ASC""",
         (session_id, *keyset_params, -1 if limit is None else limit, offset, *preview_params, session_id),
-    ).fetchall()
+        col_names,
+    )
+    rows.sort(key=lambda r: r["display_order"])
+    return rows
 
 
 def display_message_count(holder: StoreHolder, session_id: str) -> int:
@@ -1428,7 +1434,7 @@ def get_messages(holder: StoreHolder, session_id: str, include_inactive: bool = 
     ``include_ancestors``: also load the compression lineage (root → tip, branch sessions exempt),
     mirroring ``get_messages_as_conversation(include_ancestors=True)`` — after a compression rotation
     the full transcript spans parent sessions, not just the child continuation (#51058)."""
-    # Multi-segment display pages route through lineage_display_page in transcript_paging._read_lineage_page.
+    # Multi-segment display pages route through lineage_display_page_with_cursor in transcript_paging._read_lineage_page.
     from persistence.sqlite.conversation._store.transcript_paging import get_messages_page
 
     rows, _has_more, _next_cursor = get_messages_page(
@@ -1764,15 +1770,30 @@ def _resume_lineage_ids(holder: ReadHolder, session_id: str) -> list[str]:
 
     def walk(conn):
         chain, seen = [], set()
-        with closing(conn.execute(sql, (session_id,))) as rows:
-            for row in rows:
-                current_id = row["id"]
-                if chain and (row["end_reason"] != "compression" or current_id in seen):
-                    break
-                chain.append(current_id)
-                seen.add(current_id)
-                if not row["parent_session_id"] or _is_explicit_fork_child_row(holder, dict(row), include_reset=True):
-                    break
+        try:
+            fetched = fetch_rows_single_step(
+                conn, sql, (session_id,),
+                ("id", "parent_session_id", "end_reason", "source", "model_config"),
+            )
+        except (sqlite3.Error, UnicodeDecodeError):
+            with closing(conn.execute(sql, (session_id,))) as rows:
+                for row in rows:
+                    current_id = row["id"]
+                    if chain and (row["end_reason"] != "compression" or current_id in seen):
+                        break
+                    chain.append(current_id)
+                    seen.add(current_id)
+                    if not row["parent_session_id"] or _is_explicit_fork_child_row(holder, dict(row), include_reset=True):
+                        break
+            return list(reversed(chain)) or [session_id]
+        for row in fetched:
+            current_id = row["id"]
+            if chain and (row["end_reason"] != "compression" or current_id in seen):
+                break
+            chain.append(current_id)
+            seen.add(current_id)
+            if not row["parent_session_id"] or _is_explicit_fork_child_row(holder, dict(row), include_reset=True):
+                break
         return list(reversed(chain)) or [session_id]
 
     return holder._read_retrying_ioerr(walk)

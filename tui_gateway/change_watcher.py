@@ -1107,7 +1107,7 @@ _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]]
     "platforms.changed": (2.0, _platforms_sig, dict),
     "projects.changed": (2.0, _projects_sig, dict, _projects_changed_payload),
     "pairing.changed": (2.0, _pairing_sig, dict),
-    "skills.changed": (5.0, _skills_sig, dict, _skills_changed_payload),
+    "skills.changed": (8.0, _skills_sig, dict, _skills_changed_payload),
     # A stale /model open revalidates the manifest off-thread; an open picker re-reads model.options on this.
     "model_catalog.changed": (2.0, _model_catalog_sig, dict),
     # 1s so a queued DM envelope reaches the Desktop's push-triggered drain fast.
