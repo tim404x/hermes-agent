@@ -1,3 +1,4 @@
+import type { GatewayEvent } from '@hermes/shared'
 import { QueryClient } from '@tanstack/react-query'
 import { act, cleanup, render } from '@testing-library/react'
 import { type MutableRefObject, useEffect, useRef } from 'react'
@@ -138,6 +139,7 @@ describe('useMessageStream composed with the real useSessionStateCache', () => {
   let cache: ReturnType<typeof useSessionStateCache> | null = null
   let published: ChatMessage[]
   let appendAssistantDelta: ((sessionId: string, delta: string) => void) | null = null
+  let handleGatewayEvent: ((event: GatewayEvent) => void) | null = null
 
   function ComposedHarness() {
     const busyRef: MutableRefObject<boolean> = { current: false }
@@ -166,8 +168,9 @@ describe('useMessageStream composed with the real useSessionStateCache', () => {
 
     useEffect(() => {
       appendAssistantDelta = stream.appendAssistantDelta
+      handleGatewayEvent = stream.handleGatewayEvent
       cache = sessionCache
-    }, [stream.appendAssistantDelta, sessionCache])
+    }, [stream.appendAssistantDelta, stream.handleGatewayEvent, sessionCache])
 
     return null
   }
@@ -190,6 +193,7 @@ describe('useMessageStream composed with the real useSessionStateCache', () => {
     resetInFlightTurnJournalStateForTests()
     window.localStorage.clear()
     appendAssistantDelta = null
+    handleGatewayEvent = null
     cache = null
     published = []
     vi.spyOn(performance, 'now').mockReturnValue(100)
@@ -339,5 +343,294 @@ describe('useMessageStream composed with the real useSessionStateCache', () => {
       expect.objectContaining({ type: 'text', text: 'first second third fourth quiet tail' })
     ])
     expect(publishedText()).toBe('')
+  })
+
+  it('commits the very first delta of a live streaming burst immediately on rAF while batching rapid follow-ups', async () => {
+    let now = 0
+    vi.mocked(performance.now).mockImplementation(() => now)
+    vi.mocked(globalThis.document.hasFocus).mockReturnValue(true)
+    Object.defineProperty(globalThis.document, 'visibilityState', {
+      configurable: true,
+      value: 'visible'
+    })
+    const rafCallbacks: FrameRequestCallback[] = []
+    vi.mocked(window.requestAnimationFrame).mockImplementation(cb => {
+      rafCallbacks.push(cb)
+
+      return rafCallbacks.length
+    })
+
+    render(<ComposedHarness />)
+
+    // Live turn starts (`message.start`). Drain its view-sync rAF so the first token starts clean.
+    act(() => {
+      handleGatewayEvent!({ payload: {}, session_id: SID, type: 'message.start' })
+    })
+    while (rafCallbacks.length > 0) {
+      act(() => rafCallbacks.shift()!(now))
+    }
+
+    // Even at now=0 (inside the 40ms floor), the VERY FIRST delta commits immediately
+    // with zero timer advancement and enters the very next single view-sync rAF.
+    act(() => {
+      handleGatewayEvent!({ payload: { text: 'Hello' }, session_id: SID, type: 'message.delta' })
+    })
+    expect(cachedText()).toBe('Hello')
+    expect(publishedText()).toBe('')
+    expect(rafCallbacks).toHaveLength(2)
+
+    // Draining the single view-sync rAF paints the first token immediately.
+    act(() => rafCallbacks.shift()!(now))
+    expect(publishedText()).toBe('Hello')
+    act(() => rafCallbacks.shift()!(now))
+
+    // Subsequent rapid deltas within the 40ms floor remain smoothly batched instead of flushing per token.
+    now = 5
+    act(() => {
+      handleGatewayEvent!({ payload: { text: ' world' }, session_id: SID, type: 'message.delta' })
+      handleGatewayEvent!({ payload: { text: '!' }, session_id: SID, type: 'message.delta' })
+    })
+    expect(cachedText()).toBe('Hello')
+    expect(rafCallbacks).toHaveLength(0)
+
+    now = 39
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(34)
+    })
+    expect(cachedText()).toBe('Hello')
+
+    now = 45
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6)
+    })
+    expect(cachedText()).toBe('Hello world!')
+    expect(rafCallbacks).toHaveLength(2)
+    act(() => rafCallbacks.shift()!(now))
+    expect(publishedText()).toBe('Hello world!')
+    act(() => rafCallbacks.shift()!(now))
+
+    // After a quiet pause (>= 40ms) during the same live turn, the next burst's leading delta commits immediately again.
+    now = 200
+    act(() => {
+      handleGatewayEvent!({ payload: { text: ' Next.' }, session_id: SID, type: 'message.delta' })
+    })
+    expect(cachedText()).toBe('Hello world! Next.')
+    expect(rafCallbacks).toHaveLength(2)
+    act(() => rafCallbacks.shift()!(now))
+    expect(publishedText()).toBe('Hello world! Next.')
+    act(() => rafCallbacks.shift()!(now))
+  })
+
+  it('commits the very first reasoning.delta of a live turn immediately and batches rapid follow-up reasoning', async () => {
+    let now = 0
+    vi.mocked(performance.now).mockImplementation(() => now)
+    vi.mocked(globalThis.document.hasFocus).mockReturnValue(true)
+    Object.defineProperty(globalThis.document, 'visibilityState', {
+      configurable: true,
+      value: 'visible'
+    })
+    const rafCallbacks: FrameRequestCallback[] = []
+    vi.mocked(window.requestAnimationFrame).mockImplementation(cb => {
+      rafCallbacks.push(cb)
+
+      return rafCallbacks.length
+    })
+
+    render(<ComposedHarness />)
+
+    act(() => {
+      handleGatewayEvent!({ payload: {}, session_id: SID, type: 'message.start' })
+    })
+    while (rafCallbacks.length > 0) {
+      act(() => rafCallbacks.shift()!(now))
+    }
+
+    const cachedReasoning = () => {
+      const part = cache?.sessionStateByRuntimeIdRef.current
+        .get(SID)
+        ?.messages.at(-1)
+        ?.parts.find(p => p.type === 'reasoning')
+
+      return part?.type === 'reasoning' ? part.text : ''
+    }
+
+    act(() => {
+      handleGatewayEvent!({ payload: { text: 'Thinking' }, session_id: SID, type: 'reasoning.delta' })
+    })
+    expect(cachedReasoning()).toBe('Thinking')
+    expect(rafCallbacks).toHaveLength(2)
+    while (rafCallbacks.length > 0) {
+      act(() => rafCallbacks.shift()!(now))
+    }
+
+    now = 5
+    act(() => {
+      handleGatewayEvent!({ payload: { text: ' deeper' }, session_id: SID, type: 'reasoning.delta' })
+    })
+    expect(cachedReasoning()).toBe('Thinking')
+    expect(rafCallbacks).toHaveLength(0)
+
+    now = 45
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(40)
+    })
+    expect(cachedReasoning()).toBe('Thinking deeper')
+  })
+
+  it('tracks first-token immediate flush separately for reasoning/thinking vs message.delta', async () => {
+    let now = 0
+    vi.mocked(performance.now).mockImplementation(() => now)
+    vi.mocked(globalThis.document.hasFocus).mockReturnValue(true)
+    Object.defineProperty(globalThis.document, 'visibilityState', {
+      configurable: true,
+      value: 'visible'
+    })
+    const rafCallbacks: FrameRequestCallback[] = []
+    vi.mocked(window.requestAnimationFrame).mockImplementation(cb => {
+      rafCallbacks.push(cb)
+
+      return rafCallbacks.length
+    })
+
+    render(<ComposedHarness />)
+
+    act(() => {
+      handleGatewayEvent!({ payload: {}, session_id: SID, type: 'message.start' })
+    })
+    while (rafCallbacks.length > 0) {
+      act(() => rafCallbacks.shift()!(now))
+    }
+
+    const cachedReasoning = () => {
+      const part = cache?.sessionStateByRuntimeIdRef.current
+        .get(SID)
+        ?.messages.at(-1)
+        ?.parts.find(p => p.type === 'reasoning')
+
+      return part?.type === 'reasoning' ? part.text : ''
+    }
+
+    // Preceding thinking.delta + reasoning.delta create the bubble and stamp streamId.
+    act(() => {
+      handleGatewayEvent!({ payload: { text: 'Waiting on model...' }, session_id: SID, type: 'thinking.delta' })
+      handleGatewayEvent!({ payload: { text: 'Plan:' }, session_id: SID, type: 'reasoning.delta' })
+    })
+    expect(cachedReasoning()).toBe('Plan:')
+    expect(cache?.sessionStateByRuntimeIdRef.current.get(SID)?.streamId).toBeTruthy()
+    while (rafCallbacks.length > 0) {
+      act(() => rafCallbacks.shift()!(now))
+    }
+
+    // Rapid follow-up reasoning delta coalesces under the 40ms floor.
+    now = 5
+    act(() => {
+      handleGatewayEvent!({ payload: { text: ' step 1' }, session_id: SID, type: 'reasoning.delta' })
+    })
+    expect(cachedReasoning()).toBe('Plan:')
+
+    // Still well inside the 40ms floor (now=10), the VERY FIRST visible message.delta MUST
+    // commit immediately instead of being delayed by reasoning.delta having set streamId!
+    now = 10
+    act(() => {
+      handleGatewayEvent!({ payload: { text: 'Visible answer' }, session_id: SID, type: 'message.delta' })
+    })
+    expect(cachedText()).toBe('Visible answer')
+    expect(cachedReasoning()).toBe('Plan: step 1')
+    expect(rafCallbacks).toHaveLength(2)
+    act(() => rafCallbacks.shift()!(now))
+    expect(publishedText()).toBe('Visible answer')
+    act(() => rafCallbacks.shift()!(now))
+
+    // Subsequent rapid message.delta tokens still batch under the adaptive floor.
+    now = 15
+    act(() => {
+      handleGatewayEvent!({ payload: { text: ' continued' }, session_id: SID, type: 'message.delta' })
+    })
+    expect(cachedText()).toBe('Visible answer')
+    expect(rafCallbacks).toHaveLength(0)
+
+    now = 55
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(40)
+    })
+    expect(cachedText()).toBe('Visible answer continued')
+  })
+
+  it('flushes only the affected session on immediate first-token arrival without draining another session early', async () => {
+    const SID_B = 'session-2'
+    let now = 0
+    vi.mocked(performance.now).mockImplementation(() => now)
+    vi.mocked(globalThis.document.hasFocus).mockReturnValue(true)
+    Object.defineProperty(globalThis.document, 'visibilityState', {
+      configurable: true,
+      value: 'visible'
+    })
+    const rafCallbacks: FrameRequestCallback[] = []
+    vi.mocked(window.requestAnimationFrame).mockImplementation(cb => {
+      rafCallbacks.push(cb)
+
+      return rafCallbacks.length
+    })
+
+    render(<ComposedHarness />)
+
+    const cachedTextFor = (sessionId: string) => {
+      const part = cache?.sessionStateByRuntimeIdRef.current
+        .get(sessionId)
+        ?.messages.at(-1)
+        ?.parts.findLast(p => p.type === 'text')
+
+      return part?.type === 'text' ? part.text : ''
+    }
+
+    // Session A starts and commits token #1 immediately, then queues token #2 on the 40ms floor.
+    act(() => {
+      handleGatewayEvent!({ payload: {}, session_id: SID, type: 'message.start' })
+      handleGatewayEvent!({ payload: { text: 'A1' }, session_id: SID, type: 'message.delta' })
+    })
+    expect(cachedTextFor(SID)).toBe('A1')
+    while (rafCallbacks.length > 0) {
+      act(() => rafCallbacks.shift()!(now))
+    }
+
+    now = 5
+    act(() => {
+      handleGatewayEvent!({ payload: { text: ' A2' }, session_id: SID, type: 'message.delta' })
+    })
+    expect(cachedTextFor(SID)).toBe('A1')
+
+    // Session B starts and receives token #1 at now=10: Session B flushes immediately,
+    // while Session A's queued ' A2' MUST remain queued and its scheduled timer stays alive!
+    now = 10
+    act(() => {
+      handleGatewayEvent!({ payload: {}, session_id: SID_B, type: 'message.start' })
+      handleGatewayEvent!({ payload: { text: 'B1' }, session_id: SID_B, type: 'message.delta' })
+    })
+    expect(cachedTextFor(SID_B)).toBe('B1')
+    expect(cachedTextFor(SID)).toBe('A1')
+
+    // Session B's follow-up token #2 at now=15 batches under the floor instead of flushing immediately.
+    now = 15
+    act(() => {
+      handleGatewayEvent!({ payload: { text: ' B2' }, session_id: SID_B, type: 'message.delta' })
+    })
+    expect(cachedTextFor(SID_B)).toBe('B1')
+    expect(cachedTextFor(SID)).toBe('A1')
+
+    // 1ms before Session A's scheduled timer expires (now=39): neither queued delta has flushed yet.
+    now = 39
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(34)
+    })
+    expect(cachedTextFor(SID)).toBe('A1')
+    expect(cachedTextFor(SID_B)).toBe('B1')
+
+    // When Session A's scheduled timer fires at now=40, both sessions' queued deltas drain cleanly.
+    now = 40
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1)
+    })
+    expect(cachedTextFor(SID)).toBe('A1 A2')
+    expect(cachedTextFor(SID_B)).toBe('B1 B2')
   })
 })

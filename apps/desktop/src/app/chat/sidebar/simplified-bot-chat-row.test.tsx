@@ -188,3 +188,122 @@ it('shows only the bare chat count on a slim or rows card while a screen reader 
   expect(empty.querySelector('.portal-agent-subtitle [aria-hidden]')?.textContent).toBe('')
   expect(screen.getByRole('button', { description: 'No chats yet' })).toBe(empty)
 })
+
+it('forwards exact-owner roster canonical_session and session hints for instant tab fronting', () => {
+  $lastRoster.set([
+    {
+      name: 'alpha',
+      connectionId: 'other',
+      targetProfile: 'actual-alpha',
+      sourceScoped: true,
+      canonical_session: { id: 'wrong-root', resolved_id: 'wrong-tip' },
+      last_session: { id: 'wrong-last', last_active: 10 }
+    },
+    {
+      name: 'alpha',
+      connectionId: 'remote',
+      targetProfile: 'actual-alpha',
+      sourceScoped: true,
+      description: 'Remote alpha description',
+      canonical_session: { id: 'alpha-root', resolved_id: 'alpha-tip' },
+      last_session: { id: 'alpha-last', last_active: 42 }
+    }
+  ])
+
+  render(<SimplifiedBotChatRow agent={agent} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Alpha' }))
+
+  expect(openRosterBot).toHaveBeenCalledWith(
+    expect.objectContaining({
+      name: 'alpha',
+      connectionId: 'remote',
+      targetProfile: 'actual-alpha',
+      sourceScoped: true,
+      canonical_session: { id: 'alpha-root', resolved_id: 'alpha-tip' },
+      last_session: { id: 'alpha-last', last_active: 42 }
+    }),
+    { label: 'Alpha' }
+  )
+})
+
+it('never leaks canonical_session from a same-named bot on a different connection', () => {
+  $lastRoster.set([
+    {
+      name: 'alpha',
+      connectionId: 'other',
+      targetProfile: 'actual-alpha',
+      sourceScoped: true,
+      canonical_session: { id: 'other-root', resolved_id: 'other-tip' }
+    }
+  ])
+
+  render(<SimplifiedBotChatRow agent={agent} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Alpha' }))
+
+  const passedBot = vi.mocked(openRosterBot).mock.calls[0]?.[0]
+  expect(passedBot?.canonical_session).toBeUndefined()
+  expect(passedBot?.last_session).toBeUndefined()
+})
+
+it('omits canonical_session when a logical SSH alias matches botRosterKey but serves a different targetProfile', () => {
+  $lastRoster.set([
+    {
+      name: 'alpha',
+      connectionId: 'remote',
+      connectionKind: 'ssh',
+      targetProfile: 'different-backend-profile',
+      route: {
+        connectionId: 'remote',
+        mode: 'remote',
+        profile: 'alpha',
+        targetProfile: 'different-backend-profile'
+      },
+      sourceScoped: true,
+      description: 'Wrong backend profile description',
+      canonical_session: { id: 'aliased-wrong-root', resolved_id: 'aliased-wrong-tip' },
+      last_session: { id: 'aliased-wrong-last', last_active: 99 }
+    }
+  ])
+
+  render(<SimplifiedBotChatRow agent={agent} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Alpha' }))
+
+  const passedBot = vi.mocked(openRosterBot).mock.calls[0]?.[0]
+  expect(passedBot?.canonical_session).toBeUndefined()
+  expect(passedBot?.last_session).toBeUndefined()
+  expect(screen.queryByText('Wrong backend profile description')).toBeNull()
+})
+
+it('omits canonical_session when exact targetProfile or connectionId ownership cannot be proven', () => {
+  $lastRoster.set([
+    {
+      name: 'alpha',
+      connectionId: 'remote',
+      sourceScoped: true,
+      // Missing targetProfile / route.targetProfile -> ownership of actual-alpha is unproven.
+      canonical_session: { id: 'unproven-root', resolved_id: 'unproven-tip' }
+    }
+  ])
+
+  render(<SimplifiedBotChatRow agent={agent} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Alpha' }))
+
+  const passedBot = vi.mocked(openRosterBot).mock.calls[0]?.[0]
+  expect(passedBot?.canonical_session).toBeUndefined()
+
+  vi.clearAllMocks()
+  $lastRoster.set([
+    {
+      name: 'alpha',
+      targetProfile: 'actual-alpha',
+      canonical_session: { id: 'unscoped-root', resolved_id: 'unscoped-tip' }
+    }
+  ])
+
+  cleanup()
+  render(<SimplifiedBotChatRow agent={{ ...agent, connectionId: null }} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Alpha' }))
+
+  const passedUnscoped = vi.mocked(openRosterBot).mock.calls[0]?.[0]
+  expect(passedUnscoped?.canonical_session).toBeUndefined()
+})

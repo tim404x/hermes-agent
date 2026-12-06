@@ -33,9 +33,12 @@
  * receipt is never adopted.
  */
 
+import { randomUuid } from '@hermes/shared'
+
 export const DRAFT_STASH_STORAGE_KEY = 'hermes:composer-drafts:v4'
 export const FRESH_DRAFT_KEY_STORAGE_KEY = 'hermes.desktop.freshDraftKey'
 export const FRESH_DRAFT_OWNER_STORAGE_KEY = 'hermes.desktop.freshDraftOwner'
+export const FRESH_DRAFT_OWNER_ENTRY_PREFIX = 'hermes.desktop.freshDraftOwner:'
 
 export interface PersistedFreshDraftOwner {
   connectionId: string | null
@@ -46,117 +49,463 @@ export interface PersistedFreshDraftOwner {
   targetProfile?: string
 }
 
-/** Read the persisted owner for the active `__new__` draft across reloads, ONLY when a
- *  non-empty unsent draft text exists for that exact draft key and this is not a
- *  profile-pinned peer window (`?profile=...`). */
-export function readCurrentFreshDraftOwner(legacyKey = 'hermes:composer-drafts:v3'): PersistedFreshDraftOwner | null {
+interface StoredFreshDraftOwnerRecord extends PersistedFreshDraftOwner {
+  updatedAt?: number
+}
+
+interface LegacyV2FreshDraftOwners {
+  owners?: Record<string, unknown>
+  version?: number
+}
+
+const MAX_FRESH_DRAFT_OWNERS = 50
+
+export function createFreshDraftKey(): string {
+  return `__new__:${randomUuid()}`
+}
+
+/** True ONLY for an explicit "Open profile in new window" (`profileWindow=1`).
+ *  Ordinary New Window URLs (`?peer=1&profile=...`) use `?profile=` purely as
+ *  a boot seed and must persist later profile switches across reloads. */
+function isProfilePinnedWindow(): boolean {
   if (typeof window === 'undefined') {
-    return null
+    return false
   }
 
   try {
     const search = window.location?.search ?? ''
 
-    if (search && new URLSearchParams(search).get('profile')) {
+    return Boolean(search && new URLSearchParams(search).get('profileWindow') === '1')
+  } catch {
+    return false
+  }
+}
+
+/** True for any non-primary window (peer New Window, HUD, secondary session,
+ *  pop-out browser, watcher, or pinned profile window). Only the primary app
+ *  window owns the shared cold-relaunch fallback keys in `localStorage`. */
+function isNonPrimaryWindow(): boolean {
+  if (typeof window === 'undefined') {
+    return false
+  }
+
+  try {
+    const search = window.location?.search ?? ''
+
+    if (!search) {
+      return false
+    }
+
+    const params = new URLSearchParams(search)
+
+    return (
+      params.get('peer') === '1' ||
+      params.get('profileWindow') === '1' ||
+      params.get('watch') === '1' ||
+      Boolean(params.get('win')?.trim())
+    )
+  } catch {
+    return false
+  }
+}
+
+function freshDraftOwnerEntryKey(draftKey: string): string {
+  return `${FRESH_DRAFT_OWNER_ENTRY_PREFIX}${draftKey}`
+}
+
+function readPrimaryFreshDraftKey(): string {
+  try {
+    return (window.localStorage.getItem(FRESH_DRAFT_KEY_STORAGE_KEY) ?? '').trim() || '__new__'
+  } catch {
+    return '__new__'
+  }
+}
+
+/**
+ * Resolve this window's active fresh-draft key.
+ *
+ * `sessionStorage` is per-window and survives reloads, so every Electron
+ * renderer keeps its own draft key across reloads. Peer and auxiliary windows
+ * (new windows, HUD, secondary, pinned profile windows) mint a private key
+ * when `sessionStorage` is empty so they never adopt or display the primary
+ * window's unsent text. The shared `localStorage` fallback is reserved
+ * strictly for primary-window cold relaunch.
+ */
+export function readActiveFreshDraftKey(): string {
+  if (typeof window === 'undefined') {
+    return '__new__'
+  }
+
+  try {
+    const sessionKey = (window.sessionStorage.getItem(FRESH_DRAFT_KEY_STORAGE_KEY) ?? '').trim()
+
+    if (sessionKey) {
+      return sessionKey
+    }
+  } catch {
+    // sessionStorage disabled/unavailable: fall back below.
+  }
+
+  if (isNonPrimaryWindow()) {
+    const minted = createFreshDraftKey()
+
+    try {
+      window.sessionStorage.setItem(FRESH_DRAFT_KEY_STORAGE_KEY, minted)
+    } catch {
+      // Best effort only.
+    }
+
+    return minted
+  }
+
+  const fallback = readPrimaryFreshDraftKey()
+
+  try {
+    window.sessionStorage.setItem(FRESH_DRAFT_KEY_STORAGE_KEY, fallback)
+  } catch {
+    // Best effort only.
+  }
+
+  return fallback
+}
+
+/** Persist this window's active fresh-draft key (always to per-window
+ *  `sessionStorage`, and to `localStorage` strictly from the primary window
+ *  for cold-restart recovery). */
+export function writeActiveFreshDraftKey(key: string): void {
+  if (typeof window === 'undefined') {
+    return
+  }
+
+  const trimmed = key.trim()
+
+  if (!trimmed) {
+    return
+  }
+
+  try {
+    window.sessionStorage.setItem(FRESH_DRAFT_KEY_STORAGE_KEY, trimmed)
+  } catch {
+    // Best effort only.
+  }
+
+  if (!isNonPrimaryWindow()) {
+    try {
+      window.localStorage.setItem(FRESH_DRAFT_KEY_STORAGE_KEY, trimmed)
+    } catch {
+      // Best effort only.
+    }
+  }
+}
+
+function normalizePersistedFreshDraftOwner(
+  raw: unknown,
+  fallbackDraftKey?: string
+): PersistedFreshDraftOwner | null {
+  if (!raw || typeof raw !== 'object') {
+    return null
+  }
+
+  const parsed = raw as Partial<PersistedFreshDraftOwner>
+  const profile = typeof parsed.profile === 'string' ? parsed.profile.trim() : ''
+  const draftKey =
+    (typeof parsed.draftKey === 'string' ? parsed.draftKey.trim() : '') || (fallbackDraftKey?.trim() ?? '')
+
+  if (!profile || !draftKey) {
+    return null
+  }
+
+  return {
+    connectionId:
+      typeof parsed.connectionId === 'string' && parsed.connectionId.trim() ? parsed.connectionId.trim() : null,
+    draftKey,
+    ...(parsed.legacy ? { legacy: true } : {}),
+    profile,
+    ...(parsed.routeExplicit ? { routeExplicit: true } : {}),
+    ...(typeof parsed.targetProfile === 'string' && parsed.targetProfile.trim()
+      ? { targetProfile: parsed.targetProfile.trim() }
+      : {})
+  }
+}
+
+function readOwnerFromStorage(storage: Storage, storageKey: string, expectedDraftKey: string): PersistedFreshDraftOwner | null {
+  try {
+    const raw = storage.getItem(storageKey)
+
+    if (!raw) {
       return null
     }
 
+    const normalized = normalizePersistedFreshDraftOwner(JSON.parse(raw), expectedDraftKey)
+
+    return normalized && normalized.draftKey === expectedDraftKey ? normalized : null
+  } catch {
+    return null
+  }
+}
+
+function readLegacyFreshDraftOwnerSlot(expectedDraftKey: string): PersistedFreshDraftOwner | null {
+  try {
     const raw = window.localStorage.getItem(FRESH_DRAFT_OWNER_STORAGE_KEY)
 
     if (!raw) {
       return null
     }
 
-    const parsed = JSON.parse(raw) as Partial<PersistedFreshDraftOwner> | null
+    const parsed = JSON.parse(raw) as (Partial<PersistedFreshDraftOwner> & LegacyV2FreshDraftOwners) | null
 
     if (!parsed || typeof parsed !== 'object') {
       return null
     }
 
-    const profile = typeof parsed.profile === 'string' ? parsed.profile.trim() : ''
-    const draftKey = typeof parsed.draftKey === 'string' ? parsed.draftKey.trim() : ''
+    // Read-only compatibility for any intermediate v2 map left on disk.
+    if (parsed.owners && typeof parsed.owners === 'object' && !Array.isArray(parsed.owners)) {
+      const normalized = normalizePersistedFreshDraftOwner(parsed.owners[expectedDraftKey], expectedDraftKey)
 
-    if (!profile || !draftKey) {
-      return null
+      return normalized && normalized.draftKey === expectedDraftKey ? normalized : null
     }
 
-    const activeKey = (window.localStorage.getItem(FRESH_DRAFT_KEY_STORAGE_KEY) ?? '').trim() || '__new__'
+    const single = normalizePersistedFreshDraftOwner(parsed)
 
-    if (draftKey !== activeKey) {
+    return single && single.draftKey === expectedDraftKey ? single : null
+  } catch {
+    return null
+  }
+}
+
+function readFreshDraftOwnerEntry(draftKey: string): PersistedFreshDraftOwner | null {
+  if (typeof window === 'undefined' || !draftKey) {
+    return null
+  }
+
+  const entryKey = freshDraftOwnerEntryKey(draftKey)
+
+  return (
+    readOwnerFromStorage(window.sessionStorage, entryKey, draftKey) ??
+    readOwnerFromStorage(window.localStorage, entryKey, draftKey) ??
+    readLegacyFreshDraftOwnerSlot(draftKey)
+  )
+}
+
+function readOwnerRecordUpdatedAt(storageKey: string): number {
+  try {
+    const raw = window.localStorage.getItem(storageKey)
+
+    if (!raw) {
+      return 0
+    }
+
+    const parsed = JSON.parse(raw) as StoredFreshDraftOwnerRecord | null
+
+    return typeof parsed?.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0
+  } catch {
+    return 0
+  }
+}
+
+/** Keep per-draft-key localStorage entries bounded without a shared JSON map:
+ *  only prune stale entries once the key count exceeds MAX_FRESH_DRAFT_OWNERS,
+ *  never touching `keepDraftKey`, the primary cold-relaunch key, or concurrent
+ *  fresh writes. */
+function pruneExcessFreshDraftOwnerEntries(keepDraftKey: string, legacyKey = 'hermes:composer-drafts:v3'): void {
+  try {
+    const storage = window.localStorage
+    const ownerKeys: string[] = []
+
+    for (let index = 0; index < storage.length; index++) {
+      const key = storage.key(index)
+
+      if (key?.startsWith(FRESH_DRAFT_OWNER_ENTRY_PREFIX)) {
+        ownerKeys.push(key)
+      }
+    }
+
+    if (ownerKeys.length <= MAX_FRESH_DRAFT_OWNERS) {
+      return
+    }
+
+    const primaryKey = readPrimaryFreshDraftKey()
+    const stash = hasDraftStash() ? readDraftStash() : readLegacyDrafts(legacyKey)
+    const candidates = ownerKeys
+      .map(storageKey => {
+        const draftKey = storageKey.slice(FRESH_DRAFT_OWNER_ENTRY_PREFIX.length)
+        const draft = stash.get(draftKey)
+        const hasText = Boolean(draft && typeof draft.text === 'string' && draft.text)
+
+        return { draftKey, hasText, storageKey, updatedAt: readOwnerRecordUpdatedAt(storageKey) }
+      })
+      .filter(item => item.draftKey !== keepDraftKey && item.draftKey !== primaryKey)
+      .sort((a, b) => Number(a.hasText) - Number(b.hasText) || a.updatedAt - b.updatedAt)
+
+    let remaining = ownerKeys.length
+
+    for (const candidate of candidates) {
+      if (remaining <= MAX_FRESH_DRAFT_OWNERS) {
+        break
+      }
+
+      storage.removeItem(candidate.storageKey)
+      remaining -= 1
+    }
+  } catch {
+    // Best effort only.
+  }
+}
+
+function writeFreshDraftOwnerEntry(
+  payload: PersistedFreshDraftOwner,
+  legacyKey = 'hermes:composer-drafts:v3'
+): void {
+  const entryKey = freshDraftOwnerEntryKey(payload.draftKey)
+  const record: StoredFreshDraftOwnerRecord = { ...payload, updatedAt: Date.now() }
+  const serializedRecord = JSON.stringify(record)
+
+  try {
+    window.sessionStorage.setItem(entryKey, serializedRecord)
+  } catch {
+    // Best effort only.
+  }
+
+  try {
+    window.localStorage.setItem(entryKey, serializedRecord)
+    pruneExcessFreshDraftOwnerEntries(payload.draftKey, legacyKey)
+  } catch {
+    // Storage full/disabled: sessionStorage above still preserves same-window reloads.
+  }
+
+  // Keep writing the legacy single-slot mirror strictly when the primary
+  // window writes its own active key, for primary-window downgrade compatibility.
+  if (!isNonPrimaryWindow() && payload.draftKey === readPrimaryFreshDraftKey()) {
+    try {
+      window.localStorage.setItem(FRESH_DRAFT_OWNER_STORAGE_KEY, JSON.stringify(payload))
+    } catch {
+      // Best effort only.
+    }
+  }
+}
+
+function removeFreshDraftOwnerEntry(draftKey: string): void {
+  const entryKey = freshDraftOwnerEntryKey(draftKey)
+
+  try {
+    window.sessionStorage.removeItem(entryKey)
+  } catch {
+    // Best effort only.
+  }
+
+  try {
+    window.localStorage.removeItem(entryKey)
+  } catch {
+    // Best effort only.
+  }
+
+  if (!isNonPrimaryWindow()) {
+    try {
+      const legacyMatches =
+        draftKey === readPrimaryFreshDraftKey() || readLegacyFreshDraftOwnerSlot(draftKey) !== null
+
+      if (legacyMatches) {
+        window.localStorage.removeItem(FRESH_DRAFT_OWNER_STORAGE_KEY)
+      }
+    } catch {
+      // Best effort only.
+    }
+  }
+}
+
+/** Read the persisted owner for this window's active `__new__` draft across
+ *  reloads, ONLY when a non-empty unsent draft text exists for that exact draft
+ *  key and this is not a pinned profile window (`profileWindow=1`). */
+export function readCurrentFreshDraftOwner(
+  legacyKey = 'hermes:composer-drafts:v3',
+  explicitDraftKey?: string
+): PersistedFreshDraftOwner | null {
+  if (typeof window === 'undefined' || isProfilePinnedWindow()) {
+    return null
+  }
+
+  try {
+    const activeKey = explicitDraftKey?.trim() || readActiveFreshDraftKey()
+    const entry = readFreshDraftOwnerEntry(activeKey)
+
+    if (!entry) {
       return null
     }
 
     const stash = hasDraftStash() ? readDraftStash() : readLegacyDrafts(legacyKey)
-    const entry = stash.get(draftKey)
+    const draft = stash.get(activeKey)
 
-    if (!entry || typeof entry.text !== 'string' || !entry.text) {
+    if (!draft || typeof draft.text !== 'string' || !draft.text) {
       return null
     }
 
-    return {
-      connectionId: typeof parsed.connectionId === 'string' && parsed.connectionId.trim() ? parsed.connectionId.trim() : null,
-      draftKey,
-      ...(parsed.legacy ? { legacy: true } : {}),
-      profile,
-      ...(parsed.routeExplicit ? { routeExplicit: true } : {}),
-      ...(typeof parsed.targetProfile === 'string' && parsed.targetProfile.trim()
-        ? { targetProfile: parsed.targetProfile.trim() }
-        : {})
-    }
+    return entry
   } catch {
     return null
   }
 }
 
 export function writeCurrentFreshDraftOwner(
-  owner: Omit<PersistedFreshDraftOwner, 'draftKey'> | null
+  owner: Omit<PersistedFreshDraftOwner, 'draftKey'> | null,
+  explicitDraftKey?: string
 ): void {
-  if (typeof window === 'undefined') {
+  if (typeof window === 'undefined' || isProfilePinnedWindow()) {
     return
   }
 
-  try {
-    if (!owner || !owner.profile.trim()) {
-      window.localStorage.removeItem(FRESH_DRAFT_OWNER_STORAGE_KEY)
+  const activeKey = explicitDraftKey?.trim() || readActiveFreshDraftKey()
 
-      return
-    }
+  if (!owner || !owner.profile.trim()) {
+    removeFreshDraftOwnerEntry(activeKey)
 
-    const activeKey = (window.localStorage.getItem(FRESH_DRAFT_KEY_STORAGE_KEY) ?? '').trim() || '__new__'
-    const payload: PersistedFreshDraftOwner = {
-      connectionId: owner.connectionId?.trim() || null,
-      draftKey: activeKey,
-      ...(owner.legacy ? { legacy: true } : {}),
-      profile: owner.profile.trim(),
-      ...(owner.routeExplicit ? { routeExplicit: true } : {}),
-      ...(owner.targetProfile?.trim() ? { targetProfile: owner.targetProfile.trim() } : {})
-    }
-
-    window.localStorage.setItem(FRESH_DRAFT_OWNER_STORAGE_KEY, JSON.stringify(payload))
-  } catch {
-    // Storage full/disabled: best effort only.
+    return
   }
+
+  const payload: PersistedFreshDraftOwner = {
+    connectionId: owner.connectionId?.trim() || null,
+    draftKey: activeKey,
+    ...(owner.legacy ? { legacy: true } : {}),
+    profile: owner.profile.trim(),
+    ...(owner.routeExplicit ? { routeExplicit: true } : {}),
+    ...(owner.targetProfile?.trim() ? { targetProfile: owner.targetProfile.trim() } : {})
+  }
+
+  writeFreshDraftOwnerEntry(payload)
 }
 
-export function rekeyFreshDraftOwner(previousKey: string, nextKey: string): void {
-  if (typeof window === 'undefined' || !nextKey) {
+export function rekeyFreshDraftOwner(
+  previousKey: string,
+  nextKey: string,
+  legacyKey = 'hermes:composer-drafts:v3'
+): void {
+  if (
+    typeof window === 'undefined' ||
+    !previousKey ||
+    !nextKey ||
+    previousKey === nextKey ||
+    isProfilePinnedWindow()
+  ) {
     return
   }
 
   try {
-    const raw = window.localStorage.getItem(FRESH_DRAFT_OWNER_STORAGE_KEY)
+    const existing = readFreshDraftOwnerEntry(previousKey)
 
-    if (!raw) {
+    if (!existing) {
       return
     }
 
-    const parsed = JSON.parse(raw) as Partial<PersistedFreshDraftOwner> | null
+    // Preserve previousKey's owner whenever unsent draft text still exists for
+    // it in the shared stash: another window may still hold previousKey in its
+    // own sessionStorage while this window rotates to a fresh key.
+    const stash = hasDraftStash() ? readDraftStash() : readLegacyDrafts(legacyKey)
+    const previousDraft = stash.get(previousKey)
 
-    if (!parsed || typeof parsed !== 'object' || parsed.draftKey !== previousKey) {
-      return
+    if (!previousDraft || typeof previousDraft.text !== 'string' || !previousDraft.text) {
+      removeFreshDraftOwnerEntry(previousKey)
     }
 
-    window.localStorage.setItem(FRESH_DRAFT_OWNER_STORAGE_KEY, JSON.stringify({ ...parsed, draftKey: nextKey }))
+    writeFreshDraftOwnerEntry({ ...existing, draftKey: nextKey }, legacyKey)
   } catch {
     // Ignore unreadable storage.
   }

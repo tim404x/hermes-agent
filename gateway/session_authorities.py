@@ -72,9 +72,15 @@ class SessionAuthorities:
     def starting(self, profile):
         """``(key, started)`` for the reserved slot *profile* names while its authority is still being
         built, else None. ``started`` is set once the build ends: filled, or dropped because it failed."""
-        from hermes_cli.profiles import profile_matches_home
-        return next(((key, started) for key, started in list(self._starting.items())
-                     if profile_matches_home(profile, Path(key))), None)
+        if not self._starting:
+            return None
+        from hermes_cli.profiles import get_profile_dir
+        try:
+            target_key = hermes_home_key(get_profile_dir(profile))
+        except (ValueError, TypeError, OSError):
+            return None
+        started = self._starting.get(target_key)
+        return (target_key, started) if started is not None else None
 
     def starting_homes(self) -> list[str]:
         """Keys of every slot whose authority is still being built (a snapshot, as in ``serving``)."""
@@ -151,6 +157,35 @@ class LocalBot:
     retiring: bool = False
 
 
+def snapshot_local_bot_entries(runner) -> list[tuple[str | None, Any, bool]]:
+    """Pure in-memory snapshot of built authorities for :func:`local_bots`, with no filesystem calls."""
+    registry = getattr(runner, 'session_authorities', None)
+    if registry is None:
+        authority = getattr(runner, 'session_authority', None)
+        return [(None, authority, bool(getattr(authority, 'retiring', False)))] if authority is not None else []
+    # A snapshot: hosted-room coordinator threads read the served set while the loop hot-serves.
+    return [(registry.profile_name(a), a, bool(getattr(a, 'retiring', False)))
+            for a in list(registry._by_key.values()) if a is not None]
+
+
+def build_local_bots(entries: list[tuple[str | None, Any, bool]]) -> list[LocalBot]:
+    """Resolve canonical names and routing problems for a :func:`snapshot_local_bot_entries` snapshot."""
+    from collections import Counter
+    resolved = [(served_profile_name(a.profile_id), reg_name, a, retiring) for reg_name, a, retiring in entries]
+    pairs = [(reg_name or resolved_name, resolved_name, a, retiring)
+             for resolved_name, reg_name, a, retiring in resolved]
+    counts = Counter(name for name, _, _, _ in pairs)
+    bots = []
+    for name, resolved_name, authority, retiring in pairs:
+        problem = None
+        if counts[name] > 1:
+            problem = 'two served homes answer to that name'
+        elif name != resolved_name:
+            problem = 'a linked profile home is not supported yet'
+        bots.append(LocalBot(name, Path(authority.profile_id), authority, problem, retiring))
+    return bots
+
+
 def local_bots(runner) -> list[LocalBot]:
     """The local bots this gateway serves, one per built authority, by the name the registry
     reserved each under (the launch profile keeps ``served_profile_name``). The one answer to
@@ -158,26 +193,7 @@ def local_bots(runner) -> list[LocalBot]:
     (``session_hosted_members``). A name two homes answer to, or one that is not its home's own
     name (a linked ``profiles/<name>`` resolves outside ``profiles/`` and reads as ``default``), is
     flagged rather than bound: a client routes, and the member transport names, a bot by name."""
-    from collections import Counter
-    registry = getattr(runner, 'session_authorities', None)
-    if registry is None:
-        authority = getattr(runner, 'session_authority', None)
-        pairs = [(served_profile_name(authority.profile_id), authority)] if authority is not None else []
-    else:
-        # A snapshot: hosted-room coordinator threads read the served set while the loop hot-serves.
-        pairs = [(registry.profile_name(a) or served_profile_name(a.profile_id), a)
-                 for a in list(registry._by_key.values()) if a is not None]
-    counts = Counter(name for name, _ in pairs)
-    bots = []
-    for name, authority in pairs:
-        problem = None
-        if counts[name] > 1:
-            problem = 'two served homes answer to that name'
-        elif name != served_profile_name(authority.profile_id):
-            problem = 'a linked profile home is not supported yet'
-        bots.append(LocalBot(name, Path(authority.profile_id), authority, problem,
-                             bool(getattr(authority, 'retiring', False))))
-    return bots
+    return build_local_bots(snapshot_local_bot_entries(runner))
 
 
 def served_profile_name(home) -> str:

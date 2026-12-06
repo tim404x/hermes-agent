@@ -251,7 +251,47 @@ def _harmless(req: Any, method: Any, params: dict) -> bool:
 # flushes the buffer ahead of itself, so ordering is preserved. _TOKEN_COALESCE_S: max buffer wait
 # (~30 fps; imperceptible). The first token after a quiet window is never held: it flushes on the next
 # loop tick, so a turn's first token reaches the client without waiting for the timer.
+_STREAMING_CHANNEL_BY_TYPE = {
+    event_type: "reasoning" if event_type == "thinking.delta" else event_type.removesuffix(".delta")
+    for event_type in STREAMING_EVENT_TYPES
+}
 _TOKEN_COALESCE_S = 0.033
+
+
+def _streaming_channel(obj: Any) -> str | None:
+    params = obj.get("params") if isinstance(obj, dict) else None
+    event_type = params.get("type") if isinstance(params, dict) else None
+    return _STREAMING_CHANNEL_BY_TYPE.get(event_type) if isinstance(event_type, str) else None
+
+
+def _frame_session_id(obj: Any) -> str | None:
+    """Session id scoped by an outbound JSON-RPC frame, or ``None`` for socket-wide frames."""
+    if not isinstance(obj, dict):
+        return None
+    params = obj.get("params")
+    if isinstance(params, dict):
+        sid = params.get("session_id")
+        if isinstance(sid, str) and sid:
+            return sid
+        payload = params.get("payload")
+        if isinstance(payload, dict):
+            sid = payload.get("session_id") or payload.get("stored_session_id")
+            if isinstance(sid, str) and sid:
+                return sid
+    result = obj.get("result")
+    if isinstance(result, dict):
+        sid = result.get("session_id") or result.get("stored_session_id")
+        if isinstance(sid, str) and sid:
+            return sid
+    return None
+
+
+def _streaming_latch_key(obj: Any) -> tuple[str | None, str] | None:
+    channel = _streaming_channel(obj)
+    return None if channel is None else (_frame_session_id(obj), channel)
+
+
+_FIRST_TOKEN_LATCH_MAX_KEYS = 256
 
 # starlette stays optional at import time; fall back to a generic sentinel.
 try:
@@ -304,6 +344,7 @@ class WSTransport:
         self._closed = False
         # Everything this client is still to be sent, oldest first, and the one task sending it. The lock guards
         # them and the "armed" flag against worker threads; the timer handle is only touched on the loop thread.
+        self._first_token_flushed: dict[tuple[str | None, str], None] = {}
         self._queue_lock = threading.Lock()
         self._queue: collections.deque[_Outgoing] = collections.deque()
         self._sending = False
@@ -323,18 +364,27 @@ class WSTransport:
             return False
 
     @accepts_encoded
+    def _mark_first_token_flushed_locked(self, key: tuple[str | None, str]) -> None:
+        self._first_token_flushed.pop(key, None)
+        self._first_token_flushed[key] = None
+        if len(self._first_token_flushed) > _FIRST_TOKEN_LATCH_MAX_KEYS:
+            self._first_token_flushed.pop(next(iter(self._first_token_flushed)))
+
+    def _reset_first_token_latch_locked(self, obj: Any) -> None:
+        sid = _frame_session_id(obj)
+        for key in [k for k in self._first_token_flushed if k[0] == sid]:
+            self._first_token_flushed.pop(key, None)
+
     def write(self, obj: dict, *, encoded: str | None = None) -> bool:
         if self._closed:
             return False
         line = encoded or serialize_frame(obj, self._peer, _log)
-        params = obj.get("params") if isinstance(obj, dict) else None
-        if isinstance(params, dict) and params.get("type") in STREAMING_EVENT_TYPES:
-            return self._enqueue(_Outgoing([line]), coalesce=True)  # streamed token: the worker returns immediately
+        if _streaming_latch_key(obj) is not None:
+            return self._enqueue(_Outgoing([line]), coalesce=True, events=(obj,))
         if self._on_loop():
-            self._enqueue(_Outgoing([line]))
-            return True
+            return self._enqueue(_Outgoing([line]), events=(obj,))
         sent: concurrent.futures.Future[None] = concurrent.futures.Future()
-        if not self._enqueue(_Outgoing([line], sent=sent)):
+        if not self._enqueue(_Outgoing([line], sent=sent), events=(obj,)):
             return False
         try:
             sent.result(timeout=_WS_WRITE_TIMEOUT_S)
@@ -357,7 +407,7 @@ class WSTransport:
             self.abort()
         return False
 
-    def _enqueue(self, batch: _Outgoing, *, coalesce: bool = False) -> bool:
+    def _enqueue(self, batch: _Outgoing, *, coalesce: bool = False, events=()) -> bool:
         """The one way out to this client, from any thread: frames reach the socket in the order they got here.
         False when the batch was not taken (closed, or a post past its bound). *coalesce* leaves waking the sender
         to the token timer; whatever is queued behind the token wakes it at once and goes out after it."""
@@ -365,6 +415,14 @@ class WSTransport:
             if self._closed or (batch.posted_bytes and self._posted_bytes
                                 and self._posted_bytes + batch.posted_bytes > MAX_PENDING_BYTES):
                 return False
+            for event in events:
+                key = _streaming_latch_key(event)
+                if key is None:
+                    self._reset_first_token_latch_locked(event)
+                elif coalesce and key not in self._first_token_flushed:
+                    self._mark_first_token_flushed_locked(key)
+                    coalesce = False
+                    self._last_token_flush = time.monotonic()
             self._queue.append(batch)
             self._posted_bytes += batch.posted_bytes
             if not coalesce:
@@ -429,7 +487,7 @@ class WSTransport:
         """Send from the owning loop; awaits until the frame is on the wire, behind everything queued before it."""
         if self._closed:
             return False
-        await self._safe_send_many([serialize_frame(obj, self._peer, _log)])
+        await self._safe_send_many([serialize_frame(obj, self._peer, _log)], events=(obj,))
         return not self._closed
 
     async def write_many_async(self, frames: list[dict]) -> bool:
@@ -443,14 +501,14 @@ class WSTransport:
             return False
         lines = frames.lines if isinstance(frames, FanoutBatch) else [
             serialize_frame(frame, self._peer, _log) for frame in frames]
-        await self._safe_send_many(lines, is_current=is_current)
+        await self._safe_send_many(lines, is_current=is_current, events=() if isinstance(frames, FanoutBatch) else frames)
         return not self._closed
 
-    async def _safe_send_many(self, lines: list[str], *, is_current: Callable[[], bool] | None = None) -> None:
+    async def _safe_send_many(self, lines: list[str], *, events=(), is_current: Callable[[], bool] | None = None) -> None:
         """Queue one indivisible batch of pre-serialized frames and wait until it is sent or dropped. A caller
         cancelled meanwhile takes its unsent frames back."""
         sent = self._loop.create_future()
-        if self._enqueue(_Outgoing(lines, is_current=is_current, sent=sent)):
+        if self._enqueue(_Outgoing(lines, is_current=is_current, sent=sent), events=events):
             await sent
 
     async def _send_batch(self, batch: _Outgoing) -> None:

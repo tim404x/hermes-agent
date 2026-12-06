@@ -21,7 +21,7 @@ import {
 
 import { $openBotChat, $pendingBotOpen, $selectedBot, lastToastedPreview, saveSelectedRosterBot } from './bot-state'
 import { isStaleBotChatTile, notifyBotOpenFailure, openBotCanonicalChat, prepareBotSource } from './canonical-chat'
-import type { BotChatOpenIntent } from './canonical-chat'
+import type { BotChatOpenIntent, BotOpenFailurePhase } from './canonical-chat'
 import { $botMeta, $lastRoster, botActivitySession, botRosterKey, botSelectionKey } from './data'
 import { $groupChats, $groupChatWorkspace } from './group-chat'
 import { openGroupChat } from './group-chat-view'
@@ -704,7 +704,43 @@ async function openAndObserve(bot: RosterRow, generation: number, intent: BotCha
  *  refreshInPlace and never navigates — this fires on roster activity,
  *  not a user gesture, so whatever route is showing stays showing (issue
  *  121874). */
-function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false }: { allowWhileBusy?: boolean } = {}) {
+interface RefreshOpenBotChatOptions {
+  allowWhileBusy?: boolean
+  /** Present only for a user click that fronted an already-open tab: if the
+   *  background revalidation discovers compression advanced the lineage tip
+   *  (so the focused tile was stale and discarded), navigate the still-
+   *  current click to the replacement tip and update `$openBotChat`. */
+  clickContext?: {
+    claim: { key: string; unreadKey?: string }
+    correlationId: string
+    fronted: { registryId: string; storedSessionId: string }
+    generation: number
+    intent: BotChatOpenIntent
+    key: string
+    label?: string
+    meta: ReturnType<typeof botRosterMeta>
+    startedAt: number
+  }
+}
+
+function ackBotChatUnread(
+  bot: RosterRow,
+  openedSessionId?: null | string,
+  registryId?: null | string
+): void {
+  // The persisted half of clear-on-open. The transient dot is retired by
+  // core's own selection path once the chat lands; this retires every known
+  // canonical identity under the bot's owning profile once open/focus succeeds.
+  ackBotCanonicalIds(bot, [
+    registryId,
+    openedSessionId,
+    botCanonicalSessionId(bot),
+    bot.canonical_session?.id,
+    bot.canonical_session?.resolved_id
+  ])
+}
+
+function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false, clickContext }: RefreshOpenBotChatOptions = {}) {
   const canonicalIds = [bot.canonical_session?.id, bot.canonical_session?.resolved_id].filter(Boolean).map(String)
   const focused = String(host.state.focusedStoredSessionId?.get?.() || '')
 
@@ -714,11 +750,71 @@ function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false }: { allowW
 
   // Only a user open can read through a newer snapshot. An automatic
   // refresh may be a no-op if another tab takes focus during the request.
-  const generation = getBotOpenGeneration()
+  const generation = clickContext?.generation ?? getBotOpenGeneration()
+  const openingStillCurrent = () => generation === getBotOpenGeneration()
   const refresh = allowWhileBusy
     ? openAndObserve(bot, generation, 'fronted')
-    : openBotCanonicalChat(bot, { background: true, openingStillCurrent: () => generation === getBotOpenGeneration() })
-  return refresh.catch(() => null)
+    : openBotCanonicalChat(bot, { background: true, openingStillCurrent })
+
+  return refresh
+    .then(async refreshed => {
+      if (!refreshed || !clickContext || !openingStillCurrent()) {
+        return refreshed ?? null
+      }
+
+      if (refreshed.openedId === clickContext.fronted.storedSessionId) {
+        if (refreshed.registryId !== clickContext.fronted.registryId) {
+          $openBotChat.set({
+            ...clickContext.claim,
+            openedRegistryId: refreshed.registryId,
+            openedSessionId: refreshed.openedId
+          })
+        }
+
+        return refreshed
+      }
+
+      // Compression advanced the lineage tip after the last roster poll: the
+      // background refresh discarded the stale focused tile and ran
+      // refreshInPlace (which never navigates for an unopened replacement tip).
+      // Navigate the still-current click to the replacement tip so the user
+      // never lands on the wrong chat.
+      try {
+        const navigated = await openAndObserve(bot, generation, clickContext.intent)
+
+        if (!navigated || !openingStillCurrent()) {
+          return navigated ?? null
+        }
+
+        $openBotChat.set({
+          ...clickContext.claim,
+          openedRegistryId: navigated.registryId,
+          openedSessionId: navigated.openedId
+        })
+        ackBotChatUnread(bot, navigated.openedId)
+        return navigated
+      } catch (error) {
+        if (openingStillCurrent()) {
+          if ($openBotChat.get()?.key === clickContext.key) {
+            $openBotChat.set(null)
+          }
+
+          logBotOpenFailure(
+            clickContext.correlationId,
+            readBotOpenFailurePhase(error, 'open_session'),
+            clickContext.key,
+            clickContext.startedAt,
+            error
+          )
+          notifyBotOpenFailure(error, bot, 'open', {
+            botName: clickContext.label || displayName(bot, clickContext.meta),
+            explain: Boolean(clickContext.label)
+          })
+        }
+        return null
+      }
+    })
+    .catch(() => null)
 }
 
 /** Release the pending-open mark, but only for the flight that set it: a
@@ -792,12 +888,92 @@ export interface OpenRosterBotOptions {
   label?: string
 }
 
+const BOT_OPEN_PHASE_SYMBOL = Symbol.for('hermes.botOpenFailurePhase')
+
+function monotonicNowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()
+}
+
+let botOpenCorrelationSeq = 0
+
+function createBotOpenCorrelationId(generation: number): string {
+  botOpenCorrelationSeq += 1
+
+  return `bot-open-${generation}-${Date.now().toString(36)}-${botOpenCorrelationSeq}`
+}
+
+function readBotOpenFailurePhase(error: unknown, fallback: BotOpenFailurePhase): BotOpenFailurePhase {
+  if (error && typeof error === 'object') {
+    const tagged = (error as Record<symbol, unknown>)[BOT_OPEN_PHASE_SYMBOL]
+
+    if (tagged === 'prepare_source' || tagged === 'list_canonical' || tagged === 'open_session') {
+      return tagged
+    }
+  }
+
+  return fallback
+}
+
+const MAX_DIAGNOSTIC_BOT_KEY_CHARS = 120
+const MAX_DIAGNOSTIC_CORRELATION_ID_CHARS = 80
+const MAX_DIAGNOSTIC_ERROR_CHARS = 300
+
+function sanitizeDiagnosticField(raw: unknown, maxChars: number): string {
+  const singleLine = String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+
+  const redacted = singleLine
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 [redacted]')
+    .replace(/(\b(?:https?|wss?):\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1[redacted]@')
+    .replace(
+      /([?&;,\s]|^)(token|api[_-]?key|secret|password|passwd|authorization|session[_-]?token|cookie|x-hermes-session-token)(\s*[:=]\s*)(?!\[redacted\]|(?:Bearer|Basic)\b)([^\s&;,)'"]+)/gi,
+      '$1$2$3[redacted]'
+    )
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{12,}|gh[po]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g,
+      '[redacted]'
+    )
+
+  if (redacted.length <= maxChars) {
+    return redacted
+  }
+
+  return `${redacted.slice(0, Math.max(0, maxChars - 1))}\u2026`
+}
+
+function logBotOpenFailure(
+  correlationId: string,
+  phase: BotOpenFailurePhase,
+  botKey: string,
+  startedAt: number,
+  error: unknown
+): void {
+  const elapsedMs = Math.max(0, Math.round(monotonicNowMs() - startedAt))
+  const errorText = error instanceof Error ? error.message : String(error || 'Unknown error')
+  const details = {
+    botKey: sanitizeDiagnosticField(botKey, MAX_DIAGNOSTIC_BOT_KEY_CHARS),
+    correlationId: sanitizeDiagnosticField(correlationId, MAX_DIAGNOSTIC_CORRELATION_ID_CHARS),
+    elapsedMs,
+    error: sanitizeDiagnosticField(errorText, MAX_DIAGNOSTIC_ERROR_CHARS),
+    phase
+  }
+
+  // Electron's console-message bridge flattens non-string arguments to
+  // "[object Object]", so serialize the bounded, redacted fields directly
+  // into the log message string.
+  console.error(`[hermes-bots] bot open failed ${JSON.stringify(details)}`)
+}
+
 export async function openRosterBot(
   inputBot: RosterRow,
   { intent = 'in-place', label }: OpenRosterBotOptions = {}
 ): Promise<boolean> {
   const bot = inputBot.canonical_session ? inputBot : hydrateRosterBot(inputBot, $lastRoster.get())
   const generation = bumpBotOpenGeneration()
+  const correlationId = createBotOpenCorrelationId(generation)
+  const startedAt = monotonicNowMs()
   const key = botRosterKey(bot)
   const unreadKey = botUnreadKey(bot)
   const claim = key === unreadKey ? { key } : { key, unreadKey }
@@ -853,13 +1029,7 @@ export async function openRosterBot(
     // round-trip. Retire every known canonical identity under the bot's owning
     // profile only once fronting succeeds, and record both identities so the
     // reclaim listener and roster-activity refresh treat it like a registry open.
-    ackBotCanonicalIds(bot, [
-      fronted.registryId,
-      fronted.storedSessionId,
-      botCanonicalSessionId(bot),
-      bot.canonical_session?.id,
-      bot.canonical_session?.resolved_id
-    ])
+    ackBotChatUnread(bot, fronted.storedSessionId, fronted.registryId)
     $openBotChat.set({ ...claim, openedRegistryId: fronted.registryId, openedSessionId: fronted.storedSessionId })
 
     // Fronting is presentation-only: the pane keeps whatever transcript it
@@ -868,7 +1038,13 @@ export async function openRosterBot(
     // message_agent). Force a registry open so forceResume re-pulls the
     // latest transcript instead of leaving a stale snapshot until the next
     // user turn (#99393 class; #95600 only covered the not-yet-open path).
-    void refreshOpenBotChat(bot, { allowWhileBusy: true })
+    // If compression rotated the lineage tip after the last roster poll so the
+    // focused tile is now stale/discarded, refreshOpenBotChat navigates this
+    // still-current click to the replacement tip and updates $openBotChat.
+    void refreshOpenBotChat(bot, {
+      allowWhileBusy: true,
+      clickContext: { claim, correlationId, fronted, generation, intent, key, label, meta, startedAt }
+    })
 
     return true
   }
@@ -889,6 +1065,7 @@ export async function openRosterBot(
     if (generation === getBotOpenGeneration()) {
       $openBotChat.set(null)
       restorePreviousGroup()
+      logBotOpenFailure(correlationId, readBotOpenFailurePhase(error, 'prepare_source'), key, startedAt, error)
       notifyBotOpenFailure(error, bot, 'reach', label ? { botName: label, explain: true } : undefined)
     }
 
@@ -916,13 +1093,7 @@ export async function openRosterBot(
       // Retire both the durable registry id and the compression-lineage tip under
       // the bot's owning profile once the chat actually opened — a failed or
       // superseded open leaves the unread indicator intact.
-      ackBotCanonicalIds(bot, [
-        opened.registryId,
-        opened.openedId,
-        botCanonicalSessionId(bot),
-        bot.canonical_session?.id,
-        bot.canonical_session?.resolved_id
-      ])
+      ackBotChatUnread(bot, opened.openedId, opened.registryId)
 
       // This is not an identity preference: opening already completed through
       // the name registry. Keep only enough ephemeral state to release the
@@ -949,6 +1120,7 @@ export async function openRosterBot(
     if (generation === getBotOpenGeneration()) {
       $openBotChat.set(null)
       restorePreviousGroup()
+      logBotOpenFailure(correlationId, readBotOpenFailurePhase(error, 'open_session'), key, startedAt, error)
       notifyBotOpenFailure(error, bot, 'open', { botName: label || displayName(bot, meta), explain: Boolean(label) })
     }
 
