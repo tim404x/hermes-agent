@@ -834,4 +834,4 @@ def test_change_watcher_skips_full_digest_via_data_version_and_list_revision(wat
         )
     server._broadcast_watched_changes(now=10.0)
     assert calls[0] == 2
-    assert ("sessions.changed", {}) in events
+    assert _event_payloads(events, "sessions.changed")
