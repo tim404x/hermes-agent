@@ -1646,7 +1646,9 @@ export const setSelectedStoredSessionId = (next: Updater<string | null>) => {
     if (!hasSessionOpenConfirmationHold(id, holdScope)) {
       markSessionRead(id)
       // ...and the persisted watermark flag, when the row carried one.
-      void clearUnreadOnOpen(id, holdScope)
+      // Only pass an explicit owner scope when an owner hint exists; otherwise let
+      // `clearUnreadOnOpen` derive the owner from the listed row (preserving ambient `undefined`).
+      void clearUnreadOnOpen(id, hint ? holdScope : undefined)
     }
   }
 }
