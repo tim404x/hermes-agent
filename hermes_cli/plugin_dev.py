@@ -183,7 +183,7 @@ def _doctor_runtime(plugin_path: Path):
             registry._plugin_override_policy.clear()
             registry._plugin_override_policy.update(policy_before)
             if changed_names:
-                registry._generation += 1
+                registry._bump_generation()
         for name in list(sys.modules):
             if name not in modules_before and _is_plugin_module(name):
                 sys.modules.pop(name, None)
