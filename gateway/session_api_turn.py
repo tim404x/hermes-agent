@@ -524,10 +524,13 @@ def wire_api_observers(agent, owner, want_interim):
     authority, session_id, generation = owner
 
     def publish(key, *args, **kwargs):
-        with authority.sessions[session_id].event_stream.lock:
-            try:
-                authority.check_approval_generation(session_id, generation)
-            except AuthorityRefusal:
+        if not getattr(authority, 'api_observers', None):
+            return False
+        live = authority.sessions.get(session_id)
+        if live is None:
+            return False
+        with live.event_stream.lock:
+            if authority.executing.get(session_id) != generation:
                 return False
             return _notify_observers(authority, session_id, key, *args, **kwargs)
 
@@ -565,10 +568,15 @@ def publish_api_event(authority, session_id, event_type, payload):
 def publish_api_tool_progress(authority, session_id, generation, *args, **kwargs):
     """A ``tool_progress_callback`` tool event as its producer emitted it, for the admission's
     progress-only observers; never inferred again from formatted or bounded result text."""
-    with authority.sessions[session_id].event_stream.lock:
-        try:
-            authority.check_approval_generation(session_id, generation)
-        except AuthorityRefusal:
+    if not getattr(authority, 'api_observers', None):
+        return
+    live = authority.sessions.get(session_id)
+    if live is None:
+        return
+    with live.event_stream.lock:
+        # Match publish_execution's lock-free in-memory generation check: zero synchronous SQLite
+        # reads on the asyncio event loop per worker tool event.
+        if authority.executing.get(session_id) != generation:
             return
         _notify_observers(authority, session_id, 'tool_progress_callback', *args, **kwargs)
 
@@ -576,11 +584,13 @@ def publish_api_tool_progress(authority, session_id, generation, *args, **kwargs
 def publish_api_tool_event(authority, session_id, generation, event_type, call_id, tool_name, args, result=None):
     """Real tool arguments/results for the admission's API observers (Responses streaming,
     runs SSE); never part of the shared viewer event stream."""
-    live = authority.sessions[session_id]
+    if not getattr(authority, 'api_observers', None):
+        return
+    live = authority.sessions.get(session_id)
+    if live is None:
+        return
     with live.event_stream.lock:
-        try:
-            authority.check_approval_generation(session_id, generation)
-        except AuthorityRefusal:
+        if authority.executing.get(session_id) != generation:
             return
         if event_type == 'tool.start':
             _notify_observers(authority, session_id, 'tool_start_callback', call_id, tool_name, args or {})

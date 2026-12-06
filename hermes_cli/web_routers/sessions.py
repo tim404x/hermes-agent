@@ -17,7 +17,7 @@ from typing import Annotated, Callable, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from agent.display_row_typing import find_bot_brief
 from hermes_cli.session_listing import subagent_listing_scope, with_internal_listing_excludes
@@ -919,9 +919,13 @@ async def get_session_messages(
     offset: int = Query(0, ge=0), order: Optional[str] = Query(None),
     include_compacted: bool = Query(False), inline_images: bool = Query(True),
     tool_preview_chars: _ToolPreviewChars = None,
-    image_refs: bool = Query(False), replay_fields: bool = Query(True)):
+    image_refs: bool = Query(False), replay_fields: bool = Query(True),
+    request: Request = None,  # ty: ignore[invalid-parameter-default]
+):
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
+
+    from bots.roster_probe import BOT_CHAT_TITLE
 
     def _read(store):
         sid = _resolve_session_id(store, session_id)
@@ -951,25 +955,58 @@ async def get_session_messages(
             offset=offset, latest=latest_page, include_lineage=True))
         return sid, _limit, wire, find_bot_brief(store, sid), bot_chat, opener
 
-    from bots.roster_probe import BOT_CHAT_TITLE
-    result = await asyncio.to_thread(_with_db, profile, _read, read_only=True)
-    if result is None:
+    encode_http = request is not None
+    profile_home = _history_profile_home(profile)
+    serving_profile = _serving_profile(profile)
+
+    def _load_project_and_encode():
+        result = _with_db(profile, _read, read_only=True)
+        if result is None:
+            return None
+        sid, _limit, messages, brief, bot_chat, opener = result
+        projected_messages = _project_for_display(
+            messages, home=profile_home,
+            inline_images=inline_images, bot_brief=brief, silence_ok_session=bot_chat, opener=opener,
+            image_refs=image_refs, replay_fields=replay_fields,
+        )
+        payload = {
+            "session_id": sid,
+            # The same stamp list rows carry, so the Desktop keys a page under the
+            # owner it already routes the session by.
+            "profile": serving_profile,
+            "messages": projected_messages,
+            "pagination": {
+                "limit": _limit, "offset": offset,
+                "order": order or ("latest" if limit is None else "oldest"),
+                "returned": len(projected_messages),
+            },
+        }
+        if not encode_http:
+            return payload
+        try:
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError):
+            import math
+
+            def _sanitize_nonfinite(val):
+                if isinstance(val, float) and not math.isfinite(val):
+                    return None
+                if isinstance(val, dict):
+                    return {k: _sanitize_nonfinite(v) for k, v in val.items()}
+                if isinstance(val, list):
+                    return [_sanitize_nonfinite(v) for v in val]
+                return val
+
+            safe_payload = _sanitize_nonfinite(jsonable_encoder(payload))
+            body = json.dumps(safe_payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return body
+
+    outcome = await asyncio.to_thread(_load_project_and_encode)
+    if outcome is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
-    sid, _limit, messages, brief, bot_chat, opener = result
-    projected_messages = await asyncio.to_thread(
-        _project_for_display, messages, home=_history_profile_home(profile),
-        inline_images=inline_images, bot_brief=brief, silence_ok_session=bot_chat, opener=opener,
-        image_refs=image_refs, replay_fields=replay_fields)
-    return {
-        "session_id": sid,
-        # The same stamp list rows carry, so the Desktop keys a page under the
-        # owner it already routes the session by.
-        "profile": _serving_profile(profile),
-        "messages": projected_messages,
-        "pagination": {
-            "limit": _limit, "offset": offset,
-            "order": order or ("latest" if limit is None else "oldest"),
-            "returned": len(projected_messages)}}
+    if encode_http:
+        return Response(content=outcome, media_type="application/json")
+    return outcome
 
 
 def _timeline_session_id(store, session_id: str, owner: str) -> str:
