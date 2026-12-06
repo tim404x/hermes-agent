@@ -30,7 +30,8 @@ logger = logging.getLogger("gateway.run")
 
 # Override fields layered onto runtime kwargs when non-None (partial overrides don't clobber defaults).
 _OVERRIDE_APPLY_KEYS = (
-    "provider", "requested_provider", "api_key", "base_url", "api_mode", "credential_pool", "capabilities", "max_tokens",
+    "provider", "requested_provider", "api_key", "base_url", "api_mode", "credential_pool",
+    "capabilities", "max_tokens", "owns_credentials",
 )
 
 
@@ -42,6 +43,332 @@ def _first_agent(entry: Any) -> Any:
 def _tuple_agent(entry: Any) -> Any:
     """Agent of a ``(agent, sig, ...)`` cache tuple; None for any other entry shape."""
     return entry[0] if isinstance(entry, tuple) and entry else None
+
+
+def _managed_oauth_owner_identity(
+    provider: Any,
+    raw_key: Any,
+    base_url: Any,
+    *,
+    owns_credentials: bool = False,
+    vertex_managed: bool = False,
+) -> Optional[str]:
+    """Proven non-secret owner identity for a managed OAuth credential, or ``None`` (fail-closed).
+
+    Returns a stable string ONLY when the route is an official managed OAuth endpoint AND the
+    credential's owning principal/workspace can be proven without ambiguity:
+    - Vertex AI: non-secret SA content fingerprint (``sa:<sha256>``) or ``adc`` + canonical
+      ``(origin, project, location)`` + normalized ``base_url`` — ONLY when ``raw_key`` is
+      provably a Hermes-managed Vertex OAuth credential (tagged ``VERTEX_OAUTH``, explicit
+      ``vertex_managed=True``, or matching the profile's currently cached Vertex token). An
+      untagged arbitrary opaque string bearer returns ``None`` so it falls back to full-secret
+      hashing and distinct bearers never share a cache signature or owner.
+    - OpenAI Codex: ``(chatgpt_account_id, chatgpt_user_id|sub)`` via
+      ``agent.credential_pool._codex_principal_identity`` on official managed hosts. Missing
+      workspace or principal returns ``None``.
+    - xAI OAuth: JWT ``sub`` (plus workspace/org/team claim when present) on official managed hosts.
+    """
+    if owns_credentials or not raw_key:
+        return None
+    from agent.credential_source import VERTEX_OAUTH, get_credential_source
+    from agent.vertex_adapter import (
+        is_managed_vertex_credential,
+        is_vertex_base_url,
+        vertex_credential_identity,
+        vertex_route_identity,
+    )
+
+    prov = str(provider or "").strip().lower()
+    base_norm = str(base_url or "").strip().rstrip("/")
+
+    if prov == "vertex" or get_credential_source(raw_key) == VERTEX_OAUTH:
+        if not is_vertex_base_url(base_norm):
+            return None
+        if not is_managed_vertex_credential(raw_key, allow_empty=False, vertex_managed=vertex_managed):
+            return None
+        route = vertex_route_identity(base_norm)
+        if route is None:
+            return None
+        owner = vertex_credential_identity()
+        if not owner:
+            return None
+        return f"managed-oauth:vertex:{owner}:{base_norm}"
+
+    if not isinstance(raw_key, str):
+        return None
+    api_key = raw_key.strip()
+    if not api_key or not base_norm:
+        return None
+
+    if prov in ("openai-codex", "xai-oauth"):
+        from gateway.run_turn_prepare import _managed_oauth_env_host
+        from hermes_cli.auth import PROVIDER_REGISTRY
+
+        managed_hosts = {
+            PROVIDER_REGISTRY[prov].inference_base_url.rstrip("/"),
+            _managed_oauth_env_host(prov).rstrip("/"),
+        } - {""}
+        if base_norm not in managed_hosts:
+            return None
+        if prov == "openai-codex":
+            from agent.credential_pool import _codex_principal_identity
+
+            principal = _codex_principal_identity(api_key)
+            if principal is None:
+                return None
+            account_id, subject = principal
+            return f"managed-oauth:openai-codex:{account_id}:{subject}"
+        from hermes_cli.auth_constants import _decode_jwt_claims
+
+        claims = _decode_jwt_claims(api_key)
+        sub = claims.get("sub")
+        if isinstance(sub, str) and sub.strip():
+            ws_claim = next(
+                (
+                    val.strip()
+                    for k in ("team_id", "org_id", "workspace_id", "tid")
+                    if isinstance((val := claims.get(k)), str) and val.strip()
+                ),
+                "",
+            )
+            return f"managed-oauth:xai-oauth:{ws_claim}:{sub.strip()}" if ws_claim else f"managed-oauth:xai-oauth:{sub.strip()}"
+    return None
+
+
+def _runtime_credential_fingerprint(runtime: dict) -> str:
+    """Credential identity component for ``_agent_config_signature``.
+
+    Static API keys, explicit ``owns_credentials`` overrides, and credentials whose owner cannot be
+    proven fingerprint the full secret (or exact callable identity) so auth switches fail closed
+    and rebuild the cached agent. Proven same-owner managed OAuth tokens (Vertex, Codex, xAI OAuth)
+    produce a principal-distinct stable fingerprint so hourly refreshes reuse the cached AIAgent
+    (keeping prompt caches warm) and adopt the fresh bearer in place.
+    """
+    import hashlib
+    from agent.credential_source import credential_source
+
+    raw_key = runtime.get("api_key")
+    if not raw_key:
+        return ""
+    provider = str(runtime.get("provider") or "").strip().lower()
+    base_url = str(runtime.get("base_url") or "").strip()
+    owns_credentials = bool(runtime.get("owns_credentials", False))
+
+    oauth_owner = _managed_oauth_owner_identity(
+        provider,
+        raw_key,
+        base_url,
+        owns_credentials=owns_credentials,
+        vertex_managed=bool(runtime.get("vertex_managed", False)),
+    )
+    if oauth_owner is not None:
+        return oauth_owner
+
+    # Callable credentials (e.g. CommandTokenSource / key_cmd, Entra ID, MiniMax OAuth):
+    # key on a hash of explicit ``cache_identity`` when present so replacing key_cmd busts the
+    # cache while identical commands share it; otherwise key on exact object identity (fail-closed).
+    if callable(raw_key) and not isinstance(raw_key, str):
+        src = credential_source(raw_key)
+        cache_id = getattr(raw_key, "cache_identity", None)
+        if isinstance(cache_id, str) and cache_id:
+            digest = hashlib.sha256(cache_id.encode("utf-8")).hexdigest()
+            return f"managed-callable:{src or 'callable'}:{digest}"
+        return f"callable-obj:{src or 'unknown'}:{id(raw_key):x}"
+
+    api_key = str(raw_key)
+    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+
+
+def _live_agent_base_url(agent: Any, api_mode: str) -> str:
+    if api_mode == "anthropic_messages":
+        return str(getattr(agent, "_anthropic_base_url", "") or getattr(agent, "base_url", "") or "").strip()
+    return str(getattr(agent, "base_url", "") or "").strip()
+
+
+def _live_agent_api_key(agent: Any, api_mode: str) -> Any:
+    if api_mode == "anthropic_messages":
+        anth = getattr(agent, "_anthropic_api_key", None)
+        if anth is not None:
+            return anth
+    return getattr(agent, "api_key", None)
+
+
+def _credential_keys_match(live_key: Any, rt_key: Any) -> bool:
+    if isinstance(live_key, str) and isinstance(rt_key, str):
+        return live_key.strip() == rt_key.strip()
+    if callable(live_key) and callable(rt_key):
+        if live_key is rt_key:
+            return True
+        live_cid = getattr(live_key, "cache_identity", None)
+        rt_cid = getattr(rt_key, "cache_identity", None)
+        return isinstance(live_cid, str) and bool(live_cid) and live_cid == rt_cid
+    return False
+
+
+def _pool_entry_row_matches(agent: Any, runtime: dict, candidate_key: Any) -> bool:
+    """True unless the cached agent is bound to a credential-pool row that disagrees with *candidate_key*."""
+    live_entry_id = getattr(agent, "_credential_pool_entry_id", None)
+    if not (isinstance(live_entry_id, str) and live_entry_id):
+        return True
+    pool = runtime.get("credential_pool")
+    if pool is None:
+        pool = getattr(agent, "_credential_pool", None)
+    if pool is None:
+        return True
+    lookup = getattr(pool, "entry_id_for_api_key", None)
+    if not callable(lookup):
+        return True
+    try:
+        rt_entry_id = lookup(candidate_key)
+    except Exception:
+        return False
+    return rt_entry_id is None or rt_entry_id == live_entry_id
+
+
+def cached_agent_credentials_aligned(agent: Any, runtime: dict | None) -> bool:
+    """True when a cache-hit *agent*'s live route and credential already match *runtime*.
+
+    Returns False whenever live state drifted (e.g., an hourly managed OAuth rotation, or a
+    credential-pool rotation that moved live client A -> B without ``_fallback_activated``) so
+    the caller can attempt proven same-owner managed OAuth adoption and rebuild cleanly if refused.
+    """
+    if agent is None or not isinstance(runtime, dict):
+        return True
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    rt_provider = str(runtime.get("provider") or "").strip().lower()
+    live_provider = str(getattr(agent, "provider", "") or "").strip().lower()
+    if rt_provider and live_provider and live_provider != rt_provider:
+        return False
+
+    rt_mode = str(runtime.get("api_mode") or "").strip()
+    live_mode = str(getattr(agent, "api_mode", "") or "").strip()
+    if rt_mode and live_mode and live_mode != rt_mode:
+        return False
+
+    effective_mode = live_mode or rt_mode
+    rt_base = str(runtime.get("base_url") or "").strip()
+    live_base = _live_agent_base_url(agent, effective_mode)
+    if rt_base and live_base and normalize_route_base_url(live_base) != normalize_route_base_url(rt_base):
+        return False
+    ck = getattr(agent, "_client_kwargs", None)
+    if effective_mode != "anthropic_messages" and rt_base and isinstance(ck, dict) and ck.get("base_url"):
+        if normalize_route_base_url(ck["base_url"]) != normalize_route_base_url(rt_base):
+            return False
+
+    if bool(runtime.get("owns_credentials", False)) != bool(getattr(agent, "_owns_credentials", False)):
+        return False
+
+    rt_key = runtime.get("api_key")
+    if rt_key:
+        live_key = _live_agent_api_key(agent, effective_mode)
+        if not live_key or not _credential_keys_match(live_key, rt_key):
+            return False
+        if not _pool_entry_row_matches(agent, runtime, rt_key):
+            return False
+    return True
+
+
+def adopt_refreshed_runtime_credentials(agent: Any, runtime: dict | None) -> bool:
+    """Adopt a rotated managed OAuth access token from *runtime* onto a cache-hit *agent*.
+
+    STRICTLY limited to proven same-owner managed OAuth rotations (Vertex, Codex, xAI OAuth):
+    under ``credential_refresh_lock(agent)``, provider, api_mode, normalized live ``base_url``,
+    non-owned credential status, proven managed OAuth owner identity, and credential-pool row MUST
+    all match. If anything diverges (e.g. a Messages credential-pool rotation moved live client
+    A -> B, a non-managed-OAuth key changed, or the SDK rebuild fails), returns ``False`` without
+    mutating the agent so the caller evicts and rebuilds cleanly.
+    """
+    if agent is None or not isinstance(runtime, dict):
+        return False
+    fresh_key = runtime.get("api_key")
+    if not isinstance(fresh_key, str) or not fresh_key.strip():
+        return False
+    new_key = fresh_key.strip()
+    if runtime.get("owns_credentials"):
+        return False
+
+    from agent.client_lifecycle import _sync_rotated_credential_holders, credential_refresh_lock
+    from hermes_cli.route_identity import normalize_route_base_url
+
+    rt_provider = str(runtime.get("provider") or "").strip().lower()
+    rt_mode = str(runtime.get("api_mode") or "").strip()
+    rt_base = str(runtime.get("base_url") or "").strip()
+    if not (rt_provider and rt_mode and rt_base):
+        return False
+
+    with credential_refresh_lock(agent):
+        if getattr(agent, "_fallback_activated", False) is True:
+            return False
+        if getattr(agent, "_owns_credentials", False):
+            return False
+        if rt_provider == "vertex" and getattr(agent, "_vertex_managed_oauth", None) is False:
+            return False
+
+        live_provider = str(getattr(agent, "provider", "") or "").strip().lower()
+        live_mode = str(getattr(agent, "api_mode", "") or "").strip()
+        if live_provider != rt_provider or live_mode != rt_mode:
+            return False
+
+        live_base = _live_agent_base_url(agent, live_mode)
+        if not live_base or normalize_route_base_url(live_base) != normalize_route_base_url(rt_base):
+            return False
+        ck = getattr(agent, "_client_kwargs", None)
+        if live_mode != "anthropic_messages" and isinstance(ck, dict) and ck.get("base_url"):
+            if normalize_route_base_url(ck["base_url"]) != normalize_route_base_url(rt_base):
+                return False
+
+        cur = _live_agent_api_key(agent, live_mode)
+        if not isinstance(cur, str) or not cur.strip():
+            return False
+        cur_str = cur.strip()
+        if cur_str == new_key:
+            return False
+        if cur_str == getattr(agent, "_launch_api_key", None) or cur_str == getattr(agent, "_explicit_route_api_key", None):
+            return False
+
+        # Prove BOTH live and runtime credentials belong to the exact same managed OAuth owner.
+        rt_owner = _managed_oauth_owner_identity(
+            rt_provider,
+            fresh_key,
+            rt_base,
+            owns_credentials=False,
+            vertex_managed=bool(runtime.get("vertex_managed", False)),
+        )
+        live_owner = _managed_oauth_owner_identity(
+            live_provider,
+            cur,
+            live_base,
+            owns_credentials=False,
+            vertex_managed=bool(getattr(agent, "_vertex_managed_oauth", False)),
+        )
+        if rt_owner is None or live_owner is None or rt_owner != live_owner:
+            return False
+        if not _pool_entry_row_matches(agent, runtime, new_key):
+            return False
+
+        new_base = rt_base.rstrip("/")
+        adopted_key: str = new_key
+        if rt_provider == "vertex":
+            from agent.credential_source import VERTEX_OAUTH, tag_credential_str
+            adopted_key = tag_credential_str(new_key, VERTEX_OAUTH)
+        adopt_openai = getattr(agent, "_adopt_openai_credentials", None)
+        if callable(adopt_openai) and isinstance(ck, dict):
+            ok = bool(adopt_openai(adopted_key, new_base, reason="cache_hit_oauth_adoption"))
+        else:
+            return False
+        if ok:
+            _sync_rotated_credential_holders(
+                agent, cur_str, adopted_key,
+                prior_base_url=live_base,
+                new_base_url=new_base,
+                credential_pool=runtime.get("credential_pool"),
+            )
+            logger.info(
+                "Adopted refreshed OAuth token on cached agent (provider=%s)",
+                getattr(agent, "provider", rt_provider),
+            )
+        return ok
 
 
 class GatewayAgentCacheMixin:
@@ -118,13 +445,14 @@ class GatewayAgentCacheMixin:
         threads trade prompt-cache warmth for correct memory attribution.
         """
         import hashlib, json as _j
-        # Fingerprint the FULL credential, not a short prefix: OAuth/JWT-style tokens often share a
-        # common prefix (e.g. "eyJhbGci"), so a prefix would give false cache hits across auth switches.
-        _api_key = str(runtime.get("api_key", "") or "")
+        # Fingerprint static/opaque credentials in full so auth switches rebuild, while managed
+        # OAuth tokens (Vertex, same-account Codex/xAI JWTs) use a stable identity so hourly
+        # rotations reuse the cached AIAgent and adopt the fresh bearer in place.
+        _cred_fp = _runtime_credential_fingerprint(runtime)
         blob = _j.dumps(
             [
                 model,
-                hashlib.sha256(_api_key.encode()).hexdigest() if _api_key else "",
+                _cred_fp,
                 runtime.get("base_url", ""), runtime.get("provider", ""),
                 runtime.get("requested_provider", ""), runtime.get("api_mode", ""),
                 sorted((runtime.get("capabilities") or {}).items()),
@@ -140,6 +468,9 @@ class GatewayAgentCacheMixin:
                 # A narrowed (X-Hermes-Toolsets) agent skips memory; appended only when set, so every
                 # existing signature is unchanged and a memory-less agent never swaps with one that has it.
                 *(["skip_memory"] if skip_memory else []),
+                # Explicit credential ownership (alias endpoint / explicit override) must never share
+                # a cached agent with a profile-managed OAuth route.
+                *(["owns_credentials"] if runtime.get("owns_credentials") else []),
             ],
             sort_keys=True, default=str,
         )

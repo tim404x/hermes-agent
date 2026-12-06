@@ -97,7 +97,7 @@ describe('a row click lands on the canonical chat, never a remembered side tab',
         canonicalBot,
         // A fronting refresh re-pulls the transcript without navigating —
         // background: true threads refreshInPlace (issue 121874).
-        { background: true, openingStillCurrent: expect.any(Function) }
+        { allowSessionId: expect.any(Function), background: true, openingStillCurrent: expect.any(Function) }
       )
     } finally {
       busy.mockRestore()
@@ -114,6 +114,7 @@ describe('a row click lands on the canonical chat, never a remembered side tab',
     await expect(openRosterBot(canonicalBot)).resolves.toBe(true)
 
     expect(openBotCanonicalChat).toHaveBeenCalledWith(canonicalBot, {
+      allowSessionId: expect.any(Function),
       intent: 'in-place',
       openingStillCurrent: expect.any(Function)
     })

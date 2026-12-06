@@ -17,6 +17,7 @@ import re
 import threading
 import time
 import types
+import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Union
 
@@ -54,7 +55,11 @@ _HOOK_TIMEOUT_BOUNDED_HOOKS: set[str] = {
 # Hooks whose calls are told apart by another payload field: one session's commands are one
 # sequence, so a still-running callback skips that session's next command, not another session's.
 _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
-    "pre_command": ("session_key",), "post_compaction": ("session_id",), "on_session_open": ("session_id",),
+    "pre_command": ("session_key",),
+    "post_compaction": ("session_id",),
+    "on_session_open": ("session_id",),
+    "on_session_start": ("session_id",),
+    "on_session_end": ("turn_id", "session_id"),
 }
 
 # Policy hooks: timeout / still-running must fail closed (block the tool).
@@ -273,6 +278,106 @@ def resolve_plugin_command_result(result: Any) -> Any:
     return outcome.get("value")
 
 
+_HOOK_SIGNATURE_CACHE_LOCK = threading.Lock()
+_HOOK_SIGNATURE_CACHE_MAX = 1024
+# Lock-safe identity caches for ordinary Python functions and bound methods ONLY:
+# keyed strictly by ``id(func)`` (C ``int`` — never invokes user ``__hash__``/``__eq__`` under
+# any lock) storing ``(weakref.ref(func), accepted_spec)`` with NO strong refs to user objects
+# and NO weakref finalizer callbacks re-entering the lock. All other callables (callable
+# instances, functools.partial, C builtins, bound methods wrapping non-functions) fall through
+# directly to ``inspect.signature(callback)``.
+_HOOK_FUNC_SIG_CACHE: dict[int, tuple[weakref.ref[types.FunctionType], Optional[frozenset[str]]]] = {}
+_HOOK_METHOD_SIG_CACHE: dict[int, tuple[weakref.ref[types.FunctionType], Optional[frozenset[str]]]] = {}
+_HOOK_KEYWORD_PARAM_KINDS = frozenset({
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    inspect.Parameter.KEYWORD_ONLY,
+})
+
+
+def _clear_hook_signature_cache() -> None:
+    """Clear all cached hook callback signatures (called on plugin reload/unload)."""
+    global _HOOK_FUNC_SIG_CACHE, _HOOK_METHOD_SIG_CACHE
+    with _HOOK_SIGNATURE_CACHE_LOCK:
+        old_func, _HOOK_FUNC_SIG_CACHE = _HOOK_FUNC_SIG_CACHE, {}
+        old_method, _HOOK_METHOD_SIG_CACHE = _HOOK_METHOD_SIG_CACHE, {}
+    # Drop detached dicts strictly outside the lock.
+    del old_func, old_method
+
+
+def _compute_accepted_hook_kwargs(callback: Callable) -> Optional[frozenset[str]]:
+    """Return ``None`` if *callback* accepts ``**kwargs`` (or cannot be introspected), else the
+    frozenset of declared keyword-accepting parameter names."""
+    try:
+        parameters = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        return None
+    return frozenset(
+        name for name, param in parameters.items() if param.kind in _HOOK_KEYWORD_PARAM_KINDS
+    )
+
+
+def _lookup_hook_signature_cache(
+    fid: int, func: types.FunctionType, is_method: bool,
+) -> tuple[bool, Optional[frozenset[str]]]:
+    """Read-only cache lookup that releases local dict/entry refs strictly outside the lock."""
+    with _HOOK_SIGNATURE_CACHE_LOCK:
+        cache = _HOOK_METHOD_SIG_CACHE if is_method else _HOOK_FUNC_SIG_CACHE
+        entry = cache.get(fid)
+    # Dereference the weakref and drop cache/entry references strictly outside the lock;
+    # verify identity so recycled id() values are never falsely matched.
+    hit = entry is not None and entry[0]() is func
+    accepted = entry[1] if hit else None
+    del cache, entry
+    return hit, accepted
+
+
+def _cached_accepted_hook_kwargs(callback: Callable) -> Optional[frozenset[str]]:
+    """Cached wrapper around :func:`_compute_accepted_hook_kwargs`.
+
+    Only ordinary Python functions (``types.FunctionType``) and ordinary bound methods whose
+    ``__func__`` is a ``types.FunctionType`` are cached; every other callable falls through to
+    direct introspection so custom ``__eq__``/``__hash__``, mutated ``__call__``, and
+    unhashable callables never suffer equality collisions, stale signatures, or deadlocks.
+    """
+    global _HOOK_FUNC_SIG_CACHE, _HOOK_METHOD_SIG_CACHE
+
+    if isinstance(callback, types.FunctionType):
+        func = callback
+        is_method = False
+    elif isinstance(callback, types.MethodType) and isinstance(callback.__func__, types.FunctionType):
+        func = callback.__func__
+        is_method = True
+    else:
+        return _compute_accepted_hook_kwargs(callback)
+
+    fid = id(func)
+    hit, cached_accepted = _lookup_hook_signature_cache(fid, func, is_method)
+    if hit:
+        return cached_accepted
+
+    accepted = _compute_accepted_hook_kwargs(callback)
+    new_entry = (weakref.ref(func), accepted)
+    evicted = None
+    old_entry = None
+    with _HOOK_SIGNATURE_CACHE_LOCK:
+        target_cache = _HOOK_METHOD_SIG_CACHE if is_method else _HOOK_FUNC_SIG_CACHE
+        if len(target_cache) >= _HOOK_SIGNATURE_CACHE_MAX and fid not in target_cache:
+            evicted = target_cache
+            fresh_cache: dict[int, tuple[weakref.ref[types.FunctionType], Optional[frozenset[str]]]] = {}
+            if is_method:
+                _HOOK_METHOD_SIG_CACHE = fresh_cache
+            else:
+                _HOOK_FUNC_SIG_CACHE = fresh_cache
+            target_cache = fresh_cache
+        else:
+            old_entry = target_cache.get(fid)
+        target_cache[fid] = new_entry
+    del evicted, old_entry, target_cache
+    return accepted
+
+
 class PluginDispatchMixin:
     _hook_owners: dict[tuple[str, int], str]
 
@@ -280,17 +385,10 @@ class PluginDispatchMixin:
     def _hook_callback_kwargs(callback: Callable, payload: dict[str, Any]) -> dict[str, Any]:
         """The slice of *payload* a callback accepts: everything for ``**kwargs`` (or
         un-introspectable) callbacks, only declared names for narrow legacy signatures."""
-        try:
-            parameters = inspect.signature(callback).parameters
-        except (TypeError, ValueError):
-            return dict(payload)  # no introspectable signature
-        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        accepted = _cached_accepted_hook_kwargs(callback)
+        if accepted is None:
             return dict(payload)
-        keyword_kinds = {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
-        return {
-            name: value for name, value in payload.items()
-            if name in parameters and parameters[name].kind in keyword_kinds
-        }
+        return {name: value for name, value in payload.items() if name in accepted}
 
     @classmethod
     def _invoke_hook_callback(cls, callback: Callable, payload: dict[str, Any]) -> Any:

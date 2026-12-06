@@ -111,6 +111,9 @@ async def dispatch_group_control(connection, method, params):
                 raise refusal from exc
             except (ValueError, TypeError) as exc:
                 raise _refusal('invalid_params', admitted=getattr(exc, 'admitted', None)) from exc
+    if method == 'profiles.list':
+        from gateway.read_executor import read_to_thread
+        return await read_to_thread(invoke)
     return await asyncio.to_thread(invoke)
 
 
