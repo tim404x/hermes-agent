@@ -86,14 +86,18 @@ def _read_lineage_page(
     selected = None
     has_more = False
     next_cursor: Optional[TranscriptCursor] = None
+    preview_applied = False
     if display and limit is not None and not omit_tool_outputs:
-        # A page of a long lineage: the kept projection, not every row's body again.
+        # A page of a long lineage: the kept projection, fetching preview columns directly in one shot.
         from persistence.sqlite.conversation._store.lineage_page import lineage_display_page_with_cursor
         cached = lineage_display_page_with_cursor(
             holder, sql, session_ids, limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
+            tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
         )
         if cached is not None:
             selected, has_more, oldest_meta = cached
+            if tool_preview_chars is not None:
+                preview_applied = True
             if with_pagination and latest and has_more and oldest_meta is not None:
                 next_cursor = TranscriptCursor.for_lineage(
                     position=int(oldest_meta[0]),
@@ -131,13 +135,13 @@ def _read_lineage_page(
                 view=view,
                 lineage_root=SessionId(session_ids[0]),
             )
-    if tool_preview_chars is not None and selected:
+    if tool_preview_chars is not None and selected and not preview_applied:
         from persistence.sqlite.conversation._store.uid_projection import with_timestamp
         stamps = {r["id"]: r["timestamp"] for r in selected}
         selected_ids = [int(r["id"]) for r in selected]
         selected = holder._read_retrying_ioerr(lambda conn: fetch_rows_by_ids_with_preview(
             conn, selected_ids, tool_preview_chars=tool_preview_chars,
-            extra_whole_tool_names=extra_whole_tool_names,
+            extra_whole_tool_names=extra_whole_tool_names, holder=holder,
         ))
         selected = [with_timestamp(row, stamps[row["id"]]) for row in selected]
     return selected, has_more if with_pagination else False, next_cursor
@@ -168,6 +172,7 @@ def _read_indexed_display_page(
             conn, session_id, limit=probe_limit, offset=offset, latest=latest, after=after_slot,
             tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
             omit_tool_outputs=omit_tool_outputs,
+            holder=holder,
         )
         has_more = want_more and limit is not None and len(raw) > limit
         selected = (raw[-limit:] if latest else raw[:limit]) if (has_more and limit is not None) else raw
@@ -212,6 +217,7 @@ def _read_plain_page(
             conn, session_id, active_clause=active_clause, limit=probe_limit, offset=offset,
             latest=latest, after_id=after_id, before_id=before_id,
             tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
+            holder=holder,
         ))
     else:
         bound_clause = " AND id > ?" if after_id is not None else (" AND id < ?" if before_id is not None else "")
