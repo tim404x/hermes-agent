@@ -54,6 +54,24 @@ class _InsightQueries:
         "SELECT m.session_id, m.tool_calls" + _ASSISTANT_CALLS,
         " AND m.role = 'assistant' AND m.tool_calls IS NOT NULL",
     )
+    _GET_TOOL_CALL_COUNTS_ALL, _GET_TOOL_CALL_COUNTS_WITH_SOURCE = _scoped(
+        "SELECT m.session_id, "
+        "CASE WHEN j.type = 'object' AND json_type(j.value, '$.function') = 'object' "
+        "AND json_type(j.value, '$.function.name') = 'text' "
+        "THEN json_extract(j.value, '$.function.name') ELSE NULL END AS call_tool_name, "
+        "COUNT(*) AS count"
+        " FROM sessions s"
+        f" CROSS JOIN messages m INDEXED BY {_MESSAGES_ASSISTANT_CALLS_INDEX} ON m.session_id = s.id"
+        " JOIN json_each(CASE WHEN json_valid(m.tool_calls) AND json_type(m.tool_calls) = 'array' "
+        "THEN m.tool_calls ELSE '[]' END) j"
+        " WHERE s.started_at >= ?",
+        " AND m.role = 'assistant' AND m.tool_calls IS NOT NULL"
+        " AND j.type = 'object'"
+        " AND (CASE WHEN j.type = 'object' AND json_type(j.value, '$.function') = 'object' "
+        "AND json_type(j.value, '$.function.name') = 'text' "
+        "THEN json_extract(j.value, '$.function.name') ELSE '' END) != ''"
+        " GROUP BY m.session_id, 2",
+    )
     _GET_SKILL_CALLS_ALL, _GET_SKILL_CALLS_WITH_SOURCE = _scoped(
         "SELECT m.tool_calls, m.timestamp" + _ASSISTANT_CALLS,
         " AND m.role = 'assistant' AND m.tool_calls IS NOT NULL"
@@ -89,9 +107,9 @@ class _InsightQueries:
         " JOIN sessions s ON s.id = u.session_id"
         " WHERE s.started_at >= ?",
     )
-    _PINNED = ("_GET_TOOL_CALLS", "_GET_SKILL_CALLS")
-    _SOURCE_SCOPED = ("_GET_SESSIONS", "_GET_TOOL_CALLS", "_GET_SKILL_CALLS", "_GET_TOOL_NAMES",
-                      "_GET_MESSAGE_STATS", "_GET_MODEL_USAGE")
+    _PINNED = ("_GET_TOOL_CALLS", "_GET_TOOL_CALL_COUNTS", "_GET_SKILL_CALLS")
+    _SOURCE_SCOPED = ("_GET_SESSIONS", "_GET_TOOL_CALLS", "_GET_TOOL_CALL_COUNTS", "_GET_SKILL_CALLS",
+                      "_GET_TOOL_NAMES", "_GET_MESSAGE_STATS", "_GET_MODEL_USAGE")
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         try:
@@ -308,6 +326,12 @@ class SQLiteUsageAnalytics:
 
     def insight_tool_call_payloads(self, *, started_since: float, source: Optional[str] = None) -> list[dict[str, JsonValue]]:
         return self._insight_rows("_GET_TOOL_CALLS", started_since, source)
+
+    def insight_tool_call_counts(self, *, started_since: float, source: Optional[str] = None) -> list[dict[str, JsonValue]]:
+        """Aggregate ``(session_id, tool_name, count)`` from assistant ``tool_calls`` JSON
+        inside SQLite via ``json_each``, avoiding transferring hundreds of MB of raw tool-call
+        arguments into Python just to count tool names."""
+        return self._insight_rows("_GET_TOOL_CALL_COUNTS", started_since, source)
 
     def insight_skill_call_payloads(self, *, started_since: float, source: Optional[str] = None) -> list[dict[str, JsonValue]]:
         return self._insight_rows("_GET_SKILL_CALLS", started_since, source)

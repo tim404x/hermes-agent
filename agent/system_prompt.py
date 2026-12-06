@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -369,13 +370,28 @@ def _cron_guidance(agent: Any) -> Optional[str]:
     return CRON_PROACTIVE_GUIDANCE_GRANTED if is_approved("", CREATE_KEY) else CRON_PROACTIVE_GUIDANCE
 
 
-def _skills_prompt(agent: Any) -> str:
+def _skills_prompt(agent: Any, *, allow_plugin_discovery: bool = True) -> str:
     """Skills index (empty without skills tools).  Focus mode demotes non-coding
     categories to names-only — never hidden, every name stays visible."""
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
-    from tools import schemas as tool_schemas
-    avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
+    if allow_plugin_discovery:
+        from tools import schemas as tool_schemas
+        avail_toolsets = {tool_schemas.get_toolset_for_tool(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
+    else:
+        schemas_mod = sys.modules.get("tools.schemas")
+        get_ts = getattr(schemas_mod, "get_toolset_for_tool", None)
+        if get_ts is None:
+            # tools.schemas has not finished importing yet — trigger background plugin discovery
+            # and defer the delta check rather than evaluating against an unpopulated registry
+            # (which could falsely announce toolset-gated skills as removed) or blocking on import.
+            try:
+                from hermes_cli.plugins import start_background_plugin_discovery
+                start_background_plugin_discovery()
+            except Exception:
+                pass
+            return ""
+        avail_toolsets = {get_ts(tool_name) for tool_name in agent.valid_tool_names} - {None, ""}
     try:
         from agent.coding_context import coding_compact_skill_categories
         _compact_cats = coding_compact_skill_categories(platform=agent.platform, cwd=resolve_context_cwd())
@@ -383,7 +399,8 @@ def _skills_prompt(agent: Any) -> str:
         _compact_cats = frozenset()
     return _pb.build_skills_system_prompt(available_tools=agent.valid_tool_names, available_toolsets=avail_toolsets,
                                          compact_categories=_compact_cats or None, skills_dir_override=_agent_skills_dir(agent),
-                                         include_gateway_guides=gateway_guides_in_reach(agent))
+                                         include_gateway_guides=gateway_guides_in_reach(agent),
+                                         allow_plugin_discovery=allow_plugin_discovery)
 
 
 def _auto_load_parts(agent: Any) -> list[str]:
