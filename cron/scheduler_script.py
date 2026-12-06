@@ -449,6 +449,30 @@ def _script_argv(
     return [python_exe, str(path)], env_overlay, None
 
 
+def _ensure_terminal_plugin_strip_keys_loaded() -> None:
+    """Ensure any enabled terminal-backend plugin has registered its ``strip_env_keys``
+    before :func:`terminal_backends.local.build_subprocess_env` constructs a cron script's env.
+
+    No-op when plugins are already discovered for this profile or when an enclosing external
+    worker already proved via import-free manifest inspection that no terminal-backend plugin is
+    enabled for the profile.
+    """
+    try:
+        from hermes_cli import plugins as plugins_mod
+
+        if plugins_mod.plugin_discovery_suppressed():
+            return
+        if plugins_mod.get_plugin_manager()._discovered:
+            return
+        profile_home = _sched._get_hermes_home()
+        if _sched._no_agent_plugins_probe_clean(profile_home):
+            return
+        if _sched._profile_needs_terminal_backend_plugins(profile_home):
+            plugins_mod.discover_plugins()
+    except Exception:
+        logger.debug("Cron script terminal-backend strip_env_keys probe failed", exc_info=True)
+
+
 def _run_job_script(
     script_path: str, workdir: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, interpreter: Optional[str] = None,
@@ -502,6 +526,7 @@ def _run_job_script(
         # semantics) before the sanitizer, which also overlays the names the owning profile declares
         # in terminal.env_passthrough from that scope (#114209). The factory snapshots the process
         # env itself — no raw copy at the spawn site (test_subprocess_env_guard).
+        _ensure_terminal_plugin_strip_keys_loaded()
         env = build_subprocess_env(strip_launch_profile=True)
         env.update(env_overlay)
         # Subprocess cwd only (default: scripts-dir parent). NEVER os.chdir() the process.

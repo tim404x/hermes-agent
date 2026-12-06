@@ -31,6 +31,25 @@ UNKNOWN_LABEL_KEY = "cli.config.token_provider"
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
+class ManagedCredentialStr(str):
+    """A ``str`` carrying non-secret credential provenance (``hermes_credential_source``).
+
+    Behaves identically to ``str`` for equality, hashing, JSON serialization, and HTTP headers,
+    while letting agent init and cache-signature logic distinguish a Hermes-managed OAuth bearer
+    (e.g. Vertex OAuth) from an arbitrary explicit string key on the same URL.
+    """
+
+    __slots__ = (SOURCE_ATTR,)
+
+    def __new__(cls, value: str, source: str) -> ManagedCredentialStr:
+        obj = super().__new__(cls, value)
+        setattr(obj, SOURCE_ATTR, source)
+        return obj
+
+    def strip(self, chars: Optional[str] = None) -> ManagedCredentialStr:
+        return ManagedCredentialStr(super().strip(chars), getattr(self, SOURCE_ATTR))
+
+
 def tag_credential_source(provider: _F, source: str) -> _F:
     """Record *source* on *provider* and return it (a no-op for objects that refuse attributes)."""
     try:
@@ -40,12 +59,25 @@ def tag_credential_source(provider: _F, source: str) -> _F:
     return provider
 
 
-def credential_source(key: Any) -> Optional[str]:
-    """The source tag of a callable key, or None (string keys and untagged callables)."""
-    if isinstance(key, str) or not callable(key):
+def tag_credential_str(value: str, source: str) -> ManagedCredentialStr:
+    """Wrap *value* in a :class:`ManagedCredentialStr` tagged with *source*."""
+    return ManagedCredentialStr(value, source)
+
+
+def get_credential_source(key: Any) -> Optional[str]:
+    """The source tag of a callable key or tagged managed credential string, or None."""
+    if isinstance(key, str):
+        source = getattr(key, SOURCE_ATTR, None)
+        return source if isinstance(source, str) else None
+    if not callable(key):
         return None
     source = getattr(key, SOURCE_ATTR, None)
     return source if isinstance(source, str) else None
+
+
+def credential_source(key: Any) -> Optional[str]:
+    """The source tag of a callable key or tagged managed credential string, or None."""
+    return get_credential_source(key)
 
 
 def credential_label(key: Any) -> Optional[str]:

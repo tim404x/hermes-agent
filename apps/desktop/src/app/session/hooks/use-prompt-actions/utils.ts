@@ -874,6 +874,9 @@ export interface SubmitTextOptions {
   composerScope?: string | null
   /** This submit's fresh draft acquired a stored key. Never fired for navigation. */
   onComposerScopeAssigned?: (scope: string) => void
+  /** Confirmation redirected a provisional paint-first submit onto its confirmed
+   *  lineage tip — move the composer's restore/outbox scope to match. */
+  onComposerScopeMoved?: (scope: string) => void
   /** What the transcript shows for this send, when it differs from the text
    *  the agent receives. A `/skill` invocation expands into the whole skill
    *  body — model-facing scaffolding the UI must never render — so the slash

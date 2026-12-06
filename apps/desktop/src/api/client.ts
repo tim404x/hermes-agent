@@ -1042,6 +1042,12 @@ function callApiCoalesced<T>(request: HermesApiRequest): Promise<T> {
   const transport = window.hermesDesktop.api
   const method = (resolved.method ?? 'GET').toUpperCase()
 
+  if (resolved.fresh) {
+    const { fresh: _fresh, ...wireRequest } = resolved
+
+    return transport<T>(wireRequest)
+  }
+
   if (method !== 'GET' || resolved.body !== undefined || resolved.upload !== undefined) {
     return transport<T>(resolved)
   }

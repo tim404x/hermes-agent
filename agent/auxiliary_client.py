@@ -3610,7 +3610,7 @@ def _refresh_vertex_credentials() -> bool:
     """Mirrors run_agent's Vertex refresh; the cache key ignores the rotating bearer, so
     without the eviction that follows, a ~1h-expired aux Vertex client 401s forever."""
     from agent.vertex_adapter import get_vertex_config
-    token, base_url = get_vertex_config()
+    token, base_url = get_vertex_config(force_refresh=True)
     return bool(isinstance(token, str) and token.strip() and isinstance(base_url, str) and base_url.strip())
 
 
@@ -4601,6 +4601,7 @@ def _build_vertex_client(provider: str, model: Optional[str]) -> tuple[Optional[
         # Aliased import: a bare `from openai import OpenAI` would shadow the module-level lazy proxy.
         from openai import OpenAI as _VertexOpenAI
         client = _VertexOpenAI(api_key=token, base_url=base_url)
+        client._hermes_aux_effective_provider = "vertex"
     except Exception as exc:
         logger.warning("resolve_provider_client: cannot create Vertex client: %s", exc)
         return None, None
@@ -5739,6 +5740,35 @@ def _compat_model(client: Any, model: Optional[str], cached_default: Optional[st
     return model or cached_default
 
 
+def _cached_vertex_client_is_stale(
+    cached_client: Any,
+    provider: str,
+    explicit_base_url: Optional[str],
+    explicit_api_key: Any,
+) -> bool:
+    """True when a cached Vertex OAuth aux client holds an expired, near-expiry, or rotated bearer."""
+    if explicit_api_key:
+        return False
+    norm_prov = _normalize_aux_provider(provider)
+    eff_prov = _normalize_aux_provider(getattr(cached_client, "_hermes_aux_effective_provider", ""))
+    if norm_prov not in ("vertex", "auto") and eff_prov != "vertex":
+        return False
+    from agent.vertex_adapter import is_vertex_base_url, peek_cached_vertex_token
+    client_base = str(getattr(cached_client, "base_url", "") or explicit_base_url or "")
+    if not is_vertex_base_url(client_base):
+        real = getattr(cached_client, "_real_client", None)
+        client_base = str(getattr(real, "base_url", "") or "")
+        if not is_vertex_base_url(client_base):
+            return False
+    if hasattr(cached_client, "__dict__") and callable(vars(cached_client).get("_api_key_provider")):
+        return False
+    client_key = getattr(cached_client, "api_key", None)
+    if not isinstance(client_key, str) or not client_key.strip():
+        return False
+    fresh_token = peek_cached_vertex_token()
+    return not fresh_token or fresh_token != client_key.strip()
+
+
 def _get_cached_client(
     provider: str, model: str | None = None, async_mode: bool = False, base_url: str | None = None,
     api_key: str | None = None, api_mode: str | None = None, main_runtime: Optional[dict[str, Any]] = None,
@@ -5767,6 +5797,7 @@ def _get_cached_client(
         provider, async_mode=async_mode, base_url=base_url, api_key=api_key, api_mode=api_mode,
         main_runtime=main_runtime, is_vision=is_vision, task=task, model=model,
     )
+    hit_client = hit_default = None
     with _client_cache_lock:
         if cache_key in _client_cache:
             cached_client, cached_default, cached_loop = _client_cache[cache_key]
@@ -5774,11 +5805,21 @@ def _get_cached_client(
                 cached_loop is not None and cached_loop is current_loop and not cached_loop.is_closed()
             )
             if loop_ok:
-                return cached_client, _compat_model(cached_client, model, cached_default)
-            # Stale async entry — evict. Only a closed owner loop may be awaited here; a live
-            # foreign loop stays force-neutered.
-            _close_cached_client(cached_client, close_async=cached_loop is not None and cached_loop.is_closed())
-            del _client_cache[cache_key]
+                hit_client, hit_default = cached_client, cached_default
+            else:
+                # Stale async entry — evict. Only a closed owner loop may be awaited here; a live
+                # foreign loop stays force-neutered.
+                _close_cached_client(cached_client, close_async=cached_loop is not None and cached_loop.is_closed())
+                del _client_cache[cache_key]
+    if hit_client is not None:
+        # Check Vertex OAuth bearer freshness outside the cache lock (may fingerprint SA JSON).
+        if not _cached_vertex_client_is_stale(hit_client, provider, base_url, api_key):
+            return hit_client, _compat_model(hit_client, model, hit_default)
+        with _client_cache_lock:
+            cur_entry = _client_cache.get(cache_key)
+            if cur_entry is not None and cur_entry[0] is hit_client:
+                # Evict without closing: another thread may still be mid-request on this client.
+                del _client_cache[cache_key]
     # Build outside the lock. For pool-backed providers derive the key from the pool entry:
     # resolve_api_key_provider_credentials prefers env vars, which would bypass pool rotation
     # and retry an exhausted key. A custom entry peeks only its rows bound to the address called.

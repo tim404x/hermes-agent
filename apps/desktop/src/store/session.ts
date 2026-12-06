@@ -27,6 +27,7 @@ import {
 } from '@/lib/storage'
 import type { SessionInfo, UsageStats } from '@/types/hermes'
 
+import { hasSessionOpenConfirmationHold } from './session-open-confirmation'
 import { $removedSessionIds, isSessionRemovalPending, tombstoneRowIds } from './session-removal'
 import type { SessionOwnerRoute, SessionOwnerScope } from './session-request-router'
 import { clearUnreadOnOpen } from './session-unread-remote'
@@ -1619,15 +1620,34 @@ export const setSelectedStoredSessionId = (next: Updater<string | null>) => {
   // Clear the whole conversation family (branch children + compression lineage
   // root), not just the exact row: the sidebar lights the dot for every alias
   // of a lineage, so reading any row must clear all of them.
+  //
+  // Skip read-acknowledgement side effects (both transient mark-read and
+  // persisted unread PATCH) while a provisional paint-first confirmation hold
+  // is armed for this session's exact owner scope — unread clears strictly on
+  // the confirmed path.
   const id = $selectedStoredSessionId.get()
 
   if (id) {
-    markSessionRead(id)
-  }
+    const hint = getSessionOwnerHint(id)
+    const conn = $connection.get()
 
-  // ...and the persisted watermark flag, when the row carried one.
-  if (id) {
-    void clearUnreadOnOpen(id)
+    const holdScope = hint
+      ? {
+          connectionId: hint.connectionId,
+          profile: hint.profile,
+          targetProfile: hint.targetProfile || hint.profile
+        }
+      : {
+          connectionId: (conn?.connectionId ?? '').trim() || (conn?.mode === 'local' ? 'local' : ''),
+          profile: conn?.profile || 'default',
+          targetProfile: conn?.profile || 'default'
+        }
+
+    if (!hasSessionOpenConfirmationHold(id, holdScope)) {
+      markSessionRead(id)
+      // ...and the persisted watermark flag, when the row carried one.
+      void clearUnreadOnOpen(id, holdScope)
+    }
   }
 }
 

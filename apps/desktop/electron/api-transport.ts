@@ -35,6 +35,13 @@
 
 import http from 'node:http'
 import https from 'node:https'
+import zlib from 'node:zlib'
+
+/** Explicit wire byte ceiling for Electron JSON REST reads (64 MiB). */
+const DEFAULT_MAX_WIRE_BYTES = 64 * 1024 * 1024
+/** Explicit decoded byte ceiling for Electron JSON REST reads (128 MiB) — stops gzip/br bombs. */
+const DEFAULT_MAX_DECODED_BYTES = 128 * 1024 * 1024
+const MAX_CONTENT_ENCODING_LAYERS = 4
 
 // JSON pool: many small concurrent calls (session lists, config, prompts).
 const HTTP_JSON_AGENT = new http.Agent({ keepAlive: true, maxSockets: 50 })
@@ -290,9 +297,338 @@ function isSchemeOrSlashRedirect(requestUrl: string, location: null | string): b
   }
 }
 
+/**
+ * Add `'Accept-Encoding': 'gzip, deflate, br'` by default so Electron's Node
+ * `http.request` negotiates WAN compression with the backend, while honoring
+ * any explicit caller-provided `Accept-Encoding` header regardless of casing.
+ */
+function withDefaultAcceptEncoding(headers: Record<string, string | undefined>): Record<string, string | undefined> {
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === 'accept-encoding' && headers[key] !== undefined) {
+      return headers
+    }
+  }
+
+  return {
+    ...headers,
+    'Accept-Encoding': 'gzip'
+  }
+}
+
+export interface DecodeHttpResponseOptions {
+  maxDecodedBytes?: number
+  maxWireBytes?: number
+}
+
+function parseContentEncodings(contentEncoding: string | string[] | undefined): string[] {
+  if (!contentEncoding) {
+    return []
+  }
+
+  const raw = Array.isArray(contentEncoding) ? contentEncoding.join(',') : contentEncoding
+
+  return raw
+    .split(',')
+    .map(token => token.trim().toLowerCase())
+    .filter(token => token.length > 0 && token !== 'identity')
+}
+
+function createDecompressorForCoding(coding: string, maxDecodedBytes: number): zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress {
+  if (coding === 'gzip' || coding === 'x-gzip') {
+    return zlib.createGunzip({ maxOutputLength: maxDecodedBytes })
+  }
+
+  if (coding === 'deflate') {
+    return zlib.createInflate({ maxOutputLength: maxDecodedBytes })
+  }
+
+  if (coding === 'br') {
+    return zlib.createBrotliDecompress({ maxOutputLength: maxDecodedBytes })
+  }
+
+  throw new Error(`Unsupported Content-Encoding: ${coding}`)
+}
+
+function decompressSingleLayer(input: Buffer, coding: string, maxDecodedBytes: number): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    let stream: zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress
+
+    try {
+      stream = createDecompressorForCoding(coding, maxDecodedBytes)
+    } catch (error) {
+      reject(error)
+
+      return
+    }
+
+    const out: Buffer[] = []
+    let decodedBytes = 0
+    let settled = false
+
+    const fail = (error: Error) => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+
+      try {
+        stream.destroy()
+      } catch {
+        // already destroyed
+      }
+
+      reject(error)
+    }
+
+    stream.on('data', (chunk: Buffer) => {
+      if (settled) {
+        return
+      }
+
+      decodedBytes += chunk.length
+
+      if (decodedBytes > maxDecodedBytes) {
+        fail(new Error(`Decoded response body exceeded limit of ${maxDecodedBytes} bytes`))
+
+        return
+      }
+
+      out.push(chunk)
+    })
+
+    stream.on('error', (err: Error & { code?: string }) => {
+      const code = err?.code
+
+      if (code === 'ERR_BUFFER_TOO_LARGE' || /Cannot create a Buffer larger than|output length/i.test(err.message)) {
+        fail(new Error(`Decoded response body exceeded limit of ${maxDecodedBytes} bytes`))
+
+        return
+      }
+
+      fail(new Error(`Failed to decompress ${coding} response: ${err.message}`))
+    })
+
+    stream.on('end', () => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+      resolve(out.length === 1 ? out[0] : Buffer.concat(out))
+    })
+
+    stream.end(input)
+  })
+}
+
+/**
+ * Decode an HTTP response payload into UTF-8 text with strict safety bounds:
+ * - enforces explicit wire (`maxWireBytes`, default 64 MiB) and decoded
+ *   (`maxDecodedBytes`, default 128 MiB) ceilings to defeat decompression bombs;
+ * - decodes stacked `Content-Encoding` codings in reverse order (RFC 9110 §8.4);
+ * - supports `gzip` / `x-gzip`, `deflate`, `br`, and `identity`, and explicitly
+ *   rejects unsupported codings instead of silently returning compressed gibberish.
+ */
+async function decodeHttpResponseBody(
+  chunks: readonly Buffer[],
+  contentEncoding: string | string[] | undefined,
+  options: DecodeHttpResponseOptions = {}
+): Promise<string> {
+  const maxWireBytes = options.maxWireBytes ?? DEFAULT_MAX_WIRE_BYTES
+  const maxDecodedBytes = options.maxDecodedBytes ?? DEFAULT_MAX_DECODED_BYTES
+
+  let wireBytes = 0
+
+  for (const chunk of chunks) {
+    wireBytes += chunk.length
+
+    if (wireBytes > maxWireBytes) {
+      throw new Error(`Response body exceeded wire limit of ${maxWireBytes} bytes`)
+    }
+  }
+
+  const codings = parseContentEncodings(contentEncoding)
+
+  if (codings.length > MAX_CONTENT_ENCODING_LAYERS) {
+    throw new Error(`Unsupported Content-Encoding depth (${codings.length} layers)`)
+  }
+
+  for (const coding of codings) {
+    if (coding !== 'gzip' && coding !== 'x-gzip' && coding !== 'deflate' && coding !== 'br') {
+      throw new Error(`Unsupported Content-Encoding: ${coding}`)
+    }
+  }
+
+  const raw = chunks.length === 0 ? Buffer.alloc(0) : chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
+
+  if (raw.length === 0) {
+    return ''
+  }
+
+  if (codings.length === 0) {
+    if (raw.length > maxDecodedBytes) {
+      throw new Error(`Decoded response body exceeded limit of ${maxDecodedBytes} bytes`)
+    }
+
+    return raw.toString('utf8')
+  }
+
+  // RFC 9110 §8.4: codings are listed in the order applied, so decode in reverse.
+  let current = raw
+
+  for (let i = codings.length - 1; i >= 0; i -= 1) {
+    current = await decompressSingleLayer(current, codings[i], maxDecodedBytes)
+  }
+
+  return current.toString('utf8')
+}
+
+/**
+ * Shared safe response reader for both `fetchJson` and `fetchPublicJson`.
+ * Enforces wire & decoded byte ceilings, decodes stacked encodings safely,
+ * and ALWAYS preserves HTTP status codes on 4xx/5xx responses even when body
+ * decompression fails (e.g. a proxy returning HTTP 500 with corrupt gzip).
+ */
+function readHttpJsonResponse(
+  res: http.IncomingMessage,
+  url: string,
+  options: DecodeHttpResponseOptions = {}
+): Promise<unknown> {
+  const maxWireBytes = options.maxWireBytes ?? DEFAULT_MAX_WIRE_BYTES
+  const maxDecodedBytes = options.maxDecodedBytes ?? DEFAULT_MAX_DECODED_BYTES
+
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let wireBytes = 0
+    let settled = false
+
+    const rejectOnce = (error: unknown) => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+      reject(error)
+    }
+
+    const resolveOnce = (value: unknown) => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+      resolve(value)
+    }
+
+    res.on('error', rejectOnce)
+
+    res.on('data', (chunk: Buffer | string) => {
+      if (settled) {
+        return
+      }
+
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      wireBytes += buf.length
+
+      if (wireBytes > maxWireBytes) {
+        const msg = `Response body exceeded wire limit of ${maxWireBytes} bytes`
+        const status = res.statusCode || 0
+
+        try {
+          res.destroy()
+        } catch {
+          // already destroyed
+        }
+
+        if (status >= 400) {
+          rejectOnce(httpStatusError(status, msg, res.statusMessage))
+        } else {
+          rejectOnce(new Error(msg))
+        }
+
+        return
+      }
+
+      chunks.push(buf)
+    })
+
+    res.on('end', () => {
+      if (settled) {
+        return
+      }
+
+      decodeHttpResponseBody(chunks, res.headers['content-encoding'], { maxDecodedBytes, maxWireBytes })
+        .then(text => {
+          if ((res.statusCode || 500) >= 400) {
+            const error = httpStatusError(res.statusCode, text, res.statusMessage)
+
+            // Rate-limit answers (portal §5 429) say when to come back.
+            if (res.headers['retry-after']) {
+              ;(error as Error & { retryAfter?: string }).retryAfter = String(res.headers['retry-after'])
+            }
+
+            rejectOnce(error)
+
+            return
+          }
+
+          // http.request never follows redirects, so any 3xx -- with an HTML
+          // login page, an empty body, whatever -- is the request bouncing
+          // off a proxy or a scheme/slash mismatch, never JSON.
+          if ((res.statusCode ?? 0) >= 300) {
+            rejectOnce(htmlResponseError(url, res.statusCode ?? 0, res.headers.location))
+
+            return
+          }
+
+          if (!text) {
+            resolveOnce(null)
+
+            return
+          }
+
+          // A 2xx response whose body is HTML means the request fell through
+          // to the SPA index.html (e.g. an unregistered /api path).
+          const looksHtml = /^\s*<(?:!doctype|html)/i.test(text)
+          const contentType = String(res.headers['content-type'] || '')
+
+          if (looksHtml || contentType.includes('text/html')) {
+            rejectOnce(htmlResponseError(url, res.statusCode))
+
+            return
+          }
+
+          try {
+            resolveOnce(JSON.parse(text))
+          } catch {
+            rejectOnce(new Error(`Invalid JSON from ${url} (status ${res.statusCode}): ${text.slice(0, 200)}`))
+          }
+        })
+        .catch(err => {
+          // Preserve HTTP 4xx/5xx status codes even when body decompression fails
+          // so auth (401/403) and server error (5xx) classifiers still work.
+          const status = res.statusCode || 0
+
+          if (status >= 400) {
+            const detail = err instanceof Error ? err.message : String(err)
+            rejectOnce(httpStatusError(status, detail, res.statusMessage))
+
+            return
+          }
+
+          rejectOnce(err)
+        })
+    })
+  })
+}
+
 export type { BackendFetchOptions }
 
 export {
+  decodeHttpResponseBody,
+  DEFAULT_MAX_DECODED_BYTES,
+  DEFAULT_MAX_WIRE_BYTES,
   destroyKeepaliveAgents,
   downloadAgentFor,
   htmlResponseError,
@@ -300,8 +636,10 @@ export {
   isIdempotentMethod,
   isTransientTransportError,
   jsonAgentFor,
+  readHttpJsonResponse,
   readJsonErrorBody,
   readStatusCode,
   shouldRetryRequest,
+  withDefaultAcceptEncoding,
   withRetry
 }

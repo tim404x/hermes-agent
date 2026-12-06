@@ -13,17 +13,22 @@
  */
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import zlib from 'node:zlib'
 
 import { afterAll, describe, expect, it } from 'vitest'
 
 import {
+  decodeHttpResponseBody,
   destroyKeepaliveAgents,
   htmlResponseError,
   httpStatusError,
   isIdempotentMethod,
   isTransientTransportError,
   jsonAgentFor,
+  readHttpJsonResponse,
+  readStatusCode,
   shouldRetryRequest,
+  withDefaultAcceptEncoding,
   withRetry
 } from './api-transport'
 
@@ -452,5 +457,212 @@ describe('htmlResponseError', () => {
     expect(
       htmlResponseError('https://gateway.example.com/api/profiles', 302, 'https://gateway.example.com/login').message
     ).toMatch(/authentication proxy/)
+  })
+})
+
+describe('WAN gzip negotiation and transparent response decompression', () => {
+  it('adds Accept-Encoding: gzip by default and preserves explicit caller overrides (any casing)', () => {
+    expect(withDefaultAcceptEncoding({ 'Content-Type': 'application/json' })).toEqual({
+      'Accept-Encoding': 'gzip',
+      'Content-Type': 'application/json'
+    })
+
+    expect(withDefaultAcceptEncoding({ 'Accept-Encoding': 'identity' })).toEqual({
+      'Accept-Encoding': 'identity'
+    })
+
+    expect(withDefaultAcceptEncoding({ 'accept-encoding': 'br, gzip' })).toEqual({
+      'accept-encoding': 'br, gzip'
+    })
+  })
+
+  it('transparently gunzips gzipped JSON responses and falls back to plain UTF-8 identity responses', async () => {
+    const payload = { messages: Array.from({ length: 40 }, (_, i) => ({ id: i, text: `msg-${i}-payload` })) }
+    const json = JSON.stringify(payload)
+    const compressed = zlib.gzipSync(Buffer.from(json, 'utf8'))
+
+    const seenAcceptEncodings: Array<string | undefined> = []
+
+    const server = http.createServer((req, res) => {
+      seenAcceptEncodings.push(req.headers['accept-encoding'])
+
+      if (req.url === '/gzip') {
+        res.writeHead(200, { 'Content-Encoding': 'gzip', 'Content-Type': 'application/json' })
+        res.end(compressed)
+
+        return
+      }
+
+      if (req.url === '/gzip-error') {
+        res.writeHead(502, { 'Content-Encoding': 'gzip', 'Content-Type': 'application/json' })
+        res.end(zlib.gzipSync(Buffer.from(JSON.stringify({ detail: 'upstream down' }), 'utf8')))
+
+        return
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(json)
+    })
+
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+
+    const request = (path: string, customHeaders: Record<string, string> = {}) =>
+      new Promise<{ statusCode: number; text: string }>((resolve, reject) => {
+        const req = http.request(
+          `http://127.0.0.1:${port}${path}`,
+          { headers: withDefaultAcceptEncoding(customHeaders), method: 'GET' },
+          res => {
+            const chunks: Buffer[] = []
+            res.on('error', reject)
+            res.on('data', chunk => chunks.push(chunk))
+            res.on('end', () => {
+              decodeHttpResponseBody(chunks, res.headers['content-encoding'])
+                .then(text => resolve({ statusCode: res.statusCode || 500, text }))
+                .catch(reject)
+            })
+          }
+        )
+
+        req.on('error', reject)
+        req.end()
+      })
+
+    try {
+      const gzipRes = await request('/gzip')
+      expect(JSON.parse(gzipRes.text)).toEqual(payload)
+
+      const gzipErr = await request('/gzip-error')
+      expect(gzipErr.statusCode).toBe(502)
+      expect(JSON.parse(gzipErr.text)).toEqual({ detail: 'upstream down' })
+
+      const plainRes = await request('/plain')
+      expect(JSON.parse(plainRes.text)).toEqual(payload)
+
+      const identityRes = await request('/plain', { 'Accept-Encoding': 'identity' })
+      expect(JSON.parse(identityRes.text)).toEqual(payload)
+
+      expect(seenAcceptEncodings).toEqual(['gzip', 'gzip', 'gzip', 'identity'])
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('handles empty buffers cleanly and rejects corrupt gzip payloads', async () => {
+    await expect(decodeHttpResponseBody([], 'gzip')).resolves.toBe('')
+    await expect(decodeHttpResponseBody([Buffer.alloc(0)], 'gzip')).resolves.toBe('')
+    await expect(decodeHttpResponseBody([Buffer.from('not valid gzip bytes')], 'gzip')).rejects.toThrow(
+      /Failed to decompress gzip response/
+    )
+  })
+
+  it('rejects oversized decoded gzip bombs and oversized wire bodies cleanly', async () => {
+    // Highly compressible payload (64 KiB of zeros compresses to <150 bytes on wire).
+    const bomb = zlib.gzipSync(Buffer.alloc(64 * 1024, 0x41))
+    expect(bomb.length).toBeLessThan(1024)
+
+    await expect(decodeHttpResponseBody([bomb], 'gzip', { maxDecodedBytes: 4096 })).rejects.toThrow(
+      /Decoded response body exceeded limit/
+    )
+
+    await expect(decodeHttpResponseBody([Buffer.alloc(2048, 0x61)], undefined, { maxWireBytes: 1024 })).rejects.toThrow(
+      /exceeded wire limit/
+    )
+  })
+
+  it('decodes stacked Content-Encoding codings in reverse order and rejects unsupported codings explicitly', async () => {
+    const payload = JSON.stringify({ ok: true, stacked: 'deflate-then-gzip' })
+    // Apply deflate first, then gzip -> header lists 'deflate, gzip', decode reverses (gzip -> deflate).
+    const deflated = zlib.deflateSync(Buffer.from(payload, 'utf8'))
+    const stacked = zlib.gzipSync(deflated)
+
+    await expect(decodeHttpResponseBody([stacked], 'deflate, gzip')).resolves.toBe(payload)
+
+    // Also verify brotli + gzip stacking.
+    const brThenGzip = zlib.gzipSync(zlib.brotliCompressSync(Buffer.from(payload, 'utf8')))
+    await expect(decodeHttpResponseBody([brThenGzip], 'br, gzip')).resolves.toBe(payload)
+
+    // Unsupported coding MUST reject explicitly (never return gibberish).
+    await expect(decodeHttpResponseBody([Buffer.from('fake-zstd')], 'zstd')).rejects.toThrow(
+      /Unsupported Content-Encoding: zstd/
+    )
+    await expect(decodeHttpResponseBody([Buffer.from('fake')], 'gzip, unknown-codec')).rejects.toThrow(
+      /Unsupported Content-Encoding: unknown-codec/
+    )
+  })
+
+  it('preserves HTTP 4xx/5xx status codes via readHttpJsonResponse even when body decompression fails or overflows', async () => {
+    const server = http.createServer((req, res) => {
+      if (req.url === '/500-corrupt-gzip') {
+        res.writeHead(500, 'Internal Server Error', { 'Content-Encoding': 'gzip', 'Content-Type': 'application/json' })
+        res.end(Buffer.from('corrupt-gzip-payload'))
+
+        return
+      }
+
+      if (req.url === '/401-unsupported') {
+        res.writeHead(401, 'Unauthorized', { 'Content-Encoding': 'zstd', 'Content-Type': 'application/json' })
+        res.end(Buffer.from('not-zstd'))
+
+        return
+      }
+
+      if (req.url === '/200-bomb') {
+        res.writeHead(200, { 'Content-Encoding': 'gzip', 'Content-Type': 'application/json' })
+        res.end(zlib.gzipSync(Buffer.from(JSON.stringify({ pad: 'A'.repeat(32_768) }), 'utf8')))
+
+        return
+      }
+
+      if (req.url === '/200-wire-over') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(Buffer.alloc(4096, 0x78))
+
+        return
+      }
+
+      res.writeHead(200, { 'Content-Encoding': 'deflate, gzip', 'Content-Type': 'application/json' })
+      res.end(zlib.gzipSync(zlib.deflateSync(Buffer.from(JSON.stringify({ ok: true }), 'utf8'))))
+    })
+
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+
+    const fetchViaReader = (path: string, opts?: { maxDecodedBytes?: number; maxWireBytes?: number }) =>
+      new Promise<unknown>((resolve, reject) => {
+        const url = `http://127.0.0.1:${port}${path}`
+        const req = http.request(url, { headers: withDefaultAcceptEncoding({}), method: 'GET' }, res => {
+          readHttpJsonResponse(res, url, opts).then(resolve, reject)
+        })
+        req.on('error', reject)
+        req.end()
+      })
+
+    try {
+      // 500 with corrupt gzip preserves statusCode 500!
+      const err500 = await fetchViaReader('/500-corrupt-gzip').catch((e: unknown) => e)
+      expect(err500).toBeInstanceOf(Error)
+      expect(readStatusCode(err500)).toBe(500)
+      expect((err500 as Error).message).toMatch(/^500:/)
+
+      // 401 with unsupported encoding preserves statusCode 401!
+      const err401 = await fetchViaReader('/401-unsupported').catch((e: unknown) => e)
+      expect(err401).toBeInstanceOf(Error)
+      expect(readStatusCode(err401)).toBe(401)
+      expect((err401 as Error).message).toMatch(/^401:/)
+
+      // 200 gzip bomb rejects cleanly when decoded ceiling is exceeded!
+      await expect(fetchViaReader('/200-bomb', { maxDecodedBytes: 4096 })).rejects.toThrow(
+        /Decoded response body exceeded limit/
+      )
+
+      // 200 wire overflow aborts cleanly!
+      await expect(fetchViaReader('/200-wire-over', { maxWireBytes: 1024 })).rejects.toThrow(/exceeded wire limit/)
+
+      // Stacked encoding succeeds cleanly!
+      await expect(fetchViaReader('/200-stacked')).resolves.toEqual({ ok: true })
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
   })
 })

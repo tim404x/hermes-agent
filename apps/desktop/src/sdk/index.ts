@@ -47,6 +47,14 @@ import { traceIdentityChange } from '@/lib/identity-trace'
 import { completeMcpOAuth as completeMcpOAuthForHost } from '@/lib/mcp-oauth-host'
 import { $focusedAgentOwner, $focusedAgentProfile, type FocusedAgentOwner } from '@/store/focused-agent'
 import {
+  bindPerfTraceSession,
+  discardPerfTrace,
+  markPerfTrace,
+  type PerfTraceMarkMeta,
+  type PerfTraceStage
+} from '@/lib/perf-trace'
+import { type BotRosterCanonicalEntry, setBotRosterCanonicalRows } from '@/store/bot-roster-canonical'
+import {
   $gateway,
   activeGatewayConnectionId,
   openGatewayForAgent,
@@ -80,11 +88,18 @@ import {
   $gatewayState,
   $messages,
   $selectedStoredSessionId,
+  markSessionRead,
   requestSessionResume,
   setResumeExhaustedSessionId,
   setSessionOwnerHint
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
+import {
+  clearSessionOpenConfirmation,
+  holdSubmitsUntilConfirmed,
+  type SessionOpenConfirmationScope,
+  type SessionOpenConfirmationVerdict
+} from '@/store/session-open-confirmation'
 import {
   $focusedRuntimeId,
   $focusedSessionState,
@@ -94,6 +109,7 @@ import {
   focusWorkspaceOwnerSessionTile,
   sessionTileDelegate
 } from '@/store/session-states'
+import { clearUnreadOnOpen, type UnreadOwnerScope } from '@/store/session-unread-remote'
 import { runGatewayRestart } from '@/store/system-actions'
 import { redialWindowMachineForUserOpen } from '@/store/window-machine-redial'
 import type { PaginatedSessions, UsageStats } from '@/types/hermes'
@@ -236,6 +252,9 @@ export interface PluginOpenSessionOptions {
    *  session that is NOT on screen resolves silently with nothing re-opened;
    *  the next explicit open handles it. */
   refreshInPlace?: boolean
+  /** Provisional paint-first preview: suppress read/unread side effects until
+   *  authoritative registry confirmation settles. */
+  provisional?: boolean
   profile?: null | string
   route?: PluginProfileRoute
   workspaceMode?: WorkspaceMode
@@ -968,14 +987,20 @@ export const host = {
           }
 
           if (options.workspaceMode === 'bots') {
-            openSession(storedSessionId, navigate, intent, {
-              ownerRoute: ownerRoute ?? undefined,
-              workspaceMode: 'bots',
-              workspaceOwnerKey: options.workspaceOwnerKey,
-              ...(options.tabTitle ? { workspaceTabTitle: options.tabTitle } : {})
-            })
+            openSession(
+              storedSessionId,
+              navigate,
+              intent,
+              {
+                ownerRoute: ownerRoute ?? undefined,
+                workspaceMode: 'bots',
+                workspaceOwnerKey: options.workspaceOwnerKey,
+                ...(options.tabTitle ? { workspaceTabTitle: options.tabTitle } : {})
+              },
+              { provisional: options.provisional }
+            )
           } else {
-            openSession(storedSessionId, navigate, intent)
+            openSession(storedSessionId, navigate, intent, undefined, { provisional: options.provisional })
           }
 
           // Judge the main surface AFTER the open: on a cold start the persisted
@@ -1238,6 +1263,62 @@ export const host = {
 
   /** One-shot system status snapshot (platforms, versions, …). */
   status: async () => getStatus(),
+
+  /** Register a scoped submit hold for a paint-first session open until canonical
+   *  registry confirmation resolves (`confirmed` / `redirected` / `failed`). */
+  holdSubmitsUntilConfirmed: (
+    paintedSessionId: string,
+    confirmation: Promise<SessionOpenConfirmationVerdict>,
+    scope?: SessionOpenConfirmationScope | null
+  ): (() => void) => holdSubmitsUntilConfirmed(paintedSessionId, confirmation, scope),
+
+  /** Clear any active submit-confirmation hold for an exact scoped stored session. */
+  clearSessionOpenConfirmation: (
+    storedSessionId?: null | string,
+    scope?: SessionOpenConfirmationScope | null
+  ): void => {
+    clearSessionOpenConfirmation(storedSessionId, scope)
+  },
+
+  /** Clear local + persisted unread state once a provisional paint-first open is
+   *  authoritatively confirmed. Pass the confirmed `(connectionId, profile)`
+   *  owner scope so the unread PATCH hits ONLY that owner and never matches a
+   *  same-id row listed on another gateway. */
+  markSessionReadConfirmed: (storedSessionId: null | string, owner?: UnreadOwnerScope | null): void => {
+    if (!storedSessionId) {
+      return
+    }
+
+    markSessionRead(storedSessionId)
+    void clearUnreadOnOpen(storedSessionId, owner, { allowUnlisted: Boolean(owner) })
+  },
+
+  /** Record a lightweight correlation-ID timing mark (`click` / `paint` /
+   *  `runtime` / `first_token`) in the bounded in-memory perf trace buffer. */
+  recordPerfMark: (correlationId: string, stage: PerfTraceStage, meta?: PerfTraceMarkMeta): void => {
+    markPerfTrace(correlationId, stage, meta)
+  },
+
+  /** Rebind an active perf trace onto a confirmed session/runtime id (retiring
+   *  previous reverse-index bindings so stale runtimes cannot stamp it). */
+  bindPerfTraceSession: (
+    correlationId: string,
+    sessionId: null | string | undefined,
+    runtimeId?: null | string
+  ): void => {
+    bindPerfTraceSession(correlationId, sessionId, runtimeId)
+  },
+
+  /** Discard a cancelled, superseded, or failed perf trace. */
+  discardPerfTrace: (correlationId: null | string | undefined): void => {
+    discardPerfTrace(correlationId)
+  },
+
+  /** Mirror live roster canonical_session activity metadata into core so
+   *  background tile sync can skip unchanged hidden Bot Chat refetches. */
+  publishBotRosterCanonical: (entries: BotRosterCanonicalEntry[]): void => {
+    setBotRosterCanonicalRows(entries)
+  },
 
   /** Credential-free routes, optionally limited to one captured connection.
    *  Identity is (connectionId, profile); endpoint/auth details stay in Electron. */

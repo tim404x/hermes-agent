@@ -6,6 +6,7 @@ import { markSessionCreatedThisRun } from '@/app/session/hooks/use-session-actio
 import { type ChatMessage, toChatMessages } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { sessionListFingerprint, sessionMessagesSignature } from '@/lib/session-signatures'
+import { setBotRosterCanonicalRows } from '@/store/bot-roster-canonical'
 import { $changeEventsAvailable, notifyProjectsChanged, notifySessionsChanged, resetLiveSync } from '@/store/live-sync'
 import {
   $activeSessionId,
@@ -189,6 +190,7 @@ afterEach(() => {
   vi.clearAllTimers()
   vi.useRealTimers()
   resetLiveSync()
+  setBotRosterCanonicalRows([])
   $activeSessionId.set(null)
   $selectedStoredSessionId.set(null)
   setSessions([])
@@ -625,6 +627,344 @@ describe('active transcript refresh', () => {
 
     expect(getLatestSessionMessages).toHaveBeenCalledWith(TILE_STORED_ID, undefined, PASSIVE_TAIL_CAPTURE_OPT)
     expect(updateSessionState).toHaveBeenCalled()
+  })
+
+  it('skips hidden Bot Chat tile fetches when the roster canonical_session fingerprint is unchanged and refetches when it moves', async () => {
+    $changeEventsAvailable.set(true)
+
+    const BOT_RUNTIME_ID = 'runtime-bot-hidden'
+    const BOT_STORED_ID = 'bot-canonical-tip'
+
+    setBotRosterCanonicalRows([
+      {
+        canonicalId: 'bot-canonical-root',
+        connectionId: 'vps',
+        lastActive: 500,
+        preview: 'All set',
+        profile: 'neo',
+        resolvedId: BOT_STORED_ID,
+        targetProfile: 'neo'
+      }
+    ])
+
+    const signatureRef = { current: new Map<string, string>() }
+    const updateSessionState = vi.fn()
+    const requestSequenceRef = { current: 0 }
+
+    vi.mocked(getLatestSessionMessages).mockResolvedValue({
+      messages: [
+        { content: 'hi', role: 'user', timestamp: 1 },
+        { content: 'All set', role: 'assistant', timestamp: 2 }
+      ],
+      session_id: BOT_STORED_ID
+    } as never)
+
+    const tile = {
+      ownerRoute: { connectionId: 'vps', mode: 'remote' as const, profile: 'neo', targetProfile: 'neo' },
+      runtimeId: BOT_RUNTIME_ID,
+      storedSessionId: BOT_STORED_ID
+    }
+
+    // First tick: unknown fingerprint -> fetches and arms the roster fingerprint gate.
+    await act(async () => {
+      await reconcileTileTranscriptsForTest({
+        requestSequenceRef,
+        signatureRef,
+        tiles: [tile],
+        updateSessionState
+      })
+    })
+
+    expect(getLatestSessionMessages).toHaveBeenCalledTimes(1)
+
+    // Second tick: unchanged canonical_session -> skips the 120-row fetch entirely.
+    vi.mocked(getLatestSessionMessages).mockClear()
+    updateSessionState.mockClear()
+
+    await act(async () => {
+      await reconcileTileTranscriptsForTest({
+        requestSequenceRef,
+        signatureRef,
+        tiles: [tile],
+        updateSessionState
+      })
+    })
+
+    expect(getLatestSessionMessages).not.toHaveBeenCalled()
+    expect(updateSessionState).not.toHaveBeenCalled()
+
+    // Third tick: canonical_session moved (new last_active + preview) -> fetches again.
+    setBotRosterCanonicalRows([
+      {
+        canonicalId: 'bot-canonical-root',
+        connectionId: 'vps',
+        lastActive: 510,
+        preview: 'New DM arrived',
+        profile: 'neo',
+        resolvedId: BOT_STORED_ID,
+        targetProfile: 'neo'
+      }
+    ])
+
+    vi.mocked(getLatestSessionMessages).mockResolvedValueOnce({
+      messages: [
+        { content: 'hi', role: 'user', timestamp: 1 },
+        { content: 'All set', role: 'assistant', timestamp: 2 },
+        { content: 'New DM arrived', role: 'assistant', timestamp: 3 }
+      ],
+      session_id: BOT_STORED_ID
+    } as never)
+
+    await act(async () => {
+      await reconcileTileTranscriptsForTest({
+        requestSequenceRef,
+        signatureRef,
+        tiles: [tile],
+        updateSessionState
+      })
+    })
+
+    expect(getLatestSessionMessages).toHaveBeenCalledTimes(1)
+    expect(updateSessionState).toHaveBeenCalled()
+  })
+
+  it('scopes hidden-tile fingerprints strictly by (connectionId, targetProfile, storedId), rejects missing-owner wildcards, never suppresses sessions.changed, and refreshes on new roster fingerprint', async () => {
+    const requestSequenceRef = { current: 0 }
+    const signatureRef = { current: new Map<string, string>() }
+    const updateSessionState = vi.fn(
+      (
+        sessionId: string,
+        updater: (state: ReturnType<typeof createClientSessionState>) => ReturnType<typeof createClientSessionState>
+      ) => {
+        const next = updater(createClientSessionState('shared-bot-tip'))
+        publishSessionState(sessionId, next)
+
+        return next
+      }
+    )
+
+    const tileConnA = {
+      ownerRoute: { connectionId: 'conn-a', mode: 'remote' as const, profile: 'neo', targetProfile: 'neo' },
+      runtimeId: 'rt-conn-a',
+      storedSessionId: 'shared-bot-tip'
+    }
+    const tileConnB = {
+      ownerRoute: { connectionId: 'conn-b', mode: 'remote' as const, profile: 'neo', targetProfile: 'neo' },
+      runtimeId: 'rt-conn-b',
+      storedSessionId: 'shared-bot-tip'
+    }
+    const tileMissingOwner = {
+      runtimeId: 'rt-missing-owner',
+      storedSessionId: 'shared-bot-tip'
+    }
+
+    publishSessionState('rt-conn-a', createClientSessionState('shared-bot-tip'))
+    publishSessionState('rt-conn-b', createClientSessionState('shared-bot-tip'))
+    publishSessionState('rt-missing-owner', createClientSessionState('shared-bot-tip'))
+
+    // Only conn-a has an exact-owner roster row; an ownerless row MUST NOT wildcard!
+    setBotRosterCanonicalRows([
+      {
+        canonicalId: 'shared-bot-tip',
+        connectionId: 'conn-a',
+        lastActive: 500,
+        messageCount: 2,
+        preview: 'Conn A',
+        profile: 'neo',
+        resolvedId: 'shared-bot-tip',
+        targetProfile: 'neo'
+      },
+      {
+        canonicalId: 'shared-bot-tip',
+        connectionId: '',
+        lastActive: 500,
+        messageCount: 2,
+        preview: 'Ownerless wildcard attempt',
+        profile: 'neo',
+        resolvedId: 'shared-bot-tip',
+        targetProfile: 'neo'
+      }
+    ])
+
+    vi.mocked(getLatestSessionMessages).mockResolvedValue({
+      messages: [
+        { content: 'hi', role: 'user', timestamp: 1 },
+        { content: 'yo', role: 'assistant', timestamp: 2 }
+      ],
+      session_id: 'shared-bot-tip'
+    } as never)
+
+    // 1st tick: all 3 tiles fetch.
+    await act(async () => {
+      await reconcileTileTranscriptsForTest({
+        requestSequenceRef,
+        signatureRef,
+        tiles: [tileConnA, tileConnB, tileMissingOwner],
+        updateSessionState
+      })
+    })
+    expect(getLatestSessionMessages).toHaveBeenCalledTimes(3)
+
+    // 2nd tick: ONLY conn-a skips; conn-b and missing-owner MUST still fetch!
+    vi.mocked(getLatestSessionMessages).mockClear()
+    await act(async () => {
+      await reconcileTileTranscriptsForTest({
+        requestSequenceRef,
+        signatureRef,
+        tiles: [tileConnA, tileConnB, tileMissingOwner],
+        updateSessionState
+      })
+    })
+    expect(getLatestSessionMessages).toHaveBeenCalledTimes(2)
+
+    // Same storedId on two connections stay isolated when both have roster entries.
+    setBotRosterCanonicalRows([
+      {
+        canonicalId: 'shared-bot-tip',
+        connectionId: 'conn-a',
+        lastActive: 500,
+        messageCount: 2,
+        preview: 'Conn A',
+        profile: 'neo',
+        resolvedId: 'shared-bot-tip',
+        targetProfile: 'neo'
+      },
+      {
+        canonicalId: 'shared-bot-tip',
+        connectionId: 'conn-b',
+        lastActive: 500,
+        messageCount: 2,
+        preview: 'Conn B',
+        profile: 'neo',
+        resolvedId: 'shared-bot-tip',
+        targetProfile: 'neo'
+      }
+    ])
+
+    // Prime conn-b fingerprint (conn-a already primed -> 1 fetch).
+    vi.mocked(getLatestSessionMessages).mockClear()
+    await act(async () => {
+      await reconcileTileTranscriptsForTest({
+        requestSequenceRef,
+        signatureRef,
+        tiles: [tileConnA, tileConnB],
+        updateSessionState
+      })
+    })
+    expect(getLatestSessionMessages).toHaveBeenCalledTimes(1)
+
+    // Mutating ONLY conn-b refreshes ONLY conn-b (conn-a stays skipped!).
+    setBotRosterCanonicalRows([
+      {
+        canonicalId: 'shared-bot-tip',
+        connectionId: 'conn-a',
+        lastActive: 500,
+        messageCount: 2,
+        preview: 'Conn A',
+        profile: 'neo',
+        resolvedId: 'shared-bot-tip',
+        targetProfile: 'neo'
+      },
+      {
+        canonicalId: 'shared-bot-tip',
+        connectionId: 'conn-b',
+        lastActive: 900,
+        messageCount: 3,
+        preview: 'Conn B updated',
+        profile: 'neo',
+        resolvedId: 'shared-bot-tip',
+        targetProfile: 'neo'
+      }
+    ])
+
+    vi.mocked(getLatestSessionMessages).mockClear()
+    await act(async () => {
+      await reconcileTileTranscriptsForTest({
+        requestSequenceRef,
+        signatureRef,
+        tiles: [tileConnA, tileConnB],
+        updateSessionState
+      })
+    })
+    expect(getLatestSessionMessages).toHaveBeenCalledTimes(1)
+
+    // Authoritative `sessions.changed` (`bypassRosterFingerprintGate: true`) ALWAYS refreshes
+    // even when cached roster fingerprints haven't changed yet!
+    vi.mocked(getLatestSessionMessages).mockClear()
+    await act(async () => {
+      await reconcileTileTranscriptsForTest({
+        bypassRosterFingerprintGate: true,
+        requestSequenceRef,
+        signatureRef,
+        tiles: [tileConnA, tileConnB],
+        updateSessionState
+      })
+    })
+    expect(getLatestSessionMessages).toHaveBeenCalledTimes(2)
+
+    // Mounted `useBackgroundSync` triggers tile reconciliation when `$botRosterCanonicalRows`
+    // publishes a new fingerprint for an open hidden tile.
+    $sessionTiles.set([
+      {
+        ownerRoute: tileConnA.ownerRoute,
+        runtimeId: tileConnA.runtimeId,
+        storedSessionId: tileConnA.storedSessionId,
+        workspaceMode: 'bots'
+      }
+    ])
+    vi.mocked(getLatestSessionMessages).mockClear()
+
+    const stableHookProps = {
+      refreshActiveTranscript: async () => undefined,
+      refreshCronJobs: vi.fn(),
+      refreshCurrentModel: vi.fn(),
+      refreshHermesConfig: vi.fn(),
+      refreshMessagingSessions: vi.fn(),
+      refreshSessions: vi.fn(async () => undefined),
+      requestGateway: vi.fn(async () => ({ sessions: [] })) as never,
+      updateSessionState
+    }
+
+    const mounted = renderHook(() => {
+      useBackgroundSync({
+        activeConnectionId: 'local',
+        activeGatewayProfile: 'default',
+        activeIsMessaging: false,
+        activeSessionId: null,
+        activeStoredSessionId: null,
+        freshDraftReady: false,
+        gatewayState: 'open',
+        ...stableHookProps
+      })
+    })
+
+    try {
+      await act(async () => {
+        setBotRosterCanonicalRows([
+          {
+            canonicalId: 'shared-bot-tip',
+            connectionId: 'conn-a',
+            lastActive: 1200,
+            messageCount: 4,
+            preview: 'Fresh roster tick',
+            profile: 'neo',
+            resolvedId: 'shared-bot-tip',
+            targetProfile: 'neo'
+          }
+        ])
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(getLatestSessionMessages).toHaveBeenCalledWith(
+        'shared-bot-tip',
+        expect.objectContaining({ connectionId: 'conn-a', profile: 'neo' }),
+        { passive: true }
+      )
+    } finally {
+      mounted.unmount()
+      $sessionTiles.set([])
+    }
   })
 
   it('reads an older page so a long turn filling the newest page keeps the rendered prefix', async () => {

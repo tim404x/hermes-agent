@@ -636,10 +636,12 @@ class SessionAuthority:
     def _retire_overflowed(self, session_id, transport):
         """The fanout dropped this peer's backlog: its subscription is over even though the
         socket still answers RPCs. A later resume re-attaches it with a fresh snapshot."""
+        from gateway.session_local_inventory import clear_viewer_inventory_digests
         live = self.sessions[session_id]
         for subscription, member in list(live.subscribers.items()):
             if self.events.get(member.transport_id) is transport:
                 del live.subscribers[subscription]
+                clear_viewer_inventory_digests(self, member.transport_id, session_id)
         from gateway.session_presence import detached
         detached(self, transport, session_id)
 
@@ -1542,7 +1544,7 @@ class SessionAuthority:
         except Overtaken:
             raise AuthorityRefusal('storage_unavailable') from None
 
-    def publish_execution(self, session_id, generation, event_type, payload):
+    def publish_execution(self, session_id, generation, event_type, payload, *, delivered_transport_ids=None):
         """Worker callbacks never outlive their exact running claim."""
         live = self.sessions.get(session_id)
         if live is None:
@@ -1563,7 +1565,20 @@ class SessionAuthority:
                 from tui_gateway.stream_segments import stamp_reply_frame
                 payload = stamp_reply_frame(segments[1], event_type, payload)
             live.event_stream.note_progress(generation, event_type, payload)
-            delivered = live.event_stream.publish(session_id, payload, event_type=event_type)
+            if delivered_transport_ids is not None:
+                accepted_transports: list = []
+                delivered = live.event_stream.publish(
+                    session_id, payload, event_type=event_type, accepted_transports=accepted_transports,
+                )
+                accepted_ids = {id(t) for t in accepted_transports}
+                for member in list(live.subscribers.values()):
+                    tid = getattr(member, "transport_id", None)
+                    if isinstance(tid, str) and tid:
+                        transport = self.events.get(tid)
+                        if transport is not None and id(transport) in accepted_ids:
+                            delivered_transport_ids.add(tid)
+            else:
+                delivered = live.event_stream.publish(session_id, payload, event_type=event_type)
             from gateway.session_api_turn import publish_api_event
             observed = publish_api_event(self, session_id, event_type, payload)
             return bool(delivered or observed)

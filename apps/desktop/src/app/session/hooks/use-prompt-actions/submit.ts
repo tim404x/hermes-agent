@@ -8,6 +8,13 @@ import { optimisticAttachmentRef } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
 import { setMutableRef } from '@/lib/mutable-ref'
 import {
+  acceptPerfTracePromptSend,
+  bindPerfTraceSession,
+  createPromptSendCorrelationId,
+  discardPerfTrace,
+  startPerfTrace
+} from '@/lib/perf-trace'
+import {
   isVoicePlaybackActive,
   markVoicePlaybackInterrupted,
   stopVoicePlayback,
@@ -19,6 +26,7 @@ import {
   type ComposerAttachmentPatch,
   freezeComposerTransportPayload,
   mainComposerScope,
+  migrateSessionDraft,
   patchMainComposerAttachmentOccurrence,
   revokeDiscardedAttachmentPreviews
 } from '@/store/composer'
@@ -41,8 +49,14 @@ import {
   touchSessionActivity
 } from '@/store/session'
 import { recordSessionSubmitScope } from '@/store/session-live-source'
+import {
+  awaitSessionOpenConfirmation,
+  hasSessionOpenConfirmationHold,
+  sessionOpenConfirmationKey
+} from '@/store/session-open-confirmation'
+import { confirmationScopeFromOwner } from '@/store/session-open-confirmation-scope'
 import { profileScopeForSessionOwner } from '@/store/session-request-router'
-import { $sessionStates, $sessionTiles } from '@/store/session-states'
+import { $sessionStates, $sessionTiles, knownOwnerForSession } from '@/store/session-states'
 import { $failedSendRollsBack } from '@/store/shell-policy'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -503,10 +517,53 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // so the backend notes the interruption to the model.
       const interrupted = takeVoicePlaybackInterrupted()
 
-      // Queue drains carry their source session explicitly. A background drain
-      // must never inherit the currently selected session after the user moves
-      // to another chat.
-      let targetStoredSessionId = options?.storedSessionId ?? selectedStoredSessionIdRef.current
+      // Start end-to-end send timing at Enter (BEFORE cron gate and BEFORE any
+      // confirmation hold) so hold latency is captured accurately. Cancelled or
+      // failed sends discard this trace before returning.
+      const sendCorrelationId = createPromptSendCorrelationId()
+      const startingActiveSessionId = activeSessionIdRef.current
+      const selectedStoredSessionId = selectedStoredSessionIdRef.current
+      const routedStoredSessionId = getRoutedStoredSessionId()
+      const routedRuntimeId = routedStoredSessionId ? getRuntimeIdForStoredSession(routedStoredSessionId) : null
+
+      let routedSessionNeedsResume = Boolean(
+        routedStoredSessionId &&
+        (selectedStoredSessionId !== routedStoredSessionId ||
+          !startingActiveSessionId ||
+          startingActiveSessionId !== routedRuntimeId)
+      )
+
+      // Pin the effective destination BEFORE awaiting any confirmation hold so
+      // an A-selected / B-routed send validates B's hold (never A's) and uses
+      // that exact pinned `(connectionId, profile, storedSessionId, composerScope)`
+      // across the await, attachment upload, and `prompt.submit` RPC.
+      let targetStoredSessionId: null | string =
+        options?.storedSessionId !== undefined
+          ? options.storedSessionId
+          : routedSessionNeedsResume && routedStoredSessionId
+            ? routedStoredSessionId
+            : (selectedStoredSessionId ?? routedStoredSessionId)
+
+      let effectiveComposerScope: null | string | undefined = options?.composerScope
+      let startingRouteToken = getRouteToken()
+
+      const isBackgroundQueueDrain = Boolean(
+        options?.fromQueue && options?.storedSessionId && options.storedSessionId !== selectedStoredSessionId
+      )
+
+      let sessionId: null | string =
+        options?.sessionId ?? (isBackgroundQueueDrain ? null : startingActiveSessionId)
+
+      startPerfTrace(sendCorrelationId, 'prompt-send', {
+        runtimeId: sessionId,
+        sessionId: targetStoredSessionId
+      })
+
+      const failBeforeLock = (): false => {
+        discardPerfTrace(sendCorrelationId)
+
+        return false
+      }
 
       // A cron run's write gate is re-evaluated against its authoritative row
       // right here (#88443): a verdict recorded when the run looked idle
@@ -522,7 +579,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         )
 
         if (selectedStoredSessionIdRef.current !== viewBeforeGate) {
-          return false
+          return failBeforeLock()
         }
       }
 
@@ -534,46 +591,144 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       if (isStoredTranscriptReadOnly(targetStoredSessionId)) {
         notify({ kind: 'info', message: copy.readOnlyTranscriptSendBlocked })
 
-        return false
+        return failBeforeLock()
       }
 
-      let targetStartedInCurrentView =
-        !targetStoredSessionId || targetStoredSessionId === selectedStoredSessionIdRef.current
+      // Pin the effective destination `(owner, requestGateway)` BEFORE awaiting
+      // any confirmation hold so the hold scope matches the exact
+      // `(connectionId, targetProfile, storedId)` that will receive the send.
+      let captured =
+        options?.destination ?? captureSubmissionDestination(targetStoredSessionId ?? sessionId, ambientRequestGateway)
 
-      // A queued/background drain whose runtime binding was reaped must NOT
-      // inherit the foreground runtime id when its storedSessionId targets a
-      // different session — that would land the queued prompt in whichever
-      // session the user happens to be viewing (cross-session leak). When the
-      // drain is for the current view (no storedSessionId, or it matches the
-      // foreground), the foreground runtime is correct and must be kept.
-      const isBackgroundQueueDrain = Boolean(
-        options?.fromQueue && options?.storedSessionId && options.storedSessionId !== selectedStoredSessionIdRef.current
-      )
+      const currentConfirmationScope = () => confirmationScopeFromOwner(captured.owner)
 
-      let sessionId: null | string = options?.sessionId ?? (isBackgroundQueueDrain ? null : activeSessionIdRef.current)
+      // Paint-first bot switches register a scoped confirmation hold before
+      // painting the roster's canonical_session preview. Hold any send that
+      // arrives before registry confirmation resolves on the PINNED destination:
+      //  - confirmed: proceed with the exact pinned destination (revalidated)
+      //  - redirected: discard old runtime & route candidates completely,
+      //    retarget exclusively to `(owner, newTip)`, transfer `composerScope`
+      //    to the confirmed tip, and retain the original `submission_id`
+      //  - failed / cycle: refuse fail-closed with zero attachment uploads/RPCs
+      let confirmationRedirected = false
+
+      if (targetStoredSessionId && hasSessionOpenConfirmationHold(targetStoredSessionId, currentConfirmationScope())) {
+        const visitedRedirectIds = new Set<string>([targetStoredSessionId])
+
+        while (targetStoredSessionId && hasSessionOpenConfirmationHold(targetStoredSessionId, currentConfirmationScope())) {
+          const paintedStoredId: string = targetStoredSessionId
+          const holdScope = currentConfirmationScope()
+          const verdict = await awaitSessionOpenConfirmation(paintedStoredId, holdScope)
+
+          if (!verdict || verdict.status === 'failed') {
+            notify({ kind: 'info', message: verdict?.reason || copy.promptFailed })
+
+            return failBeforeLock()
+          }
+
+          if (verdict.status === 'redirected' && verdict.sessionId && verdict.sessionId !== paintedStoredId) {
+            if (visitedRedirectIds.has(verdict.sessionId) || visitedRedirectIds.size >= 4) {
+              notify({ kind: 'info', message: copy.promptFailed })
+
+              return failBeforeLock()
+            }
+
+            // Validate the ORIGINAL `composerScope` against the pinned pre-hold
+            // destination BEFORE migrating or overwriting it on redirect so chat
+            // A's draft/attachment can NEVER be redirected onto chat B's tip.
+            const preRedirectComposerScope = resolveComposerSessionKey(paintedStoredId, $sessions.get())
+
+            if (
+              effectiveComposerScope !== undefined &&
+              effectiveComposerScope !== null &&
+              effectiveComposerScope !== preRedirectComposerScope
+            ) {
+              console.warn('[submit-drift-abort]', `composer:${effectiveComposerScope}->${preRedirectComposerScope}`, {
+                phase: 'confirmation-redirect'
+              })
+
+              return failBeforeLock()
+            }
+
+            visitedRedirectIds.add(verdict.sessionId)
+            confirmationRedirected = true
+            routedSessionNeedsResume = false
+
+            // Migrate any stashed composer draft and transfer active composer /
+            // outbox / restore scope onto the confirmed tip so hidden Bot Chats
+            // (absent from `$sessions`) never fail `sessionContextDrift` with
+            // `composer:old->new` or restore to an obsolete scope.
+            migrateSessionDraft(paintedStoredId, verdict.sessionId)
+            targetStoredSessionId = verdict.sessionId
+
+            if (effectiveComposerScope !== undefined && effectiveComposerScope !== null) {
+              const nextComposerScope =
+                resolveComposerSessionKey(targetStoredSessionId, $sessions.get()) ?? targetStoredSessionId
+
+              effectiveComposerScope = nextComposerScope
+              options?.onComposerScopeMoved?.(nextComposerScope)
+            }
+
+            // Discard EVERY old runtime & route candidate completely — resolve
+            // exclusively from the confirmed tip, and reject any runtime whose
+            // owner belongs to a different `(connectionId, targetProfile)`.
+            const oldRuntimeIds = new Set<string>(
+              [options?.sessionId, startingActiveSessionId, routedRuntimeId].filter((id): id is string => Boolean(id))
+            )
+            const tipRuntimeId = getRuntimeIdForStoredSession(targetStoredSessionId)
+            const tipRuntimeOwner = tipRuntimeId ? knownOwnerForSession(tipRuntimeId) : undefined
+            const tipRuntimeMatchesOwner =
+              !tipRuntimeOwner ||
+              sessionOpenConfirmationKey(targetStoredSessionId, confirmationScopeFromOwner(tipRuntimeOwner)) ===
+                sessionOpenConfirmationKey(targetStoredSessionId, holdScope)
+
+            sessionId =
+              tipRuntimeId && !oldRuntimeIds.has(tipRuntimeId) && tipRuntimeMatchesOwner ? tipRuntimeId : null
+
+            // Keep the confirmed redirect's OWN `(connectionId, profile)` owner
+            // from the confirmation scope — NEVER replace it by looking up
+            // another gateway's owner by bare `newTip` ID (so a redirect
+            // confirmed by gateway B can never send `prompt.submit` to gateway
+            // C that happens to share the same tip ID).
+            captured = captureSubmissionDestination(targetStoredSessionId, ambientRequestGateway, {
+              owner: captured.owner
+            })
+
+            bindPerfTraceSession(sendCorrelationId, targetStoredSessionId, sessionId ?? null)
+
+            if (isStoredTranscriptReadOnly(targetStoredSessionId)) {
+              notify({ kind: 'info', message: copy.readOnlyTranscriptSendBlocked })
+
+              return failBeforeLock()
+            }
+
+            continue
+          }
+
+          break
+        }
+
+        // Revalidate after the confirmation await: if another hold is still
+        // armed on the exact pinned destination, refuse fail-closed.
+        if (targetStoredSessionId && hasSessionOpenConfirmationHold(targetStoredSessionId, currentConfirmationScope())) {
+          notify({ kind: 'info', message: copy.promptFailed })
+
+          return failBeforeLock()
+        }
+      }
+
+      const targetStartedInCurrentView =
+        !targetStoredSessionId ||
+        targetStoredSessionId === selectedStoredSessionIdRef.current ||
+        (!options?.storedSessionId && routedSessionNeedsResume && targetStoredSessionId === routedStoredSessionId) ||
+        confirmationRedirected
 
       // A QUEUED runtime id is authoritative ONLY while it still belongs to its
-      // stored session. On a session switch the composer's queue key flips with
-      // the route while the foreground runtime id lags a resume behind, so a
-      // drain can fire with storedSessionId=B but sessionId=A-runtime — and the
-      // prompt.submit below would land B's queued prompt (and its whole answer
-      // turn) inside A. Verify the pair against the central binding and drop a
-      // stale queued id: the targetStoredSessionId resume path below then
-      // rebinds the right runtime, exactly as a background drain with an
-      // unknown binding does.
-      //
-      // Scoped to fromQueue on purpose. Only a drain pairs identifiers from two
-      // different clocks; every other explicit-target caller resolves both ids
-      // in the same tick and is authoritative by construction. A slash skill
-      // dispatch into a fresh ⌘T tab (slash.ts) passes exactly this shape —
-      // sessionId=tab-runtime, storedSessionId=tab-stored, no central binding
-      // recorded yet — so an unscoped check would null the target and silently
-      // drop the kickoff.
-      //
-      // The identity pair (storedSessionId === sessionId) is the fresh-chat
-      // fallback — an unpersisted conversation's queue key IS its runtime id,
-      // so it has no central binding to check against and is left untouched.
+      // stored session (and ONLY when confirmation did NOT redirect `oldTip ->
+      // newTip` — after a redirect, `options.storedSessionId` and `options.sessionId`
+      // belong to the obsolete tip and are already discarded above).
       if (
+        !confirmationRedirected &&
         options?.fromQueue &&
         options.sessionId &&
         options.storedSessionId &&
@@ -586,36 +741,6 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         }
       }
 
-      // Pin the foreground session context for the whole async submit pipeline.
-      // Without this, a fast session switch during session.resume / file.attach
-      // can redirect the user's text into a different chat (#54527). Mutable —
-      // not const — because a new-chat submit legitimately re-homes to the
-      // session it creates (see the re-pin after createBackendSessionForSend).
-      const startingActiveSessionId = activeSessionIdRef.current
-      const selectedStoredSessionId = selectedStoredSessionIdRef.current
-      const routedStoredSessionId = getRoutedStoredSessionId()
-
-      const routedRuntimeId = routedStoredSessionId ? getRuntimeIdForStoredSession(routedStoredSessionId) : null
-
-      const routedSessionNeedsResume = Boolean(
-        routedStoredSessionId &&
-        (selectedStoredSessionId !== routedStoredSessionId ||
-          !startingActiveSessionId ||
-          startingActiveSessionId !== routedRuntimeId)
-      )
-
-      // For an ordinary foreground submit, the durable route is the authority
-      // when renderer selection publication is stale after reconnect. Pin the
-      // operation to that route before any recovery; explicit queue/tile targets
-      // remain authoritative and never inherit the foreground route.
-      if (!options?.storedSessionId && routedSessionNeedsResume && routedStoredSessionId) {
-        targetStoredSessionId = routedStoredSessionId
-        targetStartedInCurrentView = true
-      }
-
-      const captured =
-        options?.destination ?? captureSubmissionDestination(targetStoredSessionId ?? sessionId, ambientRequestGateway)
-
       const retryKeyForTarget = () =>
         preparedSubmissionKey(
           resolveComposerSessionKey(targetStoredSessionId ?? sessionId, $sessions.get()),
@@ -625,7 +750,6 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           options
         )
 
-      let startingRouteToken = getRouteToken()
       let retained: PreparedSubmission | undefined
       let retainedKey: string | undefined
 
@@ -647,12 +771,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           await removePreparedSubmission(retainedKey, retained.id).catch(error => console.warn('[prepared-submission-retire]', error))
           notify({ kind: 'warning', title: copy.promptFailed, message: translateNow('promptNotices.legacySendUnconfirmed') })
 
-          return false
+          return failBeforeLock()
         }
       } catch (err) {
         notifyError(err, copy.promptFailed)
 
-        return false
+        return failBeforeLock()
       }
 
       let destination = retained
@@ -662,9 +786,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       let requestGateway = destination.requestGateway
       const submissionId = retained?.id ?? options?.submission_id ?? randomUuid()
 
-      let startingStoredSessionId = routedSessionNeedsResume
-        ? routedStoredSessionId
-        : (selectedStoredSessionId ?? routedStoredSessionId)
+      let startingStoredSessionId = confirmationRedirected
+        ? targetStoredSessionId
+        : routedSessionNeedsResume
+          ? routedStoredSessionId
+          : (selectedStoredSessionId ?? routedStoredSessionId)
 
       // Selection publishes independently from the durable route. Keep its
       // entry snapshot as the drift baseline instead of rewriting history to
@@ -690,7 +816,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
               startSelectedStoredId: startingSelectedStoredSessionId,
               nowSelectedStoredId: selectedStoredSessionIdRef.current,
               submitTargetStoredId: startingStoredSessionId,
-              composerScope: options?.composerScope,
+              composerScope: effectiveComposerScope,
               // The composer keys drafts/attachments on the durable lineage
               // root (survives auto-compression tip rotation), while
               // startingStoredSessionId is the live tip — resolve the target
@@ -701,6 +827,22 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             })
           : null
 
+      // Revalidate the pinned destination after confirmation / journal await
+      // BEFORE acquiring the submit lock, uploading attachments, or issuing RPCs.
+      const preLockDrift = sessionDriftReason()
+
+      if (preLockDrift) {
+        console.warn('[submit-drift-abort]', preLockDrift, { phase: 'post-confirm' })
+
+        return failBeforeLock()
+      }
+
+      if (targetStoredSessionId && hasSessionOpenConfirmationHold(targetStoredSessionId, currentConfirmationScope())) {
+        notify({ kind: 'info', message: copy.promptFailed })
+
+        return failBeforeLock()
+      }
+
       const targetIsCurrentView = (): boolean => targetStartedInCurrentView && !sessionDriftReason()
 
       // One submit in flight per session — drop any concurrent re-fire so a
@@ -710,7 +852,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       const submitLockKey = targetStoredSessionId || sessionId || startingActiveSessionId || '__pending_new__'
 
       if (!acquireSubmitInFlight(submitLockKey)) {
-        return false
+        return failBeforeLock()
       }
 
       let submitLockReleased = false
@@ -723,6 +865,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       }
 
       const optimisticId = `user-${submissionId}`
+      bindPerfTraceSession(sendCorrelationId, targetStoredSessionId, sessionId ?? null)
 
       // What the bubble shows. A `/skill` send carries the whole expanded
       // skill body as its text — model-facing scaffolding — so the dispatcher
@@ -863,6 +1006,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       }
 
       const abortForSessionSwitch = (optimisticSessionId: null | string): false => {
+        discardPerfTrace(sendCorrelationId)
         dropOptimistic(optimisticSessionId)
         releaseBusy()
 
@@ -881,8 +1025,9 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // A route whose selected/runtime binding is incomplete or cross-wired
       // outranks a stale render-time runtime id (often from the previous
       // profile): force the full routed resume path below. An explicit queued
-      // runtime id (background drain) is authoritative and is left untouched.
-      if (!options?.sessionId && routedSessionNeedsResume) {
+      // runtime id (background drain) or a confirmation-redirected lineage tip
+      // is authoritative and is left untouched.
+      if (!confirmationRedirected && !options?.sessionId && routedSessionNeedsResume) {
         sessionId = null
       }
 
@@ -900,7 +1045,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // activeSessionId is not trustworthy and the resume-by-stored-id path
       // below re-establishes the correct runtime id instead of silently
       // sending to the wrong one.
-      const ownershipStoredSessionId = options?.sessionId ? null : targetStoredSessionId
+      const ownershipStoredSessionId = !confirmationRedirected && options?.sessionId ? null : targetStoredSessionId
 
       if (sessionId && ownershipStoredSessionId) {
         const provenRuntimeId = runtimeIdByStoredSessionIdRef.current.get(ownershipStoredSessionId)
@@ -977,7 +1122,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         return null
       }
 
-      if (!options?.storedSessionId && !sessionId && routedStoredSessionId && routedSessionNeedsResume) {
+      if (!confirmationRedirected && !options?.storedSessionId && !sessionId && routedStoredSessionId && routedSessionNeedsResume) {
         const routedRuntimeId = await resumeRoutedStoredSession(routedStoredSessionId)
 
         if (routedRuntimeId === false) {
@@ -1175,12 +1320,18 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         const createdRuntimeId = await createSessionForSubmit()
 
         if (createdRuntimeId === false) {
+          discardPerfTrace(sendCorrelationId)
+
           return false
         }
 
         sessionId = createdRuntimeId
         destination = destinationAfterCreate(destination, targetStoredSessionId ?? sessionId, ambientRequestGateway)
         requestGateway = destination.requestGateway
+      }
+
+      if (targetStoredSessionId && hasSessionOpenConfirmationHold(targetStoredSessionId, currentConfirmationScope())) {
+        return abortForSessionSwitch(sessionId)
       }
 
       let acceptedByServer = false
@@ -1272,7 +1423,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         const retryKey = retainedKey ?? (await preparedSubmissionSlot(retryKeyForTarget()))
         await writePreparedSubmission(retryKey, prepared)
 
-        if (sessionDriftReason()) {
+        if (
+          sessionDriftReason() ||
+          (targetStoredSessionId && hasSessionOpenConfirmationHold(targetStoredSessionId, currentConfirmationScope()))
+        ) {
           return abortForSessionSwitch(liveSessionId)
         }
 
@@ -1292,11 +1446,25 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         const recoverStoredSessionId = targetStoredSessionId
 
         try {
+          bindPerfTraceSession(sendCorrelationId, targetStoredSessionId, sessionId)
+
           const { result, sessionId: receiptSessionId } = await withSessionNotFoundResume<SubmitReceipt>(
             sessionId,
             recoverStoredSessionId,
             liveId =>
               withSessionBusyRetry(async () => {
+                bindPerfTraceSession(sendCorrelationId, targetStoredSessionId, liveId)
+                // Re-check the scoped confirmation hold inside EVERY busy-retry
+                // attempt so if `session busy` hits and a failed/superseded hold
+                // latches before the retry fires, we refuse fail-closed instead
+                // of issuing a second `prompt.submit`.
+                if (
+                  targetStoredSessionId &&
+                  hasSessionOpenConfirmationHold(targetStoredSessionId, currentConfirmationScope())
+                ) {
+                  throw new SessionRecoveryAborted('confirmation-hold', liveId)
+                }
+
                 // Recovery can re-enter this callback within the same submit.
                 // An identityless write cannot be deduplicated after a lost ACK.
                 if (prepared.legacyAttempted) {
@@ -1476,12 +1644,29 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           }
 
           if (!applySubmitReceipt(result, receiptSessionId)) {
+            discardPerfTrace(sendCorrelationId)
+
             return false
           }
 
           acceptedRuntimeSessionId = receiptSessionId
           acceptedByServer = true
           noteAcceptedPromptSubmit(receiptSessionId)
+
+          if (
+            isForwardedReceipt(legacyAccepted, result) ||
+            result?.status === 'voice_stopped' ||
+            result?.status === 'terminal' ||
+            result?.status === 'unknown'
+          ) {
+            discardPerfTrace(sendCorrelationId)
+          } else {
+            acceptPerfTracePromptSend(sendCorrelationId, {
+              runtimeId: acceptedRuntimeSessionId,
+              sessionId: targetStoredSessionId,
+              submissionId
+            })
+          }
         } catch (firstErr) {
           if (firstErr instanceof SessionRecoveryAborted) {
             console.warn('[submit-drift-abort]', firstErr.reason, { phase: 'post-resume-retry' })
@@ -1525,6 +1710,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
         return true
       } catch (err) {
+        if (!acceptedByServer) {
+          discardPerfTrace(sendCorrelationId)
+        }
+
         return handleSubmitCatch({
           acceptedByServer,
           attachments,

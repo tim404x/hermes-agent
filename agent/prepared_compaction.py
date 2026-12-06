@@ -55,12 +55,12 @@ logger = logging.getLogger(__name__)
 
 # Start a pass once the real prompt count is within this fraction of the
 # compaction trigger (a band below ``threshold_tokens``).
-PREPARE_BAND_RATIO = 0.12
+PREPARE_BAND_RATIO = 0.25
 # Minimum pause after a failed pass (the summariser's own cooldown applies when longer).
 _FAILED_PASS_BACKOFF_SECONDS = 60.0
 # Background passes running across the process (a cancelled pass frees its slot as it unwinds; its
 # provider stream closes on the aux cancel path, normally within one chunk).
-_slots = threading.BoundedSemaphore(2)
+_slots = threading.BoundedSemaphore(6)
 # How often a compaction waiting on a running pass re-checks cancellation and the deadline.
 _WAIT_POLL_SECONDS = 0.5
 # Compressor state a summary call leaves behind besides the summary: the main-model fallback after a

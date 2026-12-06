@@ -26,7 +26,6 @@ the first page. The page and the state its cursor stores are read in one read tr
 a pooled reader there is no such transaction: a read counts only when no write landed meanwhile, and
 one that never settles answers ``reset`` (``_unproven``). An oldest-order cursor is never null, so a caught-up reader keeps it and polls; an empty page means caught up.
 """
-import asyncio
 import base64
 import binascii
 import json
@@ -521,4 +520,5 @@ async def transcript(connection, ref, params):
         return {'session_id': ref.session_id, **read_transcript(
             store, target, store.lineage.resume_lineage_ids(target), binding, held, limit,
             profile_home=authority.profile_id, inline_images=inline_images)}
-    return await asyncio.to_thread(read)
+    from gateway.read_executor import read_to_thread
+    return await read_to_thread(read)

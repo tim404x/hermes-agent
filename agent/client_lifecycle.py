@@ -100,6 +100,52 @@ def _follow_swap(agent: Any, old_key: Any, new_key: Any) -> None:
         adopt(agent)
 
 
+def _sync_rotated_credential_holders(
+    agent: Any,
+    old_key: str,
+    new_key: str,
+    *,
+    prior_base_url: Optional[str] = None,
+    new_base_url: Optional[str] = None,
+    credential_pool: Any = None,
+) -> None:
+    """Atomically advance secondary credential holders after the live wire client rebuild succeeded.
+
+    Updates ``_primary_runtime["api_key"]``, ``_primary_runtime["compressor_api_key"]``,
+    ``_primary_runtime["client_kwargs"]["api_key"]`` (so transport recovery and fallback restore
+    rebuild with the fresh bearer, never the expired one), the turn aux runtime & context
+    compressor (``_follow_swap``), and ``_credential_pool`` / ``_credential_pool_entry_id``.
+    """
+    _follow_swap(agent, old_key, new_key)
+    rt = getattr(agent, "_primary_runtime", None)
+    if isinstance(rt, dict):
+        for k in ("api_key", "compressor_api_key"):
+            val = rt.get(k)
+            if isinstance(val, str) and val.strip() == old_key:
+                rt[k] = new_key
+        rt_ck = rt.get("client_kwargs")
+        if isinstance(rt_ck, dict):
+            ck_key = rt_ck.get("api_key")
+            if isinstance(ck_key, str) and ck_key.strip() == old_key:
+                rt_ck["api_key"] = new_key
+            if (
+                new_base_url
+                and isinstance(prior_base_url, str)
+                and str(rt.get("base_url") or "").strip().rstrip("/") == prior_base_url.strip().rstrip("/")
+            ):
+                rt["base_url"] = new_base_url
+                if isinstance(rt_ck.get("base_url"), str):
+                    rt_ck["base_url"] = new_base_url
+    if credential_pool is not None:
+        agent._credential_pool = credential_pool
+    if getattr(agent, "_credential_pool", None) is not None:
+        try:
+            from agent.agent_runtime_helpers import sync_credential_pool_entry_id
+            sync_credential_pool_entry_id(agent)
+        except Exception:
+            logger.debug("sync_credential_pool_entry_id after credential rotation failed", exc_info=True)
+
+
 def credential_refresh_lock(agent: Any) -> threading.RLock:
     """The agent's credential-refresh lock: one refresh of its key at a time across the turn thread and the
     prompt-cache keep-alive's timer thread, so neither adopts, swaps or force-renews the credential while the
@@ -521,6 +567,7 @@ class ClientLifecycleMixin:
         primary_client = self._ensure_primary_openai_client(reason=reason)
         if self.provider == "moa" or isinstance(primary_client, Mock):
             return primary_client
+        self._ensure_fresh_vertex_credentials()
         with self._openai_client_lock():
             request_kwargs = dict(self._client_kwargs)
         # No SDK retry loop: the outer loop owns retries/rotation/fallback, and SDK retries stretch a hung
@@ -649,16 +696,41 @@ class ClientLifecycleMixin:
         self._client_kwargs["base_url"] = self.base_url
 
     def _adopt_openai_credentials(self, api_key: str, base_url: str, *, reason: str) -> bool:
-        """Apply a fresh key/base_url to the OpenAI-style kwargs and rebuild the shared client."""
-        from agent.route_verdicts import reset_route_verdicts_if_moved
-        prior_base_url = self.base_url
-        self.api_key, self.base_url = api_key.strip(), base_url.strip().rstrip("/")
+        """Apply a fresh key/base_url to the OpenAI-style kwargs and rebuild the shared client.
+
+        Rolls back ``api_key``, ``base_url``, ``_client_kwargs``, and route verdicts cleanly if
+        rebuilding the SDK client fails so the agent never diverges from its live wire client.
+        """
+        from agent.route_verdicts import apply_route_verdicts, reset_route_verdicts_if_moved, snapshot_route_verdicts
+        prior_api_key = getattr(self, "api_key", None)
+        prior_base_url = getattr(self, "base_url", None)
+        client_kwargs = getattr(self, "_client_kwargs", None)
+        prior_client_kwargs = dict(client_kwargs) if isinstance(client_kwargs, dict) else None
+        prior_verdicts = snapshot_route_verdicts(self)
+        new_key, new_base = api_key.strip(), base_url.strip().rstrip("/")
+        self.api_key, self.base_url = new_key, new_base
         route_changed = normalize_route_base_url(prior_base_url) != normalize_route_base_url(self.base_url)
         reset_route_verdicts_if_moved(self, prior_base_url)
         self._sync_client_kwargs_credentials()
-        if route_changed and callable(getattr(self, "_reapply_route_client_config", None)):
-            self._reapply_route_client_config(route_changed=True)
-        return self._replace_primary_openai_client(reason=reason)
+        try:
+            if route_changed and callable(getattr(self, "_reapply_route_client_config", None)):
+                self._reapply_route_client_config(route_changed=True)
+            ok = bool(self._replace_primary_openai_client(reason=reason))
+        except Exception:
+            self.api_key, self.base_url = prior_api_key, prior_base_url
+            if prior_client_kwargs is not None and isinstance(client_kwargs, dict):
+                client_kwargs.clear()
+                client_kwargs.update(prior_client_kwargs)
+            apply_route_verdicts(self, prior_verdicts)
+            raise
+        if not ok:
+            self.api_key, self.base_url = prior_api_key, prior_base_url
+            if prior_client_kwargs is not None and isinstance(client_kwargs, dict):
+                client_kwargs.clear()
+                client_kwargs.update(prior_client_kwargs)
+            apply_route_verdicts(self, prior_verdicts)
+            return False
+        return True
 
     def _try_refresh_codex_client_credentials(self, *, force: bool = True) -> bool:
         if self.api_mode != "codex_responses" or self.provider not in {"openai-codex", "xai-oauth"}:
@@ -793,9 +865,11 @@ class ClientLifecycleMixin:
     def _refresh_request_credentials(self) -> None:
         """The credential step the turn loop takes before each main-model request, for a sender outside
         the loop (the prompt-cache keep-alive): adopt a Nous key about to expire (every loop iteration
-        does) and re-resolve a rotating Anthropic credential (every Messages request client does). Each
-        rebuilds ``client`` / ``_anthropic_client`` when it adopts a new credential."""
+        does), refresh a Vertex OAuth bearer if expiring or rotated, and re-resolve a rotating Anthropic
+        credential (every Messages request client does). Each rebuilds ``client`` / ``_anthropic_client``
+        when it adopts a new credential."""
         self._adopt_nous_key_before_expiry()
+        self._ensure_fresh_vertex_credentials()
         if self.api_mode == "anthropic_messages":
             self._try_refresh_anthropic_client_credentials()
 
@@ -912,20 +986,106 @@ class ClientLifecycleMixin:
         logger.info("Applied updated .env credentials for %s: endpoint %s", self.provider, self.base_url)
         return True
 
-    def _try_refresh_vertex_client_credentials(self) -> bool:
-        """Re-mint the Vertex OAuth2 token (~1h TTL; long sessions 401 on the expired bearer) and rebuild the client."""
+    def _vertex_owns_credentials(self) -> bool:
+        """True when this agent owns an explicit/override credential and must never swap to ambient GCP OAuth."""
+        if getattr(self, "_owns_credentials", False):
+            return True
+        if getattr(self, "_vertex_managed_oauth", None) is False:
+            return True
+        current_key = getattr(self, "api_key", None)
+        if current_key:
+            if current_key == getattr(self, "_launch_api_key", None):
+                return True
+            if current_key == getattr(self, "_explicit_route_api_key", None):
+                return True
+        return False
+
+    def _vertex_pinned_route_identity(self) -> Optional[tuple[str, str, str]]:
+        """Canonical ``(origin, project, location)`` this Vertex agent is pinned to, or ``None``."""
+        from agent.vertex_adapter import vertex_route_identity
+        pinned = getattr(self, "_vertex_pinned_route", None)
+        if pinned is not None:
+            return pinned
+        return vertex_route_identity(getattr(self, "base_url", ""))
+
+    def _ensure_fresh_vertex_credentials(self) -> bool:
+        """Proactively adopt or refresh the Vertex OAuth2 token BEFORE sending a request.
+
+        Hot path (cached token valid outside the 5-minute pre-expiry window and already installed
+        on this agent): zero network calls, zero locks. When missing, expiring, SA-replaced, or
+        already rotated in ``_creds_cache`` by another agent, refreshes proactively under
+        ``credential_refresh_lock`` so requests never hit 401 ACCESS_TOKEN_EXPIRED.
+
+        Never refreshes if the agent owns an explicit credential (``_owns_credentials``,
+        ``_launch_api_key``, or ``_explicit_route_api_key``) or is not pinned to an official
+        Vertex project/location route.
+        """
+        if getattr(self, "provider", None) != "vertex" or getattr(self, "api_mode", None) != "chat_completions":
+            return False
+        if self._vertex_owns_credentials():
+            return False
+        if self._vertex_pinned_route_identity() is None:
+            return False
+        current_key = getattr(self, "api_key", None)
+        if callable(current_key) and not isinstance(current_key, str):
+            return False
+        from agent.vertex_adapter import peek_cached_vertex_token
+        current_str = str(current_key or "").strip()
+        cached_token = peek_cached_vertex_token()
+        if cached_token and cached_token == current_str:
+            return False
+        with credential_refresh_lock(self):
+            if self._vertex_owns_credentials():
+                return False
+            current_str = str(getattr(self, "api_key", None) or "").strip()
+            cached_token = peek_cached_vertex_token()
+            if cached_token and cached_token == current_str:
+                return False
+            return self._try_refresh_vertex_client_credentials(force_refresh=False)
+
+    @_credential_locked
+    def _try_refresh_vertex_client_credentials(self, *, force_refresh: bool = False) -> bool:
+        """Re-mint the Vertex OAuth2 token (~1h TTL; long sessions 401 on the expired bearer) and rebuild the client.
+
+        Pass ``force_refresh=True`` on 401 recovery so a revoked-but-locally-unexpired bearer is
+        actually re-minted instead of replaying the cached token. Refuses any explicit/owned
+        credential and refuses a resolved ``base_url`` whose origin/project/region diverges from
+        this agent's pinned Vertex route.
+        """
         if self.api_mode != "chat_completions" or self.provider != "vertex":
             return False
+        if self._vertex_owns_credentials():
+            return False
+        from agent.vertex_adapter import get_vertex_config, vertex_route_identity
+        pinned_route = self._vertex_pinned_route_identity()
+        if pinned_route is None:
+            return False
+        current_base = str(getattr(self, "base_url", "") or "").strip().rstrip("/")
         try:
-            from agent.vertex_adapter import get_vertex_config
-            token, base_url = get_vertex_config()
+            token, base_url = get_vertex_config(force_refresh=True) if force_refresh else get_vertex_config()
         except Exception as exc:
             logger.debug("Vertex credential refresh failed: %s", exc)
             return False
-        ok = _valid_credential_pair(token, base_url) and self._adopt_openai_credentials(
-            token, base_url, reason="vertex_credential_refresh",
-        )
+        if not _valid_credential_pair(token, base_url):
+            return False
+        returned_route = vertex_route_identity(base_url)
+        if returned_route is None or returned_route != pinned_route:
+            logger.warning(
+                "Vertex credential refresh refused: resolved route %s does not match pinned route %s",
+                returned_route or base_url, pinned_route,
+            )
+            return False
+        from agent.credential_source import VERTEX_OAUTH, tag_credential_str
+        old_key = str(getattr(self, "api_key", "") or "").strip()
+        new_key = tag_credential_str(str(token).strip(), VERTEX_OAUTH)
+        new_base = str(base_url).strip().rstrip("/")
+        if old_key == new_key and current_base == new_base:
+            return False
+        ok = self._adopt_openai_credentials(new_key, new_base, reason="vertex_credential_refresh")
         if ok:
+            _sync_rotated_credential_holders(
+                self, old_key, new_key, prior_base_url=current_base, new_base_url=new_base,
+            )
             logger.info("Vertex AI OAuth token refreshed")
         return ok
 

@@ -17,6 +17,8 @@
 import type { WorkspaceMode } from '@/contrib/types'
 import { clearStaleBrowserProfileSearch, sessionRouteOwnerForWindow } from '@/lib/browser-session-url'
 import { $activeSessionId, $selectedStoredSessionId, markSessionRead, requestSessionResume } from '@/store/session'
+import { hasSessionOpenConfirmationHold } from '@/store/session-open-confirmation'
+import { resolveSessionConfirmationScope } from '@/store/session-open-confirmation-scope'
 import { noteUserSessionOpen } from '@/store/session-open-intent'
 import { canOpenSessionOwner } from '@/store/session-owner-open'
 import type { SessionProfileRoute } from '@/store/session-request-router'
@@ -110,6 +112,12 @@ export function openSessionFromPicker(
   openSession(storedSessionId, navigate, resolved, workspaceScope)
 }
 
+export interface OpenSessionOptions {
+  /** Paint-first provisional preview: suppress read/unread side effects until
+   *  authoritative registry confirmation settles. */
+  provisional?: boolean
+}
+
 /**
  * @param navigate Required for `in-place` (route into main when not on screen).
  *   `tab` / `window` ignore it — pass a no-op when you don't have a router handle.
@@ -144,7 +152,8 @@ export function openSession(
   storedSessionId: string,
   navigate: OpenSessionNavigate,
   intent: OpenSessionIntent = 'in-place',
-  workspaceScope: OpenSessionWorkspaceScope = { workspaceMode: 'sessions' }
+  workspaceScope: OpenSessionWorkspaceScope = { workspaceMode: 'sessions' },
+  options: OpenSessionOptions = {}
 ): void {
   if (!storedSessionId) {
     return
@@ -165,11 +174,17 @@ export function openSession(
     return
   }
 
-  // Any explicit open/focus means the user has seen the finished-turn marker.
-  // Must run BEFORE the focus short-circuits below: clicking a session that is
-  // already on screen (open tile, or the main session) would otherwise return
-  // at focusOpenSession and never clear its unread dot.
-  markSessionRead(storedSessionId)
+  // Any explicit CONFIRMED open/focus means the user has seen the finished-turn
+  // marker. Must run BEFORE the focus short-circuits below: clicking a session
+  // that is already on screen (open tile, or the main session) would otherwise
+  // return at focusOpenSession and never clear its unread dot. A provisional
+  // paint-first preview must NOT clear unread until identity is confirmed.
+  const holdScope = resolveSessionConfirmationScope(storedSessionId, undefined, workspaceScope.ownerRoute)
+
+  if (!options.provisional && !hasSessionOpenConfirmationHold(storedSessionId, holdScope)) {
+    markSessionRead(storedSessionId)
+  }
+
   setSessionTileWorkspaceScope(storedSessionId, workspaceScope)
 
   if (popOut) {

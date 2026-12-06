@@ -415,7 +415,6 @@ async def account_usage(connection, ref, params):
     ``provider: auto`` is the saved login), fetched off the loop in the owning profile's scope:
     the provider's plan limits, then the Nous section whenever Nous is signed in (``nous_usage_view``), with
     the same read's dollar model on a Nous route (``nous_usage``: the classic CLI's two-bar block)."""
-    import asyncio
     from agent.account_usage import account_limit_lines
     from agent.account_usage_nous import nous_usage_view
     from agent.billing_usage import usage_model_wire
@@ -440,7 +439,8 @@ async def account_usage(connection, ref, params):
             nous, usage = nous_usage_view(nous_route=nous_route, credits_state=credits_state)
         dollars = usage_model_wire(usage)
         return {"lines": lines, "nous_lines": nous, "nous_route": nous_route} | ({"nous_usage": dollars} if dollars else {})
-    return await asyncio.to_thread(fetch)
+    from gateway.read_executor import read_to_thread
+    return await read_to_thread(fetch)
 
 
 async def stats(connection, ref, params):
@@ -451,10 +451,11 @@ async def stats(connection, ref, params):
     await connection.authority.resolve(connection.actor, ref)
     agent = connection.authority.agent(ref)
     live = connection.authority.sessions.get(ref.session_id)
-    result = usage_stats(agent) | await asyncio.to_thread(compacted_context, connection.authority, ref, live, agent)
+    from gateway.read_executor import read_to_thread
+    result = usage_stats(agent) | await read_to_thread(compacted_context, connection.authority, ref, live, agent)
     result["compression_count"] = carried_compression_count(live, agent)
     if agent is None:
-        warm_until = await asyncio.to_thread(stored_warm_until, connection.authority, ref)
+        warm_until = await read_to_thread(stored_warm_until, connection.authority, ref)
         if warm_until is not None:
             result["prompt_cache_warm_until"] = warm_until
     return result

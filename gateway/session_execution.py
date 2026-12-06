@@ -198,8 +198,16 @@ class GatewaySessionAgentMixin:
         from gateway.session_api_turn import api_turn_narrowed
         # Phone line third-party calls: a narrowed agent never sees Tim's memory, profile or context files.
         narrowed = api_turn_narrowed()
+        runtime_kwargs = dict(turn_route["runtime"])
+        runtime_kwargs.pop("vertex_managed", None)
+        owns_credentials = bool(runtime_kwargs.pop("owns_credentials", False))
+        ownership_kwarg = (
+            {"owns_credentials": True}
+            if owns_credentials and _accepts_keyword(ctx.AIAgent, "owns_credentials")
+            else {}
+        )
         agent = ctx.AIAgent(
-            model=turn_route["model"], **turn_route["runtime"], **_checkpoint_agent_kwargs(ctx.user_config),
+            model=turn_route["model"], **runtime_kwargs, **ownership_kwarg, **_checkpoint_agent_kwargs(ctx.user_config),
             max_iterations=max_iterations, quiet_mode=not bool(policy and policy.verbose), verbose_logging=False,
             enabled_toolsets=ctx.enabled_toolsets, disabled_toolsets=ctx.disabled_toolsets,
             ephemeral_system_prompt=combined_ephemeral or None,
@@ -226,6 +234,10 @@ class GatewaySessionAgentMixin:
             # None leaves the agent reading the owner's config, as before.
             run_budget_seconds=policy.run_budget_seconds if policy else None,
         )
+        if owns_credentials:
+            agent._owns_credentials = True
+            if hasattr(agent, "_vertex_managed_oauth"):
+                agent._vertex_managed_oauth = False
         if policy is not None and policy.credential_ref is not None:
             from gateway.session_policy import launch_key
             from persistence.core.errors import AuthorityRefusal
@@ -276,8 +288,30 @@ class GatewaySessionAgentMixin:
             with cache_lock:
                 cache.pop(ctx.session_key, None)
         if found.reused and agent is not None:
-            self._runner._apply_fallback_chain_to_agent(agent, None if locked else runner._refresh_fallback_model())
-            _refresh_local_compaction(agent)
+            from gateway.run_agent_cache import (
+                adopt_refreshed_runtime_credentials,
+                cached_agent_credentials_aligned,
+            )
+            rt = turn_route["runtime"]
+            if (
+                not getattr(agent, "_fallback_activated", False)
+                and not cached_agent_credentials_aligned(agent, rt)
+                and not adopt_refreshed_runtime_credentials(agent, rt)
+            ):
+                logger.info(
+                    "Agent cache invalidated for session %s: live credentials/endpoint diverged from runtime "
+                    "and cannot be adopted in place — rebuilding cleanly",
+                    ctx.session_key,
+                )
+                found.evicted, found.reused, agent = agent, False, None
+                if cache_lock and cache is not None:
+                    with cache_lock:
+                        cur_entry = cache.get(ctx.session_key)
+                        if cur_entry and cur_entry[0] is found.evicted:
+                            cache.pop(ctx.session_key, None)
+            else:
+                self._runner._apply_fallback_chain_to_agent(agent, None if locked else runner._refresh_fallback_model())
+                _refresh_local_compaction(agent)
         self._displaced_agent = found.evicted  # the turn runner's notice dedupe reads it
         if found.evicted is not None:
             self._release_evicted_agent(found.evicted)

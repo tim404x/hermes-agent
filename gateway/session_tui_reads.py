@@ -190,8 +190,9 @@ async def context_breakdown(connection, ref, params) -> dict:
         with owner_scope(authority):
             row = authority_persistence(authority).sessions.get(_context_id(authority, ref))
             return {**payload, **_idle_gauge(payload, _idle_window(authority, live, row))}
-    payload = await asyncio.to_thread(build)
-    return await asyncio.to_thread(gauge, payload) if agent is None else payload
+    from gateway.read_executor import read_to_thread
+    payload = await read_to_thread(build)
+    return await read_to_thread(gauge, payload) if agent is None else payload
 
 
 def _stored_breakdown(row, conversation, usage, *, tip, store) -> dict:

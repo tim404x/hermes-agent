@@ -93,6 +93,7 @@ import { $sessionsWaitingOnCard, sessionNeedsInput } from './session-card-wait'
 import { secondaryProfileOwnerForEvent } from './session-event-provenance'
 import { $focusedStoredSessionId, TILE_PANE_PREFIX } from './session-focus'
 import { turnHasReply, withNoReplyNotice } from './session-no-reply'
+import { hasSessionOpenConfirmationHold } from './session-open-confirmation'
 import { assertSessionOwnerResolved } from './session-owner-resolution'
 import {
   isSessionOwnerRoute,
@@ -2936,13 +2937,33 @@ function stampTileSessionFocus(focused: null | string) {
 }
 
 // Focusing a tile/session clears unread under its known tile/session owner.
+// Provisional paint-first previews with an active confirmation hold defer read
+// acknowledgement until identity confirmation settles.
 $focusedStoredSessionId.listen(focused => {
   if (focused) {
-    markSessionRead(focused)
-    ackSessionWithOwnerHints(
-      focused,
-      $sessionTiles.get().find(item => item.storedSessionId === focused)
-    )
+    const owner = knownOwnerForSession(focused)
+    const conn = $connection.get()
+
+    const holdScope =
+      owner && typeof owner === 'object'
+        ? {
+            connectionId: owner.connectionId,
+            profile: owner.profile,
+            targetProfile: owner.targetProfile || owner.profile
+          }
+        : {
+            connectionId: (conn?.connectionId ?? '').trim() || (conn?.mode === 'local' ? 'local' : ''),
+            profile: typeof owner === 'string' ? owner : $activeGatewayProfile.get(),
+            targetProfile: typeof owner === 'string' ? owner : $activeGatewayProfile.get()
+          }
+
+    if (!hasSessionOpenConfirmationHold(focused, holdScope)) {
+      markSessionRead(focused)
+      ackSessionWithOwnerHints(
+        focused,
+        $sessionTiles.get().find(item => item.storedSessionId === focused)
+      )
+    }
   }
 
   stampTileSessionFocus(focused)

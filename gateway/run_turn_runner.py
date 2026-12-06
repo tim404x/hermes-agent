@@ -349,11 +349,16 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 self._approval_owner = (authority, owner_id, generation)
 
 
-    def _publish_execution(self, event_type, payload):
+    def _publish_execution(self, event_type, payload, *, delivered_transport_ids=None):
         if self._approval_owner is not None:
             authority, session_id, generation = self._approval_owner
             # ``publish_execution`` stamps the turn's wire identity on reply frames (#144609).
-            return authority.publish_execution(session_id, generation, event_type, payload)
+            kwargs = (
+                {"delivered_transport_ids": delivered_transport_ids}
+                if delivered_transport_ids is not None
+                else {}
+            )
+            return authority.publish_execution(session_id, generation, event_type, payload, **kwargs)
         return False
 
     def _publish_api_tool(self, event_type, call_id, tool_name, args, result=None):

@@ -1936,12 +1936,17 @@ def _deliver_result(
     # the chat message itself was clean — and a transcript outlives the message.
     mirror_text = _redact_cron_payload((mirror_text or "").strip(), "mirror payload")
 
-    try:
-        config = load_gateway_config()
-    except Exception as e:
-        msg = f"failed to load gateway config: {e}"
-        logger.error("Job '%s': %s", job["id"], msg)
-        return msg
+    config = None
+    if any(
+        target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM, _inbox.INBOX_PLATFORM, "local")
+        for target in targets
+    ):
+        try:
+            config = load_gateway_config()
+        except Exception as e:
+            msg = f"failed to load gateway config: {e}"
+            logger.error("Job '%s': %s", job["id"], msg)
+            return msg
 
     for error in skipped:
         logger.warning("Job '%s': %s", job["id"], error)

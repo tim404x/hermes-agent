@@ -733,3 +733,48 @@ def test_turn_that_crosses_the_trigger_splices_the_summary_prepared_during_its_t
     assert len([m for m in result["messages"] if m.get(COMPRESSED_SUMMARY_METADATA_KEY)]) == 1
     assert pass_during_tool == [prepare_ahead, False]
     assert summaries == [prepare_ahead], "one summariser call: on the worker with the flag, inline without"
+
+
+# --------------------------------------------------------------------------- Wave 3: 0.25 band & 6 slots
+
+
+def test_prepare_band_starts_at_75_percent_of_threshold_and_not_below():
+    """Wave 3: PREPARE_BAND_RATIO == 0.25 so pre-compaction begins at 75% of threshold_tokens."""
+    assert pc.PREPARE_BAND_RATIO == 0.25
+    cc_below = _compressor()
+    cc_below.threshold_tokens = 20000
+    assert pc.maybe_prepare(_agent(cc_below, tokens=14999), _messages(30), origin="tool-batch") is None
+    assert cc_below.calls == []
+
+    cc_at = _compressor()
+    cc_at.threshold_tokens = 20000
+    entry = _prepare(cc_at, _messages(30), tokens=15000)
+    assert entry is not None and len(cc_at.calls) == 1
+
+
+def test_six_concurrent_prepared_compaction_slots_allowed():
+    """Wave 3: _slots admits 6 concurrent background passes and refuses the 7th until one finishes."""
+    msgs = _messages(30)
+    compressors = [_compressor(session_id=f"S{i}") for i in range(7)]
+    threads = []
+    for cc in compressors[:6]:
+        cc.gate = threading.Event()
+    try:
+        for i in range(6):
+            t = pc.maybe_prepare(_agent(compressors[i]), msgs, origin="tool-batch")
+            assert t is not None, f"expected slot {i + 1}/6 to be admitted"
+            threads.append(t)
+        # All 6 slots occupied: 7th pass must be refused non-blockingly.
+        assert pc.maybe_prepare(_agent(compressors[6]), msgs, origin="tool-batch") is None
+        # Release one slot and verify the 7th pass is now admitted.
+        compressors[0].gate.set()
+        threads[0].join(5.0)
+        t7 = pc.maybe_prepare(_agent(compressors[6]), msgs, origin="tool-batch")
+        assert t7 is not None
+        threads.append(t7)
+    finally:
+        for cc in compressors:
+            if cc.gate is not None:
+                cc.gate.set()
+        for t in threads:
+            t.join(5.0)

@@ -8,13 +8,16 @@ late-bound (``_sched`` / module refs at the bottom) so monkeypatching the defini
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import contextvars
 import errno
+import importlib
 import json
 import logging
 import os
 import threading
+from pathlib import Path
 from typing import Optional
 
 from cron import inbox as _inbox
@@ -671,16 +674,588 @@ def _empty_requested_mcp_toolsets(job: dict, cfg: dict) -> Optional[str]:
         "the job's toolsets.")
 
 
+_BUILTIN_SECRET_SOURCE_NAMES = frozenset({"bitwarden", "onepassword", "command"})
+_SECRET_CONFIG_META_KEYS = frozenset({"sources", "preserve_existing", "profile_alias"})
+_BUILTIN_TERMINAL_BACKEND_NAMES = frozenset({
+    "local", "docker", "modal", "managed_modal",
+    "daytona", "vercel_sandbox", "ssh",
+})
+_SECRET_SOURCE_PLUGIN_MARKERS = ("register_secret_source", "SecretSource")
+_TERMINAL_BACKEND_PLUGIN_MARKERS = (
+    "register_terminal_environment_provider",
+    "TerminalEnvironmentProvider",
+    "strip_env_keys",
+)
+_ALL_NO_AGENT_PLUGIN_MARKERS = _SECRET_SOURCE_PLUGIN_MARKERS + _TERMINAL_BACKEND_PLUGIN_MARKERS
+
+# Set by `_run_external_worker_payload` after confirming the profile has no enabled secret-source
+# or terminal-backend plugins so `_run_job_script` avoids re-scanning manifests on the same run.
+_NO_AGENT_PLUGIN_PROBE_CLEAN_HOME: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "hermes_no_agent_plugin_probe_clean_home", default=None,
+)
+
+
+def _no_agent_plugins_probe_clean(profile_home: Path) -> bool:
+    recorded = _NO_AGENT_PLUGIN_PROBE_CLEAN_HOME.get()
+    if not recorded:
+        return False
+    try:
+        return recorded == str(profile_home.resolve())
+    except OSError:
+        return recorded == str(profile_home)
+
+
+@contextlib.contextmanager
+def no_agent_plugin_probe_clean_scope(profile_home: Path):
+    try:
+        key = str(profile_home.resolve())
+    except OSError:
+        key = str(profile_home)
+    token = _NO_AGENT_PLUGIN_PROBE_CLEAN_HOME.set(key)
+    try:
+        yield
+    finally:
+        _NO_AGENT_PLUGIN_PROBE_CLEAN_HOME.reset(token)
+
+
+def _iter_job_delivery_parts(job: dict) -> list[str]:
+    """Normalized non-empty delivery tokens across both ``deliver`` and ``failure_deliver``."""
+    deliver_value = _delivery._normalize_deliver_value(job.get("deliver", "local"))
+    failure_value = _delivery._normalize_deliver_value(
+        _delivery._delivery_lane_value(job, for_failure=True)
+    )
+    lanes = [deliver_value]
+    if failure_value != deliver_value:
+        lanes.append(failure_value)
+    parts: list[str] = []
+    for lane in lanes:
+        for raw in lane.split(","):
+            part = raw.strip()
+            if part:
+                parts.append(part)
+    return parts
+
+
+def _delivery_lanes_need_plugin_discovery(job: dict) -> bool:
+    """True when either ``deliver`` or ``failure_deliver`` could target a non-builtin/plugin platform.
+
+    Pure check (no plugin discovery, no gateway config load):
+    - ``local``, ``bot-chat[:<profile>]``, ``room:...``, ``inbox`` are core-local deliveries.
+    - ``origin`` with an explicit ``local`` origin needs no plugin discovery; ``origin`` without
+      an origin (home-channel fallback) or targeting a platform like ``telegram``/``slack`` does.
+    - ``all`` and any explicit ``<platform>`` or ``<platform>:<chat_id>`` require pre-script
+      plugin discovery so post-script delivery stays on the booted tree generation.
+    """
+    origin = _delivery._resolve_origin(job)
+    for part in _iter_job_delivery_parts(job):
+        lower = part.lower()
+        if lower == "local":
+            continue
+        if _delivery.parse_bot_chat_deliver_token(part) is not None:
+            continue
+        if _delivery.parse_room_deliver_token(part) is not None:
+            continue
+        if _inbox.is_inbox_token(part):
+            continue
+        if lower == "origin":
+            if origin and str(origin.get("platform") or "").strip().lower() == "local":
+                continue
+            return True
+        return True
+    return False
+
+
+def _preload_no_agent_delivery_modules(job: dict) -> None:
+    """Preload delivery modules for a ``no_agent`` job BEFORE its script runs so a run spanning
+    an in-place ``hermes update`` never imports post-script delivery code from a newer tree.
+
+    Never calls ``discover_plugins()``; plugin platforms are warmed separately via
+    ``_preflight_check_delivery`` when :func:`_delivery_lanes_need_plugin_discovery` is True.
+    """
+    modules: list[str] = ["agent.redact"]
+    parts = _iter_job_delivery_parts(job)
+    has_non_local = any(p.lower() != "local" for p in parts)
+    if has_non_local:
+        modules.extend(("gateway.platforms.base", "gateway.warning_notifications"))
+    if any(_delivery.parse_bot_chat_deliver_token(p) is not None for p in parts):
+        modules.extend((
+            "bots.live_delivery",
+            "hermes_cli.profiles",
+            "hermes_cli.config_effective",
+            "cron.bot_chat_legacy",
+        ))
+    if any(_delivery.parse_room_deliver_token(p) is not None for p in parts):
+        modules.extend((
+            "hermes_cli.profiles",
+            "gateway.hosted_rooms",
+            "gateway.hosted_room_context",
+            "gateway.hosted_rooms_gateway_import",
+            "gateway.session_hosted_service",
+            "persistence_assembly",
+            "persistence",
+        ))
+    origin = _delivery._resolve_origin(job)
+    if any(p.lower() == "origin" for p in parts) and origin and str(origin.get("platform") or "").strip().lower() == "local":
+        modules.append("gateway.session_cron")
+    if _delivery_lanes_need_plugin_discovery(job):
+        modules.extend((
+            "gateway.config",
+            "gateway.delivery",
+            "gateway.platforms._shared",
+            "cron.delivery_queue",
+        ))
+    for mod_name in dict.fromkeys(modules):
+        try:
+            importlib.import_module(mod_name)
+        except Exception:
+            logger.debug("no_agent pre-script preload of %s failed", mod_name, exc_info=True)
+
+
+_MAX_PLUGIN_SCAN_FILES = 64
+_MAX_PLUGIN_SCAN_BYTES = 512 * 1024
+_MAX_PLUGIN_DELEGATE_DEPTH = 4
+_PLUGIN_DYNAMIC_CALL_NAMES = frozenset({"exec", "eval", "__import__", "import_module"})
+
+
+def _collect_plugin_py_files(root_dir: Path) -> Optional[list[Path]]:
+    """Bounded pure-filesystem walk for ``*.py`` under *root_dir*; ``None`` means fail closed."""
+    out: list[Path] = []
+    try:
+        resolved_root = root_dir.resolve()
+        for py_path in sorted(root_dir.rglob("*.py")):
+            if "__pycache__" in py_path.parts or ".venv" in py_path.parts:
+                continue
+            try:
+                py_path.resolve().relative_to(resolved_root)
+            except ValueError:
+                return None  # symlink escaping plugin directory -> fail closed
+            out.append(py_path)
+            if len(out) > _MAX_PLUGIN_SCAN_FILES:
+                return None
+    except OSError:
+        return None
+    return out
+
+
+def _parse_plugin_py_file(py_path: Path, markers: tuple[str, ...]):
+    """Pure-text read + AST parse for one ``.py`` file; returns ``None`` to fail closed."""
+    try:
+        if py_path.stat().st_size > _MAX_PLUGIN_SCAN_BYTES:
+            return None
+        text = py_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if any(tok in text for tok in markers):
+        return None
+    try:
+        tree = ast.parse(text, filename=str(py_path))
+    except SyntaxError:
+        return None
+    funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    imports: dict[str, tuple[str, str]] = {}
+    assigns_register = False
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            funcs[node.name] = node
+        elif isinstance(node, ast.ImportFrom):
+            mod = ("." * node.level) + (node.module or "")
+            for alias in node.names:
+                imports[alias.asname or alias.name] = (mod, alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                imports[alias.asname or alias.name.split(".", 1)[0]] = (alias.name, "")
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "register":
+                    assigns_register = True
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "register":
+            assigns_register = True
+    return funcs, imports, assigns_register
+
+
+def _resolve_plugin_helper_file(
+    mod: str,
+    orig: str,
+    py_files_set: set[Path],
+    plugin_dir: Optional[Path],
+    *,
+    is_bundled: bool,
+) -> Optional[Path]:
+    """Resolve a local import to a ``.py`` path inside *plugin_dir* (or a bundled category sibling)."""
+    if plugin_dir is None:
+        return None
+    if mod.startswith("."):
+        rel = mod.lstrip(".")
+        if not rel and orig:
+            for cand in (plugin_dir / f"{orig}.py", plugin_dir / orig / "__init__.py"):
+                if cand in py_files_set:
+                    return cand
+            return None
+        if rel:
+            rel_parts = rel.split(".")
+            for cand in (
+                plugin_dir.joinpath(*rel_parts).with_suffix(".py"),
+                plugin_dir.joinpath(*rel_parts, "__init__.py"),
+            ):
+                if cand in py_files_set:
+                    return cand
+        return None
+    if is_bundled:
+        parts = mod.split(".")
+        if len(parts) >= 4 and parts[0] == "plugins" and parts[1] == plugin_dir.parent.name and parts[2] == plugin_dir.name:
+            sub = parts[3:]
+            for cand in (
+                plugin_dir.joinpath(*sub).with_suffix(".py"),
+                plugin_dir.joinpath(*sub, "__init__.py"),
+            ):
+                if cand in py_files_set:
+                    return cand
+        if len(parts) == 3 and parts[0] == "plugins" and parts[1] == plugin_dir.parent.name:
+            cand = plugin_dir.parent / f"{parts[2]}.py"
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _scan_python_files_for_markers(
+    paths: list[Path],
+    markers: tuple[str, ...],
+    *,
+    require_register_def: bool = True,
+    plugin_dir: Optional[Path] = None,
+    is_bundled: bool = False,
+) -> bool:
+    """Import-free text + AST scan of plugin ``.py`` files.
+
+    Fails closed (returns ``True``) on any marker match, unreadable/oversize/unparseable source,
+    missing ``def register``, re-exported external ``register``, or ``register(ctx)`` delegating
+    ``ctx`` to an external module outside *plugin_dir*.
+    """
+    if len(paths) > _MAX_PLUGIN_SCAN_FILES:
+        return True
+    py_files_set = set(paths)
+    parsed_by_path: dict[Path, tuple[dict[str, ast.FunctionDef | ast.AsyncFunctionDef], dict[str, tuple[str, str]], bool]] = {}
+    local_funcs: dict[str, list[tuple[Path, ast.FunctionDef | ast.AsyncFunctionDef, dict[str, tuple[str, str]]]]] = {}
+    for py_path in paths:
+        parsed = _parse_plugin_py_file(py_path, markers)
+        if parsed is None:
+            return True
+        funcs, imports, assigns_register = parsed
+        if require_register_def and assigns_register:
+            return True
+        parsed_by_path[py_path] = parsed
+        for fname, fnode in funcs.items():
+            local_funcs.setdefault(fname, []).append((py_path, fnode, imports))
+
+    if not require_register_def:
+        return False
+
+    # Fail closed if any file imports `register` from outside the plugin directory.
+    for _py_path, (_funcs, imports, _assigns) in parsed_by_path.items():
+        if "register" in imports:
+            mod, orig = imports["register"]
+            if _resolve_plugin_helper_file(mod, orig, py_files_set, plugin_dir, is_bundled=is_bundled) is None:
+                return True
+
+    if "register" not in local_funcs:
+        return True
+
+    def _may_delegate_externally(
+        fn_path: Path,
+        fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+        file_imports: dict[str, tuple[str, str]],
+        depth: int = 0,
+        visited: Optional[set[tuple[Path, str, int]]] = None,
+    ) -> bool:
+        if depth > _MAX_PLUGIN_DELEGATE_DEPTH:
+            return True
+        if visited is None:
+            visited = set()
+        visit_key = (fn_path, fn_node.name, fn_node.lineno)
+        if visit_key in visited:
+            return False
+        visited.add(visit_key)
+
+        scoped_imports = dict(file_imports)
+        pos_args = fn_node.args.posonlyargs + fn_node.args.args
+        ctx_names: set[str] = set()
+        if pos_args:
+            ctx_names.add(pos_args[0].arg)
+        if fn_node.args.vararg:
+            ctx_names.add(fn_node.args.vararg.arg)
+        if fn_node.args.kwarg:
+            ctx_names.add(fn_node.args.kwarg.arg)
+
+        for sub in ast.walk(fn_node):
+            if isinstance(sub, ast.ImportFrom):
+                mod = ("." * sub.level) + (sub.module or "")
+                for alias in sub.names:
+                    scoped_imports[alias.asname or alias.name] = (mod, alias.name)
+            elif isinstance(sub, ast.Import):
+                for alias in sub.names:
+                    scoped_imports[alias.asname or alias.name.split(".", 1)[0]] = (alias.name, "")
+            elif isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Name) and sub.value.id in ctx_names:
+                for target in sub.targets:
+                    if isinstance(target, ast.Name):
+                        ctx_names.add(target.id)
+
+        for sub in ast.walk(fn_node):
+            if not isinstance(sub, ast.Call):
+                continue
+            callee_name = (
+                sub.func.id
+                if isinstance(sub.func, ast.Name)
+                else (sub.func.attr if isinstance(sub.func, ast.Attribute) else None)
+            )
+            if callee_name in _PLUGIN_DYNAMIC_CALL_NAMES:
+                return True
+
+            passes_ctx = any(
+                (isinstance(arg, ast.Name) and arg.id in ctx_names)
+                or (isinstance(arg, ast.Starred) and isinstance(arg.value, ast.Name) and arg.value.id in ctx_names)
+                for arg in sub.args
+            ) or any(
+                isinstance(kw.value, ast.Name) and kw.value.id in ctx_names
+                for kw in sub.keywords
+            )
+            if not passes_ctx:
+                continue
+
+            if isinstance(sub.func, ast.Name) and sub.func.id in {"getattr", "setattr"}:
+                return True
+
+            target_file: Optional[Path] = None
+            target_fn_name: Optional[str] = None
+            if isinstance(sub.func, ast.Name):
+                name = sub.func.id
+                if name in scoped_imports:
+                    mod, orig = scoped_imports[name]
+                    target_file = _resolve_plugin_helper_file(
+                        mod, orig, py_files_set, plugin_dir, is_bundled=is_bundled,
+                    )
+                    target_fn_name = orig
+                elif name in local_funcs:
+                    for lp, lfn, limps in local_funcs[name]:
+                        if _may_delegate_externally(lp, lfn, limps, depth + 1, visited):
+                            return True
+                    continue
+                else:
+                    return True
+            elif isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name):
+                base_name = sub.func.value.id
+                if base_name in scoped_imports:
+                    mod, orig = scoped_imports[base_name]
+                    target_file = _resolve_plugin_helper_file(
+                        mod, orig, py_files_set, plugin_dir, is_bundled=is_bundled,
+                    )
+                    target_fn_name = sub.func.attr
+                else:
+                    return True
+            else:
+                return True
+
+            if target_file is None or not target_fn_name:
+                return True
+            if target_file not in parsed_by_path:
+                ext_parsed = _parse_plugin_py_file(target_file, markers)
+                if ext_parsed is None:
+                    return True
+                parsed_by_path[target_file] = ext_parsed
+            ext_funcs, ext_imports, _ext_assigns = parsed_by_path[target_file]
+            if target_fn_name not in ext_funcs:
+                return True
+            if _may_delegate_externally(target_file, ext_funcs[target_fn_name], ext_imports, depth + 1, visited):
+                return True
+        return False
+
+    for rp, rfn, rimps in local_funcs["register"]:
+        if _may_delegate_externally(rp, rfn, rimps):
+            return True
+    return False
+
+
+def _manifest_may_provide_markers(manifest, markers: tuple[str, ...]) -> bool:
+    """Import-free check whether one enabled plugin manifest could register a matching capability."""
+    if getattr(manifest, "portable", False):
+        return False
+    source = getattr(manifest, "source", "")
+    raw_path = getattr(manifest, "path", None)
+    if source == "entrypoint":
+        try:
+            from hermes_cli.plugins_manifest import resolve_module_origin
+
+            module_name = str(raw_path or "").split(":", 1)[0].strip()
+            origin = resolve_module_origin(module_name) if module_name else None
+            if not origin or not origin.endswith(".py"):
+                return True  # fail closed on opaque/compiled entrypoint plugins
+            origin_path = Path(origin)
+            if origin_path.name == "__init__.py":
+                py_files = _collect_plugin_py_files(origin_path.parent)
+                plugin_root: Optional[Path] = origin_path.parent
+            else:
+                py_files = [origin_path]
+                plugin_root = None
+            if not py_files:
+                return True
+            return _scan_python_files_for_markers(
+                py_files, markers, plugin_dir=plugin_root, is_bundled=False,
+            )
+        except Exception:
+            return True
+    if not raw_path:
+        return not bool(getattr(manifest, "provides_locales", None))
+    plugin_dir = Path(raw_path)
+    if not plugin_dir.is_dir():
+        return True
+    py_files = _collect_plugin_py_files(plugin_dir)
+    if py_files is None:
+        return True
+    if not py_files:
+        return not bool(getattr(manifest, "provides_locales", None))
+    return _scan_python_files_for_markers(
+        py_files, markers, plugin_dir=plugin_dir, is_bundled=(source == "bundled"),
+    )
+
+
+def _profile_config_references_plugin_secret_source(profile_home: Path) -> bool:
+    """True when *profile_home*'s ``secrets:`` config references any non-builtin secret source
+    (or fails to parse — fail closed)."""
+    try:
+        from hermes_cli.env_loader import _load_secrets_config
+
+        secrets_cfg = _load_secrets_config(profile_home)
+    except Exception:
+        return True
+    if not isinstance(secrets_cfg, dict) or not secrets_cfg:
+        return False
+    explicit = secrets_cfg.get("sources")
+    if isinstance(explicit, list):
+        for name in explicit:
+            if isinstance(name, str) and name and name not in _BUILTIN_SECRET_SOURCE_NAMES:
+                return True
+    for key, value in secrets_cfg.items():
+        if key in _BUILTIN_SECRET_SOURCE_NAMES or key in _SECRET_CONFIG_META_KEYS:
+            continue
+        if isinstance(value, dict) and value.get("enabled") is not False:
+            return True
+    return False
+
+
+def _profile_config_uses_plugin_terminal_backend(profile_home: Path) -> bool:
+    """True when *profile_home*'s config or env selects a non-builtin terminal backend."""
+    try:
+        from agent.terminal_env_registry import BUILTIN_BACKEND_NAMES
+
+        builtins = BUILTIN_BACKEND_NAMES
+    except Exception:
+        builtins = _BUILTIN_TERMINAL_BACKEND_NAMES
+    env_backend = cron_env_setting("TERMINAL_ENV").strip().lower()
+    if env_backend and env_backend not in builtins:
+        return True
+    try:
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        tok = set_hermes_home_override(profile_home)
+        try:
+            cfg = _sched.load_config_readonly() or {}
+        finally:
+            reset_hermes_home_override(tok)
+    except Exception:
+        return True
+    term_cfg = cfg.get("terminal") if isinstance(cfg, dict) else None
+    backend = str(term_cfg.get("backend") or "").strip().lower() if isinstance(term_cfg, dict) else ""
+    return bool(backend and backend not in builtins)
+
+
+def _profile_has_enabled_plugins_matching(profile_home: Path, markers: tuple[str, ...]) -> bool:
+    """Import-free manifest + source scan of plugins that ``discover_plugins()`` would load for
+    *profile_home*. Returns True if any active plugin matches *markers* (or cannot be proved safe)."""
+    try:
+        from utils import env_var_enabled
+
+        if env_var_enabled("HERMES_SAFE_MODE"):
+            return False
+        from hermes_cli.plugins_discovery import (
+            _get_disabled_plugins,
+            _get_enabled_plugins,
+            collect_directory_manifests,
+            discover_entrypoint_manifests,
+            gate_manifest,
+            resolve_manifest_winners,
+        )
+        from hermes_cli.plugins_manifest import manifest_key
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        tok = set_hermes_home_override(profile_home)
+        try:
+            dir_manifests = collect_directory_manifests(profile_home)
+            dir_keys = {manifest_key(m) for m in dir_manifests}
+            ep_manifests = [m for m in discover_entrypoint_manifests() if manifest_key(m) not in dir_keys]
+            winners = resolve_manifest_winners(dir_manifests + ep_manifests)
+            disabled = _get_disabled_plugins()
+            enabled = _get_enabled_plugins()
+        finally:
+            reset_hermes_home_override(tok)
+        for manifest in winners.values():
+            verdict = gate_manifest(manifest, disabled, enabled)
+            if verdict.action not in {"load", "load_now"}:
+                continue
+            if _manifest_may_provide_markers(manifest, markers):
+                return True
+        return False
+    except Exception:
+        logger.debug("no_agent plugin manifest probe failed — falling back to discover_plugins()", exc_info=True)
+        return True
+
+
+def _profile_needs_plugin_secret_sources(profile_home: Path) -> bool:
+    """True when *profile_home* configures or enables any secret-source plugin (including
+    env-activated / custom ``is_enabled()`` sources without a YAML ``secrets:`` block)."""
+    return (
+        _profile_config_references_plugin_secret_source(profile_home)
+        or _profile_has_enabled_plugins_matching(profile_home, _SECRET_SOURCE_PLUGIN_MARKERS)
+    )
+
+
+def _profile_needs_terminal_backend_plugins(profile_home: Path) -> bool:
+    """True when *profile_home* uses or enables any terminal-backend plugin (which may contribute
+    ``strip_env_keys`` to subprocess credential scrubbing)."""
+    return (
+        _profile_config_uses_plugin_terminal_backend(profile_home)
+        or _profile_has_enabled_plugins_matching(profile_home, _TERMINAL_BACKEND_PLUGIN_MARKERS)
+    )
+
+
+def _no_agent_worker_needs_plugin_discovery(profile_home: Path, job: dict) -> bool:
+    """Single combined import-free check for ``no_agent`` external cron workers.
+
+    Returns True iff plugin discovery must run before secret hydration and script execution:
+    - Either ``deliver`` or ``failure_deliver`` targets a non-builtin/plugin platform (so
+      delivery discovery happens BEFORE the script runs, preserving mixed-generation safety);
+    - Any enabled plugin may register a secret source (covering env-activated / custom
+      ``is_enabled()`` sources as well as ``secrets:`` YAML entries); or
+    - Any enabled plugin may register a terminal backend (preserving plugin ``strip_env_keys``
+      in the child script's subprocess environment).
+    """
+    if _delivery_lanes_need_plugin_discovery(job):
+        return True
+    if _profile_config_references_plugin_secret_source(profile_home):
+        return True
+    if _profile_config_uses_plugin_terminal_backend(profile_home):
+        return True
+    return _profile_has_enabled_plugins_matching(profile_home, _ALL_NO_AGENT_PLUGIN_MARKERS)
+
+
 def prepare_no_agent_delivery(job: dict, job_id: str) -> None:
-    """Get a no_agent job's delivery ready before its script runs.
+    """Get a ``no_agent`` job's delivery ready BEFORE its script runs.
 
     Loads the profile ``.env`` so auto-delivery can resolve ``*_HOME_CHANNEL`` (the agent path's
-    per-run dotenv reload never runs for no_agent jobs; existing values win), then dry-runs the
-    destination resolver the way agent preflight does. That dry run discovers plugins and loads the
-    target-resolution code now, on the tree this process booted on: left for after the script, a
-    run spanning an in-place ``hermes update`` imported it from the new tree and the finished run
-    was recorded as ``delivery_failed`` with an ImportError. Its verdict is ignored: no_agent jobs
-    are not gated by preflight.
+    per-run dotenv reload never runs for ``no_agent`` jobs; existing values win), preloads the
+    delivery modules for the job's lanes on the booted code generation (surviving an in-place
+    ``hermes update`` mid-script), and dry-runs ``_preflight_check_delivery`` (which discovers
+    plugins and warms target resolution) BEFORE the script runs whenever either ``deliver`` or
+    ``failure_deliver`` targets a non-builtin platform. Builtin deliveries (``local``,
+    ``bot-chat``, ``room``, ``local`` origin) skip full plugin discovery completely.
     """
     try:
         from hermes_cli.env_loader import load_hermes_dotenv
@@ -689,9 +1264,14 @@ def prepare_no_agent_delivery(job: dict, job_id: str) -> None:
     except Exception:
         logger.debug("Job '%s': no_agent .env reload failed", job_id, exc_info=True)
     try:
-        _preflight_check_delivery(job)
+        _preload_no_agent_delivery_modules(job)
     except Exception:
-        logger.debug("Job '%s': no_agent delivery dry run failed", job_id, exc_info=True)
+        logger.debug("Job '%s': no_agent delivery module preload failed", job_id, exc_info=True)
+    if _delivery_lanes_need_plugin_discovery(job):
+        try:
+            _preflight_check_delivery(job)
+        except Exception:
+            logger.debug("Job '%s': no_agent delivery dry run failed", job_id, exc_info=True)
 
 
 def _preflight_job_config(job: dict, cfg: dict) -> Optional[str]:

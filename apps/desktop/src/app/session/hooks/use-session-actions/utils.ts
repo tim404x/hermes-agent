@@ -24,6 +24,7 @@ import {
   $currentCwd,
   $messagingSessions,
   $sessions,
+  $unlistedSessionOwnerRows,
   commitWorkspaceCwdForSelectedSession,
   getSessionOwnerHint,
   knownSessionOwner,
@@ -1778,6 +1779,67 @@ export function restoreListedSession(session: SessionInfo, slice?: ListedSession
   setSessions(prepend)
 }
 
+// Per-(owner, storedId) generation counter for `$unlistedSessionOwnerRows` so
+// a slow 404 probe can NEVER evict a fresher upsert or another owner's row.
+const unlistedRowGenerationByOwnerId = new Map<string, number>()
+let nextUnlistedRowGeneration = 0
+
+function unlistedOwnerBucket(
+  connectionId: null | string | undefined,
+  profile: null | string | undefined
+): string {
+  return `${(connectionId ?? '').trim()}\0${normalizeProfileKey(profile)}`
+}
+
+function unlistedRowGenerationKey(
+  connectionId: null | string | undefined,
+  profile: null | string | undefined,
+  storedSessionId: string
+): string {
+  return `${unlistedOwnerBucket(connectionId, profile)}\0${storedSessionId}`
+}
+
+function unlistedRowMatchesOwner(
+  row: SessionInfo | undefined,
+  owner: { connectionId?: null | string; profile?: null | string; targetProfile?: null | string }
+): row is SessionInfo {
+  if (!row) {
+    return false
+  }
+
+  const expectedConn = (owner.connectionId ?? '').trim()
+  const rowConn = (row.connection_id ?? '').trim()
+
+  if (expectedConn !== rowConn) {
+    return false
+  }
+
+  const expectedProfile = normalizeProfileKey(owner.profile ?? owner.targetProfile)
+
+  return !row.profile || normalizeProfileKey(row.profile) === expectedProfile
+}
+
+/** Look up a parked hidden session row (e.g. Bot Chat) for an exact
+ *  `(connectionId, profile)` owner. Used strictly as an owner-routing /
+ *  display-hydration provenance hint — NEVER as stale existence or
+ *  `message_count` authority. */
+export function parkedHiddenSessionRow(
+  storedSessionId: string,
+  owner?: { connectionId?: null | string; profile?: null | string; targetProfile?: null | string } | null
+): SessionInfo | undefined {
+  return $unlistedSessionOwnerRows.get().find(row => {
+    if (!sessionMatchesStoredId(row, storedSessionId) || row.hidden !== true) {
+      return false
+    }
+
+    if (owner) {
+      return unlistedRowMatchesOwner(row, owner)
+    }
+
+    return true
+  })
+}
+
 function upsertResolvedSession(
   session: SessionInfo,
   storedSessionId: string,
@@ -1817,11 +1879,22 @@ function upsertResolvedSession(
   // inserting it into $sessions paints a sidebar row until the next refresh,
   // and the keep-list then holds it there (#113273). Park it on the off-list
   // owner atom the draft stubs ride — owner resolution still finds it via
-  // ownerLookupSessionRows, the sidebar never does.
+  // ownerLookupSessionRows, the sidebar never does. Deduplicate strictly
+  // within the SAME `(connection_id, profile)` owner so two connections with
+  // matching session ids never overwrite each other.
   if (session.hidden) {
+    const ownerBucket = unlistedOwnerBucket(session.connection_id, session.profile)
+    const gen = ++nextUnlistedRowGeneration
+    unlistedRowGenerationByOwnerId.set(unlistedRowGenerationKey(session.connection_id, session.profile, storedSessionId), gen)
+    unlistedRowGenerationByOwnerId.set(unlistedRowGenerationKey(session.connection_id, session.profile, session.id), gen)
+
     setUnlistedSessionOwnerRows(prev => [
       session,
-      ...prev.filter(existing => (existing._lineage_root_id ?? existing.id) !== lineage)
+      ...prev.filter(
+        existing =>
+          (existing._lineage_root_id ?? existing.id) !== lineage ||
+          unlistedOwnerBucket(existing.connection_id, existing.profile) !== ownerBucket
+      )
     ])
 
     return
@@ -1921,14 +1994,26 @@ export async function probeStoredSession(
       profile: ownerRoute.targetProfile || ownerRoute.profile
     }
 
-    const cachedOwnerMatches =
-      cached &&
-      cached.connection_id === ownerRoute.connectionId &&
-      (!cached.profile || normalizeProfileKey(cached.profile) === normalizeProfileKey(ownerRoute.profile))
+    const ownerMatches = (row: SessionInfo | undefined): row is SessionInfo =>
+      Boolean(
+        row &&
+          row.connection_id === ownerRoute.connectionId &&
+          (!row.profile || normalizeProfileKey(row.profile) === normalizeProfileKey(ownerRoute.profile))
+      )
 
-    if (cached && cachedOwnerMatches) {
+    if (ownerMatches(cached)) {
       return { status: 'found', session: cached }
     }
+
+    // Capture the per-(owner, storedId) parked-row generation BEFORE probing
+    // the backend: `$unlistedSessionOwnerRows` is strictly an owner-routing
+    // hint, NEVER stale existence or `message_count` authority (an empty hidden
+    // chat that just received its first reply must read fresh metadata, and a
+    // deleted chat must report `gone`). Any 404 eviction is scoped strictly to
+    // this exact `(owner, generation)` so a 404 on owner B can never evict
+    // owner A's parked row or a fresher upsert.
+    const genKey = unlistedRowGenerationKey(ownerRoute.connectionId, ownerRoute.profile, storedSessionId)
+    const generationAtStart = unlistedRowGenerationByOwnerId.get(genKey) ?? 0
 
     try {
       const session = await getSession(storedSessionId, scope)
@@ -1938,10 +2023,21 @@ export async function probeStoredSession(
 
       return { status: 'found', session }
     } catch (error) {
-      // An explicit owner is fail-closed. Probing the ambient or another
-      // profile would turn a stale route into a cross-connection open.
+      // Drop any stale parked hidden row for THIS exact `(owner, generation)`
+      // only if the backend reports it gone and no newer upsert arrived.
       recordFailure(error)
 
+      if (allGone && (unlistedRowGenerationByOwnerId.get(genKey) ?? 0) === generationAtStart) {
+        setUnlistedSessionOwnerRows(prev => {
+          const matchesTarget = (row: SessionInfo) =>
+            sessionMatchesStoredId(row, storedSessionId) && unlistedRowMatchesOwner(row, ownerRoute)
+
+          return prev.some(matchesTarget) ? prev.filter(row => !matchesTarget(row)) : prev
+        })
+      }
+
+      // An explicit owner is fail-closed. Probing the ambient or another
+      // profile would turn a stale route into a cross-connection open.
       return { status: allGone ? 'gone' : 'inconclusive' }
     }
   }

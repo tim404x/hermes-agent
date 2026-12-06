@@ -1829,6 +1829,9 @@ export interface HermesApiRequest {
   // exclusive with `body`; bytes transfer over IPC as a structured-clone
   // ArrayBuffer. Token-mode backends only.
   upload?: { filename: string; contentType?: string; bytes: ArrayBuffer }
+  // Bypass the renderer's in-flight GET coalescing cache when a post-barrier
+  // read must observe state newer than an earlier pre-barrier in-flight GET.
+  fresh?: boolean
   timeoutMs?: number
   // Route this REST call to a specific profile's backend. Omit for the primary
   // (window) backend. Read-only cross-profile data is served by the primary, so

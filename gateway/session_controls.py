@@ -715,7 +715,8 @@ class AuthorityConnection:
         from gateway.session_listing import check_page_params, stored_picker_sessions
         check_page_params(params)
         if params.get('scope') == 'stored':
-            return await asyncio.to_thread(stored_picker_sessions, self.authority, self.actor,
+            from gateway.read_executor import read_to_thread
+            return await read_to_thread(stored_picker_sessions, self.authority, self.actor,
                 limit=limit, include_hidden=params.get('include_hidden', False), workspace=workspace, picker=picker,
                 query=params.get('query'), cursor=params.get('cursor'))
         if 'title' in params:
@@ -763,11 +764,14 @@ class AuthorityConnection:
                              'message_count': row.get('message_count', 0), 'model': row.get('model'),
                              'running': entry.handle.execution_state == 'running'})
         sessions.sort(key=lambda row: row['started_at'] or 0, reverse=True)
+        from gateway.read_executor import read_to_thread
         from gateway.session_picker_fields import live_picker_page
-        return {'sessions': await asyncio.to_thread(live_picker_page, self.authority, sessions, limit, workspace, picker),
+        return {'sessions': await read_to_thread(live_picker_page, self.authority, sessions, limit, workspace, picker),
                 'scope': 'live'}
 
-    async def _resume_local_info(self, ref, live, opening, *, live_reconnect: bool):
+    async def _resume_local_info(
+        self, ref, live, opening, *, live_reconnect: bool, omit_unchanged: bool = False,
+    ):
         if live.source is None or live.source.platform != Platform.LOCAL:
             return {'desktop_protocol': CANONICAL_GATEWAY_PROTOCOL}
         from gateway.session_policy import policy_for_source, refresh_profile_hooks
@@ -777,7 +781,18 @@ class AuthorityConnection:
         if opening is not None:
             opening.fire(policy, live.route)
         from gateway.session_local_inventory import snapshot_info
-        return await snapshot_info(self.authority, ref, live_reconnect=live_reconnect, resume=True)
+        # Separate transcript omission (omit_messages) from inventory omission: track sent
+        # digests per viewer connection so cold opens and late/new viewers ALWAYS receive
+        # baseline system_prompt & skills, full resumes always return full inventory while
+        # recording the baseline, and subsequent warm switches omit unchanged heavy fields.
+        return await snapshot_info(
+            self.authority,
+            ref,
+            live_reconnect=live_reconnect,
+            resume=True,
+            viewer_id=self.actor.transport_id,
+            omit_unchanged=omit_unchanged,
+        )
 
     async def resume(self, ref, params):
         return await self._resume(ref, params)
@@ -868,7 +883,9 @@ class AuthorityConnection:
             # Only local routes have a frozen local launch policy to project; with it, main's banner and
             # status-bar inventory (tools, skills, MCP, version, branch) for that policy.
             live = self.authority.sessions[snapshot.handle.ref.session_id]
-            info = await self._resume_local_info(snapshot.handle.ref, live, opening, live_reconnect=live_reconnect)
+            info = await self._resume_local_info(
+                snapshot.handle.ref, live, opening, live_reconnect=live_reconnect, omit_unchanged=omit,
+            )
         finally:
             if opening is not None:  # not fired (a refusal, a messaging lane, a history mount): nothing waits
                 opening.release()
@@ -1262,7 +1279,9 @@ class AuthorityConnection:
             logger.warning('client_gone stop failed session=%s', ref.session_id, exc_info=True)
 
     def _release(self):
+        from gateway.session_local_inventory import clear_viewer_inventory_digests
         from gateway.session_local_migration import unbind_native_transport
+        clear_viewer_inventory_digests(self.authority, self.actor.transport_id)
         unbind_native_transport(self.authority, self.actor)
         self.subscriptions.clear()
         getattr(self, 'staged_images', {}).clear()

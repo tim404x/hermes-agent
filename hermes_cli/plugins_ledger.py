@@ -340,4 +340,7 @@ class PluginLedgerMixin:
             self._hook_abandoned.clear()
             self._hook_timeout_suppressed_until.clear()
         self._hook_failures_reported.clear()
+        from hermes_cli.plugins_dispatch import _clear_hook_signature_cache
+
+        _clear_hook_signature_cache()
         self._discovered = False

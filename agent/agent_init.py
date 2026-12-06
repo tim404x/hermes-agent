@@ -2053,6 +2053,7 @@ def init_agent(
     requested_provider: str | None = None, capabilities: Optional[dict[str, bool]] = None, cwd: Optional[str] = None,
     side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
+    owns_credentials: bool = False,
 ):
     from agent.safe_worker_policy import safe_worker_enabled
 
@@ -2097,6 +2098,7 @@ def init_agent(
         if isinstance(key, str) and isinstance(value, bool)
     }
     agent._credential_pool = credential_pool
+    agent._owns_credentials = bool(owns_credentials)
     agent.acp_command = acp_command or command
     agent.acp_args = list(acp_args or args or [])
     _resolve_api_mode(agent, api_mode, provider_name, base_url)
@@ -2128,6 +2130,23 @@ def init_agent(
     _init_turn_state(agent, run_budget_seconds)
     _set_defaults(agent, _STREAM_STATE)
     _build_client(agent, api_key, base_url, fallback_model)
+    from agent.vertex_adapter import is_managed_vertex_credential, vertex_route_identity
+    agent._vertex_pinned_route = (
+        vertex_route_identity(agent.base_url)
+        if agent.provider == "vertex" and agent.api_mode == "chat_completions"
+        else None
+    )
+    _vertex_key_managed = (
+        is_managed_vertex_credential(api_key, allow_empty=True)
+        and is_managed_vertex_credential(getattr(agent, "api_key", None), allow_empty=True)
+    )
+    agent._vertex_managed_oauth = bool(
+        agent.provider == "vertex"
+        and agent.api_mode == "chat_completions"
+        and not agent._owns_credentials
+        and agent._vertex_pinned_route is not None
+        and _vertex_key_managed
+    )
     _init_fallback_chain(agent, fallback_model)
     _load_tools(agent, enabled_toolsets, disabled_toolsets)
     persistence = persistence if persistence is not None else stand_in_interface(session_db)

@@ -39,6 +39,11 @@ import type {
 } from './types'
 
 export const ROSTER_KEY = [ID, 'roster']
+export const ROSTER_POLL_INTERVAL_MS = 5000
+/** Maximum roster snapshot age eligible for paint-first in-place bot switches:
+ *  one 5s poll cycle plus 4s slack. Older snapshots (e.g. after window hide or
+ *  a cold launch before the first poll settles) stay registry-first. */
+export const ROSTER_SNAPSHOT_FRESH_MAX_AGE_MS = ROSTER_POLL_INTERVAL_MS + 4000
 // Bounded retries. `retry: true` keeps React Query in isLoading until the
 // first success, so a stalled profiles.list (live state.db write lock, SSH
 // flap) leaves the Bots sidebar on a spinner with no error card. The 5s
@@ -1142,11 +1147,107 @@ export function rosterQueryOptions(activeConnectionId: null | string | undefined
         },
         signal
       ),
-    refetchInterval: 5000,
-    staleTime: 5000,
+    refetchInterval: ROSTER_POLL_INTERVAL_MS,
+    staleTime: ROSTER_POLL_INTERVAL_MS,
     retry: ROSTER_QUERY_RETRY,
     retryDelay: (attempt: number) => Math.min(15000, 1000 * 2 ** attempt)
   }
+}
+
+/** Exact current-connection roster snapshot (NEVER falls back across
+ *  connections). Used for paint-first freshness gating so switching windows
+ *  from connection A to connection B can never authorize paint-first on B from
+ *  A's cached snapshot. */
+export function cachedRosterForCurrentConnection(): RosterSnapshot | null {
+  if (typeof queryClient === 'undefined' || !queryClient || typeof queryClient.getQueryData !== 'function') {
+    return null
+  }
+
+  try {
+    const rawStateConn = host.state.connectionId?.get?.()
+    const explicitConn =
+      typeof rawStateConn === 'string' && rawStateConn.trim()
+        ? rawStateConn.trim()
+        : typeof host.activeConnectionId === 'function'
+          ? String(host.activeConnectionId() || '').trim()
+          : ''
+
+    if (explicitConn) {
+      const exact = queryClient.getQueryData<RosterSnapshot>([...ROSTER_KEY, explicitConn])
+
+      return Array.isArray(exact?.profiles) ? exact : null
+    }
+
+    const unscoped =
+      queryClient.getQueryData<RosterSnapshot>([...ROSTER_KEY, rawStateConn]) ??
+      queryClient.getQueryData<RosterSnapshot>([...ROSTER_KEY, 'local'])
+
+    return Array.isArray(unscoped?.profiles) ? unscoped : null
+  } catch {
+    return null
+  }
+}
+
+/** Age in ms of the current connection's cached roster snapshot, or Infinity
+ *  when none is cached yet. Never falls back to another connection's snapshot. */
+export function rosterSnapshotAgeMs(): number {
+  const fetchedAt = cachedRosterForCurrentConnection()?.fetchedAt
+
+  if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt) || fetchedAt <= 0) {
+    return Number.POSITIVE_INFINITY
+  }
+
+  return Math.max(0, Date.now() - fetchedAt)
+}
+
+/** Strict paint-first eligibility check: requires a fresh roster snapshot for
+ *  the EXACT current `connectionId` containing the EXACT clicked owner row and
+ *  matching `(canonicalId, paintedId)` tip. */
+export function hasFreshRosterCanonicalHint(
+  bot: RosterRow,
+  canonicalId: string,
+  paintedId: string,
+  maxAgeMs = ROSTER_SNAPSHOT_FRESH_MAX_AGE_MS
+): boolean {
+  const snapshot = cachedRosterForCurrentConnection()
+  if (!snapshot || !Array.isArray(snapshot.profiles)) {
+    return false
+  }
+
+  const fetchedAt = snapshot.fetchedAt
+
+  if (typeof fetchedAt !== 'number' || !Number.isFinite(fetchedAt) || fetchedAt <= 0) {
+    return false
+  }
+
+  if (Math.max(0, Date.now() - fetchedAt) > maxAgeMs) {
+    return false
+  }
+
+  const targetKey = botRosterKey(bot)
+  const targetConn = (bot.connectionId ?? '').trim()
+
+  return snapshot.profiles.some(row => {
+    if (!row || row.ghost) {
+      return false
+    }
+
+    if (botRosterKey(row) !== targetKey || row.name !== bot.name) {
+      return false
+    }
+
+    if ((row.connectionId ?? '').trim() !== targetConn) {
+      return false
+    }
+
+    const rowCanonical = row.canonical_session
+
+    if (!rowCanonical?.id || String(rowCanonical.id) !== canonicalId) {
+      return false
+    }
+
+    return String(rowCanonical.resolved_id || rowCanonical.id) === paintedId
+  })
 }
 
 export function useRoster() {
@@ -1175,7 +1276,7 @@ export async function primeRoster(): Promise<void> {
           },
           signal
         ),
-      staleTime: 5000
+      staleTime: ROSTER_POLL_INTERVAL_MS
     })
   } catch {
     /* offline or older build — readers keep their existing fallbacks */

@@ -31,6 +31,7 @@ import {
 import { markReasoningEffortPending } from '@/lib/chat-runtime'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
+import { bindRuntimeToSessionPerfTraces, markPerfTraceForSession } from '@/lib/perf-trace'
 import { latestSessionTodoSnapshot } from '@/lib/todos'
 import { setSessionYolo } from '@/lib/yolo-session'
 import { $clarifyRequests, clearClarifyRequest } from '@/store/clarify'
@@ -225,6 +226,7 @@ import {
   goneSessionVerdict,
   isSessionGoneError,
   overlayConcurrentMessageChanges,
+  parkedHiddenSessionRow,
   patchSessionWorkspace,
   preserveEquivalentTranscript,
   preserveLocalPendingTurnMessages,
@@ -243,6 +245,127 @@ import {
 // How long we keep creatingSessionRef after create/fork navigate before giving up
 // if the router never lands on the pending stored id (stuck navigate / lost race).
 const CREATE_GUARD_RELEASE_MS = 3_000
+
+/** Decide whether an early parallel pre-activation REST transcript snapshot
+ *  can be safely reused after `session.activate` returns, or must be discarded
+ *  in favor of a fresh non-coalesced post-activation GET. Reuses ONLY when
+ *  `session.activate` confirms idle state, matching `session_key`, and a
+ *  matching durable revision / last_message_id / message_count (proving no
+ *  concurrent turn completed between the early GET and activation). */
+export function earlyPersistedMatchesActivation(
+  early: SessionMessagesResponse | null | undefined,
+  activated: SessionResumeResult,
+  storedSessionId: string,
+  baseline?: { messageCount?: number; revision?: number }
+): boolean {
+  if (!early || !Array.isArray(early.messages)) {
+    return false
+  }
+
+  const activatedStoredId = activated.session_key || activated.resumed
+
+  if (activatedStoredId && activatedStoredId !== storedSessionId) {
+    return false
+  }
+
+  if (early.session_id && early.session_id !== storedSessionId && early.session_id !== activatedStoredId) {
+    return false
+  }
+
+  if (activated.running || activated.inflight || activated.queued) {
+    return false
+  }
+
+  const readFiniteNumber = (
+    obj: Record<string, unknown> | null | undefined,
+    keys: readonly string[]
+  ): number | null => {
+    if (!obj) {
+      return null
+    }
+
+    for (const key of keys) {
+      const value = obj[key]
+
+      if (typeof value === 'number' && Number.isFinite(value)) {
+        return value
+      }
+    }
+
+    return null
+  }
+
+  const activatedRaw = activated as unknown as Record<string, unknown>
+  const activatedInfo = (activated.info ?? null) as Record<string, unknown> | null
+  const earlyRaw = early as unknown as Record<string, unknown>
+
+  const activatedRevision =
+    readFiniteNumber(activatedRaw, ['revision', 'durable_revision']) ??
+    readFiniteNumber(activatedInfo, ['revision', 'durable_revision'])
+  const earlyRevision = readFiniteNumber(earlyRaw, ['revision', 'durable_revision'])
+
+  if (activatedRevision !== null) {
+    if (earlyRevision !== null) {
+      if (earlyRevision !== activatedRevision) {
+        return false
+      }
+    } else if (baseline?.revision !== undefined && activatedRevision !== baseline.revision) {
+      return false
+    }
+  }
+
+  const activatedLastMsgId =
+    readFiniteNumber(activatedRaw, ['last_message_id', 'last_row_id']) ??
+    readFiniteNumber(activatedInfo, ['last_message_id', 'last_row_id'])
+
+  if (activatedLastMsgId !== null && activatedLastMsgId > 0) {
+    let earlyMaxId = 0
+
+    for (const msg of early.messages) {
+      const id = readFiniteNumber(msg as unknown as Record<string, unknown>, ['row_id', 'id'])
+
+      if (id !== null && id > earlyMaxId) {
+        earlyMaxId = id
+      }
+    }
+
+    if (earlyMaxId !== activatedLastMsgId) {
+      return false
+    }
+  }
+
+  const activatedCount =
+    typeof activated.message_count === 'number' && Number.isFinite(activated.message_count)
+      ? activated.message_count
+      : null
+
+  if (activatedCount === null) {
+    return activatedRevision !== null && earlyRevision !== null && earlyRevision === activatedRevision
+  }
+
+  const pagination = early.pagination as { limit?: number; total?: number } | undefined
+  const earlyTotal =
+    readFiniteNumber(earlyRaw, ['total', 'message_count']) ??
+    (typeof pagination?.total === 'number' && Number.isFinite(pagination.total) ? pagination.total : null)
+
+  if (earlyTotal !== null) {
+    return earlyTotal === activatedCount
+  }
+
+  const truncated = Boolean(
+    pagination && typeof pagination.limit === 'number' && early.messages.length >= pagination.limit
+  )
+
+  if (!truncated) {
+    return early.messages.length === activatedCount
+  }
+
+  if (activatedLastMsgId !== null || (activatedRevision !== null && earlyRevision !== null)) {
+    return true
+  }
+
+  return baseline?.messageCount !== undefined && activatedCount === baseline.messageCount
+}
 
 export function useSessionActions({
   activeSessionId,
@@ -1240,10 +1363,24 @@ export function useSessionActions({
 
         if (hasPersistedDisplayTranscriptProvenance(warmAtEntry.state, entryProvenance)) {
           setMessages(warmAtEntry.state.messages)
+          markPerfTraceForSession(storedSessionId, 'paint')
         }
       }
 
-      const storedForProfile = await resolveStoredSession(storedSessionId, ownerRoute)
+      // A populated warm cache hit with an explicit owner route + parked hidden
+      // Bot Chat row already knows its exact owner and is about to run
+      // `session.activate` + `getLatestSessionMessages`, so we can reuse the
+      // parked row strictly as an owner-routing/provenance hint without
+      // blocking on a redundant `getSession` round-trip. Empty warm caches
+      // (e.g. a newly created hidden chat that just received its first reply)
+      // and cold resumes ALWAYS call `resolveStoredSession` for authoritative
+      // metadata.
+      const parkedWarmOwnerHint =
+        ownerRoute && !options?.authoritativeSnapshot && warmAtEntry && warmAtEntry.state.messages.length > 0
+          ? parkedHiddenSessionRow(storedSessionId, ownerRoute)
+          : undefined
+
+      const storedForProfile = parkedWarmOwnerHint ?? (await resolveStoredSession(storedSessionId, ownerRoute))
       const sessionProfile = storedForProfile?.profile
 
       if (!isCurrentResume()) {
@@ -1372,6 +1509,12 @@ export function useSessionActions({
           setActiveSessionId(cachedRuntimeId)
           activeSessionIdRef.current = cachedRuntimeId
           syncSessionStateToView(cachedRuntimeId, cachedViewState)
+          bindRuntimeToSessionPerfTraces(storedSessionId, cachedRuntimeId)
+
+          if (cachedViewState.messages.length > 0 && !suppressUnprovenWarmTranscript) {
+            markPerfTraceForSession(storedSessionId, 'paint')
+          }
+
           setCurrentCwdTransient(cachedViewState.cwd)
           // The warm cache IS this conversation's own workspace truth, so the
           // switch is already re-homed here. This claim cannot wait for
@@ -1402,6 +1545,29 @@ export function useSessionActions({
             const activateBaselineState = sessionStateByRuntimeIdRef.current.get(cachedRuntimeId) ?? cachedViewState
             const clarifyRequestIdAtActivateStart = $clarifyRequests.get()[cachedRuntimeId]?.requestId
             const connectionOpIdAtActivateStart = $connectionRequests.get()[cachedRuntimeId]?.opId
+
+            // Idle, settled warm switches have no reconnect replay barrier and
+            // no in-flight/pending turn whose final durable row could race a
+            // concurrent read, so launch the persisted transcript read in
+            // parallel with `session.activate` to eliminate one sequential WAN
+            // RTT. Unsettled turns (busy, turnLive, awaitingResponse, streamId,
+            // or a pending assistant bubble from a disconnect) keep the strict
+            // post-activate barrier so a terminal row is never missed.
+            const hasPendingLocalMessage =
+              Boolean(activateBaselineState.streamId) ||
+              Boolean(activateBaselineState.awaitingResponse) ||
+              activateBaselineState.messages.some(message => Boolean(message.pending))
+
+            const canParallelizeWarmPersistedRead =
+              shouldRefreshPersistedTranscript &&
+              !replay &&
+              !activateBaselineState.busy &&
+              !activateBaselineState.turnLive &&
+              !hasPendingLocalMessage
+
+            const earlyPersistedPromise = canParallelizeWarmPersistedRead
+              ? getLatestSessionMessages(storedSessionId, sessionRestScope).catch(() => null)
+              : null
 
             try {
               activated = await requestForSession<SessionResumeResult>('session.activate', {
@@ -1562,6 +1728,8 @@ export function useSessionActions({
               setBusy(running)
               setAwaitingResponse(running && !pendingClarify)
               syncSessionStateToView(cachedRuntimeId, activatedLivenessState)
+              bindRuntimeToSessionPerfTraces(storedSessionId, cachedRuntimeId)
+              markPerfTraceForSession(storedSessionId, 'runtime')
 
               // session.activate is the ordering barrier for reconnect recovery:
               // it atomically rebinds a running turn before returning. If the
@@ -1579,8 +1747,41 @@ export function useSessionActions({
                 storedSessionId
               })
 
+              const earlyCandidateEligible =
+                Boolean(earlyPersistedPromise) &&
+                !activated.running &&
+                !activated.inflight &&
+                !activated.queued &&
+                !busyChangedWhileActivating &&
+                (!activated.session_key || activated.session_key === storedSessionId)
+
+              const storedRevisionRaw = (stored as unknown as { revision?: unknown } | undefined)?.revision
+              const storedBaselineRevision =
+                typeof storedRevisionRaw === 'number' && Number.isFinite(storedRevisionRaw)
+                  ? storedRevisionRaw
+                  : undefined
+
               const persistedTranscriptPromise = shouldRefreshPersistedTranscript
-                ? getLatestSessionMessages(storedSessionId, sessionRestScope).catch(() => null)
+                ? earlyCandidateEligible
+                  ? earlyPersistedPromise!.then(early => {
+                      if (
+                        earlyPersistedMatchesActivation(early, activated, storedSessionId, {
+                          messageCount: stored?.message_count,
+                          revision: storedBaselineRevision
+                        })
+                      ) {
+                        return early
+                      }
+
+                      // Early pre-activation snapshot could not prove parity
+                      // with `session.activate` (a concurrent turn completed or
+                      // durable revision/count advanced) — issue a fresh
+                      // post-activation GET that bypasses in-flight coalescing.
+                      return getLatestSessionMessages(storedSessionId, sessionRestScope, { fresh: true }).catch(
+                        () => null
+                      )
+                    })
+                  : getLatestSessionMessages(storedSessionId, sessionRestScope, { fresh: true }).catch(() => null)
                 : null
 
               // The persisted REST transcript is the display authority: a live
@@ -1975,10 +2176,13 @@ export function useSessionActions({
           // The overlap reads await; skip painting if this resume went stale.
           if (isCurrentResume() && !chatMessageArraysEquivalent($messages.get(), localSnapshot)) {
             setMessages(localSnapshot)
+            markPerfTraceForSession(storedSessionId, 'paint')
           }
         }
 
         const resumed = await resumePromise
+        bindRuntimeToSessionPerfTraces(storedSessionId, resumed.session_id)
+        markPerfTraceForSession(storedSessionId, 'runtime')
 
         const reread = await rereadPageAfterResumeBarrier(resumed, prefetchedPage, storedSessionId, sessionRestScope)
 

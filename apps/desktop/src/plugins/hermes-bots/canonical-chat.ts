@@ -431,7 +431,14 @@ export function notifyBotOpenFailure(
  *  on the immutable captured owner — activation is a UI concern and never
  *  authorizes this RPC. */
 async function findExistingCanonicalChat(owner: RosterRow | string): Promise<CanonicalChatRow | null> {
-  return (await lookupCanonicalChat(owner)).row
+  const { name } = botOwner(owner)
+  const lookup = await lookupCanonicalChat(owner)
+
+  if (lookup.row?.id && !lookup.writableTipProven) {
+    throw tagBotOpenPhase(confirmRegistryError(name), 'list_canonical')
+  }
+
+  return lookup.row
 }
 
 /** A registry consultation. `row` null with `absenceProven` false means the
@@ -440,6 +447,37 @@ async function findExistingCanonicalChat(owner: RosterRow | string): Promise<Can
 interface CanonicalLookup {
   absenceProven: boolean
   row: CanonicalChatRow | null
+  /** True when the backend authoritatively proved which lineage tip is
+   *  currently writable (from `session.list`, or from a `session.info` probe
+   *  that explicitly returned `resolved_id` / `tip_session_id` /
+   *  `lineage_tip_id` / `current_session_id`). False when `session.info` only
+   *  proved the root row exists without proving the current writable tip. */
+  writableTipProven: boolean
+}
+
+interface LiveBotChatProbeResult {
+  authoritativeTipId: string | null
+  live: boolean
+  liveMessageCount?: number
+  messageCount?: number
+}
+
+function authoritativeTipFromProbe(info: unknown): string | null {
+  if (!info || typeof info !== 'object') {
+    return null
+  }
+
+  const row = info as Record<string, unknown>
+
+  for (const key of ['resolved_id', 'tip_session_id', 'lineage_tip_id', 'current_session_id'] as const) {
+    const raw = row[key]
+
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.trim()
+    }
+  }
+
+  return null
 }
 
 async function lookupCanonicalChat(owner: RosterRow | string): Promise<CanonicalLookup> {
@@ -448,7 +486,7 @@ async function lookupCanonicalChat(owner: RosterRow | string): Promise<Canonical
   const match = rows.find(row => isCanonicalBotChatHistory(row))
 
   if (match) {
-    return { absenceProven: true, row: match }
+    return { absenceProven: true, row: match, writableTipProven: true }
   }
 
   // An exact-title reply holds only the canonical row, so a NONMATCHING row
@@ -463,23 +501,44 @@ async function lookupCanonicalChat(owner: RosterRow | string): Promise<Canonical
   const legacyMatch = all.find(row => isCanonicalBotChatHistory(row))
 
   if (legacyMatch) {
-    return { absenceProven: true, row: legacyMatch }
+    return { absenceProven: true, row: legacyMatch, writableTipProven: true }
   }
 
   // A zero-row result can still be a lie: a profile backend mid-restart can
   // answer `session.list` successfully with an empty list (#98383). The
   // roster's `canonical_session` (resolved server-side by the same title) is
   // the last positive confirmation this profile HAD one, so probe that id.
-  // A live "Bot Chat" there IS the forever-chat: open it. An archived,
-  // missing or tombstoned id (title=NULL / no longer "Bot Chat") is confirmed
-  // absence and lets the caller mint (#139779). A failed probe other than
-  // not_found is a backend error, never absence.
+  // Distinguish proof of ROOT existence (prevents minting a duplicate chat!)
+  // from proof of WRITABLE TIP: if the probe explicitly resolves the current
+  // writable tip (`resolved_id` / `tip_session_id` / `lineage_tip_id` /
+  // `current_session_id`), return THAT authoritative tip with
+  // `writableTipProven: true`; if the probe only proves the root exists without
+  // tip resolution, keep `writableTipProven: false` so paint-first confirmation
+  // fails closed instead of confirming a potentially rotated stale cached hint.
   const hint = bot?.canonical_session
-  const live = hint?.id ? await probeLiveBotChat(bot, name, hint.id) : false
+  const probe = hint?.id ? await probeLiveBotChat(bot, name, hint.id) : { authoritativeTipId: null, live: false }
+
+  if (!probe.live || !hint) {
+    return {
+      absenceProven: !titleIgnored,
+      row: null,
+      writableTipProven: true
+    }
+  }
+
+  const { resolved_id: _cachedTipId, ...hintWithoutStaleTip } = hint
 
   return {
     absenceProven: !titleIgnored,
-    row: live && hint ? { ...hint, title: hint.title || CANONICAL_CHAT_TITLE } : null
+    row: {
+      ...hintWithoutStaleTip,
+      id: hint.id,
+      ...(probe.authoritativeTipId ? { resolved_id: probe.authoritativeTipId } : {}),
+      ...(probe.messageCount !== undefined ? { message_count: probe.messageCount } : {}),
+      ...(probe.liveMessageCount !== undefined ? { live_message_count: probe.liveMessageCount } : {}),
+      title: hint.title || CANONICAL_CHAT_TITLE
+    },
+    writableTipProven: Boolean(probe.authoritativeTipId)
   }
 }
 
@@ -556,16 +615,38 @@ async function listProfileSessions(
   }
 }
 
-/** Does `sessionId` name a live "Bot Chat" on the bot's source? A missing id
- *  is a definitive no; any other probe failure throws. */
-async function probeLiveBotChat(bot: null | RosterRow, name: string, sessionId: string): Promise<boolean> {
+/** Does `sessionId` name a live "Bot Chat" on the bot's source, and did the
+ *  backend also prove its current writable lineage tip? A missing id is a
+ *  definitive no; any other probe failure throws. */
+async function probeLiveBotChat(
+  bot: null | RosterRow,
+  name: string,
+  sessionId: string
+): Promise<LiveBotChatProbeResult> {
   try {
-    const info = await requestForBot(bot, 'session.info', { session_id: sessionId }, { spawnPriority: 'foreground' })
+    const info = await requestForBot<Record<string, unknown>>(
+      bot,
+      'session.info',
+      { session_id: sessionId },
+      { spawnPriority: 'foreground' }
+    )
 
-    return isLiveHiddenBotChatProbe(info)
+    if (!isLiveHiddenBotChatProbe(info)) {
+      return { authoritativeTipId: null, live: false }
+    }
+
+    const messageCount = typeof info?.message_count === 'number' ? info.message_count : undefined
+    const liveMessageCount = typeof info?.live_message_count === 'number' ? info.live_message_count : undefined
+
+    return {
+      authoritativeTipId: authoritativeTipFromProbe(info),
+      live: true,
+      ...(messageCount !== undefined ? { messageCount } : {}),
+      ...(liveMessageCount !== undefined ? { liveMessageCount } : {})
+    }
   } catch (error) {
     if (isMissingSessionError(error)) {
-      return false
+      return { authoritativeTipId: null, live: false }
     }
 
     throw tagBotOpenPhase(confirmRegistryError(name), 'list_canonical')
@@ -578,6 +659,9 @@ function titleHolder(error: unknown): string {
 }
 
 interface CreateCanonicalChatOptions {
+  /** Called with any registry-discovered session/tip id BEFORE focusing it so a
+   *  click navigation guard never mistakes its own redirect for supersession. */
+  allowSessionId?: ((id: null | string | undefined) => void) | null
   /** How to open a row that turns out to EXIST (see OpenStoredBotChatOptions.intent);
    *  a freshly minted chat always lands in main. */
   intent?: BotChatOpenIntent
@@ -586,6 +670,9 @@ interface CreateCanonicalChatOptions {
 }
 
 interface OpenCanonicalChatOptions {
+  /** Called with any registry-discovered session/tip id BEFORE focusing it so a
+   *  click navigation guard never mistakes its own redirect for supersession. */
+  allowSessionId?: ((id: null | string | undefined) => void) | null
   /** Re-resolve and REFRESH the open chat without any navigation: the wake
    *  was triggered by a background event (session.reclaimed, roster
    *  activity), and a background event must never take the route or the
@@ -635,8 +722,16 @@ async function findTitleWinner(
 
   const holder = titleHolder(conflict)
 
-  if (holder && (await probeLiveBotChat(bot, name, holder))) {
-    return { id: holder, title: CANONICAL_CHAT_TITLE }
+  if (holder) {
+    const probe = await probeLiveBotChat(bot, name, holder)
+
+    if (probe.live) {
+      return {
+        id: holder,
+        ...(probe.authoritativeTipId ? { resolved_id: probe.authoritativeTipId } : {}),
+        title: CANONICAL_CHAT_TITLE
+      }
+    }
   }
 
   throw tagBotOpenPhase(confirmRegistryError(name), 'list_canonical')
@@ -717,7 +812,7 @@ export async function createCanonicalChat(
 
 function ensureCanonicalChat(
   owner: RosterRow | string,
-  { intent = 'in-place', kickoff = false, openingStillCurrent = null }: CreateCanonicalChatOptions = {}
+  { allowSessionId = null, intent = 'in-place', kickoff = false, openingStillCurrent = null }: CreateCanonicalChatOptions = {}
 ): Promise<CanonicalChatOpen | null> {
   const { bot, name, key, route } = botOwner(owner)
   const inflight = canonicalCreations.get(key)
@@ -725,8 +820,10 @@ function ensureCanonicalChat(
   // Every open of a just-minted row is the same call — adopting a concurrent
   // flight's result, the retry after a failed eager title, the retry after the
   // compat kickoff. Only WHEN differs, so WHAT lives in one place.
-  const openFreshCanonical = (sid: string) =>
-    host.openSession!(sid, {
+  const openFreshCanonical = (sid: string) => {
+    allowSessionId?.(sid)
+
+    return host.openSession!(sid, {
       ...(route
         ? {
             route
@@ -739,6 +836,7 @@ function ensureCanonicalChat(
       workspaceOwnerKey: botWorkspaceOwnerKey(bot),
       tabTitle: CANONICAL_CHAT_TITLE
     })
+  }
 
   if (inflight) {
     if (!openingStillCurrent) {
@@ -747,6 +845,8 @@ function ensureCanonicalChat(
 
     return inflight.run!.then(async opened => {
       if (opened && openingStillCurrent() && typeof host.openSession === 'function') {
+        allowSessionId?.(opened.registryId)
+        allowSessionId?.(opened.openedId)
         await openFreshCanonical(opened.openedId)
       }
 
@@ -770,6 +870,8 @@ function ensureCanonicalChat(
     const openedId = String(row.resolved_id || row.id)
 
     if (typeof host.openSession === 'function' && canNavigate()) {
+      allowSessionId?.(String(row.id))
+      allowSessionId?.(openedId)
       await openStoredBotChat(owner, openedId, row, { intent })
     }
 
@@ -782,6 +884,10 @@ function ensureCanonicalChat(
     const lookup = await lookupCanonicalChat(owner)
 
     if (lookup.row?.id) {
+      if (!lookup.writableTipProven) {
+        throw tagBotOpenPhase(confirmRegistryError(name), 'list_canonical')
+      }
+
       return adopt({ ...lookup.row, id: lookup.row.id })
     }
 
@@ -950,6 +1056,123 @@ async function mountFreshCanonical(
   }
 }
 
+/** Paint a cached owner+lineage-scoped canonical preview immediately without
+ *  blocking on `session.list` or hydration. Display-only until the parallel
+ *  registry check in `resolveCanonicalChatAfterPaint` confirms the identity
+ *  (submits are held by `host.holdSubmitsUntilConfirmed` until then). */
+export async function paintCachedCanonicalChat(
+  owner: RosterRow,
+  canonical: CanonicalSession & { id: string },
+  { intent = 'in-place' }: { intent?: BotChatOpenIntent } = {}
+): Promise<string> {
+  if (typeof host.openSession !== 'function') {
+    throw tagBotOpenPhase(new Error('This Hermes Desktop version cannot open stored sessions'), 'open_session')
+  }
+
+  const { bot, name, route } = botOwner(owner)
+  const ownerKey = botWorkspaceOwnerKey(bot)
+  const paintedId = String(canonical.resolved_id || canonical.id)
+  const canonicalIds = [...new Set([canonical.id, paintedId].filter(Boolean).map(String))]
+  host.focusOpenWorkspaceSession?.(ownerKey, isStaleBotChatTile(canonicalIds), [])
+
+  try {
+    await host.openSession(paintedId, {
+      ...(route ? { route } : {}),
+      awaitHydration: false,
+      expectHistory: false,
+      forceResume: false,
+      intent,
+      keepAllProfilesScope: true,
+      profile: name,
+      provisional: true,
+      tabTitle: CANONICAL_CHAT_TITLE,
+      workspaceMode: 'bots',
+      workspaceOwnerKey: ownerKey
+    })
+  } catch (error) {
+    throw tagBotOpenPhase(error, 'open_session')
+  }
+
+  return paintedId
+}
+
+/** Authoritative retry open used when a provisional paint-first preview failed
+ *  to open (`paintCachedCanonicalChat` threw) even though the canonical
+ *  registry confirmed the same session id. */
+export async function openConfirmedCanonicalChat(
+  owner: RosterRow,
+  sessionId: string,
+  summary: CanonicalChatRow | null | undefined,
+  { intent = 'in-place' }: { intent?: BotChatOpenIntent } = {}
+): Promise<void> {
+  await openStoredBotChat(owner, sessionId, summary ?? { id: sessionId, title: CANONICAL_CHAT_TITLE }, { intent })
+}
+
+export interface CanonicalChatValidationResult extends CanonicalChatOpen {
+  /** True when the authoritative registry pointed to a newer lineage tip (or a
+   *  newly adopted/minted row) different from the preview painted on click. */
+  redirected: boolean
+  /** Confirmed canonical registry row (for retrying open if provisional paint errored). */
+  summary?: CanonicalChatRow | null
+}
+
+/** Authoritative registry consultation paired with `paintCachedCanonicalChat`.
+ *  Runs in parallel with the provisional paint:
+ *   - same tip authoritatively proven -> returns `{ redirected: false }`;
+ *   - newer lineage tip authoritatively proven -> discards stale tile,
+ *     navigates to the confirmed tip (only while `openingStillCurrent()`), and
+ *     returns `{ redirected: true }` so held submits replay cleanly;
+ *   - root probe without authoritative tip proof -> FAILS CLOSED (never
+ *     confirms a stale cached hint when rotation cannot be ruled out);
+ *   - confirmed absence -> delegates to `ensureCanonicalChat` to mint/adopt. */
+export async function resolveCanonicalChatAfterPaint(
+  owner: RosterRow,
+  paintedId: string,
+  { allowSessionId = null, intent = 'in-place', openingStillCurrent = null }: OpenCanonicalChatOptions = {}
+): Promise<CanonicalChatValidationResult | null> {
+  const { name } = botOwner(owner)
+  const lookup = await lookupCanonicalChat(owner)
+
+  if (openingStillCurrent && !openingStillCurrent()) {
+    return null
+  }
+
+  if (lookup.row?.id) {
+    if (!lookup.writableTipProven) {
+      throw tagBotOpenPhase(confirmRegistryError(name), 'list_canonical')
+    }
+
+    const openedId = String(lookup.row.resolved_id || lookup.row.id)
+    const registryId = String(lookup.row.id)
+
+    if (openedId !== paintedId) {
+      if (openingStillCurrent && !openingStillCurrent()) {
+        return null
+      }
+
+      allowSessionId?.(registryId)
+      allowSessionId?.(openedId)
+      await openStoredBotChat(owner, openedId, lookup.row, { intent })
+
+      return { openedId, redirected: true, registryId, summary: lookup.row }
+    }
+
+    return { openedId, redirected: false, registryId, summary: lookup.row }
+  }
+
+  const created = await ensureCanonicalChat(owner, { allowSessionId, intent, openingStillCurrent })
+
+  if (!created) {
+    return null
+  }
+
+  return {
+    openedId: created.openedId,
+    redirected: created.openedId !== paintedId,
+    registryId: created.registryId
+  }
+}
+
 /** Open the bot's ONE forever chat and return the opened registry id.
  *
  *  The whole resolution is one registry consultation ON THE BOT'S OWN
@@ -960,9 +1183,19 @@ async function mountFreshCanonical(
  *  bot's chat opens without re-homing Desktop's chrome. */
 export async function openBotCanonicalChat(
   owner: RosterRow | string,
-  { background = false, openingStillCurrent = null, intent = 'in-place' }: OpenCanonicalChatOptions = {}
+  { allowSessionId = null, background = false, openingStillCurrent = null, intent = 'in-place' }: OpenCanonicalChatOptions = {}
 ): Promise<CanonicalChatOpen | null> {
-  const existing = await findExistingCanonicalChat(owner)
+  const { name } = botOwner(owner)
+  const lookup = await lookupCanonicalChat(owner)
+  const existing = lookup.row
+
+  if (existing?.id && !lookup.writableTipProven) {
+    if (background) {
+      return null
+    }
+
+    throw tagBotOpenPhase(confirmRegistryError(name), 'list_canonical')
+  }
 
   if (existing?.id && typeof host.openSession === 'function') {
     if (openingStillCurrent && !openingStillCurrent()) {
@@ -970,6 +1203,8 @@ export async function openBotCanonicalChat(
     }
 
     const openedId = existing.resolved_id || existing.id
+    allowSessionId?.(String(existing.id))
+    allowSessionId?.(String(openedId))
     await openStoredBotChat(owner, openedId, existing, { background, intent })
 
     // Both identities matter downstream: the durable registry row names the
@@ -992,7 +1227,7 @@ export async function openBotCanonicalChat(
   // A row that turns up during creation (a racing writer, a title conflict)
   // is an existing chat: it keeps the caller's tab intent and reports the
   // tip it actually opened.
-  return ensureCanonicalChat(owner, { intent, openingStillCurrent })
+  return ensureCanonicalChat(owner, { allowSessionId, intent, openingStillCurrent })
 }
 
 export async function prepareBotSource(bot: RosterRow) {

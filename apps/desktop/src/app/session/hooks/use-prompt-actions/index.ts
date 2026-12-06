@@ -18,6 +18,7 @@ import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
 import {
   $composerAttachments,
   type ComposerAttachment,
+  migrateSessionDraft,
   patchMainComposerAttachmentOccurrence,
   setComposerAttachmentUploadState,
   updateComposerAttachment
@@ -41,7 +42,18 @@ import {
   setMessages,
   setTurnStartedAt
 } from '@/store/session'
-import { $sessionStates, isLiveTurnAwaitingEvents, isSessionRemote } from '@/store/session-states'
+import {
+  awaitSessionOpenConfirmation,
+  hasSessionOpenConfirmationHold,
+  peekSessionOpenConfirmation
+} from '@/store/session-open-confirmation'
+import { confirmationScopeFromOwner, waitForSteerConfirmation } from '@/store/session-open-confirmation-scope'
+import {
+  $sessionStates,
+  isLiveTurnAwaitingEvents,
+  isSessionRemote,
+  storedSessionIdForRuntimeId
+} from '@/store/session-states'
 import { flushStreamDeltas } from '@/store/stream-delta-flush'
 import { runGatewayRestart } from '@/store/system-actions'
 import { clearSessionTodos } from '@/store/todos'
@@ -578,6 +590,33 @@ export function usePromptActions({
   // image.attach_bytes.
   const eagerlyUploadAttachment = useCallback(
     async (sessionId: string, attachment: ComposerAttachment) => {
+      const storedSessionId =
+        storedSessionIdForRuntimeId(sessionId) ?? selectedStoredSessionIdRef.current ?? getRoutedStoredSessionId()
+      const destination = captureSubmissionDestination(storedSessionId ?? sessionId, requestGateway)
+      const holdScope = confirmationScopeFromOwner(destination.owner)
+
+      // Gate pre-Enter file-drop uploads on the scoped confirmation hold so
+      // dropped files NEVER upload to an unconfirmed, failed, or rotated session.
+      if (storedSessionId && hasSessionOpenConfirmationHold(storedSessionId, holdScope)) {
+        const verdict = await awaitSessionOpenConfirmation(storedSessionId, holdScope)
+
+        if (!verdict || verdict.status !== 'confirmed') {
+          return
+        }
+
+        if (hasSessionOpenConfirmationHold(storedSessionId, holdScope)) {
+          return
+        }
+
+        // Session switched or chip removed while awaiting confirmation: abort upload.
+        if (
+          activeSessionIdRef.current !== sessionId ||
+          !$composerAttachments.get().some(item => item.id === attachment.id)
+        ) {
+          return
+        }
+      }
+
       const remote = isSessionRemote(sessionId)
 
       setComposerAttachmentUploadState(attachment.id, 'uploading')
@@ -589,8 +628,9 @@ export function usePromptActions({
           await uploadComposerAttachment(attachment, {
             backendCwd: $currentCwd.get(),
             remote,
-            requestGateway,
+            requestGateway: destination.requestGateway,
             sessionId,
+            storedSessionId,
             terminalBackend: $terminalBackend.get()
           })
         )
@@ -602,13 +642,25 @@ export function usePromptActions({
         notifyError(err, copy.dropFiles)
       }
     },
-    [copy.dropFiles, requestGateway]
+    [activeSessionIdRef, copy.dropFiles, getRoutedStoredSessionId, requestGateway, selectedStoredSessionIdRef]
   )
 
   const composerAttachments = useStore($composerAttachments)
 
   useEffect(() => {
     if (!activeSessionId) {
+      return
+    }
+
+    const storedSessionId =
+      storedSessionIdForRuntimeId(activeSessionId) ?? selectedStoredSessionIdRef.current ?? getRoutedStoredSessionId()
+    const destination = captureSubmissionDestination(storedSessionId ?? activeSessionId, requestGateway)
+    const holdScope = confirmationScopeFromOwner(destination.owner)
+    const holdState = storedSessionId ? peekSessionOpenConfirmation(storedSessionId, holdScope) : null
+
+    // If a failed or redirected confirmation hold is already latched, refuse
+    // eager file-drop uploads fail-closed without spawning an upload task.
+    if (holdState && holdState !== 'pending' && holdState.status !== 'confirmed') {
       return
     }
 
@@ -630,7 +682,7 @@ export function usePromptActions({
 
       eagerUploadInFlight.current.set(attachment.id, task)
     }
-  }, [activeSessionId, composerAttachments, eagerlyUploadAttachment])
+  }, [activeSessionId, composerAttachments, eagerlyUploadAttachment, getRoutedStoredSessionId, requestGateway, selectedStoredSessionIdRef])
 
   const submitPromptText = useSubmitPrompt({
     activeSessionIdRef,
@@ -957,6 +1009,43 @@ export function usePromptActions({
         return false
       }
 
+      // Enforce the exact same scoped confirmation hold policy at the steering
+      // write boundary: never send `session.steer` / `session.redirect` to an
+      // unconfirmed preview or stale rotated tip. Fail closed on failure OR
+      // redirect so the composer preserves the user's input.
+      const holdScope = confirmationScopeFromOwner(target.owner)
+
+      if (target.storedSessionId && hasSessionOpenConfirmationHold(target.storedSessionId, holdScope)) {
+        const gate = await waitForSteerConfirmation(target.storedSessionId, holdScope)
+
+        if (!gate.allowed) {
+          if (gate.status === 'redirected' && gate.redirectedTo) {
+            migrateSessionDraft(target.storedSessionId, gate.redirectedTo)
+          } else {
+            notify({ kind: 'info', message: gate.reason || copy.promptFailed })
+          }
+
+          return false
+        }
+
+        const revalidated = captureSteeringSession({
+          activeSessionIdRef,
+          selectedStoredSessionIdRef,
+          runtimeIdByStoredSessionIdRef,
+          getRoutedStoredSessionId,
+          requestGateway,
+          updateSessionState
+        })
+
+        if (
+          !revalidated ||
+          revalidated.sessionId !== target.sessionId ||
+          revalidated.storedSessionId !== target.storedSessionId
+        ) {
+          return false
+        }
+      }
+
       // #105176: a steer reaches here on the composer's own busy belief, and
       // the composer keeps that belief one effect tick past the busy→false
       // settle. When it lags, the turn has already ended: redirecting would
@@ -1103,6 +1192,33 @@ export function usePromptActions({
 
       if (!text || !target) {
         return false
+      }
+
+      const holdScope = confirmationScopeFromOwner(target.owner)
+
+      if (target.storedSessionId && hasSessionOpenConfirmationHold(target.storedSessionId, holdScope)) {
+        const gate = await waitForSteerConfirmation(target.storedSessionId, holdScope)
+
+        if (!gate.allowed) {
+          return false
+        }
+
+        const revalidated = captureSteeringSession({
+          activeSessionIdRef,
+          selectedStoredSessionIdRef,
+          runtimeIdByStoredSessionIdRef,
+          getRoutedStoredSessionId,
+          requestGateway,
+          updateSessionState
+        })
+
+        if (
+          !revalidated ||
+          revalidated.sessionId !== target.sessionId ||
+          revalidated.storedSessionId !== target.storedSessionId
+        ) {
+          return false
+        }
       }
 
       const send = async (id: string): Promise<boolean> => {

@@ -1,3 +1,5 @@
+import crypto from 'node:crypto'
+
 interface SessionListResponse {
   sessions: unknown[]
   total: number
@@ -392,6 +394,180 @@ export async function fetchPrimaryProfileSessions(
       errors: [{ profile, error: error instanceof Error ? error.message : String(error) }]
     }
   }
+}
+
+/** Canonical endpoint + auth equivalence key for a backend descriptor so
+ *  `canPassthroughBatchedSidebarRequest` only approves passthrough when the
+ *  pooled source's actual endpoint and auth match the effective primary. */
+export function sidebarBackendEndpointKey(descriptor: unknown): string | null {
+  if (!descriptor || typeof descriptor !== 'object') {
+    return null
+  }
+
+  const d = descriptor as Record<string, unknown>
+  const rawUrl = String(d.baseUrl ?? d.url ?? '')
+    .trim()
+    .replace(/\/+$/, '')
+  const host = String(d.host ?? '').trim()
+  const org = String(d.org ?? '').trim()
+  const name = String(d.name ?? '').trim()
+
+  if (!rawUrl && !host && !org) {
+    return null
+  }
+
+  const hashPart = (value: unknown): string => {
+    if (value === undefined || value === null || value === '') {
+      return ''
+    }
+
+    const serialized =
+      typeof value === 'string'
+        ? value
+        : JSON.stringify(
+            value,
+            (_key, v) =>
+              v && typeof v === 'object' && !Array.isArray(v)
+                ? Object.keys(v)
+                    .sort()
+                    .reduce<Record<string, unknown>>((acc, k) => {
+                      acc[k] = (v as Record<string, unknown>)[k]
+
+                      return acc
+                    }, {})
+                : v
+          )
+
+    return crypto.createHash('sha256').update(serialized).digest('hex').slice(0, 16)
+  }
+
+  return JSON.stringify([
+    String(d.mode ?? '').trim(),
+    String(d.authMode ?? '').trim(),
+    rawUrl,
+    host,
+    d.port ?? '',
+    String(d.user ?? '').trim(),
+    org,
+    name,
+    hashPart(d.token),
+    hashPart(d.headers)
+  ])
+}
+
+/**
+ * True when `GET /api/profiles/sessions/sidebar` can pass straight through as
+ * ONE batched request to a single backend instead of un-batching into three
+ * separate `/api/profiles/sessions` calls (recents, cron, messaging).
+ *
+ * Returns `true` ONLY when:
+ *   - there are no per-profile remote overrides (`remoteProfiles.length === 0`), AND
+ *   - either there are no pooled registry sources to merge (`registrySources.length === 0`), OR
+ *   - `globalRemote` is true, there is exactly ONE registry source with ONE
+ *     shared multi-profile backend (`kind === 'remote' || kind === 'cloud'` and
+ *     `profileLabel == null`), install IDs do NOT disagree, AND the source is
+ *     proven equivalent to the EFFECTIVE primary endpoint, auth, and served
+ *     profile scope (never returning `true` when pinning an all-profiles
+ *     sidebar to source B while the effective primary is source A).
+ */
+export function canPassthroughBatchedSidebarRequest({
+  effectivePrimaryConnectionId,
+  effectivePrimaryEndpointKey,
+  globalRemote,
+  isAllProfiles = true,
+  primaryBackendId,
+  primaryConnectionId,
+  registryConnectionId,
+  registrySources,
+  remoteProfiles
+}: {
+  effectivePrimaryConnectionId?: null | string
+  effectivePrimaryEndpointKey?: null | string
+  globalRemote: boolean
+  isAllProfiles?: boolean
+  primaryBackendId?: null | string
+  primaryConnectionId?: null | string
+  registryConnectionId?: null | string
+  registrySources: readonly RegistrySessionSource[]
+  remoteProfiles: readonly string[]
+}): boolean {
+  if (remoteProfiles.length > 0) {
+    return false
+  }
+
+  if (registrySources.length === 0) {
+    return true
+  }
+
+  if (!globalRemote || registrySources.length !== 1) {
+    return false
+  }
+
+  const [only] = registrySources
+
+  if ((only.backends?.length ?? 0) !== 1) {
+    return false
+  }
+
+  // Served-profile scope equivalence: only a shared multi-profile remote/cloud
+  // host (`profileLabel == null`) serves the entire all-profiles sidebar scope
+  // natively via `/api/profiles/sessions/sidebar`. Local and SSH backends are
+  // per-profile or distinct endpoints and must fan out.
+  if (only.kind !== 'remote' && only.kind !== 'cloud') {
+    return false
+  }
+
+  if (only.backends[0]?.profileLabel != null) {
+    return false
+  }
+
+  // Install-ID disagreement ALWAYS rejects passthrough — never let a
+  // connectionId string match override disagreeing gateway install IDs.
+  const pBid = String(primaryBackendId ?? '').trim()
+  const sBid = String(only.backendId ?? '').trim()
+
+  if (pBid && sBid && pBid !== sBid) {
+    return false
+  }
+
+  // When effective primary endpoint+auth identity is provided, require exact
+  // endpoint+auth equivalence with `only.backends[0].descriptor`.
+  if (effectivePrimaryEndpointKey !== undefined) {
+    const sourceKey = sidebarBackendEndpointKey(only.backends[0]?.descriptor)
+
+    if (!effectivePrimaryEndpointKey || !sourceKey || effectivePrimaryEndpointKey !== sourceKey) {
+      return false
+    }
+  }
+
+  const effectivePrimaryConn = String(effectivePrimaryConnectionId ?? primaryConnectionId ?? '').trim()
+  const pinned = String(registryConnectionId ?? '').trim()
+
+  if (pinned) {
+    if (only.connectionId !== pinned) {
+      return false
+    }
+
+    // Pinning an all-profiles sidebar to source B while effective primary is A
+    // MUST NOT pass through (or A's sessions would be dropped!).
+    if (isAllProfiles) {
+      if (effectivePrimaryConn && pinned !== effectivePrimaryConn) {
+        return false
+      }
+
+      const provenByInstallId = Boolean(pBid && sBid && pBid === sBid)
+      const provenByEffectiveConn = Boolean(effectivePrimaryConn && only.connectionId === effectivePrimaryConn)
+
+      return provenByInstallId || provenByEffectiveConn
+    }
+
+    return true
+  }
+
+  const provenByInstallId = Boolean(pBid && sBid && pBid === sBid)
+  const provenByEffectiveConn = Boolean(effectivePrimaryConn && only.connectionId === effectivePrimaryConn)
+
+  return provenByInstallId || provenByEffectiveConn
 }
 
 /** Reassemble the batched sidebar response from its three per-slice reads,
@@ -805,7 +981,8 @@ export function uncoveredRegistryConnections(
 
 /** An all-profiles session answer that read no saved gateway itself (the local fast path, a pinned
  *  gateway's own route) names the saved gateways it did not read, besides the pinned one; an answer
- *  that already names them, any other request, and a machine with none saved are left untouched. */
+ *  that already names them, any single named-profile slice, and a machine with none saved are left
+ *  untouched. */
 export function withUncoveredConnections(
   request: { method?: string; path?: string } | undefined,
   response: unknown,
@@ -814,21 +991,57 @@ export function withUncoveredConnections(
 ): unknown {
   const others = uncoveredRegistryConnections(saved, new Set())
 
-  if (!others.length || !isAllProfilesSessionListRequest(request?.method, request?.path) || !response || typeof response !== 'object') {
+  if (!others.length || !response || typeof response !== 'object') {
     return response
   }
 
-  // A pinned gateway that is the only one saved still names its coverage (an empty list), so the
-  // renderer records the rows it just answered with.
+  if ((request?.method || 'GET').toUpperCase() !== 'GET' || !request?.path) {
+    return response
+  }
+
+  let url: URL
+
+  try {
+    url = new URL(request.path, 'http://desktop.local')
+  } catch {
+    return response
+  }
+
   const uncovered = others.filter(id => id !== pinned)
-
   const answer = response as Record<string, { uncovered_connections?: string[] } | undefined>
-  const slices = 'recents' in answer ? [answer.recents, answer.cron, answer.messaging] : [answer]
 
-  for (const slice of slices) {
-    if (slice && typeof slice === 'object' && slice.uncovered_connections === undefined) {
-      slice.uncovered_connections = uncovered
+  if (url.pathname === '/api/profiles/sessions') {
+    if ((url.searchParams.get('profile') || 'all').trim() !== 'all') {
+      return response
     }
+
+    if (answer.uncovered_connections === undefined) {
+      ;(answer as { uncovered_connections?: string[] }).uncovered_connections = uncovered
+    }
+
+    return response
+  }
+
+  if (url.pathname === '/api/profiles/sessions/sidebar') {
+    // Attach connection-wide `uncovered_connections` ONLY to slices requesting
+    // `all` profiles — NEVER to a single named-profile slice!
+    const recentsProfile = (url.searchParams.get('recents_profile') || 'all').trim() || 'all'
+    const cronProfile = (url.searchParams.get('cron_profile') || recentsProfile).trim() || 'all'
+    const messagingProfile = (url.searchParams.get('messaging_profile') || recentsProfile).trim() || 'all'
+
+    const targeted: Array<[{ uncovered_connections?: string[] } | undefined, string]> = [
+      [answer.recents, recentsProfile],
+      [answer.cron, cronProfile],
+      [answer.messaging, messagingProfile]
+    ]
+
+    for (const [slice, requestedProfile] of targeted) {
+      if (requestedProfile === 'all' && slice && typeof slice === 'object' && slice.uncovered_connections === undefined) {
+        slice.uncovered_connections = uncovered
+      }
+    }
+
+    return response
   }
 
   return response

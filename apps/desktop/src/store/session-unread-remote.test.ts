@@ -89,6 +89,22 @@ describe('clearUnreadOnOpen', () => {
     expect(patch).toHaveBeenCalledWith('a', false, { connectionId: 'machine-b', profile: 'agent-a' })
   })
 
+  it('scopes unread PATCH to exact (connectionId, profile) owner: listed A/X and hidden B/X -> confirming B/X PATCHes B/X only, never A/X', async () => {
+    // Listed A/X sits in `$sessions` with unread: true; hidden B/X is absent from `$sessions`.
+    $sessions.set([row('shared-x', { connection_id: 'gw-A', profile: 'neo', unread: true })])
+
+    await clearUnreadOnOpen(
+      'shared-x',
+      { connectionId: 'gw-B', profile: 'neo' },
+      { allowUnlisted: true }
+    )
+
+    expect(patch).toHaveBeenCalledTimes(1)
+    expect(patch).toHaveBeenCalledWith('shared-x', false, { connectionId: 'gw-B', profile: 'neo' })
+    // Listed A/X was NEVER mutated or PATCHed!
+    expect($sessions.get().find(s => s.id === 'shared-x' && s.connection_id === 'gw-A')?.unread).toBe(true)
+  })
+
   it('swallows a failed PATCH (the next honest refresh heals the dot)', async () => {
     $sessions.set([row('a', { unread: true })])
     patch.mockImplementationOnce(() => Promise.reject(new Error('offline')))
