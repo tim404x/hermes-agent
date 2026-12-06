@@ -237,16 +237,17 @@ def default_profile_env(monkeypatch):
 
 
 class _FakeCtx:
-    """Minimal ``ctx`` capturing ``register_platform``'s kwargs."""
+    """Minimal ``ctx`` capturing ``register_platform``'s kwargs and registered hooks."""
 
     def __init__(self):
         self.platform_kwargs = None
+        self.hooks = []
 
     def register_platform(self, **kwargs):
         self.platform_kwargs = kwargs
 
-    def register_hook(self, *args, **kwargs):
-        pass
+    def register_hook(self, hook_name, callback, **kwargs):
+        self.hooks.append((hook_name, callback))
 
 
 class TestMultiplexProfileScope:
@@ -296,3 +297,130 @@ class TestMultiplexProfileScope:
             assert "--profile default-profile-slug" in ctx.platform_kwargs["platform_hint"]
         finally:
             set_multiplex_active(False)
+
+    def test_register_gates_hot_path_hooks_on_raft_profile(self, monkeypatch, tmp_path):
+        """When Raft is completely unconfigured, register() keeps platform discovery intact
+        while registering zero hot-path hooks; when RAFT_PROFILE is set, all 7 hooks register."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("RAFT_PROFILE", raising=False)
+        monkeypatch.delenv("RAFT_BRIDGE_TOKEN", raising=False)
+        ctx_unset = _FakeCtx()
+        register(ctx_unset)
+        assert ctx_unset.platform_kwargs is not None
+        assert ctx_unset.platform_kwargs["name"] == "raft"
+        assert ctx_unset.hooks == []
+
+        monkeypatch.setenv("RAFT_PROFILE", "active-raft-slug")
+        ctx_set = _FakeCtx()
+        register(ctx_set)
+        assert ctx_set.platform_kwargs is not None
+        assert ctx_set.platform_kwargs["name"] == "raft"
+        assert [name for name, _ in ctx_set.hooks] == [
+            "on_session_start",
+            "pre_llm_call",
+            "pre_tool_call",
+            "post_tool_call",
+            "post_llm_call",
+            "on_session_end",
+            "on_session_finalize",
+        ]
+
+    @pytest.mark.parametrize(
+        "config_yaml",
+        [
+            "platforms:\n  raft:\n    enabled: true\n",
+            "platforms:\n  raft:\n    extra:\n      enabled: true\n",
+            "platforms:\n  raft:\n    bridge_token: wake-secret\n",
+            "platforms:\n  raft:\n    extra:\n      bridge_token: wake-secret\n",
+        ],
+    )
+    def test_register_hooks_for_wake_only_config_without_raft_profile(
+        self, monkeypatch, tmp_path, config_yaml
+    ):
+        """Wake-only Raft enabled via config.yaml (enabled / extra.enabled / bridge_token)
+        registers all 7 hooks even when RAFT_PROFILE is unset."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("RAFT_PROFILE", raising=False)
+        monkeypatch.delenv("RAFT_BRIDGE_TOKEN", raising=False)
+        (tmp_path / "config.yaml").write_text(config_yaml, encoding="utf-8")
+
+        ctx = _FakeCtx()
+        register(ctx)
+        assert ctx.platform_kwargs is not None
+        assert len(ctx.hooks) == 7
+
+    def test_register_skips_hooks_when_raft_explicitly_disabled_in_config(self, monkeypatch, tmp_path):
+        """Explicit platforms.raft.enabled: false keeps zero hooks registered even if bridge_token is set."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("RAFT_PROFILE", raising=False)
+        monkeypatch.delenv("RAFT_BRIDGE_TOKEN", raising=False)
+        (tmp_path / "config.yaml").write_text(
+            "platforms:\n  raft:\n    enabled: false\n    extra:\n      bridge_token: stale\n",
+            encoding="utf-8",
+        )
+
+        ctx = _FakeCtx()
+        register(ctx)
+        assert ctx.hooks == []
+
+    @pytest.mark.asyncio
+    async def test_connect_dynamically_registers_hooks_idempotently(self, monkeypatch, tmp_path):
+        """If Raft was unconfigured at register(ctx) time (0 hooks), calling RaftAdapter.connect()
+        later registers all 7 hooks dynamically and idempotently on the active PluginManager."""
+        from hermes_cli.plugins import _reset_plugin_managers_for_tests, get_plugin_manager
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.delenv("RAFT_PROFILE", raising=False)
+        monkeypatch.delenv("RAFT_BRIDGE_TOKEN", raising=False)
+        _reset_plugin_managers_for_tests()
+        try:
+            manager = get_plugin_manager()
+            # Simulate initial register() with Raft unconfigured -> 0 hooks.
+            ctx = _FakeCtx()
+            register(ctx)
+            assert ctx.hooks == []
+            assert not manager.has_hook("on_session_start")
+
+            adapter = _make_adapter()
+            monkeypatch.setattr(adapter, "_spawn_bridge", lambda _port: None)
+            monkeypatch.setattr(adapter, "_wire_plugin_handlers", lambda _native: None)
+            try:
+                assert await adapter.connect() is True
+                expected_hooks = [
+                    "on_session_start",
+                    "pre_llm_call",
+                    "pre_tool_call",
+                    "post_tool_call",
+                    "post_llm_call",
+                    "on_session_end",
+                    "on_session_finalize",
+                ]
+                for hook_name in expected_hooks:
+                    assert len(manager._hooks.get(hook_name, [])) == 1
+
+                # Re-running connect() must stay idempotent (no duplicate hook callbacks).
+                await adapter.disconnect()
+                assert await adapter.connect() is True
+                for hook_name in expected_hooks:
+                    assert len(manager._hooks.get(hook_name, [])) == 1
+            finally:
+                await adapter.disconnect()
+
+            # Also verify ledger-tracked registration when platforms/raft is loaded via PluginManager.
+            from hermes_cli.plugins import LoadedPlugin, PluginManifest
+            manager.unload()
+            manifest = PluginManifest(name="raft-platform", key="platforms/raft", kind="platform")
+            manager._plugins["platforms/raft"] = LoadedPlugin(manifest=manifest, module=None, enabled=True)
+            adapter2 = _make_adapter()
+            monkeypatch.setattr(adapter2, "_spawn_bridge", lambda _port: None)
+            monkeypatch.setattr(adapter2, "_wire_plugin_handlers", lambda _native: None)
+            try:
+                assert await adapter2.connect() is True
+                assert len(manager._hooks.get("on_session_start", [])) == 1
+                assert len(manager._ownership_ledger.get("platforms/raft", [])) == 7
+                manager.unload("platforms/raft")
+                assert not manager.has_hook("on_session_start")
+            finally:
+                await adapter2.disconnect()
+        finally:
+            _reset_plugin_managers_for_tests()

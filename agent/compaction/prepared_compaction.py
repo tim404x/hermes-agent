@@ -72,7 +72,7 @@ logger = logging.getLogger(__name__)
 
 # Start a pass once the real prompt count is within this fraction of the
 # compaction trigger (a band below ``threshold_tokens``).
-PREPARE_BAND_RATIO = 0.12
+PREPARE_BAND_RATIO = 0.25
 # Minimum pause after a failed pass (the summariser's own cooldown applies when longer).
 _FAILED_PASS_BACKOFF_SECONDS = 60.0
 # Background passes running across the process (a cancelled pass frees its slot as it unwinds; its
@@ -80,7 +80,7 @@ _FAILED_PASS_BACKOFF_SECONDS = 60.0
 # Reuse the pre-update module's semaphore if an open process loaded the old path before hermes update.
 _prior_prepared = sys.modules.get("agent.prepared_compaction")
 _prior_slots = _prior_prepared.__dict__.get("_slots") if _prior_prepared is not None else None
-_slots = _prior_slots if isinstance(_prior_slots, threading.BoundedSemaphore) else threading.BoundedSemaphore(2)
+_slots = _prior_slots if isinstance(_prior_slots, threading.BoundedSemaphore) else threading.BoundedSemaphore(6)
 # How often a compaction waiting on a running pass re-checks cancellation and the deadline.
 _WAIT_POLL_SECONDS = 0.5
 # Compressor state a summary call leaves behind besides the summary: the main-model fallback after a

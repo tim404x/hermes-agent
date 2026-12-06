@@ -20,9 +20,26 @@ import {
 } from '@hermes/plugin-sdk'
 
 import { $openBotChat, $pendingBotOpen, $selectedBot, lastToastedPreview, saveSelectedRosterBot } from './bot-state'
-import { isStaleBotChatTile, notifyBotOpenFailure, openBotCanonicalChat, prepareBotSource } from './canonical-chat'
+import {
+  isStaleBotChatTile,
+  notifyBotOpenFailure,
+  openBotCanonicalChat,
+  openConfirmedCanonicalChat,
+  paintCachedCanonicalChat,
+  prepareBotSource,
+  resolveCanonicalChatAfterPaint
+} from './canonical-chat'
 import type { BotChatOpenIntent, BotOpenFailurePhase } from './canonical-chat'
-import { $botMeta, $lastRoster, botActivitySession, botRosterKey, botSelectionKey } from './data'
+import {
+  $botMeta,
+  $lastRoster,
+  botActivitySession,
+  botRosterKey,
+  botSelectionKey,
+  hasFreshRosterCanonicalHint,
+  ROSTER_SNAPSHOT_FRESH_MAX_AGE_MS,
+  rosterSnapshotAgeMs
+} from './data'
 import { $groupChats, $groupChatWorkspace } from './group-chat'
 import { openGroupChat } from './group-chat-view'
 import { liveGroupChatNames } from './group-membership'
@@ -39,7 +56,12 @@ import {
   unavailableSource
 } from './remote-roster'
 import type { RosterWatermark } from './remote-roster'
-import { botRosterMeta, botWorkspaceOwnerKey, setBotsWorkspaceOwner } from './routing'
+import {
+  botRosterMeta,
+  botWorkspaceOwnerKey,
+  resolveBotConnectionRoute,
+  setBotsWorkspaceOwner
+} from './routing'
 import { botCanonicalSessionId, hydrateRosterBot } from './row-helpers'
 import { bumpBotOpenGeneration, getBotOpenGeneration, getPluginCtx } from './shared'
 import type { CanonicalSession, RosterRow } from './types'
@@ -650,8 +672,13 @@ async function frontedReplyVisible(bot: RosterRow, chat: CanonicalSession, openi
 
 // session.list proves identity but carries no last_active. A reply can
 // finish between polls, so sample before reopening the transcript.
-async function openAndObserve(bot: RosterRow, generation: number, intent: BotChatOpenIntent | 'fronted') {
-  const openingStillCurrent = () => generation === getBotOpenGeneration()
+async function openAndObserve(
+  bot: RosterRow,
+  generation: number,
+  intent: BotChatOpenIntent | 'fronted',
+  guard?: { allowSessionId?: (id: string) => void; isCurrent: () => boolean }
+) {
+  const openingStillCurrent = guard?.isCurrent ?? (() => generation === getBotOpenGeneration())
   const key = botUnreadKey(bot)
   const turn = liveTurns.get(key)
   const observed = await readThrough(bot, Boolean(turn && !turn.polled))
@@ -661,7 +688,9 @@ async function openAndObserve(bot: RosterRow, generation: number, intent: BotCha
 
   const opened = await openBotCanonicalChat(
     bot,
-    intent === 'fronted' ? { background: true, openingStillCurrent } : { intent, openingStillCurrent }
+    intent === 'fronted'
+      ? { allowSessionId: guard?.allowSessionId, background: true, openingStillCurrent }
+      : { allowSessionId: guard?.allowSessionId, intent, openingStillCurrent }
   )
   if (
     opened &&
@@ -723,6 +752,198 @@ interface RefreshOpenBotChatOptions {
   }
 }
 
+function confirmationScopeForBot(bot: RosterRow, generation: number) {
+  const resolution = resolveBotConnectionRoute(bot)
+  const route = resolution.route
+  const rawConn = host.state.connectionId?.get?.()
+  const activeConn =
+    (typeof rawConn === 'string' && rawConn.trim()) ||
+    (typeof host.activeConnectionId === 'function' ? String(host.activeConnectionId() || '').trim() : '') ||
+    'local'
+
+  const connectionId = (route?.connectionId || bot.connectionId || activeConn).trim()
+  const targetProfile = (route?.targetProfile || bot.name || 'default').trim() || 'default'
+
+  return {
+    connectionId,
+    generation,
+    profile: (bot.name || targetProfile).trim() || 'default',
+    targetProfile
+  }
+}
+
+interface BotOpenNavigationGuard {
+  allowSessionId: (id: null | string | undefined) => void
+  dispose: () => void
+  isCurrent: () => boolean
+}
+
+const RESERVED_HASH_ROUTES = new Set([
+  '/',
+  '/session-import',
+  '/settings',
+  '/command-center',
+  '/connections',
+  '/capabilities',
+  '/messaging',
+  '/webhooks',
+  '/artifacts',
+  '/cron',
+  '/inbox',
+  '/profiles',
+  '/agents',
+  '/starmap',
+  '/design-system'
+])
+
+function decodeHashSessionSegment(raw: string): string | null {
+  try {
+    const decoded = decodeURIComponent(raw).trim()
+
+    return decoded || null
+  } catch {
+    return raw.trim() || null
+  }
+}
+
+/** Recognize BOTH canonical `#/<id>` (per `src/app/routes.ts` `SESSION_ROUTE_PREFIX = '/'`)
+ *  and legacy `#/session/<id>` hash routes so the navigation guard never
+ *  mistakes a normal bot switch's own route commit for supersession. */
+function hashRouteSessionId(hash: string): string | null {
+  if (!hash.startsWith('#/')) {
+    return null
+  }
+
+  const rawPath = hash.slice(1)
+  const cut = rawPath.search(/[?#]/)
+  const pathname = cut === -1 ? rawPath : rawPath.slice(0, cut)
+
+  const legacyMatch = /^\/session\/([^/]+)$/.exec(pathname)
+
+  if (legacyMatch) {
+    return decodeHashSessionSegment(legacyMatch[1])
+  }
+
+  if (RESERVED_HASH_ROUTES.has(pathname)) {
+    return null
+  }
+
+  const canonicalMatch = /^\/([^/]+)$/.exec(pathname)
+
+  return canonicalMatch ? decodeHashSessionSegment(canonicalMatch[1]) : null
+}
+
+/** Track BOTH bot-open generation AND shell navigation/focus intent (e.g. the
+ *  user clicking a side chat, switching routes, or opening a group chat) so a
+ *  late-settling Bot A validation NEVER steals focus, acks unread, or reclaims
+ *  `$openBotChat` after the user moved elsewhere. */
+function createBotOpenNavigationGuard(
+  generation: number,
+  initialAllowedIds: readonly (null | string | undefined)[]
+): BotOpenNavigationGuard {
+  const allowedIds = new Set<string>(
+    initialAllowedIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).map(id => id.trim())
+  )
+  const initialFocused = String(host.state.focusedStoredSessionId?.get?.() ?? '').trim()
+  const initialHash = typeof window !== 'undefined' ? window.location.hash : ''
+  let sawTargetFocus = Boolean(initialFocused && allowedIds.has(initialFocused))
+  let navigatedAway = false
+
+  const unsubFocus = host.state.focusedStoredSessionId?.listen?.(next => {
+    const clean = String(next ?? '').trim()
+
+    if (!clean) {
+      return
+    }
+
+    if (allowedIds.has(clean)) {
+      sawTargetFocus = true
+    } else {
+      navigatedAway = true
+    }
+  })
+
+  const onHashChange = () => {
+    if (typeof window === 'undefined') {
+      return
+    }
+
+    const nextHash = window.location.hash
+
+    if (!nextHash || (!sawTargetFocus && nextHash === initialHash)) {
+      return
+    }
+
+    const target = hashRouteSessionId(nextHash)
+
+    if (target && allowedIds.has(target)) {
+      sawTargetFocus = true
+    } else {
+      navigatedAway = true
+    }
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('hashchange', onHashChange)
+  }
+
+  const isCurrent = (): boolean => {
+    if (generation !== getBotOpenGeneration() || navigatedAway || $groupChatWorkspace.get()) {
+      return false
+    }
+
+    const currentFocused = String(host.state.focusedStoredSessionId?.get?.() ?? '').trim()
+
+    if (currentFocused && !allowedIds.has(currentFocused) && (sawTargetFocus || currentFocused !== initialFocused)) {
+      return false
+    }
+
+    if (typeof window !== 'undefined') {
+      const currentHash = window.location.hash
+
+      if (currentHash && currentHash !== initialHash) {
+        const hashTarget = hashRouteSessionId(currentHash)
+
+        if (!hashTarget || !allowedIds.has(hashTarget)) {
+          return false
+        }
+      }
+    }
+
+    return true
+  }
+
+  return {
+    allowSessionId: id => {
+      if (typeof id === 'string' && id.trim()) {
+        allowedIds.add(id.trim())
+      }
+    },
+    dispose: () => {
+      unsubFocus?.()
+
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('hashchange', onHashChange)
+      }
+    },
+    isCurrent
+  }
+}
+
+function scheduleCommittedPaintMark(correlationId: string, sessionId: string, isCurrent: () => boolean): void {
+  const stamp = () => {
+    if (isCurrent()) {
+      host.recordPerfMark?.(correlationId, 'paint', { sessionId })
+    }
+  }
+
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(stamp)
+  } else {
+    stamp()
+  }
+}
+
 function ackBotChatUnread(
   bot: RosterRow,
   openedSessionId?: null | string,
@@ -731,13 +952,28 @@ function ackBotChatUnread(
   // The persisted half of clear-on-open. The transient dot is retired by
   // core's own selection path once the chat lands; this retires every known
   // canonical identity under the bot's owning profile once open/focus succeeds.
-  ackBotCanonicalIds(bot, [
+  const ids = [
     registryId,
     openedSessionId,
     botCanonicalSessionId(bot),
     bot.canonical_session?.id,
     bot.canonical_session?.resolved_id
-  ])
+  ]
+  ackBotCanonicalIds(bot, ids)
+
+  const scope = confirmationScopeForBot(bot, getBotOpenGeneration())
+  const ownerScope = {
+    connectionId: scope.connectionId,
+    profile: scope.targetProfile || scope.profile
+  }
+  const seen = new Set<string>()
+
+  for (const id of ids) {
+    if (id && !seen.has(id)) {
+      seen.add(id)
+      host.markSessionReadConfirmed?.(id, ownerScope)
+    }
+  }
 }
 
 function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false, clickContext }: RefreshOpenBotChatOptions = {}) {
@@ -751,18 +987,31 @@ function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false, clickConte
   // Only a user open can read through a newer snapshot. An automatic
   // refresh may be a no-op if another tab takes focus during the request.
   const generation = clickContext?.generation ?? getBotOpenGeneration()
-  const openingStillCurrent = () => generation === getBotOpenGeneration()
+  const guard = createBotOpenNavigationGuard(generation, canonicalIds)
+  const openingStillCurrent = guard.isCurrent
   const refresh = allowWhileBusy
-    ? openAndObserve(bot, generation, 'fronted')
-    : openBotCanonicalChat(bot, { background: true, openingStillCurrent })
+    ? openAndObserve(bot, generation, 'fronted', guard)
+    : openBotCanonicalChat(bot, {
+        allowSessionId: guard.allowSessionId,
+        background: true,
+        openingStillCurrent
+      })
 
   return refresh
     .then(async refreshed => {
-      if (!refreshed || !clickContext || !openingStillCurrent()) {
+      if (!refreshed || !clickContext) {
         return refreshed ?? null
       }
 
+      const holdScope = confirmationScopeForBot(bot, generation)
+
       if (refreshed.openedId === clickContext.fronted.storedSessionId) {
+        if (!openingStillCurrent()) {
+          return
+        }
+
+        host.clearSessionOpenConfirmation?.(refreshed.openedId, holdScope)
+
         if (refreshed.registryId !== clickContext.fronted.registryId) {
           $openBotChat.set({
             ...clickContext.claim,
@@ -774,18 +1023,33 @@ function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false, clickConte
         return refreshed
       }
 
-      // Compression advanced the lineage tip after the last roster poll: the
-      // background refresh discarded the stale focused tile and ran
-      // refreshInPlace (which never navigates for an unopened replacement tip).
-      // Navigate the still-current click to the replacement tip so the user
-      // never lands on the wrong chat.
-      try {
-        const navigated = await openAndObserve(bot, generation, clickContext.intent)
+      // Compression advanced the lineage tip after the last roster poll:
+      // `openBotCanonicalChat(background: true)` already verified
+      // `openingStillCurrent()` right before discarding the stale focused tile
+      // (discarding that tile causes the pane shell to fall back focus to an
+      // adjacent tab — NOT a user click). Verify generation/group state and
+      // navigate the still-current click to the replacement tip.
+      if (generation !== getBotOpenGeneration() || $groupChatWorkspace.get()) {
+        return
+      }
 
-        if (!navigated || !openingStillCurrent()) {
+      host.clearSessionOpenConfirmation?.(refreshed.openedId, holdScope)
+      guard.dispose()
+      const replaceGuard = createBotOpenNavigationGuard(generation, [
+        ...canonicalIds,
+        refreshed.openedId,
+        refreshed.registryId
+      ])
+
+      try {
+        const navigated = await openAndObserve(bot, generation, clickContext.intent, replaceGuard)
+
+        if (!navigated || !replaceGuard.isCurrent()) {
           return navigated ?? null
         }
 
+        host.clearSessionOpenConfirmation?.(navigated.openedId, holdScope)
+        host.bindPerfTraceSession?.(clickContext.correlationId, navigated.openedId, null)
         $openBotChat.set({
           ...clickContext.claim,
           openedRegistryId: navigated.registryId,
@@ -794,7 +1058,7 @@ function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false, clickConte
         ackBotChatUnread(bot, navigated.openedId)
         return navigated
       } catch (error) {
-        if (openingStillCurrent()) {
+        if (replaceGuard.isCurrent()) {
           if ($openBotChat.get()?.key === clickContext.key) {
             $openBotChat.set(null)
           }
@@ -812,9 +1076,14 @@ function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false, clickConte
           })
         }
         return null
+      } finally {
+        replaceGuard.dispose()
       }
     })
     .catch(() => null)
+    .finally(() => {
+      guard.dispose()
+    })
 }
 
 /** Release the pending-open mark, but only for the flight that set it: a
@@ -978,6 +1247,13 @@ export async function openRosterBot(
   const unreadKey = botUnreadKey(bot)
   const claim = key === unreadKey ? { key } : { key, unreadKey }
   const meta = botRosterMeta(bot, $botMeta.get())
+  const canonicalHintId = botCanonicalSessionId(bot)
+
+  host.recordPerfMark?.(correlationId, 'click', {
+    botKey: key,
+    kind: 'bot-switch',
+    ...(canonicalHintId ? { sessionId: canonicalHintId } : {})
+  })
   // Keep the currently visible group as a fallback until this explicit action
   // has actually fronted a new owner; a failed open must not steal the center
   // from a group the user was reading.
@@ -1023,8 +1299,11 @@ export async function openRosterBot(
   }
 
   const fronted = focusExistingBotTab(bot)
+  const holdScope = confirmationScopeForBot(bot, generation)
 
   if (fronted) {
+    scheduleCommittedPaintMark(correlationId, fronted.storedSessionId, () => generation === getBotOpenGeneration())
+
     // The canonical chat is on screen: no source activation, no registry
     // round-trip. Retire every known canonical identity under the bot's owning
     // profile only once fronting succeeds, and record both identities so the
@@ -1032,15 +1311,11 @@ export async function openRosterBot(
     ackBotChatUnread(bot, fronted.storedSessionId, fronted.registryId)
     $openBotChat.set({ ...claim, openedRegistryId: fronted.registryId, openedSessionId: fronted.storedSessionId })
 
-    // Fronting is presentation-only: the pane keeps whatever transcript it
-    // last painted, which can predate rows the bot wrote while the user was
-    // elsewhere (another bot's turn, a cron delivery, a teammate's
-    // message_agent). Force a registry open so forceResume re-pulls the
-    // latest transcript instead of leaving a stale snapshot until the next
-    // user turn (#99393 class; #95600 only covered the not-yet-open path).
-    // If compression rotated the lineage tip after the last roster poll so the
-    // focused tile is now stale/discarded, refreshOpenBotChat navigates this
-    // still-current click to the replacement tip and updates $openBotChat.
+    // Fronting is presentation-only: do NOT clear any active/failed
+    // confirmation hold here — `refreshOpenBotChat` authoritatively validates
+    // against the registry (with `writableTipProven`) and clears the hold ONLY
+    // after confirmation succeeds. It also forces a resume so stale snapshots
+    // pull the latest transcript (#99393) and navigates to any rotated tip.
     void refreshOpenBotChat(bot, {
       allowWhileBusy: true,
       clickContext: { claim, correlationId, fronted, generation, intent, key, label, meta, startedAt }
@@ -1049,9 +1324,189 @@ export async function openRosterBot(
     return true
   }
 
-  // The click missed an already-open tab. Publish the target before the cold
-  // backend start so the row can acknowledge it in this same turn (#120277).
-  // Highlight, routing, drafts, and running turns are unchanged.
+  // Paint-first in-place fast-path: normal clicks (`intent === 'in-place'`)
+  // load into main (not a tile), so they miss `focusExistingBotTab`. When the
+  // CURRENT connection's roster snapshot is fresh AND contains this exact
+  // clicked owner + canonical tip AND `host.holdSubmitsUntilConfirmed` exists,
+  // paint that provisional preview IMMEDIATELY while validating against the
+  // canonical title registry in parallel.
+  //
+  // CRITICAL SAFETY:
+  //   1. Use non-throwing `resolveBotConnectionRoute(bot)` — orphaned/removed
+  //      owners stay registry-first so they surface the clean missing-owner error.
+  //   2. Register a SCOPED `holdSubmitsUntilConfirmed` BEFORE painting so any
+  //      prompt or steer sent before registry confirmation resolves waits for
+  //      the verdict (`confirmed` / `redirected` / `failed`).
+  //   3. NEVER clear unread or PATCH unread during provisional paint — keep read
+  //      acknowledgement strictly on the confirmed path.
+  //   4. Track preview-open success separately from identity confirmation and
+  //      guard against shell focus/navigation away (e.g. clicking a side chat).
+  const canonicalHint = bot?.canonical_session
+  const maxFreshAgeMs =
+    typeof ROSTER_SNAPSHOT_FRESH_MAX_AGE_MS === 'number' ? ROSTER_SNAPSHOT_FRESH_MAX_AGE_MS : 9_000
+  const paintedCandidateId = canonicalHint?.id ? String(canonicalHint.resolved_id || canonicalHint.id) : ''
+  const routeResolution = resolveBotConnectionRoute(bot)
+
+  const snapshotFreshForBot =
+    Boolean(canonicalHint?.id && paintedCandidateId) &&
+    (typeof hasFreshRosterCanonicalHint === 'function'
+      ? hasFreshRosterCanonicalHint(bot, String(canonicalHint!.id), paintedCandidateId, maxFreshAgeMs)
+      : typeof rosterSnapshotAgeMs === 'function' && rosterSnapshotAgeMs() <= maxFreshAgeMs)
+
+  const canFastPaintInPlace =
+    intent === 'in-place' &&
+    Boolean(canonicalHint?.id) &&
+    snapshotFreshForBot &&
+    routeResolution.status !== 'owner_removed' &&
+    (!routeResolution.route || typeof host.requestProfile === 'function') &&
+    typeof host.holdSubmitsUntilConfirmed === 'function' &&
+    typeof host.openSession === 'function' &&
+    typeof paintCachedCanonicalChat === 'function' &&
+    typeof resolveCanonicalChatAfterPaint === 'function'
+
+  if (canFastPaintInPlace && canonicalHint?.id) {
+    const paintedId = paintedCandidateId
+    const navGuard = createBotOpenNavigationGuard(generation, [canonicalHint.id, paintedId])
+    const openingStillCurrent = navGuard.isCurrent
+
+    type ConfirmationVerdict =
+      | { reason?: string; status: 'failed'; superseded?: boolean }
+      | { sessionId: string; status: 'confirmed' }
+      | { sessionId: string; status: 'redirected' }
+
+    let resolveConfirmation!: (verdict: ConfirmationVerdict) => void
+    let confirmationSettled = false
+
+    const confirmationPromise = new Promise<ConfirmationVerdict>(resolve => {
+      resolveConfirmation = verdict => {
+        if (!confirmationSettled) {
+          confirmationSettled = true
+          resolve(verdict)
+        }
+      }
+    })
+
+    // Arm the SCOPED submit hold BEFORE painting so no user prompt, steer, or
+    // unread PATCH can slip onto an unconfirmed preview.
+    host.holdSubmitsUntilConfirmed(paintedId, confirmationPromise, holdScope)
+
+    // Track preview-open success separately from identity confirmation so a
+    // failed provisional paint is NEVER swallowed into a false `true` return.
+    let paintSucceeded = false
+    let paintError: unknown = null
+
+    const paintPromise = paintCachedCanonicalChat(bot, { ...canonicalHint, id: canonicalHint.id }, { intent })
+      .then(() => {
+        paintSucceeded = true
+      })
+      .catch(error => {
+        paintError = error
+      })
+
+    try {
+      await prepareBotSource(bot)
+
+      if (!openingStillCurrent()) {
+        // Supersession must NOT delete the hold to "no hold" while the old
+        // preview could still receive a queued drain — mark it superseded/failed.
+        resolveConfirmation({ reason: 'Superseded by a newer selection', status: 'failed', superseded: true })
+        host.discardPerfTrace?.(correlationId)
+
+        return false
+      }
+
+      const validated = await resolveCanonicalChatAfterPaint(bot, paintedId, {
+        allowSessionId: navGuard.allowSessionId,
+        intent,
+        openingStillCurrent
+      })
+
+      await paintPromise
+
+      if (!openingStillCurrent()) {
+        resolveConfirmation({ reason: 'Superseded by a newer selection', status: 'failed', superseded: true })
+        host.discardPerfTrace?.(correlationId)
+
+        return false
+      }
+
+      if (!validated) {
+        throw new Error(`Could not confirm ${bot.name}'s Bot Chat registry — not opening another chat`)
+      }
+
+      // If identity confirmed the same id BUT the provisional preview open
+      // threw, nothing is open yet — retry opening authoritatively (or fail!).
+      if (!validated.redirected && !paintSucceeded) {
+        navGuard.allowSessionId(validated.registryId)
+        navGuard.allowSessionId(validated.openedId)
+
+        if (typeof openConfirmedCanonicalChat === 'function') {
+          await openConfirmedCanonicalChat(bot, validated.openedId, validated.summary, { intent })
+        } else {
+          throw paintError ?? new Error(`Could not open ${bot.name}'s Bot Chat`)
+        }
+
+        if (!openingStillCurrent()) {
+          resolveConfirmation({ reason: 'Superseded by a newer selection', status: 'failed', superseded: true })
+          host.discardPerfTrace?.(correlationId)
+
+          return false
+        }
+      }
+
+      // Confirmation + open succeeded: release held submits (redirecting
+      // seamlessly if compression rotated the lineage tip), retire any prior
+      // failed hold on the confirmed tip, and ONLY NOW clear unread state.
+      resolveConfirmation({
+        sessionId: validated.openedId,
+        status: validated.redirected ? 'redirected' : 'confirmed'
+      })
+      host.clearSessionOpenConfirmation?.(validated.openedId, holdScope)
+
+      if (validated.redirected) {
+        host.bindPerfTraceSession?.(correlationId, validated.openedId, null)
+      }
+
+      ackBotChatUnread(bot, validated.openedId)
+      $openBotChat.set({
+        key,
+        openedRegistryId: validated.registryId,
+        openedSessionId: validated.openedId
+      })
+
+      return true
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error || 'Could not confirm Bot Chat registry')
+      // Fail-closed: latch refusal for any held or subsequent send on this
+      // unconfirmed preview until an authoritative confirmed reopen clears it.
+      resolveConfirmation({ reason, status: 'failed' })
+      host.discardPerfTrace?.(correlationId)
+
+      if (openingStillCurrent()) {
+        if ($openBotChat.get()?.key === key) {
+          $openBotChat.set(null)
+        }
+
+        restorePreviousGroup()
+        const phase = readBotOpenFailurePhase(error, 'open_session')
+        logBotOpenFailure(correlationId, phase, key, startedAt, error)
+        notifyBotOpenFailure(error, bot, phase === 'prepare_source' ? 'reach' : 'open', {
+          botName: label || displayName(bot, meta),
+          explain: Boolean(label)
+        })
+      }
+
+      return false
+    } finally {
+      navGuard.dispose()
+    }
+  }
+
+  // The click missed an already-open tab and was not eligible for paint-first.
+  // Publish the target before the cold backend start so the row can acknowledge
+  // it in this same turn (#120277). Highlight, routing, drafts, and running
+  // turns are unchanged.
+  const registryGuard = createBotOpenNavigationGuard(generation, [canonicalHint?.id, canonicalHint?.resolved_id])
   $pendingBotOpen.set({ generation, key })
 
   try {
@@ -1062,34 +1517,48 @@ export async function openRosterBot(
     // after that by the owner profile's "Bot Chat" title registry.
     await prepareBotSource(bot)
   } catch (error) {
-    if (generation === getBotOpenGeneration()) {
+    host.discardPerfTrace?.(correlationId)
+
+    if (registryGuard.isCurrent()) {
       $openBotChat.set(null)
       restorePreviousGroup()
       logBotOpenFailure(correlationId, readBotOpenFailurePhase(error, 'prepare_source'), key, startedAt, error)
       notifyBotOpenFailure(error, bot, 'reach', label ? { botName: label, explain: true } : undefined)
     }
 
+    registryGuard.dispose()
     settlePendingBotOpen(generation)
 
     return false
   }
 
-  if (generation !== getBotOpenGeneration()) {
+  if (!registryGuard.isCurrent()) {
+    host.discardPerfTrace?.(correlationId)
+    registryGuard.dispose()
     settlePendingBotOpen(generation)
 
     return false
   }
 
   try {
-    const opened = await openAndObserve(bot, generation, intent)
+    const opened = await openAndObserve(bot, generation, intent, registryGuard)
 
-    if (generation !== getBotOpenGeneration()) {
+    if (!registryGuard.isCurrent()) {
+      host.discardPerfTrace?.(correlationId)
       settlePendingBotOpen(generation)
 
       return false
     }
 
     if (opened) {
+      // Authoritatively retire any prior latched failed confirmation hold for
+      // this exact `(connectionId, targetProfile, openedId)`.
+      host.clearSessionOpenConfirmation?.(opened.openedId, holdScope)
+
+      if (canonicalHintId && opened.openedId !== canonicalHintId) {
+        host.bindPerfTraceSession?.(correlationId, opened.openedId, null)
+      }
+
       // Retire both the durable registry id and the compression-lineage tip under
       // the bot's owning profile once the chat actually opened — a failed or
       // superseded open leaves the unread indicator intact.
@@ -1117,7 +1586,9 @@ export async function openRosterBot(
     // chat — that opened an unrelated draft beside the real one (#130980).
     throw new Error(`Could not confirm ${bot.name}'s Bot Chat registry — not opening another chat`)
   } catch (error) {
-    if (generation === getBotOpenGeneration()) {
+    host.discardPerfTrace?.(correlationId)
+
+    if (registryGuard.isCurrent()) {
       $openBotChat.set(null)
       restorePreviousGroup()
       logBotOpenFailure(correlationId, readBotOpenFailurePhase(error, 'open_session'), key, startedAt, error)
@@ -1127,6 +1598,8 @@ export async function openRosterBot(
     settlePendingBotOpen(generation)
 
     return false
+  } finally {
+    registryGuard.dispose()
   }
 }
 
