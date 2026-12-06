@@ -15,6 +15,7 @@ import os
 import sqlite3
 import threading
 import time
+import weakref
 from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
@@ -453,14 +454,43 @@ def sessions_list_revision_on_conn(conn: sqlite3.Connection) -> Optional[tuple[i
             conn.rollback()
 
 
+class _WatcherPathLock:
+    """Weakref-able per-path mutex serializing SQLite ops & closes on one shared watcher ro conn."""
+
+    __slots__ = ("__weakref__", "_lock")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def __enter__(self) -> _WatcherPathLock:
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._lock.release()
+
+
 _watcher_conn_lock = threading.Lock()
 _watcher_conn_gen = itertools.count(1)
+# path_str -> per-path lock guarding BEGIN/execute/rollback/close on that path's shared ro conn.
+# WeakValueDictionary reclaims lock entries automatically once no thread holds a reference.
+_watcher_path_locks: weakref.WeakValueDictionary[str, _WatcherPathLock] = weakref.WeakValueDictionary()
 # path_str -> (identity, conn_gen, tracked_sqlite_conn)
 _watcher_ro_conns: dict[str, tuple[tuple[int, int], int, sqlite3.Connection]] = {}
 
 
-def close_watcher_ro_conn(db_path: Path | str) -> None:
+def _watcher_path_lock(db_path: Path | str) -> _WatcherPathLock:
     key = str(db_path)
+    with _watcher_conn_lock:
+        lock = _watcher_path_locks.get(key)
+        if lock is None:
+            lock = _WatcherPathLock()
+            _watcher_path_locks[key] = lock
+        return lock
+
+
+def _close_watcher_ro_conn_locked(key: str) -> None:
+    """Close and evict *key*'s cached watcher connection. Caller MUST hold ``_watcher_path_lock(key)``."""
     with _watcher_conn_lock:
         entry = _watcher_ro_conns.pop(key, None)
     if entry is not None:
@@ -470,9 +500,16 @@ def close_watcher_ro_conn(db_path: Path | str) -> None:
             pass
 
 
-def _get_tracked_watcher_conn(db_path: Path, identity: tuple[int, int]) -> tuple[int, sqlite3.Connection]:
+def close_watcher_ro_conn(db_path: Path | str) -> None:
+    key = str(db_path)
+    with _watcher_path_lock(key):
+        _close_watcher_ro_conn_locked(key)
+
+
+def _get_tracked_watcher_conn_locked(db_path: Path, identity: tuple[int, int]) -> tuple[int, sqlite3.Connection]:
     """Return ``(conn_gen, tracked_ro_conn)`` registered with ``sqlite_safe_read`` so
-    ``has_live_connection(db_path)`` stays True and raw preopen header probes never cancel POSIX locks."""
+    ``has_live_connection(db_path)`` stays True and raw preopen header probes never cancel POSIX locks.
+    Caller MUST hold ``_watcher_path_lock(db_path)``."""
     from urllib.parse import quote
     from hermes_cli.sqlite_safe_read import connect_tracked
 
@@ -506,37 +543,31 @@ def _get_tracked_watcher_conn(db_path: Path, identity: tuple[int, int]) -> tuple
         raise
     gen = next(_watcher_conn_gen)
     with _watcher_conn_lock:
-        prev = _watcher_ro_conns.get(key)
-        if prev is not None and prev[0] == identity:
-            try:
-                conn.close()
-            except Exception:
-                pass
-            return prev[1], prev[2]
         _watcher_ro_conns[key] = (identity, gen, conn)
-        replaced = prev[2] if prev is not None else None
-    if replaced is not None:
-        try:
-            replaced.close()
-        except Exception:
-            pass
     return gen, conn
+
+
+def _get_tracked_watcher_conn(db_path: Path, identity: tuple[int, int]) -> tuple[int, sqlite3.Connection]:
+    with _watcher_path_lock(db_path):
+        return _get_tracked_watcher_conn_locked(db_path, identity)
 
 
 def watcher_probe_data_version(db_path: Path, identity: tuple[int, int]) -> Optional[tuple[int, int]]:
     """Read ``(conn_gen, PRAGMA data_version)`` on the tracked read-only connection (~0.06 ms).
     Pairing with ``conn_gen`` guarantees a reopened connection's version never matches a prior one."""
-    try:
-        gen, conn = _get_tracked_watcher_conn(db_path, identity)
+    key = str(db_path)
+    with _watcher_path_lock(key):
         try:
-            row = conn.execute("PRAGMA data_version").fetchone()
-            return (gen, int(row[0])) if row is not None else None
-        finally:
-            if conn.in_transaction:
-                conn.rollback()
-    except Exception:
-        close_watcher_ro_conn(db_path)
-        return None
+            gen, conn = _get_tracked_watcher_conn_locked(db_path, identity)
+            try:
+                row = conn.execute("PRAGMA data_version").fetchone()
+                return (gen, int(row[0])) if row is not None else None
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
+        except Exception:
+            _close_watcher_ro_conn_locked(key)
+            return None
 
 
 def watcher_session_change_digests(
@@ -552,30 +583,32 @@ def watcher_session_change_digests(
     ``(conn_gen, data_version)`` and ``sessions_list_revision`` BEFORE running
     ``session_change_digests_on_conn``, eliminating both cross-commit version races and
     reopen overhead. Returns ``(digests, (conn_gen, data_version), rev_cookie)``."""
-    try:
-        gen, conn = _get_tracked_watcher_conn(db_path, identity)
-        conn.execute("BEGIN")
+    key = str(db_path)
+    with _watcher_path_lock(key):
         try:
-            dv_row = conn.execute("PRAGMA data_version").fetchone()
-            dv_token = (gen, int(dv_row[0])) if dv_row is not None else None
-            rev_cookie = sessions_list_revision_on_conn(conn)
-            if (
-                rev_cookie is not None
-                and cached_rev_cookie is not None
-                and rev_cookie == cached_rev_cookie
-                and cached_digests is not None
-            ):
-                return cached_digests, dv_token, rev_cookie
-            digests = session_change_digests_on_conn(
-                conn, include_subagents=include_subagents, running_ids=running_ids,
-            )
-            return digests, dv_token, rev_cookie
-        finally:
-            if conn.in_transaction:
-                conn.rollback()
-    except Exception:
-        close_watcher_ro_conn(db_path)
-        raise
+            gen, conn = _get_tracked_watcher_conn_locked(db_path, identity)
+            conn.execute("BEGIN")
+            try:
+                dv_row = conn.execute("PRAGMA data_version").fetchone()
+                dv_token = (gen, int(dv_row[0])) if dv_row is not None else None
+                rev_cookie = sessions_list_revision_on_conn(conn)
+                if (
+                    rev_cookie is not None
+                    and cached_rev_cookie is not None
+                    and rev_cookie == cached_rev_cookie
+                    and cached_digests is not None
+                ):
+                    return cached_digests, dv_token, rev_cookie
+                digests = session_change_digests_on_conn(
+                    conn, include_subagents=include_subagents, running_ids=running_ids,
+                )
+                return digests, dv_token, rev_cookie
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
+        except Exception:
+            _close_watcher_ro_conn_locked(key)
+            raise
 
 
 def session_change_digests_on_conn(
@@ -702,11 +735,12 @@ class SQLiteSessionMaintenance(SessionPortability):
         from ._retirement import apply_stale_state_meta_batch, collect_stale_state_meta_candidates
 
         holder = self._store.holder()
+        scan_now = time.time()
         with translated():
             # Phase 1: scan candidates under a read-only transaction (never blocks concurrent writers).
             with holder._read_ctx() as conn:
                 del_adm, cmp_adm, cmp_lp, del_lp = collect_stale_state_meta_candidates(
-                    conn, max_age_s=max_age_s, keep_recent_per_session=keep_recent_per_session,
+                    conn, max_age_s=max_age_s, keep_recent_per_session=keep_recent_per_session, now=scan_now,
                 )
             delete_keys = del_adm + del_lp
             if not delete_keys and not cmp_adm and not cmp_lp:
@@ -717,17 +751,24 @@ class SQLiteSessionMaintenance(SessionPortability):
             for i in range(0, len(delete_keys), step):
                 chunk = delete_keys[i:i + step]
                 total += int(holder._execute_write(
-                    lambda conn, c=chunk: apply_stale_state_meta_batch(conn, delete_keys=c)
+                    lambda conn, c=chunk: apply_stale_state_meta_batch(
+                        conn, delete_keys=c, max_age_s=max_age_s, now=scan_now,
+                    )
                 ) or 0)
             for i in range(0, len(cmp_adm), step):
                 chunk = cmp_adm[i:i + step]
                 total += int(holder._execute_write(
-                    lambda conn, c=chunk: apply_stale_state_meta_batch(conn, compact_adm_ids=c)
+                    lambda conn, c=chunk: apply_stale_state_meta_batch(
+                        conn, compact_adm_ids=c, max_age_s=max_age_s,
+                        keep_recent_per_session=keep_recent_per_session, now=scan_now,
+                    )
                 ) or 0)
             for i in range(0, len(cmp_lp), step):
                 chunk = cmp_lp[i:i + step]
                 total += int(holder._execute_write(
-                    lambda conn, c=chunk: apply_stale_state_meta_batch(conn, compact_lp_keys=c)
+                    lambda conn, c=chunk: apply_stale_state_meta_batch(
+                        conn, compact_lp_keys=c, max_age_s=max_age_s, now=scan_now,
+                    )
                 ) or 0)
             return total
 

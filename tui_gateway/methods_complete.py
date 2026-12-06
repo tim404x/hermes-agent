@@ -4,11 +4,31 @@ Rebound onto server.py's globals at install time (``method_ctx.bind_module``), s
 bodies reference server globals bare (``_ok``, ``_err``, ``_sessions``, ...).
 """
 
+from __future__ import annotations
+
+import threading
+import time
+
 from .method_ctx import HandlerRegistry, bind_module
 
 _registry = HandlerRegistry()
 method = _registry.method
 _profile_scoped = _registry.profile_scoped
+
+# Thread-safe TTL + file-mtime-keyed cache for ``model.options`` with non-blocking stale-while-revalidate.
+_MODEL_OPTIONS_CACHE_TTL_S = 60.0
+_MODEL_OPTIONS_CACHE_MAX_STALE_S = 300.0
+_MODEL_OPTIONS_CACHE_MAX_ENTRIES = 64
+_MODEL_OPTIONS_MTIME_FILES = ("config.yaml", ".env", "auth.json", "credential_pool.json")
+_model_options_cache_lock = threading.Lock()
+# base_key -> (built_at_monotonic, file_mtime_sig, payload_dict)
+_model_options_cache: dict[tuple, tuple[float, tuple, dict]] = {}
+_model_options_refreshing: dict[tuple, int] = {}
+# home_key -> monotonic invalidation generation (blocks stale background refreshes after save_key/disconnect)
+_model_options_home_gen: dict[str, int] = {}
+# base_key -> monotonic per-key build generation (blocks older background/concurrent builds from
+# overwriting a newer explicit refresh=True or newer build)
+_model_options_key_gen: dict[tuple, int] = {}
 
 _BUILTIN_AT_PREFIXES = frozenset({"file", "folder", "url", "git", "diff", "staged"})
 _AT_DIRECTIVE_HINTS = [
@@ -317,6 +337,91 @@ def _model_skew_err(rid) -> dict | None:
         "gateway.model.err_skew", boot_rev=boot_rev, disk_rev=disk_rev)))
 
 
+def _model_options_home_key(home_path: Path | None = None) -> tuple[Path, str]:
+    target = Path(home_path) if home_path is not None else Path(get_hermes_home())
+    try:
+        resolved = target.resolve()
+    except OSError:
+        resolved = target
+    return resolved, str(resolved)
+
+
+def _model_options_file_sig(home_path: Path) -> tuple:
+    sig = []
+    for fname in _MODEL_OPTIONS_MTIME_FILES:
+        try:
+            st = os.stat(home_path / fname)
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def _model_options_override_key(ctx) -> tuple:
+    return (
+        getattr(ctx, "current_provider", None),
+        getattr(ctx, "current_model", None),
+        getattr(ctx, "current_base_url", None),
+    )
+
+
+def _model_options_now() -> float:
+    """Cache-only monotonic clock seam (monkeypatched by tests instead of global ``time.monotonic``)."""
+    return time.monotonic()
+
+
+def _invalidate_model_options_cache(home_path: Path | None = None) -> None:
+    """Drop all cached ``model.options`` entries for *home_path* (default: active profile home)
+    and bump its invalidation generation so an in-flight background refresh cannot repopulate stale data."""
+    _resolved, home_key = _model_options_home_key(home_path)
+    with _model_options_cache_lock:
+        _model_options_home_gen[home_key] = _model_options_home_gen.get(home_key, 0) + 1
+        for key in [k for k in _model_options_cache if k[0] == home_key]:
+            _model_options_cache.pop(key, None)
+        for key in [k for k in _model_options_key_gen if k[0] == home_key]:
+            _model_options_key_gen[key] += 1
+
+
+def _store_model_options_cache(base_key: tuple, home_key: str, gen_before: int, key_gen: int,
+                               mtime_sig: tuple, payload: dict) -> None:
+    now = _model_options_now()
+    stored = copy.deepcopy(payload)
+    with _model_options_cache_lock:
+        if _model_options_home_gen.get(home_key, 0) != gen_before:
+            return
+        if _model_options_key_gen.get(base_key, 0) != key_gen:
+            return
+        _model_options_cache[base_key] = (now, mtime_sig, stored)
+        if len(_model_options_cache) > _MODEL_OPTIONS_CACHE_MAX_ENTRIES:
+            oldest_key = min(_model_options_cache, key=lambda k: _model_options_cache[k][0])
+            _model_options_cache.pop(oldest_key, None)
+            if oldest_key not in _model_options_refreshing:
+                _model_options_key_gen.pop(oldest_key, None)
+
+
+def _spawn_model_options_bg_refresh(base_key: tuple, home_path: Path, home_key: str, gen_before: int,
+                                    key_gen: int, mtime_sig: tuple, ctx, explicit_only: bool,
+                                    include_unconfigured: bool) -> None:
+    def _run() -> None:
+        try:
+            from hermes_cli.inventory import build_model_options_payload
+            payload = build_model_options_payload(
+                ctx, explicit_only=explicit_only, include_unconfigured=include_unconfigured, refresh=False)
+            if _model_options_file_sig(home_path) == mtime_sig:
+                _store_model_options_cache(base_key, home_key, gen_before, key_gen, mtime_sig, payload)
+        except Exception:
+            logger.debug("background model.options refresh failed for %s", home_key, exc_info=True)
+        finally:
+            with _model_options_cache_lock:
+                if _model_options_refreshing.get(base_key) == key_gen:
+                    _model_options_refreshing.pop(base_key, None)
+
+    ctx_copy = contextvars.copy_context()
+    threading.Thread(
+        target=ctx_copy.run, args=(_run,), daemon=True, name="model-options-refresh",
+    ).start()
+
+
 @method("model.options")
 @_profile_scoped
 @_catch(5033)
@@ -325,12 +430,54 @@ def _(rid, params: dict) -> dict:
     if skew is not None:
         return skew
     from hermes_cli.inventory import build_model_options_payload
+    explicit_only = bool(params.get("explicit_only"))
+    include_unconfigured = bool(params.get("include_unconfigured"))
+    refresh = bool(params.get("refresh"))
     # A spawned agent owns the live provider/model/base_url; empty attributes must
     # NOT clobber disk config (with_overrides is truthy-only).
-    return _ok(rid, build_model_options_payload(
-        _model_picker_context(_session_agent(params)), explicit_only=bool(params.get("explicit_only")),
-        picker_usage=params.get("picker_usage") is True,
-        include_unconfigured=bool(params.get("include_unconfigured")), refresh=bool(params.get("refresh"))))
+    ctx = _model_picker_context(_session_agent(params))
+    # The open picker's on-demand usage read is not inventory. Never serve it
+    # from the inventory cache, cache its result, or trigger it in the background.
+    if params.get("picker_usage") is True:
+        return _ok(rid, build_model_options_payload(
+            ctx, explicit_only=explicit_only, picker_usage=True,
+            include_unconfigured=include_unconfigured, refresh=refresh))
+    home_path, home_key = _model_options_home_key()
+    mtime_sig = _model_options_file_sig(home_path)
+    base_key = (home_key, explicit_only, include_unconfigured, _model_options_override_key(ctx))
+
+    now = _model_options_now()
+    with _model_options_cache_lock:
+        gen_before = _model_options_home_gen.get(home_key, 0)
+        entry = _model_options_cache.get(base_key)
+        if not refresh and entry is not None:
+            built_at, cached_sig, cached_payload = entry
+            age = now - built_at
+            if cached_sig == mtime_sig and age < _MODEL_OPTIONS_CACHE_MAX_STALE_S:
+                should_refresh = (
+                    age >= _MODEL_OPTIONS_CACHE_TTL_S and base_key not in _model_options_refreshing
+                )
+                bg_key_gen = 0
+                if should_refresh:
+                    bg_key_gen = _model_options_key_gen.get(base_key, 0) + 1
+                    _model_options_key_gen[base_key] = bg_key_gen
+                    _model_options_refreshing[base_key] = bg_key_gen
+                result_copy = copy.deepcopy(cached_payload)
+                if should_refresh:
+                    _spawn_model_options_bg_refresh(
+                        base_key, home_path, home_key, gen_before, bg_key_gen, mtime_sig, ctx,
+                        explicit_only, include_unconfigured,
+                    )
+                return _ok(rid, result_copy)
+        # Allocate a newer per-key generation for this miss / explicit refresh=True so any older
+        # in-flight background refresh can never overwrite the result we are about to build.
+        key_gen = _model_options_key_gen.get(base_key, 0) + 1
+        _model_options_key_gen[base_key] = key_gen
+
+    payload = build_model_options_payload(
+        ctx, explicit_only=explicit_only, include_unconfigured=include_unconfigured, refresh=refresh)
+    _store_model_options_cache(base_key, home_key, gen_before, key_gen, mtime_sig, payload)
+    return _ok(rid, copy.deepcopy(payload))
 
 
 @method("model.save_key")
@@ -371,6 +518,7 @@ def _(rid, params: dict) -> dict:
     # leaves it alone when the bound home is another profile's.
     from hermes_cli.free_tier_bootstrap import reconcile_record
     reconcile_record()
+    _invalidate_model_options_cache()
     # Shared inventory builder (lock-step with model.options / dashboard); picker_hints carries `authenticated`.
     from hermes_cli.inventory import build_models_payload
     # Uncapped, as model.options: the refreshed row replaces the full one in the picker (#129260).
@@ -408,6 +556,7 @@ def _(rid, params: dict) -> dict:
     cleared_auth = clear_provider_auth(slug)  # full disconnect: OAuth grants go too
     if not cleared_env and not cleared_auth:
         return _err(rid, 4005, f"no credentials found for {slug}")
+    _invalidate_model_options_cache()
     return _ok(rid, {"slug": slug, "name": pconfig.name if pconfig else slug, "disconnected": True})
 
 

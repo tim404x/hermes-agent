@@ -6129,24 +6129,44 @@ def _with_custom_endpoint_extra_body(
     return {**inherited, **(extra_body or {})}
 
 
+_REASONING_CONFIG_KEYS = frozenset({"enabled", "effort", "max_tokens"})
+
+
 def _get_task_extra_body(task: str) -> dict[str, Any]:
-    """Shallow copy of ``auxiliary.<task>.extra_body`` with ``reasoning_effort`` folded into
-    ``reasoning`` unless one is configured (more specific wins). MoA tasks are excluded: their
-    reasoning depth is per-slot in the preset."""
+    """Shallow copy of ``auxiliary.<task>.extra_body`` with ``reasoning_config`` or
+    ``reasoning_effort`` folded into ``reasoning`` unless one is configured (more specific wins).
+    MoA tasks are excluded: their reasoning depth is per-slot in the preset."""
     task_config = _get_auxiliary_task_config(task)
     raw = task_config.get("extra_body")
     result = dict(raw) if isinstance(raw, dict) else {}
     if "reasoning" in result:
         return result
+    rc = task_config.get("reasoning_config")
     effort = task_config.get("reasoning_effort")
-    if effort is None or effort == "":
-        return result
     if task in ("moa_reference", "moa_aggregator"):
+        if isinstance(rc, dict) and rc:
+            logger.warning(
+                "auxiliary.%s.reasoning_config is not supported — MoA reasoning depth is per-slot: set "
+                "reasoning_effort on the preset's reference_models entries / aggregator instead "
+                "(moa.presets.<name>...). Ignoring.",
+                task,
+            )
+        if effort is not None and effort != "":
+            logger.warning(
+                "auxiliary.%s.reasoning_effort is not supported — MoA reasoning depth is per-slot: set reasoning_effort "
+                "on the preset's reference_models entries / aggregator instead (moa.presets.<name>...). Ignoring.",
+                task,
+            )
+        return result
+    if isinstance(rc, dict) and rc:
+        if any(k in rc for k in _REASONING_CONFIG_KEYS):
+            result["reasoning"] = dict(rc)
+            return result
         logger.warning(
-            "auxiliary.%s.reasoning_effort is not supported — MoA reasoning depth is per-slot: set reasoning_effort "
-            "on the preset's reference_models entries / aggregator instead (moa.presets.<name>...). Ignoring.",
-            task,
+            "auxiliary.%s.reasoning_config %r must include at least one of 'enabled', 'effort', or 'max_tokens' — ignoring",
+            task, rc,
         )
+    if effort is None or effort == "":
         return result
     from hermes_constants import parse_reasoning_effort
     parsed = parse_reasoning_effort(effort)

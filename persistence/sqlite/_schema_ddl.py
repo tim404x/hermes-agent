@@ -587,6 +587,12 @@ DROP TRIGGER IF EXISTS sessions_list_revision_model_config_update;
 CREATE TRIGGER IF NOT EXISTS sessions_list_revision_model_config_update
 AFTER UPDATE OF model_config ON sessions
 WHEN old.model_config IS NOT new.model_config
+  AND (
+    NOT json_valid(COALESCE(old.model_config, '{{}}'))
+    OR NOT json_valid(COALESCE(new.model_config, '{{}}'))
+    OR json_remove(COALESCE(old.model_config, '{{}}'), '$._usage_anchor')
+       IS NOT json_remove(COALESCE(new.model_config, '{{}}'), '$._usage_anchor')
+  )
 BEGIN
 {_LIST_REVISION_BUMP}END;
 """
@@ -651,13 +657,16 @@ DROP TRIGGER IF EXISTS messages_display_order_insert;
 CREATE TRIGGER IF NOT EXISTS messages_display_order_insert
 AFTER INSERT ON messages WHEN new.display_order IS NULL
 BEGIN
-    UPDATE messages SET display_order = COALESCE((
-        SELECT display_order FROM messages
-        WHERE session_id = new.session_id AND id <> new.id
-          AND (active = 1 OR compacted = 1)
-          AND display_identity = new.display_identity AND display_order IS NOT NULL
-        ORDER BY display_order LIMIT 1
-    ), new.id) WHERE id = new.id;
+    UPDATE messages SET display_order = COALESCE(
+        CASE WHEN new.display_identity IS NOT NULL THEN (
+            SELECT display_order FROM messages
+            WHERE session_id = new.session_id AND id <> new.id
+              AND (active = 1 OR compacted = 1)
+              AND display_identity = new.display_identity AND display_order IS NOT NULL
+            ORDER BY display_order LIMIT 1
+        ) END,
+        new.id
+    ) WHERE id = new.id;
 END;
 DROP TRIGGER IF EXISTS messages_display_visibility_update;
 CREATE TRIGGER IF NOT EXISTS messages_display_visibility_update

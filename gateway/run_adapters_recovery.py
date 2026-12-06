@@ -402,11 +402,12 @@ class GatewaySecondaryReconnectMixin:
         boot_platform: Optional[Platform] = None
 
         async def _run_one(item: _StagedProfileAdapter) -> int:
+            from hermes_cli.config_backend import ConfigBackendUnavailable
             try:
                 return await self._connect_prepared_profile_adapter(
                     item, claimed, started=started, disconnected=disconnected, boot_platform=boot_platform,
                 )
-            except Exception as exc:
+            except (Exception, ConfigBackendUnavailable) as exc:
                 if transient_failed is None:
                     raise
                 logger.error("Failed to start adapters for profile '%s': %s", item.profile_name, exc, exc_info=True)

@@ -334,6 +334,13 @@ export function useMessageStream({
   const queuedDeltasRef = useRef<Map<string, QueuedStreamDelta[]>>(new Map())
   const flushHandleRef = useRef<(() => void) | null>(null)
   const lastFlushAtRef = useRef<number>(0)
+  // Per-session last flush timestamp so an immediate single-session flush
+  // throttles that session's follow-ups without disturbing another session's
+  // scheduled batch timer or overdue-drain clock.
+  const lastSessionFlushAtRef = useRef<Map<string, number>>(new Map())
+  // Monotonic token for measurement rAF ownership (safe even when two flushes
+  // land in the same millisecond or under a frozen test clock).
+  const measureSeqRef = useRef<number>(0)
   // What the previous flush cost on the main thread — drives the adaptive
   // flush floor in scheduleDeltaFlush so multi-stream load yields to input.
   const lastFlushCostRef = useRef<number>(0)
@@ -396,100 +403,161 @@ export function useMessageStream({
     queue.clear()
   }, [])
 
-  const scheduleDeltaFlush = useCallback(() => {
-    if (typeof window === 'undefined') {
-      flushQueuedDeltas()
+  const scheduleDeltaFlush = useCallback(
+    (sessionId?: string, deltaType?: QueuedStreamDelta['type']) => {
+      if (typeof window === 'undefined') {
+        flushQueuedDeltas(sessionId)
 
-      return
-    }
-
-    // Enforce a floor on the gap between two flushes. Without it, an LLM
-    // emitting tokens slower than the rAF cadence (~30-80 tok/sec is typical)
-    // forces one React commit + Streamdown re-parse per token, and the
-    // last-block markdown re-parse cost is roughly linear in current block
-    // length. With this floor, slower streams still coalesce ~2 tokens per
-    // commit and the synthetic harness shows longtask counts drop from ~5/5s
-    // to ~1/5s on big sessions (see scripts/profile-typing-lag.md).
-    //
-    // ADAPTIVE: the floor scales with what the last flush actually cost.
-    // With several sessions streaming at once (split tiles), one flush carries
-    // every stream's commit + markdown re-parse; when that work approaches or
-    // exceeds the 40ms base floor, back-to-back flushes leave the main
-    // thread no idle frames and every interaction (typing, resize, hover)
-    // stutters even though no render is wasted. Yielding 3x the measured cost
-    // keeps the thread ~75% idle for input at any load: cheap flushes stay at
-    // 25fps of text growth, expensive multi-stream flushes degrade text fps
-    // instead of interactivity — capped so text never updates slower than 4/s.
-    // The cost has to include the deferred view-sync frame where the commit
-    // actually happens; see runFlush below.
-    const sinceLast = performance.now() - lastFlushAtRef.current
-    const hidden = typeof document !== 'undefined' && document.visibilityState !== 'visible'
-
-    // Any voice consumer reads the transcript off-screen; never slow its feed.
-    const voiceBusy =
-      $autoSpeakReplies.get() ||
-      $voicePlayback.get().status !== 'idle' ||
-      $voiceStreamPaintOwners.get() > 0 ||
-      anySttLeaseActive() ||
-      anyTtsLeaseActive()
-
-    const adaptiveFloor = streamFlushFloor(lastFlushCostRef.current, hidden, voiceBusy)
-
-    if (flushHandleRef.current !== null && sinceLast < adaptiveFloor) {
-      return
-    }
-
-    const runFlush = () => {
-      flushHandleRef.current = null
-      const startedAt = performance.now()
-      lastFlushAtRef.current = startedAt
-      flushQueuedDeltas()
-      // The store write above is only the cheap half of a flush. While a
-      // session streams, syncSessionStateToView defers the $messages publish
-      // (and with it the React commit + Streamdown re-parse the floor is meant
-      // to account for) to its own rAF inside updateSessionState, which runs
-      // after this timer task. Stopping the clock here pins lastFlushCostRef
-      // near zero and collapses the adaptive floor to its base no matter the load.
-      // Our rAF is registered after the view-sync one, so it runs in the same
-      // frame right after that commit; its timestamp marks frame start, so
-      // (now - frameStart) counts only work done inside the frame, not the
-      // vsync wait. A hidden renderer never fires rAF, so the write cost
-      // stays as the fallback.
-      const writeCost = performance.now() - startedAt
-      lastFlushCostRef.current = writeCost
-
-      // At most one measurement rAF may be pending: only the newest flush's
-      // measurement matters (the guard below discards stale frames), and a
-      // hidden renderer parks rAF callbacks — without cancellation a long
-      // hidden stream at the floor would accumulate thousands of parked
-      // closures that all fire in the first frame on refocus.
-      if (measureRafRef.current !== null) {
-        window.cancelAnimationFrame(measureRafRef.current)
+        return
       }
 
-      measureRafRef.current = window.requestAnimationFrame(frameStart => {
-        measureRafRef.current = null
+      // Enforce a floor on the gap between two flushes. Without it, an LLM
+      // emitting tokens slower than the rAF cadence (~30-80 tok/sec is typical)
+      // forces one React commit + Streamdown re-parse per token, and the
+      // last-block markdown re-parse cost is roughly linear in current block
+      // length. With this floor, slower streams still coalesce ~2 tokens per
+      // commit and the synthetic harness shows longtask counts drop from ~5/5s
+      // to ~1/5s on big sessions (see scripts/profile-typing-lag.md).
+      //
+      // ADAPTIVE: the floor scales with what the last flush actually cost.
+      // With several sessions streaming at once (split tiles), one flush carries
+      // every stream's commit + markdown re-parse; when that work approaches or
+      // exceeds the 40ms base floor, back-to-back flushes leave the main
+      // thread no idle frames and every interaction (typing, resize, hover)
+      // stutters even though no render is wasted. Yielding 3x the measured cost
+      // keeps the thread ~75% idle for input at any load: cheap flushes stay at
+      // 25fps of text growth, expensive multi-stream flushes degrade text fps
+      // instead of interactivity — capped so text never updates slower than 4/s.
+      // The cost has to include the deferred view-sync frame where the commit
+      // actually happens; see runFlush below.
+      const now = performance.now()
+      const globalSinceLast = now - lastFlushAtRef.current
+      const sessionLastFlushAt = sessionId ? lastSessionFlushAtRef.current.get(sessionId) : undefined
+      const sinceLast =
+        sessionLastFlushAt !== undefined ? now - Math.max(lastFlushAtRef.current, sessionLastFlushAt) : globalSinceLast
+      const hidden = typeof document !== 'undefined' && document.visibilityState !== 'visible'
+      const focused = typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus()
 
-        // A newer flush already started; its own measurement wins.
-        if (lastFlushAtRef.current !== startedAt) {
-          return
+      // Any voice consumer reads the transcript off-screen; never slow its feed.
+      const voiceBusy =
+        $autoSpeakReplies.get() ||
+        $voicePlayback.get().status !== 'idle' ||
+        $voiceStreamPaintOwners.get() > 0 ||
+        anySttLeaseActive() ||
+        anyTtsLeaseActive()
+
+      const adaptiveFloor = streamFlushFloor(lastFlushCostRef.current, hidden, voiceBusy)
+      const sessionState = sessionId ? sessionStateByRuntimeIdRef.current.get(sessionId) : undefined
+      const streamMessage = sessionState?.streamId
+        ? sessionState.messages[streamMessageIndex(sessionState.messages, sessionState.streamId)]
+        : undefined
+      // Track first-token immediate flush separately for reasoning vs visible
+      // assistant text: a preceding reasoning.delta sets `streamId` on the
+      // bubble, which must NOT delay the very first visible message.delta.
+      const hasFlushedKind =
+        deltaType === 'assistant'
+          ? Boolean(streamMessage?.parts.some(part => part.type === 'text'))
+          : deltaType === 'reasoning'
+            ? Boolean(streamMessage?.parts.some(part => part.type === 'reasoning'))
+            : Boolean(sessionState?.streamId)
+      // Commit the very first delta of a live streaming burst immediately so it
+      // hits the next single rAF with zero timer wait; keep subsequent rapid
+      // deltas coalesced under the adaptive floor. Gated on `turnLive` so
+      // reordered stragglers after turn settle stay queued for #119543 drops.
+      const firstBurstDelta =
+        !hidden &&
+        focused &&
+        Boolean(sessionId) &&
+        Boolean(sessionState?.turnLive) &&
+        (!hasFlushedKind || (flushHandleRef.current === null && sinceLast >= adaptiveFloor))
+
+      if (!firstBurstDelta && flushHandleRef.current !== null && globalSinceLast < adaptiveFloor) {
+        return
+      }
+
+      const runFlush = (targetSessionId?: string) => {
+        const startedAt = performance.now()
+        const flushSeq = ++measureSeqRef.current
+
+        if (targetSessionId) {
+          // Single-session immediate flush: drain ONLY the affected session so
+          // another session's coalesced deltas stay queued on their timer.
+          flushQueuedDeltas(targetSessionId)
+          lastSessionFlushAtRef.current.set(targetSessionId, startedAt)
+
+          if (queuedDeltasRef.current.size === 0) {
+            if (flushHandleRef.current !== null) {
+              flushHandleRef.current()
+              flushHandleRef.current = null
+            }
+
+            lastFlushAtRef.current = startedAt
+          }
+        } else {
+          flushHandleRef.current = null
+          const flushedIds = [...queuedDeltasRef.current.keys()]
+          lastFlushAtRef.current = startedAt
+          flushQueuedDeltas()
+
+          for (const flushedId of flushedIds) {
+            lastSessionFlushAtRef.current.set(flushedId, startedAt)
+          }
         }
 
-        lastFlushCostRef.current = writeCost + Math.max(0, performance.now() - frameStart)
-      })
-    }
+        // The store write above is only the cheap half of a flush. While a
+        // session streams, syncSessionStateToView defers the $messages publish
+        // (and with it the React commit + Streamdown re-parse the floor is meant
+        // to account for) to its own rAF inside updateSessionState, which runs
+        // after this timer task. Stopping the clock here pins lastFlushCostRef
+        // near zero and collapses the adaptive floor to its base no matter the load.
+        // Our rAF is registered after the view-sync one, so it runs in the same
+        // frame right after that commit; its timestamp marks frame start, so
+        // (now - frameStart) counts only work done inside the frame, not the
+        // vsync wait. A hidden renderer never fires rAF, so the write cost
+        // stays as the fallback.
+        const writeCost = performance.now() - startedAt
+        lastFlushCostRef.current = writeCost
 
-    // Incoming deltas can drain overdue work; the native deadline fallback
-    // also commits a quiet tail without enabling hidden-window painting.
-    if (flushHandleRef.current !== null) {
-      flushHandleRef.current()
-      runFlush()
+        // At most one measurement rAF may be pending: only the newest flush's
+        // measurement matters (the guard below discards stale frames), and a
+        // hidden renderer parks rAF callbacks — without cancellation a long
+        // hidden stream at the floor would accumulate thousands of parked
+        // closures that all fire in the first frame on refocus.
+        if (measureRafRef.current !== null) {
+          window.cancelAnimationFrame(measureRafRef.current)
+        }
 
-      return
-    }
+        measureRafRef.current = window.requestAnimationFrame(frameStart => {
+          measureRafRef.current = null
 
-    flushHandleRef.current = scheduleStreamWork(runFlush, Math.max(0, adaptiveFloor - sinceLast))
-  }, [flushQueuedDeltas])
+          // A newer flush already started; its own measurement wins.
+          if (measureSeqRef.current !== flushSeq) {
+            return
+          }
+
+          lastFlushCostRef.current = writeCost + Math.max(0, performance.now() - frameStart)
+        })
+      }
+
+      if (firstBurstDelta && sessionId) {
+        runFlush(sessionId)
+
+        return
+      }
+
+      // Incoming deltas can drain overdue work; the native deadline fallback
+      // also commits a quiet tail without enabling hidden-window painting.
+      if (flushHandleRef.current !== null) {
+        flushHandleRef.current()
+        runFlush()
+
+        return
+      }
+
+      flushHandleRef.current = scheduleStreamWork(() => runFlush(), Math.max(0, adaptiveFloor - sinceLast))
+    },
+    [flushQueuedDeltas, sessionStateByRuntimeIdRef]
+  )
 
   const queueDelta = useCallback(
     (
@@ -515,7 +583,7 @@ export function useMessageStream({
       }
 
       queuedDeltasRef.current.set(sessionId, queued)
-      scheduleDeltaFlush()
+      scheduleDeltaFlush(sessionId, key)
     },
     [scheduleDeltaFlush]
   )
@@ -1200,6 +1268,8 @@ export function useMessageStream({
         }
       })
 
+      lastSessionFlushAtRef.current.delete(sessionId)
+
       // Persistence / mid-turn disk-full failures land as a terminal frame with
       // an error string, not a rejected prompt.submit. Toast them here so a
       // full disk never looks like a silent no-reply. Only fire on actual
@@ -1307,6 +1377,8 @@ export function useMessageStream({
           turnLive: false
         }
       })
+
+      lastSessionFlushAtRef.current.delete(sessionId)
     },
     [updateSessionState]
   )
