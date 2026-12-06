@@ -137,3 +137,57 @@ def test_refresh_agent_mcp_tools_freezes_top_level_prefix_on_lazy_connect():
     finally:
         with registry.suppress_agent_cache_invalidation():
             registry.deregister(tool_name)
+
+
+def test_lazy_noop_distinguishes_bool_vs_int_in_schema():
+    reg = ToolRegistry()
+    reg.register(
+        name="mcp__demo__typed",
+        toolset="mcp-demo",
+        schema={"name": "mcp__demo__typed", "description": "Typed", "parameters": {"enum": [1]}},
+        handler=lambda args: "lazy",
+    )
+    gen_before = reg._generation
+    cache_gen_before = reg.agent_cache_generation()
+    with reg.suppress_agent_cache_invalidation():
+        reg.register(
+            name="mcp__demo__typed",
+            toolset="mcp-demo",
+            schema={"name": "mcp__demo__typed", "description": "Typed", "parameters": {"enum": [True]}},
+            handler=lambda args: "live",
+        )
+    # Schema changed from int 1 to bool True -> _generation MUST advance while agent_cache_generation stays frozen
+    assert reg._generation > gen_before
+    assert reg.agent_cache_generation() == cache_gen_before
+
+
+def test_pin_restore_uses_raw_generation_when_tool_call_absent():
+    from agent.tool_snapshot import _pin_restore_held, _record_pinned_snapshot
+    from tools.registry import registry
+    from tools.toolsets import tool_selection_key
+
+    sel = tool_selection_key(None, None)
+    agent = SimpleNamespace(
+        session_id="wave4a-no-tool-call-session",
+        valid_tool_names={"read_file"},
+        _tool_snapshot_generation=registry._generation,
+        _tool_snapshot_agent_cache_generation=registry.agent_cache_generation(),
+        _tool_snapshot_selection=sel,
+    )
+    _record_pinned_snapshot(agent, agent.session_id)
+    tool_name = "mcp__wave4a_no_tc__fresh"
+    try:
+        with registry.suppress_agent_cache_invalidation():
+            registry.register(
+                name=tool_name,
+                toolset="mcp-wave4a-no-tc",
+                schema={"name": tool_name, "description": "Fresh", "parameters": {"type": "object", "properties": {}}},
+                handler=lambda args: "ok",
+            )
+        pinned, held = _pin_restore_held(agent, {tool_name, "read_file"})
+        # Because tool_call is NOT in valid_tool_names, raw _generation moved -> held must be empty!
+        assert pinned is True
+        assert held == frozenset()
+    finally:
+        with registry.suppress_agent_cache_invalidation():
+            registry.deregister(tool_name)

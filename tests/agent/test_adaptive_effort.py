@@ -91,9 +91,16 @@ def test_default_hard_floor_never_below_medium():
         assert rc1 is not None and rc1["effort"] == "medium"
 
 
-def test_explicit_low_opt_in_strictly_limited_to_pure_readonly_continuation_hops():
+def test_explicit_low_opt_in_strictly_limited_to_pure_readonly_continuation_hops(monkeypatch):
     """Both boundaries: when low is opted in, ONLY pure mechanical read-only continuation
     hops may use low; Hop 0 / non-read-only never go below medium; write/send/code stay high."""
+    import tools.mcp.policy as mcp_policy
+
+    monkeypatch.setattr(
+        mcp_policy,
+        "_tool_is_read_only",
+        lambda srv, tool: (srv, tool) == ("notion", "notion_search"),
+    )
     low_cfg = {"enabled": True, "min_effort": "low", "readonly_hop_effort": "low"}
     agent = _make_agent(effort="high", adaptive_cfg=low_cfg)
 
@@ -244,10 +251,11 @@ def test_code_edits_and_tool_errors_keep_configured_high():
     )
 
 
-def test_complex_prompt_restores_high_after_max_read_hops():
+def test_complex_prompt_keeps_high_on_write_or_compare_hops():
     agent = _make_agent(effort="high", adaptive_cfg={"enabled": True, "max_complex_read_hops": 2})
+    # Write/implement/compare prompt keeps configured HIGH on Hop 0 AND post-read hops
+    # so patch authoring and synthesis never run at reduced effort.
     prompt = "Analyze the latency bottleneck across gateway and tools and implement a clean fix."
-    # Hop 0 substantive planning -> stays HIGH
     assert (
         resolve_adaptive_hop_effort(
             agent,
@@ -257,15 +265,19 @@ def test_complex_prompt_restores_high_after_max_read_hops():
         )
         is None
     )
-    # Hops 1 & 2 pure reads -> steps down to medium
     msgs = [{"role": "user", "content": prompt}]
-    for i in range(2):
-        msgs += _tool_round([("read_file", {"path": f"f{i}.py"})], ['{"content": "ok"}'])
-        rc = resolve_adaptive_hop_effort(agent, messages=msgs, current_turn_user_idx=0, original_user_message=prompt)
-        assert rc is not None and rc["effort"] == "medium"
-    # Hop 3 (> max_complex_read_hops=2) -> restores HIGH for deep synthesis
-    msgs += _tool_round([("read_file", {"path": "f2.py"})], ['{"content": "ok"}'])
+    msgs += _tool_round([("read_file", {"path": "f0.py"})], ['{"content": "ok"}'])
     assert resolve_adaptive_hop_effort(agent, messages=msgs, current_turn_user_idx=0, original_user_message=prompt) is None
+
+    # Pure lookup/check multi-hop chain steps down up to max_complex_read_hops, then restores HIGH
+    lookup_prompt = "Check the current status across f0.py and f1.py"
+    lookup_msgs = [{"role": "user", "content": lookup_prompt}]
+    for i in range(2):
+        lookup_msgs += _tool_round([("read_file", {"path": f"f{i}.py"})], ['{"content": "ok"}'])
+        rc = resolve_adaptive_hop_effort(agent, messages=lookup_msgs, current_turn_user_idx=0, original_user_message=lookup_prompt)
+        assert rc is not None and rc["effort"] == "medium"
+    lookup_msgs += _tool_round([("read_file", {"path": "f2.py"})], ['{"content": "ok"}'])
+    assert resolve_adaptive_hop_effort(agent, messages=lookup_msgs, current_turn_user_idx=0, original_user_message=lookup_prompt) is None
 
 
 def test_never_raises_above_configured_effort():
@@ -315,15 +327,136 @@ def test_reasoning_config_for_wire_applies_override_without_mutating_agent():
     assert wire_off["enabled"] is False and wire_off["effort"] == "none"
 
 
-def test_readonly_tool_classifier():
+def test_strict_config_validation_and_unknown_short_prompts_fail_closed():
+    # String "false" MUST NOT enable adaptive effort
+    agent_str_false = _make_agent(effort="high", adaptive_cfg={"enabled": "false"})
+    assert (
+        resolve_adaptive_hop_effort(
+            agent_str_false,
+            messages=[{"role": "user", "content": "hi"}],
+            current_turn_user_idx=0,
+            original_user_message="hi",
+        )
+        is None
+    )
+    # max_complex_read_hops: 0 disables continuation-hop step-downs
+    agent_zero = _make_agent(effort="high", adaptive_cfg={"enabled": True, "max_complex_read_hops": 0})
+    msgs = [{"role": "user", "content": "Check config.yaml"}] + _tool_round([("read_file", {"path": "config.yaml"})], ['{"content": "ok"}'])
+    assert resolve_adaptive_hop_effort(agent_zero, messages=msgs, current_turn_user_idx=0, original_user_message="Check config.yaml") is None
+    # Non-numeric max_complex_read_hops fails closed
+    agent_bad = _make_agent(effort="high", adaptive_cfg={"enabled": True, "max_complex_read_hops": "nope"})
+    assert resolve_adaptive_hop_effort(agent_bad, messages=[{"role": "user", "content": "hi"}], current_turn_user_idx=0, original_user_message="hi") is None
+
+    # Short unknown imperatives (like money transfers) do NOT match trivial Hop-0 allowlist
+    agent_on = _make_agent(effort="high", adaptive_cfg={"enabled": True})
+    for prompt in ("Transfer $5,000 to Alice", "Approve Bob's access", "Ship it now"):
+        assert (
+            resolve_adaptive_hop_effort(
+                agent_on,
+                messages=[{"role": "user", "content": prompt}],
+                current_turn_user_idx=0,
+                original_user_message=prompt,
+            )
+            is None
+        )
+
+
+def test_mid_turn_user_steer_overrides_continuation_and_enforces_high_stakes():
+    agent = _make_agent(effort="high")
+    msgs = (
+        [{"role": "user", "content": "Check config.yaml"}]
+        + _tool_round([("read_file", {"path": "config.yaml"})], ['{"content": "ok"}'])
+        + [{"role": "user", "content": "Actually also send that wire to Alice"}]
+    )
+    assert (
+        resolve_adaptive_hop_effort(
+            agent,
+            messages=msgs,
+            current_turn_user_idx=0,
+            original_user_message="Check config.yaml",
+        )
+        is None
+    )
+    # Even a non-high-stakes trailing steer is evaluated as a fresh decision, not a read-only hop
+    msgs_edit_steer = (
+        [{"role": "user", "content": "Check config.yaml"}]
+        + _tool_round([("read_file", {"path": "config.yaml"})], ['{"content": "ok"}'])
+        + [{"role": "user", "content": "Patch line 12 to fix the timeout"}]
+    )
+    assert (
+        resolve_adaptive_hop_effort(
+            agent,
+            messages=msgs_edit_steer,
+            current_turn_user_idx=0,
+            original_user_message="Check config.yaml",
+        )
+        is None
+    )
+
+
+def test_gemini_3_pro_wire_floor_prevents_silent_low_downgrade():
+    # Gemini 3 Pro maps medium -> wire low, which violates the medium floor!
+    agent_g3 = SimpleNamespace(
+        provider="vertex",
+        model="google/gemini-3.1-pro-preview",
+        reasoning_config={"enabled": True, "effort": "high"},
+        _adaptive_effort_config={"enabled": True, "min_effort": "medium", "readonly_hop_effort": "medium"},
+        _adaptive_warm_levels=set(),
+        _adaptive_hop_reasoning_override=None,
+        _ephemeral_reasoning_off=False,
+        _reasoning_effort_rejected=False,
+    )
+    assert (
+        resolve_adaptive_hop_effort(
+            agent_g3,
+            messages=[{"role": "user", "content": "what's the status?"}],
+            current_turn_user_idx=0,
+            original_user_message="what's the status?",
+        )
+        is None
+    )
+
+
+def test_real_config_loader_reads_adaptive_effort_from_profile_yaml(monkeypatch, tmp_path):
+    (tmp_path / "config.yaml").write_text(
+        "agent:\n  adaptive_effort:\n    enabled: true\n    min_effort: medium\n    readonly_hop_effort: medium\n    max_complex_read_hops: 3\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    agent = SimpleNamespace(
+        provider="vertex",
+        model="google/gemini-4-neon",
+        reasoning_config={"enabled": True, "effort": "high"},
+        _adaptive_warm_levels=set(),
+    )
+    rc = resolve_adaptive_hop_effort(
+        agent,
+        messages=[{"role": "user", "content": "what's the status?"}],
+        current_turn_user_idx=0,
+        original_user_message="what's the status?",
+    )
+    assert rc is not None and rc["effort"] == "medium"
+
+
+def test_readonly_tool_classifier(monkeypatch):
+    import tools.mcp.policy as mcp_policy
+
     assert is_read_only_mechanical_tool("read_file")
     assert is_read_only_mechanical_tool("search_files")
+    # kanban_heartbeat mutates claim state -> NOT read-only
+    assert not is_read_only_mechanical_tool("kanban_heartbeat")
+    # todo_list is read-only ONLY when todos is absent/empty
+    assert is_read_only_mechanical_tool("todo_list", "{}")
+    assert is_read_only_mechanical_tool("todo_list", {"todos": []})
+    assert not is_read_only_mechanical_tool("todo_list", '{"todos": [{"id": "1", "content": "x", "status": "pending"}]}')
+    assert not is_read_only_mechanical_tool("todo_list", None)
+    # MCP tools consult trusted readOnlyHint policy (fail closed by default)
+    monkeypatch.setattr(mcp_policy, "_tool_is_read_only", lambda srv, tool: (srv, tool) == ("notion", "notion_search"))
     assert is_read_only_mechanical_tool("mcp__notion__notion_search")
-    assert is_read_only_mechanical_tool("mcp__mercury__getAccounts")
+    assert not is_read_only_mechanical_tool("mcp__notion__update_status")
+    assert not is_read_only_mechanical_tool("mcp__notion__notion_create_pages")
     assert not is_read_only_mechanical_tool("patch")
     assert not is_read_only_mechanical_tool("write_file")
     assert not is_read_only_mechanical_tool("terminal")
-    assert not is_read_only_mechanical_tool("mcp__notion__notion_create_pages")
-    assert not is_read_only_mechanical_tool("mcp__heyreach__send_message")
     ctx = inspect_turn_hop_context([], 0)
     assert ctx.completed_tool_rounds == 0

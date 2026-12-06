@@ -106,6 +106,24 @@ def _worker_memory_max_bytes() -> int:
     return min(override_bound, safe_bound) if override_bound else safe_bound
 
 
+def _effective_systemd_nice(requested_nice: Optional[int]) -> Optional[int]:
+    """Never pass a ``--nice`` value lower than the inherited process niceness.
+
+    An unprivileged dispatcher already running at nice 15 would fail ``systemd-run --nice=10``
+    because raising priority requires CAP_SYS_NICE. Omit ``--nice`` when already at/below
+    the requested batch priority."""
+    if requested_nice is None:
+        return None
+    target = int(requested_nice)
+    try:
+        current = os.nice(0)
+        if current >= target:
+            return None
+    except OSError:
+        pass
+    return target
+
+
 def _systemd_scope_argv(
     binary: str,
     unit_name: str,
@@ -125,7 +143,8 @@ def _systemd_scope_argv(
     work (Kanban workers, crons, plugin scanners) from interactive gateway serving."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
     slice_args = [f"--slice={slice_name}"] if slice_name else []
-    nice_args = [f"--nice={int(nice)}"] if nice is not None else []
+    effective_nice = _effective_systemd_nice(nice)
+    nice_args = [f"--nice={effective_nice}"] if effective_nice is not None else []
     limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}"] if memory_max else []
     cpu_args = ["--property", f"CPUWeight={int(cpu_weight)}"] if cpu_weight is not None else []
     io_args = ["--property", f"IOWeight={int(io_weight)}"] if io_weight is not None else []

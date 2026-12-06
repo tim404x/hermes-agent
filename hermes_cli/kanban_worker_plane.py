@@ -403,8 +403,19 @@ def launch_isolated_worker_service(
         ro_bind_args.extend(["--property", f"BindReadOnlyPaths={proj.bind_spec}"])
 
     no_expand = ["--expand-environment=no"] if _PROBE_NO_EXPAND else []
+    from gateway.systemd_scope import (
+        HERMES_BATCH_SLICE,
+        _DEFAULT_BATCH_CPU_WEIGHT,
+        _DEFAULT_BATCH_IO_WEIGHT,
+        _DEFAULT_BATCH_NICE,
+        _effective_systemd_nice,
+    )
+    eff_nice = _effective_systemd_nice(_DEFAULT_BATCH_NICE)
+    nice_args = [f"--nice={eff_nice}"] if eff_nice is not None else []
     argv = [
         run_bin, "--user", "--quiet",
+        f"--slice={HERMES_BATCH_SLICE}",
+        *nice_args,
         "--unit", unit_name,
         "--service-type=exec",
         "--collect",
@@ -416,6 +427,8 @@ def launch_isolated_worker_service(
         "--property", "TimeoutStopSec=15",
         "--property", "MemoryAccounting=yes",
         "--property", f"MemoryMax={_worker_memory_max_bytes()}",
+        "--property", f"CPUWeight={_DEFAULT_BATCH_CPU_WEIGHT}",
+        "--property", f"IOWeight={_DEFAULT_BATCH_IO_WEIGHT}",
         *ro_bind_args,
         *no_expand,
         "--", sys.executable, "-IS", str(Path(__file__).with_name('kanban_isolation') / 'clean_exec.py'),

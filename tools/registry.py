@@ -689,11 +689,13 @@ class ToolRegistry:
     def agent_cache_generation(self) -> int:
         """Generation token for ``AIAgent`` caching and active-session ``tools[]`` freeze.
 
-        Honors direct test monkeypatches to ``registry._generation`` (if ``_generation``
-        diverged from ``_expected_generation``, returns ``_generation`` verbatim)."""
-        if self._generation != self._expected_generation:
-            return self._generation
-        return self._non_lazy_generation
+        Reads under ``self._lock`` so callers never observe a torn update between
+        ``_generation`` and ``_expected_generation`` while still honoring direct test
+        monkeypatches to ``registry._generation``."""
+        with self._lock:
+            if self._generation != self._expected_generation:
+                return self._generation
+            return self._non_lazy_generation
 
     @staticmethod
     def current_scope_key() -> str:
@@ -998,25 +1000,36 @@ class ToolRegistry:
                 dynamic_schema_overrides=dynamic_schema_overrides, compat_args=frozenset(compat_args),
                 self_checked_args=frozenset(self_checked_args),
                 deadline_floor=deadline_floor, default_platforms=frozenset(map(str, default_platforms)))
-            lazy_noop = (
+            lazy_noop = False
+            if (
                 self._is_agent_cache_suppressed()
                 and existing is not None
                 and existing.toolset == toolset
-                and existing.schema == new_entry.schema
                 and existing.description == new_entry.description
-                and existing.dynamic_schema_overrides == new_entry.dynamic_schema_overrides
                 and existing.compat_args == new_entry.compat_args
                 and existing.self_checked_args == new_entry.self_checked_args
                 and existing.default_platforms == new_entry.default_platforms
-            )
+            ):
+                try:
+                    # Canonical JSON comparison is type-sensitive (True != 1, False != 0)
+                    # unlike Python dict equality.
+                    lazy_noop = (
+                        json.dumps(existing.schema, sort_keys=True) == json.dumps(new_entry.schema, sort_keys=True)
+                        and json.dumps(existing.dynamic_schema_overrides, sort_keys=True)
+                        == json.dumps(new_entry.dynamic_schema_overrides, sort_keys=True)
+                    )
+                except (TypeError, ValueError):
+                    lazy_noop = False
             target[name] = new_entry
             if lazy_noop:
                 # Pure lazy-stub -> live-handler promotion with identical schema/metadata:
-                # drop only the stale probe entry if check_fn changed, without invalidating
-                # schema/catalog memos or active agent caches.
+                # drop only matching (check_fn, scope) probe entries if check_fn changed,
+                # without invalidating schema/catalog memos or active agent caches.
                 if existing.check_fn is not None and existing.check_fn is not check_fn:
                     with _check_fn_cache_lock:
-                        _check_fn_cache.pop(existing.check_fn, None)
+                        stale_keys = [k for k in _check_fn_cache if k[0] is existing.check_fn]
+                        for k in stale_keys:
+                            _check_fn_cache.pop(k, None)
             else:
                 self._bump_generation()
 
