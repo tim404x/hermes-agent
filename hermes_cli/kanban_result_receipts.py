@@ -314,23 +314,112 @@ def _reopen_event_fence_id(conn: sqlite3.Connection, task_id: str) -> int:
     return 0
 
 
-def compute_input_rev(
+_NON_INSTRUCTIONAL_COMMENT_AUTHORS = frozenset({
+    "dispatcher",
+    "hermes-system",
+    "decision-ledger",
+    "mass-loss-watch",
+    "neo-ops-watch",
+    "ops-watch",
+})
+
+_NON_INSTRUCTIONAL_COMMENT_SUFFIXES = (
+    "-gpu-pool",
+    "-fleet-watch",
+    "-fleet-guard",
+    "-fleet-wake",
+    "-eval-farm",
+    "-telemetry",
+    "-watchdog",
+)
+
+
+def is_non_instructional_comment_author(author: Optional[str]) -> bool:
+    """True when ``author`` is a known automated system/telemetry commentator
+    whose status notes must never mutate a task's logical ``input_rev``."""
+    norm = (author or "").strip().lower()
+    if not norm:
+        return False
+    if norm in _NON_INSTRUCTIONAL_COMMENT_AUTHORS:
+        return True
+    return norm.endswith(_NON_INSTRUCTIONAL_COMMENT_SUFFIXES)
+
+
+def is_instructional_comment(
+    author: Optional[str], assignee: Optional[str], kind: Optional[str] = "note"
+) -> bool:
+    """True when a ``task_comments`` row represents instructional input that
+    participates in ``compute_input_rev()``.
+
+    - Explicit ``kind`` takes precedence over author matching:
+      ``kind='telemetry'`` is excluded unconditionally regardless of author, and
+      ``kind='steer'`` is instructional even if posted by an automated author or
+      an operator sharing the worker's profile name.
+    - ``kind='note'`` (default) excludes own-assignee comments and non-instructional
+      system/telemetry authors (``is_non_instructional_comment_author``).
+    """
+    norm_kind = (kind or "note").strip().lower()
+    if norm_kind == "telemetry":
+        return False
+    if norm_kind == "steer":
+        return True
+    if (author or "").strip() == (assignee or "").strip():
+        return False
+    return not is_non_instructional_comment_author(author)
+
+
+def _is_legacy_instructional_comment(
+    author: Optional[str], raw_assignee: str
+) -> bool:
+    """Historical v2 comment filter (``author NOT IN (assignee, 'dispatcher')``).
+
+    Used strictly with ``schema == 'kanban_input_rev_v2'`` to verify or adopt
+    pre-upgrade immutable receipts and already-in-flight upgraded runs; any
+    post-boundary instructional comment (including explicit ``kind='steer'``)
+    is checked separately via :func:`_has_instructional_comments_after`.
+    """
+    return author is not None and author not in (raw_assignee, "dispatcher")
+
+
+def _fetch_task_comments_ordered(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    max_comment_id: Optional[int] = None,
+) -> list[sqlite3.Row]:
+    try:
+        if max_comment_id is None:
+            return conn.execute(
+                "SELECT id, author, body, kind, created_at FROM task_comments "
+                "WHERE task_id = ? ORDER BY id ASC",
+                (task_id,),
+            ).fetchall()
+        return conn.execute(
+            "SELECT id, author, body, kind, created_at FROM task_comments "
+            "WHERE task_id = ? AND id <= ? ORDER BY id ASC",
+            (task_id, int(max_comment_id)),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        if max_comment_id is None:
+            return conn.execute(
+                "SELECT id, author, body, 'note' AS kind, created_at FROM task_comments "
+                "WHERE task_id = ? ORDER BY id ASC",
+                (task_id,),
+            ).fetchall()
+        return conn.execute(
+            "SELECT id, author, body, 'note' AS kind, created_at FROM task_comments "
+            "WHERE task_id = ? AND id <= ? ORDER BY id ASC",
+            (task_id, int(max_comment_id)),
+        ).fetchall()
+
+
+def _compute_input_rev_base(
     conn: sqlite3.Connection,
     task_id: str,
     *,
     board_id: Optional[str] = None,
-) -> str:
-    """Compute a deterministic SHA-256 revision of a task's logical inputs.
-
-    Stable across crash retries (claims, heartbeats, PIDs, run rows, scratch
-    workspace auto-assignment, completion-staged attachments). Invalidated by:
-    - actual input edits (title, body, skills, model/provider/effort overrides,
-      goal settings, tenant, project, workspace_kind, dir workspace_path,
-      completion_contract, parent edges, or non-completion input attachments),
-    - explicit reopen (``reopen_epoch`` or explicit reopen/status events, even
-      with an unchanged body),
-    - different board DB (``board_id`` fence).
-    """
+) -> tuple[dict[str, Any], str, str]:
+    """Build the comment-independent payload dict plus ``(raw_assignee, stripped_assignee)``."""
     resolved_board_id = board_id or ensure_board_id(conn)
     row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is None:
@@ -353,8 +442,9 @@ def compute_input_rev(
             "WHERE task_id = ? AND COALESCE(uploaded_by, '') != 'kanban_complete' ORDER BY id", (task_id,),
         ).fetchall()
     ]
-    payload = {
-        "schema": "kanban_input_rev_v2",
+    raw_assignee = row["assignee"] or ""
+    assignee = raw_assignee.strip()
+    base_payload: dict[str, Any] = {
         "board_id": resolved_board_id,
         "task_id": str(row["id"]),
         "assignee": row["assignee"],
@@ -384,19 +474,331 @@ def compute_input_rev(
             "WHERE l.child_id=? ORDER BY p.id", (task_id,),
         )],
         "input_attachments": input_attachments,
-        "instructions": [list(comment) for comment in conn.execute(
-            "SELECT author,body FROM task_comments WHERE task_id=? AND author NOT IN (?, 'dispatcher') ORDER BY id",
-            (task_id, row['assignee'] or ''),
-        )],
     }
     binding = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='pr_contract_bound' "
                            "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
     if binding:
         bound = _kb._json_dict(binding[0])
-        if bound.get('pr') == payload['completion_contract']:
-            payload['completion_contract'] = bound['repository']
+        if bound.get('pr') == base_payload['completion_contract']:
+            base_payload['completion_contract'] = bound['repository']
+    return base_payload, raw_assignee, assignee
+
+
+def _hash_input_rev(
+    base_payload: dict[str, Any],
+    instructions: list[list[Any]],
+    *,
+    schema: str,
+) -> str:
+    payload = {**base_payload, "schema": schema, "instructions": instructions}
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_input_rev(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    board_id: Optional[str] = None,
+    max_comment_id: Optional[int] = None,
+    include_non_instructional: bool = False,
+) -> str:
+    """Compute a deterministic SHA-256 revision of a task's logical inputs.
+
+    Stable across crash retries (claims, heartbeats, PIDs, run rows, scratch
+    workspace auto-assignment, completion-staged attachments, and automated
+    telemetry/system comments). Invalidated by:
+    - actual input edits (title, body, skills, model/provider/effort overrides,
+      goal settings, tenant, project, workspace_kind, dir workspace_path,
+      completion_contract, parent edges, non-completion input attachments, or
+      unacknowledged instructional operator comments),
+    - explicit reopen (``reopen_epoch`` or explicit reopen/status events, even
+      with an unchanged body),
+    - different board DB (``board_id`` fence).
+
+    Current revisions use ``schema='kanban_input_rev_v3'`` with comment IDs in
+    ``instructions`` so a pre-upgrade ``kanban_input_rev_v2`` hash can never
+    collide with a post-upgrade hash containing a later identical steer.
+    ``include_non_instructional=True`` reproduces the exact historical v2 hash
+    solely for backward-compatible verification/adoption of pre-upgrade
+    immutable receipts and already-in-flight upgraded runs.
+    """
+    base_payload, raw_assignee, assignee = _compute_input_rev_base(
+        conn, task_id, board_id=board_id
+    )
+    comment_rows = _fetch_task_comments_ordered(conn, task_id, max_comment_id=max_comment_id)
+    if include_non_instructional:
+        instructions = [
+            [comment["author"], comment["body"]]
+            for comment in comment_rows
+            if _is_legacy_instructional_comment(comment["author"], raw_assignee)
+        ]
+        return _hash_input_rev(base_payload, instructions, schema="kanban_input_rev_v2")
+    instructions = [
+        [int(comment["id"]), comment["author"], comment["body"]]
+        for comment in comment_rows
+        if is_instructional_comment(comment["author"], assignee, comment["kind"])
+    ]
+    return _hash_input_rev(base_payload, instructions, schema="kanban_input_rev_v3")
+
+
+def run_acked_comment_id(conn: sqlite3.Connection, task_id: str, run_id: int) -> Optional[int]:
+    """Return the highest ``task_comments.id`` witnessed by active ``run_id``, or None."""
+    try:
+        row = conn.execute(
+            "SELECT acked_comment_id FROM task_runs WHERE id = ? AND task_id = ? AND ended_at IS NULL",
+            (int(run_id), task_id),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None or row["acked_comment_id"] is None:
+        return None
+    return int(row["acked_comment_id"])
+
+
+def _legacy_claim_boundary_from_snapshot(
+    base_payload: dict[str, Any],
+    raw_assignee: str,
+    comment_rows: list[sqlite3.Row],
+    *,
+    stored_rev: str,
+    started_at: int,
+) -> Optional[tuple[int, bool]]:
+    """Pure in-memory O(n) boundary recovery for a pre-upgrade ``v2`` run or receipt.
+
+    Builds the historical v2 comment-prefix list in one pass over ``comment_rows``
+    (stopping at the first post-upgrade non-``note`` kind so a pre-upgrade v2
+    boundary can never step past an explicit post-upgrade ``steer``), and probes
+    every distinct v2 prefix using ``started_at`` as a search-order hint rather
+    than a hard cutoff (so comments committed during ``claim_task``'s lock wait
+    with ``created_at > started_at`` still recover cleanly).
+    """
+    v2_all: list[list[Any]] = []
+    # Each entry is (boundary_comment_id, created_at, prefix_len).
+    # Record the earliest comment_id reaching each distinct v2 prefix length so
+    # subsequent explicit steers or non-note rows are never swallowed.
+    boundaries: list[tuple[int, int, int]] = [(0, 0, 0)]
+    for comment in comment_rows:
+        norm_kind = (comment["kind"] or "note").strip().lower()
+        if norm_kind != "note":
+            break
+        if _is_legacy_instructional_comment(comment["author"], raw_assignee):
+            v2_all.append([comment["author"], comment["body"]])
+            boundaries.append((int(comment["id"]), int(comment["created_at"] or 0), len(v2_all)))
+
+    same_sec = [b for b in reversed(boundaries) if b[0] > 0 and b[1] == started_at]
+    before = [b for b in reversed(boundaries) if b[0] > 0 and b[1] < started_at]
+    after = [b for b in boundaries if b[0] > 0 and b[1] > started_at]
+    ordered: list[tuple[int, int, int]] = []
+    ordered.extend(same_sec)
+    if before:
+        ordered.append(before[0])
+    ordered.append(boundaries[0])  # cid == 0
+    ordered.extend(after)
+    ordered.extend(before[1:])
+
+    seen_prefix_lens: set[int] = set()
+    for cid, _created_at, prefix_len in ordered:
+        if prefix_len in seen_prefix_lens:
+            continue
+        seen_prefix_lens.add(prefix_len)
+        if _hash_input_rev(base_payload, v2_all[:prefix_len], schema="kanban_input_rev_v2") == stored_rev:
+            return (cid, True)
+    return None
+
+
+def _legacy_claim_boundary(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    stored_rev: str,
+    started_at: int,
+    board_id: Optional[str] = None,
+) -> Optional[tuple[int, bool]]:
+    """Read-only search (always called outside SQLite's writer lock) for the exact
+    comment boundary at claim/receipt time of a pre-upgrade ``v2`` run or receipt.
+
+    Returns ``(boundary_comment_id, True)`` when a historical v2 prefix
+    reproduces ``stored_rev``, or ``None`` when no boundary matches.
+    """
+    base_payload, raw_assignee, _assignee = _compute_input_rev_base(
+        conn, task_id, board_id=board_id
+    )
+    comment_rows = _fetch_task_comments_ordered(conn, task_id)
+    return _legacy_claim_boundary_from_snapshot(
+        base_payload,
+        raw_assignee,
+        comment_rows,
+        stored_rev=stored_rev,
+        started_at=int(started_at or 0),
+    )
+
+
+def infer_run_claim_comment_id(conn: sqlite3.Connection, task_id: str, run_id: int) -> Optional[int]:
+    """Read-only claim comment boundary for an active run (uses ``acked_comment_id``
+    when present, or proves the exact pre-claim boundary for an upgraded run)."""
+    try:
+        row = conn.execute(
+            "SELECT input_rev, acked_comment_id, started_at FROM task_runs "
+            "WHERE id = ? AND task_id = ? AND ended_at IS NULL",
+            (int(run_id), task_id),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None:
+        return None
+    if row["acked_comment_id"] is not None:
+        return int(row["acked_comment_id"])
+    stored_rev = row["input_rev"]
+    if not stored_rev:
+        return None
+    matched = _legacy_claim_boundary(
+        conn, task_id, stored_rev=str(stored_rev), started_at=int(row["started_at"] or 0)
+    )
+    return matched[0] if matched is not None else None
+
+
+def _has_instructional_comments_after(
+    conn: sqlite3.Connection, task_id: str, after_id: int
+) -> bool:
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    assignee = (row["assignee"] or "").strip() if row else ""
+    try:
+        rows = conn.execute(
+            "SELECT author, kind FROM task_comments WHERE task_id = ? AND id > ?",
+            (task_id, int(after_id)),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = conn.execute(
+            "SELECT author, 'note' AS kind FROM task_comments WHERE task_id = ? AND id > ?",
+            (task_id, int(after_id)),
+        ).fetchall()
+    for c in rows:
+        if is_instructional_comment(c["author"], assignee, c["kind"]):
+            return True
+    return False
+
+
+def acknowledge_run_comments(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: int,
+    up_to_comment_id: Optional[int] = None,
+    witnessed_comment_ids: Optional[Iterable[int]] = None,
+) -> bool:
+    """Advance an active run's witnessed ``input_rev`` across delivered mid-run comments.
+
+    Two modes:
+    - ``up_to_comment_id``: caller witnessed a complete snapshot of all comments
+      ``<= up_to_comment_id`` (e.g. an intact ``kanban_show`` result).
+    - ``witnessed_comment_ids``: caller witnessed a specific set of delivered
+      mid-run steer comment IDs. Advances ``acked_comment_id`` ONLY across the
+      maximal contiguous prefix of instructional comments after ``prev_acked``
+      that are all present in ``witnessed_comment_ids`` (non-instructional rows
+      like telemetry may be stepped over, but an undelivered earlier instructional
+      comment stops advancement so a later steer can never silently acknowledge it).
+
+    Fail-closed invariant: the non-comment brief (title, body, completion_contract,
+    skills, parents, attachments, reopen fence, etc.) MUST match what the run
+    started with (verified by recomputing ``compute_input_rev`` at the run's prior
+    ``acked_comment_id``). Any unacknowledged brief edit causes this helper to
+    return ``False`` without touching ``task_runs.input_rev``.
+    """
+    target_id = int(up_to_comment_id) if up_to_comment_id is not None else None
+    if target_id is not None and target_id < 0:
+        return False
+    witnessed_set: set[int] = set()
+    if witnessed_comment_ids is not None:
+        witnessed_set = {int(cid) for cid in witnessed_comment_ids if int(cid) >= 0}
+    if target_id is None and not witnessed_set:
+        return False
+
+    # Resolve legacy claim boundary read-only OUTSIDE SQLite's writer lock.
+    try:
+        pre = conn.execute(
+            "SELECT t.current_run_id, r.input_rev, r.acked_comment_id, r.started_at "
+            "FROM tasks t JOIN task_runs r "
+            "  ON r.id = t.current_run_id AND r.task_id = t.id AND r.ended_at IS NULL "
+            "WHERE t.id = ?",
+            (task_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if pre is None or pre["current_run_id"] != int(run_id) or not pre["input_rev"]:
+        return False
+    if pre["acked_comment_id"] is not None:
+        probed_boundary: Optional[tuple[int, bool]] = (int(pre["acked_comment_id"]), False)
+    else:
+        probed_boundary = _legacy_claim_boundary(
+            conn, task_id, stored_rev=str(pre["input_rev"]), started_at=int(pre["started_at"] or 0)
+        )
+        if probed_boundary is None:
+            return False
+
+    with _kb.write_txn(conn, allow_nested=True):
+        row = conn.execute(
+            "SELECT t.current_run_id, t.assignee, r.input_rev, r.acked_comment_id "
+            "FROM tasks t JOIN task_runs r "
+            "  ON r.id = t.current_run_id AND r.task_id = t.id AND r.ended_at IS NULL "
+            "WHERE t.id = ?",
+            (task_id,),
+        ).fetchone()
+        if row is None or row["current_run_id"] != int(run_id):
+            return False
+        stored_rev = row["input_rev"]
+        if not stored_rev:
+            return False
+        prev_acked_raw = row["acked_comment_id"]
+        if prev_acked_raw is not None:
+            prev_acked, use_legacy = int(prev_acked_raw), False
+        else:
+            prev_acked, use_legacy = probed_boundary
+        # Single O(1) verification under writer lock before advancing.
+        if compute_input_rev(
+            conn, task_id, max_comment_id=prev_acked, include_non_instructional=use_legacy
+        ) != stored_rev:
+            return False
+        new_acked = prev_acked
+        if target_id is not None:
+            new_acked = max(new_acked, target_id)
+        if witnessed_set:
+            upper = max(witnessed_set)
+            if upper > new_acked:
+                assignee = (row["assignee"] or "").strip()
+                try:
+                    between_rows = conn.execute(
+                        "SELECT id, author, kind FROM task_comments "
+                        "WHERE task_id = ? AND id > ? AND id <= ? ORDER BY id ASC",
+                        (task_id, new_acked, upper),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    between_rows = conn.execute(
+                        "SELECT id, author, 'note' AS kind FROM task_comments "
+                        "WHERE task_id = ? AND id > ? AND id <= ? ORDER BY id ASC",
+                        (task_id, new_acked, upper),
+                    ).fetchall()
+                for c in between_rows:
+                    cid = int(c["id"])
+                    if not is_instructional_comment(c["author"], assignee, c["kind"]) or cid in witnessed_set:
+                        new_acked = cid
+                    else:
+                        # An earlier instructional comment was NOT witnessed; do not
+                        # jump the contiguous watermark across the unread gap.
+                        break
+        new_rev = compute_input_rev(conn, task_id, max_comment_id=new_acked)
+        if prev_acked_raw is not None and new_acked == prev_acked and new_rev == stored_rev:
+            # Already acked up to the requested boundary (e.g. idempotent retry),
+            # UNLESS witnessed_set contained a higher ID blocked by an earlier gap.
+            if witnessed_set and max(witnessed_set) > prev_acked:
+                return False
+            return True
+        cur = conn.execute(
+            "UPDATE task_runs SET input_rev = ?, acked_comment_id = ? "
+            "WHERE id = ? AND task_id = ? AND ended_at IS NULL AND input_rev = ?",
+            (new_rev, new_acked, int(run_id), task_id, stored_rev),
+        )
+        return cur.rowcount == 1
 
 
 # ---------------------------------------------------------------------------
@@ -418,22 +820,69 @@ class CompletionAttempt:
         return (current is not None and tuple(current) == (self.status, self.run_id)
                 and _kb._parents_satisfied(conn, task_id) and compute_input_rev(conn, task_id) == self.input_rev)
 
-
-def completion_attempt(conn: sqlite3.Connection, task_id: str, *, expected_run_id: Optional[int], force: bool) -> Optional[CompletionAttempt]:
-    row = conn.execute('SELECT t.status,t.current_run_id,t.claim_lock,t.worker_pid,t.worker_started_at,r.input_rev '
-                       'FROM tasks t LEFT JOIN task_runs r ON r.id=t.current_run_id AND r.task_id=t.id AND r.ended_at IS NULL '
-                       'WHERE t.id=?', (task_id,)).fetchone()
-    if row is None or row['status'] not in ('ready', 'running', 'blocked', 'review'):
+    def mismatch_reason(self, conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+        """Distinguish a concurrent brief change from status/run/parent drift."""
+        current = conn.execute('SELECT status, current_run_id FROM tasks WHERE id=?', (task_id,)).fetchone()
+        if current is None:
+            return "unknown_id"
+        if tuple(current) != (self.status, self.run_id):
+            return "stale_run"
+        if not _kb._parents_satisfied(conn, task_id):
+            return "unsatisfied_parents"
+        if compute_input_rev(conn, task_id) != self.input_rev:
+            return "brief_changed"
         return None
+
+
+def completion_attempt(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_run_id: Optional[int],
+    force: bool,
+    with_reason: bool = False,
+) -> Any:
+    def _ret(attempt: Optional[CompletionAttempt], reason: Optional[str] = None):
+        return (attempt, reason) if with_reason else attempt
+
+    try:
+        row = conn.execute(
+            'SELECT t.status,t.current_run_id,t.claim_lock,t.worker_pid,t.worker_started_at,'
+            'r.input_rev,r.acked_comment_id,r.started_at '
+            'FROM tasks t LEFT JOIN task_runs r ON r.id=t.current_run_id AND r.task_id=t.id AND r.ended_at IS NULL '
+            'WHERE t.id=?', (task_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = conn.execute(
+            'SELECT t.status,t.current_run_id,t.claim_lock,t.worker_pid,t.worker_started_at,'
+            'r.input_rev,NULL AS acked_comment_id,r.started_at '
+            'FROM tasks t LEFT JOIN task_runs r ON r.id=t.current_run_id AND r.task_id=t.id AND r.ended_at IS NULL '
+            'WHERE t.id=?', (task_id,),
+        ).fetchone()
+    if row is None:
+        return _ret(None, "unknown_id")
+    if row['status'] not in ('ready', 'running', 'blocked', 'review'):
+        return _ret(None, "invalid_status")
     run_id = row['current_run_id']
     if expected_run_id is not None and run_id != int(expected_run_id):
-        return None
+        return _ret(None, "stale_run")
     if expected_run_id is None and not force and _kb._claim_is_live(row):
         raise _kb.LiveClaimError(task_id)
     current_rev = compute_input_rev(conn, task_id)
     if run_id is not None and row['input_rev'] != current_rev:
-        return None
-    return CompletionAttempt(row['status'], run_id, current_rev)
+        if row['input_rev'] is None:
+            return _ret(None, "unwitnessed_run")
+        # Upgraded in-flight run (acked_comment_id IS NULL) that only differs due
+        # to pre-claim/mid-run non-instructional telemetry comments: prove exact
+        # claim boundary and verify zero unacknowledged instructional comments.
+        if row['acked_comment_id'] is None:
+            matched = _legacy_claim_boundary(
+                conn, task_id, stored_rev=str(row['input_rev']), started_at=int(row['started_at'] or 0),
+            )
+            if matched is not None and not _has_instructional_comments_after(conn, task_id, matched[0]):
+                return _ret(CompletionAttempt(row['status'], run_id, current_rev), None)
+        return _ret(None, "brief_changed")
+    return _ret(CompletionAttempt(row['status'], run_id, current_rev), None)
 
 
 def validate_declared_outputs(metadata: Optional[dict]) -> None:
@@ -975,9 +1424,58 @@ def adopt_result_receipt(
             ).fetchone()):
         return None
     current_rev = compute_input_rev(conn, task_id, board_id=board_id)
+    matched_rev = current_rev
+    matched_legacy = False
+    matched_boundary_id: Optional[int] = None
     if expected_input_rev is not None and expected_input_rev != current_rev:
         return None
     receipt = get_receipt_for_input_rev(conn, task_id, input_rev=current_rev, board_id=board_id)
+    if receipt is None:
+        # Compatible legacy v2 receipt recovery (even when expected_input_rev was
+        # pinned to current_rev and passed the guard above). Restrict to legacy
+        # receipts whose producing run has acked_comment_id IS NULL (or no run_id)
+        # and reuse ONE snapshot read across all candidates.
+        candidates = [
+            cand for cand in list_result_receipts(conn, task_id)
+            if cand.board_id == board_id
+            and (expected_run_id is None or cand.run_id == int(expected_run_id))
+        ]
+        if candidates:
+            post_upgrade_runs: set[int] = set()
+            try:
+                post_upgrade_runs = {
+                    int(r[0])
+                    for r in conn.execute(
+                        "SELECT id FROM task_runs WHERE task_id = ? AND acked_comment_id IS NOT NULL",
+                        (task_id,),
+                    ).fetchall()
+                }
+            except sqlite3.OperationalError:
+                pass
+            legacy_candidates = [
+                cand for cand in candidates
+                if cand.run_id is None or int(cand.run_id) not in post_upgrade_runs
+            ]
+            if legacy_candidates:
+                base_payload, raw_assignee, _assignee = _compute_input_rev_base(
+                    conn, task_id, board_id=board_id
+                )
+                comment_rows = _fetch_task_comments_ordered(conn, task_id)
+                for cand in legacy_candidates:
+                    boundary = _legacy_claim_boundary_from_snapshot(
+                        base_payload,
+                        raw_assignee,
+                        comment_rows,
+                        stored_rev=cand.input_rev,
+                        started_at=int(cand.created_at or 0),
+                    )
+                    if boundary is not None and not _has_instructional_comments_after(
+                        conn, task_id, boundary[0]
+                    ):
+                        receipt = cand
+                        matched_rev = cand.input_rev
+                        matched_boundary_id, matched_legacy = boundary
+                        break
     if receipt is None:
         return None
     if expected_run_id is not None and receipt.run_id != int(expected_run_id):
@@ -988,7 +1486,7 @@ def adopt_result_receipt(
     # Fail closed outside SQLite's writer lock before mutating any state.
     verified_stats = {}
     manifest = verify_result_receipt(
-        conn, receipt, expected_task_id=task_id, expected_input_rev=current_rev, check_artifacts=True,
+        conn, receipt, expected_task_id=task_id, expected_input_rev=matched_rev, check_artifacts=True,
         verified_stats=verified_stats,
     )
     with _kb.write_txn(conn):
@@ -999,7 +1497,14 @@ def adopt_result_receipt(
         if (current is None or current.status != task.status or current.claim_lock or current.current_run_id is not None
                 or get_result_receipt(conn, receipt.completion_id) != receipt or get_board_id(conn) != board_id):
             return None
-        if compute_input_rev(conn, task_id, board_id=board_id) != current_rev:
+        if compute_input_rev(
+            conn, task_id, board_id=board_id,
+            max_comment_id=matched_boundary_id, include_non_instructional=matched_legacy,
+        ) != matched_rev:
+            return None
+        if matched_boundary_id is not None and _has_instructional_comments_after(
+            conn, task_id, matched_boundary_id
+        ):
             return None
         check_verified_pins(verified_stats)
         if dry_run:

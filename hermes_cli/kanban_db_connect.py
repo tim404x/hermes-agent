@@ -932,11 +932,16 @@ _NOTIFY_SUB_COLUMNS = (
     ("delivery_metadata", "delivery_metadata TEXT"),
 )
 
+_TASK_COMMENT_COLUMNS = (
+    ("kind", "kind TEXT NOT NULL DEFAULT 'note'"),
+)
+
 _TASK_RUN_COLUMNS = (
     ("input_rev", "input_rev TEXT"),
     # Spawn-time start fingerprint of the run's worker_pid (PID-reuse guard for the
     # terminal-worker reaper; NULL = legacy row, never signalled).
     ("worker_started_at", "worker_started_at INTEGER"),
+    ("acked_comment_id", "acked_comment_id INTEGER"),
 )
 
 
@@ -1012,6 +1017,12 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
                     "UPDATE kanban_notify_subs SET delivery_mode = 'notify+wake' "
                     "WHERE platform != 'tui'"
                 )
+
+    if _table_exists(conn, "task_comments"):
+        comment_cols = _column_names(conn, "task_comments")
+        for name, ddl in _TASK_COMMENT_COLUMNS:
+            if name not in comment_cols:
+                _add_column_if_missing(conn, "task_comments", name, ddl)
 
     if _table_exists(conn, "task_runs"):
         run_cols = _column_names(conn, "task_runs")
@@ -1121,7 +1132,7 @@ _REBUILD_SPECS = {
         "CREATE TABLE task_comments ("
         " id INTEGER PRIMARY KEY AUTOINCREMENT,"
         " task_id TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL,"
-        " created_at INTEGER NOT NULL)",
+        " created_at INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'note')",
         ("CREATE INDEX idx_comments_task ON task_comments(task_id, created_at)",),
     ),
     "task_runs": (
@@ -1132,7 +1143,7 @@ _REBUILD_SPECS = {
         " worker_pid INTEGER, worker_started_at INTEGER, max_runtime_seconds INTEGER,"
         " last_heartbeat_at INTEGER, started_at INTEGER NOT NULL,"
         " ended_at INTEGER, outcome TEXT, summary TEXT, metadata TEXT,"
-        " error TEXT, input_rev TEXT)",
+        " error TEXT, input_rev TEXT, acked_comment_id INTEGER)",
         (
             "CREATE INDEX idx_runs_task ON task_runs(task_id, started_at)",
             "CREATE INDEX idx_runs_status ON task_runs(status)",
