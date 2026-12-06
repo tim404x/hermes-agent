@@ -464,7 +464,11 @@ def test_gateway_listener_honors_explicit_ws_per_message_deflate_false_even_when
 def test_start_server_honors_explicit_ws_per_message_deflate_false_on_gated_loopback(monkeypatch):
     captured = _stub_uvicorn(monkeypatch)
     monkeypatch.setattr(web_server, "load_config", lambda: {"dashboard": {"ws_per_message_deflate": False}})
-    monkeypatch.setattr(web_server, "_configure_auth_gate", lambda *a, **k: setattr(web_server.app.state, "auth_required", True))
+    monkeypatch.setattr(
+        web_server,
+        "_configure_auth_gate",
+        lambda *a, **k: monkeypatch.setattr(web_server.app.state, "auth_required", True, raising=False),
+    )
 
     web_server.start_server(host="127.0.0.1", port=0, open_browser=False)
 

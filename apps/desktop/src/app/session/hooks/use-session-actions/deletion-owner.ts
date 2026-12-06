@@ -296,7 +296,9 @@ function ownerScopedDeletion(
       dropBotSyncEntry(storedSessionId)
       dropTranscriptTailEverywhere(storedSessionId)
     } else if (owner) {
-      dropTranscriptTail(storedSessionId, profileScopeForSessionOwner(owner))
+      const ownerScope = profileScopeForSessionOwner(owner)
+      dropBotSyncEntry(storedSessionId, ownerScope)
+      dropTranscriptTail(storedSessionId, ownerScope)
     }
 
     const cleanupIds = removedIds.filter((id): id is string => Boolean(id && canClearId(id)))

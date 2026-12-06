@@ -1144,8 +1144,8 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
         ws_ping_interval=ping_interval,
         ws_ping_timeout=ping_timeout,
         # Per-frame zlib on the loop buys nothing for a local client (build_listener_server); a peer
-        # behind a tunnel (SSH-isolated backend, public gate) keeps it unless explicitly offloaded
-        # to a native edge proxy via dashboard.ws_per_message_deflate: false.
+        # behind a tunnel (SSH-isolated backend, public gate) keeps it unless explicitly disabled
+        # via dashboard.ws_per_message_deflate: false to save event-loop CPU independently of HTTP gzip/zstd.
         ws_per_message_deflate=_dashboard_ws_per_message_deflate(
             _dash_cfg,
             default=ssh_isolated or not _is_loopback or bool(app.state.auth_required),

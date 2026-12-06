@@ -36,7 +36,7 @@ import { recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { bindRuntimeToSessionPerfTraces, markPerfTraceForSession } from '@/lib/perf-trace'
 import { latestSessionTodoSnapshot } from '@/lib/todos'
 import { setSessionYolo } from '@/lib/yolo-session'
-import { dropBotSyncEntry, getFreshBotSyncPage, recordLiveBotSyncMessages } from '@/store/bot-sync-store'
+import { dropBotSyncEntry, recordLiveBotSyncMessages } from '@/store/bot-sync-store'
 import { $clarifyRequests, clearClarifyRequest } from '@/store/clarify'
 import { announceGoneSessionDraft, migrateSessionDraft } from '@/store/composer'
 import { migrateQueuedPrompts } from '@/store/composer-queue'
@@ -1636,13 +1636,8 @@ export function useSessionActions({
               !activateBaselineState.turnLive &&
               !hasPendingLocalMessage
 
-            const hotSyncPage = canParallelizeWarmPersistedRead
-              ? getFreshBotSyncPage(storedSessionId, sessionRestScope)
-              : null
             const earlyPersistedPromise = canParallelizeWarmPersistedRead
-              ? hotSyncPage
-                ? Promise.resolve(hotSyncPage)
-                : getLatestSessionMessages(storedSessionId, sessionRestScope).catch(() => null)
+              ? getLatestSessionMessages(storedSessionId, sessionRestScope).catch(() => null)
               : null
 
             try {
@@ -2235,7 +2230,6 @@ export function useSessionActions({
           const prefetchedChatMessages = toChatMessages(prefetchedResult.messages)
           saveTranscriptTail(storedSessionId, prefetchedChatMessages, sessionRestScope)
           recordLiveBotSyncMessages(storedSessionId, sessionRestScope, prefetchedChatMessages, {
-            page: prefetchedResult,
             source: 'rest-open'
           })
         }

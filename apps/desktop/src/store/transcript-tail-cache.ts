@@ -57,16 +57,44 @@ let legacyPurged = false
 let tailWriteSeq = 0
 let tailClearSeq = 0
 const tailWriteVersionBySuffix = new Map<string, number>()
+let storageSyncBound = false
 
 function bumpTailWriteVersion(suffix: string): void {
   tailWriteSeq += 1
   tailWriteVersionBySuffix.set(suffix, tailWriteSeq)
 }
 
+function bumpAllTailWriteVersions(): void {
+  tailWriteSeq += 1
+  tailClearSeq = tailWriteSeq
+  tailWriteVersionBySuffix.clear()
+}
+
+function ensureCrossWindowStorageSync(): void {
+  if (storageSyncBound || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return
+  }
+
+  storageSyncBound = true
+  window.addEventListener('storage', (event: StorageEvent) => {
+    if (event.key === null || event.key === INDEX_KEY) {
+      bumpAllTailWriteVersions()
+
+      return
+    }
+
+    if (event.key.startsWith(PREFIX)) {
+      bumpTailWriteVersion(event.key.slice(PREFIX.length))
+    }
+  })
+}
+
 /** O(1) RAM-only monotonic write version for `(storedSessionId, scope)`. Lets
  *  in-memory mirrors like `bot-sync-store` detect out-of-band `saveTranscriptTail`,
- *  `dropTranscriptTail`, or `clearTranscriptTails` calls without touching localStorage. */
+ *  `dropTranscriptTail`, `clearTranscriptTails`, profile renames, or peer-window
+ *  `storage` mutations without touching localStorage on the hot path. */
 export function getTranscriptTailWriteVersion(storedSessionId: string, scope?: TranscriptTailScope): number {
+  ensureCrossWindowStorageSync()
   const id = (storedSessionId ?? '').trim()
 
   if (!id) {
@@ -371,11 +399,20 @@ export function dropTranscriptTailEverywhere(storedSessionId: string): void {
  *  stay unreachable under the old name by construction, so without this a
  *  rename costs a cold paint for every open chat. Local connection only. Best effort. */
 export function migrateTranscriptTailsForProfile(oldProfile: string, newProfile: string): void {
-  const store = storage()
   const from = oldProfile.trim() || 'default'
   const to = newProfile.trim() || 'default'
 
-  if (!store || from === to) {
+  if (from === to) {
+    return
+  }
+
+  // Invalidate any renderer-local RAM mirrors (including entries that existed only in RAM)
+  // before rewriting localStorage keys so the old profile name can never paint stale data.
+  bumpAllTailWriteVersions()
+
+  const store = storage()
+
+  if (!store) {
     return
   }
 
