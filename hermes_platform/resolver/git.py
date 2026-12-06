@@ -119,7 +119,38 @@ def _lookup_context_for_env(env: Mapping[str, str] | None) -> LookupContext:
     return LookupContext(path=ABSENT if os.name == "nt" else os.defpath, pathext=pathext_val)
 
 
-def _locate_git(env: Mapping[str, str] | None, cwd: str | os.PathLike[str] | None) -> str | None:
+_LOCATE_GIT_CACHE_LOCK = threading.Lock()
+_LOCATE_GIT_CACHE_TTL_S = 60.0
+# (path_env_str,) -> (monotonic_expiry, resolved_path_or_None)
+_LOCATE_GIT_CACHE: dict[str, tuple[float, str | None]] = {}
+
+
+def _locate_git(
+    env: Mapping[str, str] | None,
+    cwd: str | os.PathLike[str] | None,
+    *,
+    use_cache: bool = True,
+) -> str | None:
+    if use_cache and env is None and cwd is None and os.name != "nt":
+        path_key = os.environ.get("PATH", os.defpath)
+        # Relative PATH entries depend on process cwd; only cache when every PATH entry is absolute.
+        if path_key and all(os.path.isabs(p) for p in path_key.split(os.pathsep) if p):
+            now = time.monotonic()
+            with _LOCATE_GIT_CACHE_LOCK:
+                hit = _LOCATE_GIT_CACHE.get(path_key)
+                if hit is not None and hit[0] > now:
+                    if hit[1] is None:
+                        return None
+                    if os.path.isfile(hit[1]) and os.access(hit[1], os.X_OK):
+                        return hit[1]
+            ctx = _lookup_context_for_env(None)
+            res = locate_command("git", ctx)
+            resolved = res.command[0] if res.found else None
+            with _LOCATE_GIT_CACHE_LOCK:
+                if len(_LOCATE_GIT_CACHE) > 8:
+                    _LOCATE_GIT_CACHE.clear()
+                _LOCATE_GIT_CACHE[path_key] = (now + _LOCATE_GIT_CACHE_TTL_S, resolved)
+            return resolved
     ctx = _lookup_context_for_env(env)
     if cwd is None or os.name == "nt":
         res = locate_command("git", ctx)
@@ -246,7 +277,7 @@ def inspect_git(
     now_fn: Callable[[], float] = time.monotonic,
 ) -> GitResolution:
     """Resolve ``git`` from *env*'s effective PATH and report whether it is usable or a macOS CLT stub."""
-    hit = _locate_git(env, cwd)
+    hit = _locate_git(env, cwd, use_cache=cached)
     if hit is None:
         return GitResolution(None, "missing", None)
     if is_usable_git_executable(

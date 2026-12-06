@@ -51,7 +51,7 @@ async def test_board_burst_preserves_http_worker_capacity(tmp_path, monkeypatch)
     release = threading.Event()
     count_lock = threading.Lock()
     calls = 0
-    original = kb.list_tasks
+    original = plugin._list_board_tasks
 
     def blocked_read(*args, **kwargs):
         nonlocal calls
@@ -61,7 +61,7 @@ async def test_board_burst_preserves_http_worker_capacity(tmp_path, monkeypatch)
         assert release.wait(10), "test did not release board read"
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(kb, "list_tasks", blocked_read)
+    monkeypatch.setattr(plugin, "_list_board_tasks", blocked_read)
     limiter = anyio.to_thread.current_default_thread_limiter()
     old_tokens = limiter.total_tokens
     limiter.total_tokens = 2
