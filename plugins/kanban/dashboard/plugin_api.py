@@ -991,15 +991,49 @@ _OVERRIDE_OPS = (
 )
 
 
+def _apply_status_with_reason(conn, task_id: str, s: str, payload: Any, unknown_msg: str) -> tuple[bool, Optional[str]]:
+    """Run ``_STATUS_HANDLERS[s]`` and return ``(ok, reason)`` so single-card PATCH
+    and bulk updates surface the exact refusal reason without re-probing."""
+    if s == "done":
+        res = kanban_db.complete_task(
+            conn, task_id, result=payload.result, summary=payload.summary,
+            metadata=payload.metadata, force=True, with_reason=True,
+        )
+        return res if isinstance(res, tuple) else (bool(res), None)
+    return _apply_status(conn, task_id, s, payload, unknown_msg), None
+
+
+def _status_refusal_message(conn, task_id: str, s: str, reason: Optional[str]) -> Optional[str]:
+    if s == "done":
+        if reason == "brief_changed":
+            return f"cannot complete {task_id}: brief_changed (task brief or unacknowledged operator instructions changed since run started)"
+        if reason == "unwitnessed_run":
+            return f"cannot complete {task_id}: unwitnessed_run (reclaim and re-claim before completing)"
+        if reason == "pr_acceptance_failed":
+            return f"cannot complete {task_id}: pr_acceptance_failed (required PR checks have not passed)"
+        if reason == "receipt_exists":
+            return f"cannot complete {task_id}: receipt_exists (immutable receipt already recorded for this input revision)"
+        if reason == "stale_run":
+            return f"cannot complete {task_id}: stale_run (run is no longer active)"
+    if reason in (None, "unsatisfied_parents"):
+        refusal = _open_parent_refusal(conn, task_id, s)
+        if refusal:
+            return refusal
+    return None
+
+
 def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_deferred: bool) -> None:
     """PATCH status phase: 400 on a rejected verb, 409 when the transition is refused
-    (naming the blocking parent(s) for ``ready``/``done``/``review`` so the UI renders an actionable toast)."""
+    (naming the blocking parent(s) or brief_changed so the UI renders an actionable toast)."""
     s = payload.status
+    if s is None:
+        return
+    reason: Optional[str] = None
     if s == "archived":
         ok = kanban_db.archive_task(conn, task_id)
     else:
         with _map_errors(400, _StatusRejected, ValueError):
-            ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
+            ok, reason = _apply_status_with_reason(conn, task_id, s, payload, f"unknown status: {s}")
         if s == "review" and ok and review_assignee_deferred and not payload.assignee:
             ok = kanban_db.assign_task(conn, task_id, None)
     if ok:
@@ -1008,7 +1042,10 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
     if blockers:
         names = ", ".join(f"{p['title']!r} ({p['id']}, status={p['status']})" for p in blockers)
         raise _conflict(f"Cannot move to 'ready': blocked by parent(s) not done — {names}")
-    raise _conflict(_open_parent_refusal(conn, task_id, s) or f"status transition to {s!r} not valid from current state")
+    raise _conflict(
+        _status_refusal_message(conn, task_id, s, reason)
+        or f"status transition to {s!r} not valid from current state"
+    )
 
 
 def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
@@ -1154,15 +1191,22 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
 class CommentBody(BaseModel):
     body: str
     author: Optional[str] = None
+    kind: Optional[str] = None
 
 
 @router.post("/tasks/{task_id}/comments")
 def add_comment(task_id: str, payload: CommentBody, request: Request, board: Optional[str] = Query(None)):
     if not payload.body.strip():
         raise HTTPException(status_code=400, detail="body is required")
-    with _board_conn(board) as (board, conn):
+    with _board_conn(board) as (board, conn), _value_error_400():
         _require_task(conn, task_id)
-        kanban_db.add_comment(conn, task_id, author=_dashboard_author(request, payload.author), body=payload.body)
+        kanban_db.add_comment(
+            conn,
+            task_id,
+            author=_dashboard_author(request, payload.author),
+            body=payload.body,
+            kind=payload.kind or kanban_db.DEFAULT_COMMENT_KIND,
+        )
         return {"ok": True}
 
 
@@ -1187,29 +1231,37 @@ def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: 
 def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict) -> None:
     """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
     remaining ops — except a rejected status verb (``_StatusRejected`` propagates)."""
+    errors: list[str] = []
+
+    def _fail(msg: str) -> None:
+        errors.append(msg)
+        entry["ok"] = False
+        entry["error"] = "; ".join(errors)
+
     if payload.archive and not kanban_db.archive_task(conn, tid):
-        entry.update(ok=False, error="archive refused")
+        _fail("archive refused")
     if payload.status is not None and not payload.archive:
         s = payload.status
-        if not _apply_status(conn, tid, s, payload, f"unknown status {s!r}"):
-            entry.update(ok=False, error=_open_parent_refusal(conn, tid, s) or f"transition to {s!r} refused")
+        ok, reason = _apply_status_with_reason(conn, tid, s, payload, f"unknown status {s!r}")
+        if not ok:
+            _fail(_status_refusal_message(conn, tid, s, reason) or f"transition to {s!r} refused")
     if payload.assignee is not None:
         try:
             ok = (kanban_db.reassign_task(conn, tid, payload.assignee or None, reclaim_first=True) if payload.reclaim_first
                   else kanban_db.assign_task(conn, tid, payload.assignee or None))
             if not ok:
-                entry.update(ok=False, error="assign refused")
-        except RuntimeError as e:
-            entry.update(ok=False, error=str(e))
+                _fail("assign refused")
+        except (RuntimeError, ValueError) as e:
+            _fail(str(e))
     if payload.priority is not None:
         _set_priority(conn, tid, payload.priority, board)
     for wanted, apply, refused in _OVERRIDE_OPS:
         if wanted(payload):
             try:
                 if not apply(conn, tid, payload):
-                    entry.update(ok=False, error=refused)
+                    _fail(refused)
             except (ValueError, RuntimeError) as e:
-                entry.update(ok=False, error=str(e))
+                _fail(str(e))
 
 
 @router.post("/tasks/bulk")

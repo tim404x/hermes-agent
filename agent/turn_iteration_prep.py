@@ -295,6 +295,11 @@ def _deliver_pending_steer_at_tool_tail(agent: Any, messages: Any) -> bool:
     messages.append(steer_user_row(steer_text))
     agent._turn_steer_delivered = True
     agent._notice_work = None
+    try:
+        from tools.kanban_tools import confirm_delivered_comment_steers
+        confirm_delivered_comment_steers(agent, delivered_text=steer_text)
+    except Exception:
+        logger.debug("kanban steer delivery ack failed", exc_info=True)
     logger.debug("Pre-API-call steer drain: appended user row after the tool-result tail")
     return True
 
@@ -377,6 +382,11 @@ def begin_iteration(
         # correction rows follow, the tail is no longer a tool result and an insert would bury it.
         _deliver_pending_steer_at_tool_tail(agent, messages)
         _apply_active_turn_redirect(agent, messages, _redirect_text)
+        try:
+            from tools.kanban_tools import confirm_delivered_comment_steers
+            confirm_delivered_comment_steers(agent, delivered_text=_redirect_text)
+        except Exception:
+            logger.debug("kanban redirect steer delivery ack failed", exc_info=True)
         if isinstance(original_user_message, str):
             original_user_message = (
                 f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_text}"

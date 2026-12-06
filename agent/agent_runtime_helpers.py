@@ -3186,6 +3186,11 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
     messages.append(steer_user_row(steer_text))
     agent._turn_steer_delivered = True
     agent._notice_work = None
+    try:
+        from tools.kanban_tools import confirm_delivered_comment_steers
+        confirm_delivered_comment_steers(agent, delivered_text=steer_text)
+    except Exception:
+        _ra().logger.debug("kanban post-tool steer delivery ack failed", exc_info=True)
     from tools.bot_mode_dm_side_window import record_turn_human_text
     record_turn_human_text(agent, steer_text)
     _ra().logger.info(
