@@ -1356,7 +1356,30 @@ class MCPServerTask:
             return
         if not owned and not self._ready.is_set():
             return
-        self._registered_tool_names = _registration._register_server_tools(self.name, self, self._config)
+        with _store.lock:
+            lazy_keys = [key for key in owned if key in _store.lazy_configs]
+        if lazy_keys:
+            from tools.registry import registry as _tool_registry
+
+            with _tool_registry.suppress_agent_cache_invalidation():
+                self._registered_tool_names = _registration._register_server_tools(self.name, self, self._config)
+                live_names = set(self._registered_tool_names or [])
+                for key in lazy_keys:
+                    with _store.lock:
+                        _store.lazy_configs.pop(key, None)
+                        stale_fp = _store.lazy_fingerprints.pop(key, None)
+                        cached_names = _store.lazy_tool_names.pop(key, None) or []
+                    phantom_names = [name for name in cached_names if name not in live_names]
+                    for tool_name in phantom_names:
+                        _registration._deregister_mcp_tool_all_scopes(self, tool_name)
+                    if phantom_names:
+                        logger.info(
+                            "MCP server '%s': deregistered %d phantom cached tool(s) on parked lazy recovery "
+                            "(stale fingerprint %s): %s",
+                            self.name, len(phantom_names), stale_fp, ", ".join(phantom_names),
+                        )
+        else:
+            self._registered_tool_names = _registration._register_server_tools(self.name, self, self._config)
         self._parked_tool_names.clear()
         with _store.lock:
             for key in owned:
