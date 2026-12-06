@@ -570,7 +570,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
     if want_json:
         _print_json({
             "task": _task_to_dict(task), "latest_summary": latest_summary, "parents": parents, "children": children,
-            "comments": [_obj_dict(c, ("author", "body", "created_at")) for c in comments],
+            "comments": [_obj_dict(c, ("author", "body", "created_at", "kind")) for c in comments],
             "events": [_obj_dict(e, ("kind", "payload", "created_at", "run_id")) for e in events],
             "runs": [_obj_dict(r, _SHOW_RUN_FIELDS) for r in runs],
         })
@@ -625,8 +625,14 @@ def _cmd_show(args: argparse.Namespace) -> int:
     elif latest_summary:
         _print_section("Latest summary:", [latest_summary])
     if comments:
-        _print_section(f"Comments ({len(comments)}):",
-                       (f"  [{_fmt_ts(c.created_at)}] {c.author}: {c.body}" for c in comments))
+        _print_section(
+            f"Comments ({len(comments)}):",
+            (
+                f"  [{_fmt_ts(c.created_at)}] {c.author}"
+                f"{f' [{c.kind}]' if c.kind != kb.DEFAULT_COMMENT_KIND else ''}: {c.body}"
+                for c in comments
+            ),
+        )
     if events:
         _print_section(f"Events ({len(events)}):", (
             f"  [{_fmt_ts(e.created_at)}]{f' [run {e.run_id}]' if e.run_id else ''} {e.kind}"
@@ -845,8 +851,12 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             suffix = f"\n\n[trimmed to {args.max_len} chars by --max-len]"
             body = body[: max(0, args.max_len - len(suffix))].rstrip() + suffix
     author = args.author or _profile_author()
-    with kbc.connect_closing() as conn:
-        kb.add_comment(conn, args.task_id, author, body)
+    kind = getattr(args, "kind", kb.DEFAULT_COMMENT_KIND) or kb.DEFAULT_COMMENT_KIND
+    try:
+        with kbc.connect_closing() as conn:
+            kb.add_comment(conn, args.task_id, author, body, kind=kind)
+    except ValueError as exc:
+        return _err(f"kanban: {exc}", 2)
     print(f"Comment added to {args.task_id}")
     return 0
 
@@ -1007,10 +1017,15 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 fail_msg[tid] = gate_err
                 return False
             fail_msg[tid] = f"cannot complete {tid} (unknown id or terminal state)"
+            fail_reason = None
             try:
-                done = kb.complete_task(conn, tid, result=args.result, summary=summary, metadata=metadata,
-                                        expected_run_id=_worker_run_id_for(tid),
-                                        force=bool(getattr(args, "force", False)))
+                res = kb.complete_task(
+                    conn, tid, result=args.result, summary=summary, metadata=metadata,
+                    expected_run_id=_worker_run_id_for(tid),
+                    force=bool(getattr(args, "force", False)),
+                    with_reason=True,
+                )
+                done, fail_reason = res if isinstance(res, tuple) else (bool(res), None)
             except kb.LiveClaimError:
                 fail_msg[tid] = (f"cannot complete {tid}: a live worker is running it. Wait for the "
                                  f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
@@ -1021,13 +1036,27 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                                  f"describing what was done (an empty completion is not evidence).")
                 return False
             if not done:
-                # complete_task returns bare False for a dependency refusal too;
-                # name the open parents instead of claiming the id is unknown.
-                blockers = kb.unsatisfied_parents(conn, tid)
-                if blockers:
-                    detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
-                    fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
-                                     f"complete the parents first, or `hermes kanban unlink <parent> {tid}`.")
+                # complete_task returns structured reasons when with_reason=True;
+                # inspect explicit reasons first so a reopened parent after a
+                # brief_changed refusal does not mask the actual cause.
+                if fail_reason == "brief_changed":
+                    fail_msg[tid] = (
+                        f"cannot complete {tid}: brief_changed (task brief or unacknowledged "
+                        f"operator instructions changed since this run started; inspect with "
+                        f"`hermes kanban show {tid}` or reclaim/re-run)"
+                    )
+                elif fail_reason == "unwitnessed_run":
+                    fail_msg[tid] = (
+                        f"cannot complete {tid}: unwitnessed_run (reclaim and re-claim before completing)"
+                    )
+                elif fail_reason in (None, "unsatisfied_parents"):
+                    blockers = kb.unsatisfied_parents(conn, tid)
+                    if blockers:
+                        detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
+                        fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
+                                         f"complete the parents first, or `hermes kanban unlink <parent> {tid}`.")
+                    elif fail_reason == "unsatisfied_parents":
+                        fail_msg[tid] = f"cannot complete {tid}: unsatisfied parent dependencies"
             return done
 
         return _bulk_apply(ids, op, lambda tid: f"Completed {tid}", fail_msg.__getitem__)
