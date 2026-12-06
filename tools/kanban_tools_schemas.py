@@ -332,6 +332,17 @@ KANBAN_COMMENT_SCHEMA = _schema(
                 "kanban_list to discover ids."
         )),
         "body": _prop("string", "Markdown-supported comment body."),
+        "kind": {
+            **_prop(
+                "string",
+                (
+                    "Optional comment kind: 'note' (default), 'steer' (instructional "
+                    "guidance), or 'telemetry' (non-instructional status update that "
+                    "never mutates input_rev)."
+                ),
+            ),
+            "enum": ["note", "steer", "telemetry"],
+        },
     },
     ["task_id", "body"],
 )
