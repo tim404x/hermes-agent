@@ -1,6 +1,7 @@
 import type { SessionInfo } from '@/hermes'
 import { type ChatMessage, toChatMessages } from '@/lib/chat-messages'
 import { markPerfTraceForSession } from '@/lib/perf-trace'
+import { getHotBotSyncTail } from '@/store/bot-sync-store'
 import { $messages, setMessages } from '@/store/session'
 import type { SessionProfileRoute } from '@/store/session-request-router'
 import { loadTranscriptTail, sameTranscriptScope, type TranscriptTailScope } from '@/store/transcript-tail-cache'
@@ -51,7 +52,7 @@ export function provisionalTranscriptPaint(storedSessionId: string, isCurrent: (
         return
       }
 
-      messages = loadTranscriptTail(storedSessionId, scope)
+      messages = getHotBotSyncTail(storedSessionId, scope) ?? loadTranscriptTail(storedSessionId, scope)
 
       if (messages) {
         setMessages(messages)
