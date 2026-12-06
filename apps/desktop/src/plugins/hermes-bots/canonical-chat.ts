@@ -112,6 +112,33 @@ interface OpenStoredBotChatOptions {
 
 export type BotChatOpenIntent = 'in-place' | 'tab'
 
+export type BotOpenFailurePhase = 'list_canonical' | 'open_session' | 'prepare_source'
+
+const BOT_OPEN_PHASE_SYMBOL = Symbol.for('hermes.botOpenFailurePhase')
+
+/** Stamp the exact failing phase on an error without adding enumerable fields
+ *  or altering its message/cause contract. Preserves an inner phase when
+ *  rethrowing so `list_canonical` is never masked as `open_session`. */
+function tagBotOpenPhase<T>(error: T, phase: BotOpenFailurePhase): T {
+  if (error && typeof error === 'object') {
+    const existing = (error as Record<symbol, unknown>)[BOT_OPEN_PHASE_SYMBOL]
+
+    if (!existing) {
+      try {
+        Object.defineProperty(error, BOT_OPEN_PHASE_SYMBOL, {
+          configurable: true,
+          enumerable: false,
+          value: phase
+        })
+      } catch {
+        // Frozen/non-extensible errors stay untouched.
+      }
+    }
+  }
+
+  return error
+}
+
 async function openStoredBotChat(
   owner: RosterRow | string,
   storedId: string,
@@ -119,7 +146,7 @@ async function openStoredBotChat(
   { background = false, intent = 'in-place' }: OpenStoredBotChatOptions = {}
 ): Promise<string> {
   if (!storedId || typeof host.openSession !== 'function') {
-    throw new Error('This Hermes Desktop version cannot open stored sessions')
+    throw tagBotOpenPhase(new Error('This Hermes Desktop version cannot open stored sessions'), 'open_session')
   }
 
   const { bot, name, route } = botOwner(owner)
@@ -160,27 +187,31 @@ async function openStoredBotChat(
   const canonicalIds = [...new Set([summary?.id, storedId].filter(Boolean).map(String))]
   host.focusOpenWorkspaceSession?.(ownerKey, isStaleBotChatTile(canonicalIds), [])
 
-  await host.openSession(storedId, {
-    ...(route
-      ? {
-          route
-        }
-      : {}),
-    profile: name,
-    // Default to the same in-place behavior as a session row. Explicit tab
-    // opens preserve main; either intent fronts an already-open session first.
-    intent,
-    awaitHydration: !background,
-    expectHistory,
-    forceResume: true,
-    hydrationTimeoutMs,
-    keepAllProfilesScope: true,
-    ...(background ? { refreshInPlace: true } : {}),
-    workspaceMode: 'bots',
-    workspaceOwnerKey: ownerKey,
-    retryHydrationTimeoutOnce: true,
-    tabTitle: CANONICAL_CHAT_TITLE
-  })
+  try {
+    await host.openSession(storedId, {
+      ...(route
+        ? {
+            route
+          }
+        : {}),
+      profile: name,
+      // Default to the same in-place behavior as a session row. Explicit tab
+      // opens preserve main; either intent fronts an already-open session first.
+      intent,
+      awaitHydration: !background,
+      expectHistory,
+      forceResume: true,
+      hydrationTimeoutMs,
+      keepAllProfilesScope: true,
+      ...(background ? { refreshInPlace: true } : {}),
+      workspaceMode: 'bots',
+      workspaceOwnerKey: ownerKey,
+      retryHydrationTimeoutOnce: true,
+      tabTitle: CANONICAL_CHAT_TITLE
+    })
+  } catch (error) {
+    throw tagBotOpenPhase(error, 'open_session')
+  }
 
   return storedId
 }
@@ -518,7 +549,10 @@ async function listProfileSessions(
     const reason = [message, diagnosis].filter(Boolean).join(' — ')
     const detail = reason ? ` (${reason})` : ''
     // The cause keeps the refusal's structured identity for the open-failure toast to classify.
-    throw new Error(`Could not check ${name}'s Bot Chat registry${detail} — not starting a new chat`, { cause: error })
+    throw tagBotOpenPhase(
+      new Error(`Could not check ${name}'s Bot Chat registry${detail} — not starting a new chat`, { cause: error }),
+      'list_canonical'
+    )
   }
 }
 
@@ -534,7 +568,7 @@ async function probeLiveBotChat(bot: null | RosterRow, name: string, sessionId: 
       return false
     }
 
-    throw confirmRegistryError(name)
+    throw tagBotOpenPhase(confirmRegistryError(name), 'list_canonical')
   }
 }
 
@@ -605,7 +639,7 @@ async function findTitleWinner(
     return { id: holder, title: CANONICAL_CHAT_TITLE }
   }
 
-  throw confirmRegistryError(name)
+  throw tagBotOpenPhase(confirmRegistryError(name), 'list_canonical')
 }
 
 /** The row a create without a stored id in its reply just registered.
@@ -818,7 +852,7 @@ function ensureCanonicalChat(
     // compat kickoff below would greet a row that may be a fork beside the
     // real chat: refuse, and the zero-message lazy row is pruned.
     if (!titled && !lookup.absenceProven) {
-      throw confirmRegistryError(name)
+      throw tagBotOpenPhase(confirmRegistryError(name), 'list_canonical')
     }
 
     // Intro turn: only on genuine New Agent creation (`kickoff`), or as the
@@ -973,9 +1007,12 @@ export async function prepareBotSource(bot: RosterRow) {
   const route = botConnectionRoute(bot)
 
   if (route && typeof host.requestProfile !== 'function') {
-    throw new Error(
-      getPluginCtx()?.i18n?.t('bot.remoteConnectionsUnsupported') ??
-        'Update Hermes Desktop to chat with bots on other connections.'
+    throw tagBotOpenPhase(
+      new Error(
+        getPluginCtx()?.i18n?.t('bot.remoteConnectionsUnsupported') ??
+          'Update Hermes Desktop to chat with bots on other connections.'
+      ),
+      'prepare_source'
     )
   }
 
@@ -983,7 +1020,11 @@ export async function prepareBotSource(bot: RosterRow) {
     // Source-annotated row on the ACTIVE connection (no captured route):
     // legacy activation path, unchanged. An absent connectionId is fine —
     // ensureGatewayAgent normalizes it with `(connectionId ?? '').trim() || null`.
-    await host.ensureAgent(bot.connectionId, bot.name)
+    try {
+      await host.ensureAgent(bot.connectionId, bot.name)
+    } catch (error) {
+      throw tagBotOpenPhase(error, 'prepare_source')
+    }
   }
 }
 
