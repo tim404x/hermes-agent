@@ -41,6 +41,7 @@ import {
   resumeDesktopBootForRetry,
   setDesktopBootStep
 } from '@/store/boot'
+import { startBotCanonicalSync } from '@/store/bot-sync-store'
 import { resetBackgroundPollingGuard } from '@/store/composer-status'
 import { warnIfBackendNeedsAttention } from '@/store/config-issues-warning'
 import { primaryWireSource, recordConnectionWire } from '@/store/connection-wire'
@@ -348,6 +349,7 @@ export function useGatewayBoot({
 
   // One presence reporter per window, beside the connection it reports on; it never renders.
   useEffect(() => startPresenceReporter(), [])
+  useEffect(() => startBotCanonicalSync(), [])
 
   const [bootNonce, setBootNonce] = useState(0)
 
