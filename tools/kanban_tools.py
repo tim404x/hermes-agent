@@ -11,6 +11,7 @@ import functools
 import json
 import logging
 import os
+import threading
 import time
 from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Optional
@@ -633,12 +634,68 @@ _COMMENT_POLL_MIN_INTERVAL_SECONDS = 6.0
 _comment_poll_last_attempt: float = 0.0
 _comment_watermark: dict[str, int] = {}
 # Steers queued via ``agent.steer()`` that have NOT entered model-visible messages yet.
-# Keyed by (id(agent), task_id) -> (run_id, max_comment_id).
-_pending_steer_ack: dict[tuple[int, str], tuple[int, int]] = {}
+# Keyed by (id(agent), task_id) -> list of (run_id, max_comment_id, note_text).
+_pending_steer_ack: dict[tuple[int, str], list[tuple[int, int, str]]] = {}
 # Steers confirmed delivered into model-visible messages whose durable DB
 # acknowledgment has not succeeded yet (retried on next poll / complete).
 # Keyed by (task_id, run_id) -> max_comment_id.
 _delivered_unacked: dict[tuple[str, int], int] = {}
+# Deferred kanban_show comment acks: while inside tool_executor batch execution,
+# _handle_show queues (task_id, run_id, max_comment_id, payload_json) here instead
+# of acknowledging mid-batch; _finalize_tool_batch confirms only surviving payloads.
+_show_ack_lock = threading.Lock()
+_defer_show_ack_depth: int = 0
+_pending_show_ack: list[tuple[str, int, int, str]] = []
+
+
+@contextmanager
+def defer_kanban_show_ack():
+    """Defer ``kanban_show`` comment acknowledgments until the tool batch finishes
+    and survives both per-result and aggregate turn budgets."""
+    global _defer_show_ack_depth
+    with _show_ack_lock:
+        _defer_show_ack_depth += 1
+    try:
+        yield
+    finally:
+        with _show_ack_lock:
+            _defer_show_ack_depth = max(0, _defer_show_ack_depth - 1)
+            if _defer_show_ack_depth == 0:
+                _pending_show_ack.clear()
+
+
+def confirm_delivered_kanban_shows(batch: list[dict[str, Any]]) -> bool:
+    """Acknowledge comments from deferred ``kanban_show`` calls ONLY when the full,
+    untruncated JSON payload survived both per-result and aggregate turn budgeting."""
+    with _show_ack_lock:
+        pending = list(_pending_show_ack)
+        _pending_show_ack.clear()
+    if not pending or not batch:
+        return False
+    show_contents: list[str] = [
+        c
+        for msg in batch
+        if isinstance(msg, dict)
+        and msg.get("role") == "tool"
+        and msg.get("name") == "kanban_show"
+        and isinstance((c := msg.get("content")), str)
+    ]
+    if not show_contents:
+        return False
+    acked_any = False
+    for tid, run_id, max_cid, payload_json in pending:
+        if not any(payload_json in content for content in show_contents):
+            continue
+        try:
+            with _board(None, quiet_close=True) as (kb, conn):
+                if kb.acknowledge_run_comments(
+                    conn, tid, run_id=int(run_id), up_to_comment_id=int(max_cid)
+                ):
+                    _comment_watermark[tid] = max(_comment_watermark.get(tid, 0), int(max_cid))
+                    acked_any = True
+        except Exception:
+            logger.debug("kanban_show: deferred acknowledge_run_comments failed", exc_info=True)
+    return acked_any
 
 
 def _flush_delivered_unacked(tid: str, run_id: int) -> None:
@@ -656,9 +713,11 @@ def _flush_delivered_unacked(tid: str, run_id: int) -> None:
         logger.debug("comment-inject: acknowledge_run_comments retry failed", exc_info=True)
 
 
-def confirm_delivered_comment_steers(agent: Any) -> bool:
-    """Acknowledge any queued kanban comment steers that just entered model-visible
-    messages for ``agent``. Never raises; retains failed DB writes for retry."""
+def confirm_delivered_comment_steers(agent: Any, delivered_text: Optional[str] = None) -> bool:
+    """Acknowledge queued kanban comment steers that actually entered model-visible
+    messages for ``agent``. When ``delivered_text`` is provided, only pending steers
+    whose text is present in ``delivered_text`` are acknowledged (so an unrelated
+    redirect never acknowledges an unread kanban steer)."""
     if agent is None:
         return False
     agent_id = id(agent)
@@ -667,22 +726,42 @@ def confirm_delivered_comment_steers(agent: Any) -> bool:
         return False
     acked_any = False
     for key in matches:
-        entry = _pending_steer_ack.pop(key, None)
-        if entry is None:
+        entries = _pending_steer_ack.get(key)
+        if not entries:
+            _pending_steer_ack.pop(key, None)
+            continue
+        matched: list[tuple[int, int, str]] = []
+        remaining: list[tuple[int, int, str]] = []
+        for item in entries:
+            if delivered_text is None or item[2] in delivered_text:
+                matched.append(item)
+            else:
+                remaining.append(item)
+        if remaining:
+            _pending_steer_ack[key] = remaining
+        else:
+            _pending_steer_ack.pop(key, None)
+        if not matched:
             continue
         _, tid = key
-        run_id, max_cid = entry
-        dkey = (tid, int(run_id))
-        _delivered_unacked[dkey] = max(_delivered_unacked.get(dkey, 0), max_cid)
-        _flush_delivered_unacked(tid, run_id)
-        if dkey not in _delivered_unacked:
-            acked_any = True
+        max_by_run: dict[int, int] = {}
+        for run_id, max_cid, _ in matched:
+            rid = int(run_id)
+            max_by_run[rid] = max(max_by_run.get(rid, 0), int(max_cid))
+        for rid, max_cid in max_by_run.items():
+            dkey = (tid, rid)
+            _delivered_unacked[dkey] = max(_delivered_unacked.get(dkey, 0), max_cid)
+            _flush_delivered_unacked(tid, rid)
+            if dkey not in _delivered_unacked:
+                acked_any = True
     return acked_any
 
 
 def inject_new_comments_from_env(agent: Any) -> bool:
     """Steer new operator comments on the worker's task into ``agent``; True iff a
-    steer was injected; never raises. Own comments (``_persisted_identity``) are skipped."""
+    steer was injected; never raises. Own-note echo and explicit ``kind='telemetry'``
+    comments are skipped (watermark still advances); explicit ``kind='steer'`` is
+    always delivered even when posted under the worker's profile name."""
     global _comment_poll_last_attempt
     # Operator notes address the dispatcher-owned worker; a delegate_task child sharing
     # this process must neither receive them nor advance the shared watermark (#112817).
@@ -714,11 +793,19 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     if seen is None or not rows:
         return False
     max_read_id = max(c.id for c in rows)
-    # Same resolution the write side used, so a worker skips its OWN comments even
-    # when the dispatcher did not pin HERMES_PROFILE (echoed notes would otherwise
-    # re-enter the live turn as fake operator steering).
+    # Same resolution the write side used, so a worker skips its OWN ordinary notes even
+    # when the dispatcher did not pin HERMES_PROFILE. Explicit kind='telemetry' never
+    # interrupts the worker as an operator steer; explicit kind='steer' always delivers.
     own = _persisted_identity()
-    fresh = [c for c in rows if (c.author or "").strip() != own and (c.body or "").strip()]
+    fresh = [
+        c for c in rows
+        if (c.body or "").strip()
+        and (c.kind or "note").strip().lower() != "telemetry"
+        and (
+            (c.kind or "note").strip().lower() == "steer"
+            or (c.author or "").strip() != own
+        )
+    ]
     if not fresh:
         _comment_watermark[tid] = max_read_id
         return False
@@ -736,18 +823,16 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     # Advance past everything queued so nothing is re-injected.
     _comment_watermark[tid] = max_read_id
     if run_id is not None:
-        # Real AIAgent queues steers in ``_pending_steer`` until pre-API-call drain
-        # inserts them into model-visible messages (where confirm_delivered_comment_steers
-        # commits the durable ack). Only acknowledge immediately when the agent has no
-        # pending-steer queue (synchronous delivery / minimal test stub).
-        is_queued = hasattr(agent, "_drain_pending_steer") and bool(
-            getattr(agent, "_pending_steer", None)
-        )
+        # Real AIAgent queues steers until a drain (post-tool batch, pre-API-call,
+        # or steer-upgraded redirect) inserts them into model-visible messages,
+        # where confirm_delivered_comment_steers commits the durable ack. Do NOT
+        # inspect _pending_steer emptiness here: the redirect timer can move the
+        # text into _pending_redirect before insertion. Only acknowledge immediately
+        # for minimal synchronous agents that have no drain queue at all.
+        is_queued = hasattr(agent, "_drain_pending_steer")
         if is_queued:
             pkey = (id(agent), tid)
-            prev = _pending_steer_ack.get(pkey)
-            prev_cid = prev[1] if prev and prev[0] == run_id else 0
-            _pending_steer_ack[pkey] = (run_id, max(prev_cid, max_read_id))
+            _pending_steer_ack.setdefault(pkey, []).append((int(run_id), max_read_id, note))
         else:
             dkey = (tid, int(run_id))
             _delivered_unacked[dkey] = max(_delivered_unacked.get(dkey, 0), max_read_id)
@@ -789,18 +874,22 @@ def _handle_show(args: dict, **kw) -> str:
             "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
             # Same string build_worker_context hands the dispatcher at spawn time.
             "worker_context": kb.build_worker_context(conn, tid)})
-        # Acknowledge comments ONLY after the full JSON payload serialized cleanly
-        # AND fits within the inline tool result budget (if tool_result_storage would
-        # spill it to a truncated preview, leave comments unacknowledged so the steer
-        # channel still delivers them to the model).
+        # Acknowledge comments ONLY after the full JSON payload survives budgeting
+        # AND (inside tool_executor) AFTER the whole batch finishes so a same-batch
+        # kanban_complete cannot slip through before the model reads the show output.
         if comments and not _is_delegated_child_context() and owned_kanban_task() == tid:
             run_id = _worker_run_id(tid)
             if run_id is not None:
-                from tools.results import DEFAULT_BUDGET
-                if len(payload_json) <= DEFAULT_BUDGET.resolve_threshold("kanban_show"):
-                    max_cid = max(c.id for c in comments)
-                    if kb.acknowledge_run_comments(conn, tid, run_id=run_id, up_to_comment_id=max_cid):
-                        _comment_watermark[tid] = max(_comment_watermark.get(tid, 0), max_cid)
+                max_cid = max(c.id for c in comments)
+                with _show_ack_lock:
+                    deferred = _defer_show_ack_depth > 0
+                    if deferred:
+                        _pending_show_ack.append((tid, int(run_id), max_cid, payload_json))
+                if not deferred:
+                    from tools.results import DEFAULT_BUDGET
+                    if len(payload_json) <= DEFAULT_BUDGET.resolve_threshold("kanban_show"):
+                        if kb.acknowledge_run_comments(conn, tid, run_id=run_id, up_to_comment_id=max_cid):
+                            _comment_watermark[tid] = max(_comment_watermark.get(tid, 0), max_cid)
         return payload_json
 
 

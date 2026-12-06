@@ -351,19 +351,36 @@ def is_instructional_comment(
     """True when a ``task_comments`` row represents instructional input that
     participates in ``compute_input_rev()``.
 
-    - Own-assignee comments never mutate ``input_rev``.
-    - ``kind='telemetry'`` is excluded unconditionally regardless of author.
-    - ``kind='steer'`` is instructional even if posted by an automated author.
-    - ``kind='note'`` (default) falls back to ``is_non_instructional_comment_author``.
+    - Explicit ``kind`` takes precedence over author matching:
+      ``kind='telemetry'`` is excluded unconditionally regardless of author, and
+      ``kind='steer'`` is instructional even if posted by an automated author or
+      an operator sharing the worker's profile name.
+    - ``kind='note'`` (default) excludes own-assignee comments and non-instructional
+      system/telemetry authors (``is_non_instructional_comment_author``).
     """
-    if (author or "").strip() == (assignee or "").strip():
-        return False
     norm_kind = (kind or "note").strip().lower()
     if norm_kind == "telemetry":
         return False
     if norm_kind == "steer":
         return True
+    if (author or "").strip() == (assignee or "").strip():
+        return False
     return not is_non_instructional_comment_author(author)
+
+
+def _is_legacy_instructional_comment(
+    author: Optional[str], raw_assignee: str, kind: Optional[str] = "note"
+) -> bool:
+    """Historical v2 comment filter (``author NOT IN (assignee, 'dispatcher')``)
+    for ``kind='note'`` rows, while honoring explicit ``steer`` / ``telemetry``
+    kinds so post-upgrade explicit steers cannot be silently ignored by legacy
+    receipt adoption and explicit telemetry cannot invalidate legacy receipts."""
+    norm_kind = (kind or "note").strip().lower()
+    if norm_kind == "telemetry":
+        return False
+    if norm_kind == "steer":
+        return True
+    return author is not None and author not in (raw_assignee, "dispatcher")
 
 
 def compute_input_rev(
@@ -438,11 +455,11 @@ def compute_input_rev(
                 (task_id, int(max_comment_id)),
             ).fetchall()
     if include_non_instructional:
+        raw_assignee = row["assignee"] or ""
         instructions = [
             [comment["author"], comment["body"]]
             for comment in comment_rows
-            if comment["author"] is not None
-            and comment["author"] not in (row["assignee"] or "", "dispatcher")
+            if _is_legacy_instructional_comment(comment["author"], raw_assignee, comment["kind"])
         ]
     else:
         instructions = [
@@ -513,13 +530,14 @@ def _legacy_claim_boundary(
     *,
     stored_rev: str,
     started_at: int,
+    board_id: Optional[str] = None,
 ) -> Optional[tuple[int, bool]]:
-    """Bounded O(1) read-only search for the exact comment boundary at claim time
-    of an upgraded in-flight run whose ``acked_comment_id`` is NULL.
+    """Read-only search (always called outside SQLite's writer lock) for the exact
+    comment boundary at claim/receipt time of a pre-upgrade run or receipt.
 
     Returns ``(boundary_comment_id, used_legacy_formula)`` when an exact boundary
-    reproduces ``stored_rev`` (checking only the boundary strictly before
-    ``started_at``, any same-second ties at ``created_at == started_at``, and 0),
+    reproduces ``stored_rev`` (checking all same-second ties at
+    ``created_at == started_at``, the boundary strictly before ``started_at``, and 0),
     or ``None`` when no boundary matches (e.g. brief was edited).
     """
     before_row = conn.execute(
@@ -529,17 +547,17 @@ def _legacy_claim_boundary(
     same_sec_ids = [
         int(r[0])
         for r in conn.execute(
-            "SELECT id FROM task_comments WHERE task_id = ? AND created_at = ? ORDER BY id DESC LIMIT 16",
+            "SELECT id FROM task_comments WHERE task_id = ? AND created_at = ? ORDER BY id DESC",
             (task_id, int(started_at)),
         ).fetchall()
     ]
     before_id = int(before_row[0]) if before_row else 0
     candidates = list(dict.fromkeys([*same_sec_ids, before_id, 0]))
     for cand in candidates:
-        if compute_input_rev(conn, task_id, max_comment_id=cand) == stored_rev:
+        if compute_input_rev(conn, task_id, board_id=board_id, max_comment_id=cand) == stored_rev:
             return (cand, False)
         if compute_input_rev(
-            conn, task_id, max_comment_id=cand, include_non_instructional=True
+            conn, task_id, board_id=board_id, max_comment_id=cand, include_non_instructional=True
         ) == stored_rev:
             return (cand, True)
     return None
@@ -1290,6 +1308,7 @@ def adopt_result_receipt(
     current_rev = compute_input_rev(conn, task_id, board_id=board_id)
     matched_rev = current_rev
     matched_legacy = False
+    matched_boundary_id: Optional[int] = None
     if expected_input_rev is not None and expected_input_rev != current_rev:
         return None
     receipt = get_receipt_for_input_rev(conn, task_id, input_rev=current_rev, board_id=board_id)
@@ -1302,6 +1321,25 @@ def adopt_result_receipt(
             if receipt is not None:
                 matched_rev = legacy_rev
                 matched_legacy = True
+        if receipt is None:
+            # A pre-upgrade receipt may have hashed pre-completion non-instructional
+            # notes while additional non-instructional notes arrived after completion.
+            # Prove the exact comment boundary at receipt time AND verify zero
+            # instructional comments follow it.
+            for cand in list_result_receipts(conn, task_id):
+                if cand.board_id != board_id:
+                    continue
+                if expected_run_id is not None and cand.run_id != int(expected_run_id):
+                    continue
+                boundary = _legacy_claim_boundary(
+                    conn, task_id, stored_rev=cand.input_rev,
+                    started_at=int(cand.created_at or 0), board_id=board_id,
+                )
+                if boundary is not None and not _has_instructional_comments_after(conn, task_id, boundary[0]):
+                    receipt = cand
+                    matched_rev = cand.input_rev
+                    matched_boundary_id, matched_legacy = boundary
+                    break
     if receipt is None:
         return None
     if expected_run_id is not None and receipt.run_id != int(expected_run_id):
@@ -1324,8 +1362,13 @@ def adopt_result_receipt(
                 or get_result_receipt(conn, receipt.completion_id) != receipt or get_board_id(conn) != board_id):
             return None
         if compute_input_rev(
-            conn, task_id, board_id=board_id, include_non_instructional=matched_legacy
+            conn, task_id, board_id=board_id,
+            max_comment_id=matched_boundary_id, include_non_instructional=matched_legacy,
         ) != matched_rev:
+            return None
+        if matched_boundary_id is not None and _has_instructional_comments_after(
+            conn, task_id, matched_boundary_id
+        ):
             return None
         check_verified_pins(verified_stats)
         if dry_run:

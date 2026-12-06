@@ -959,14 +959,14 @@ def _apply_status_with_reason(conn, task_id: str, s: str, payload: Any, unknown_
 
 
 def _status_refusal_message(conn, task_id: str, s: str, reason: Optional[str]) -> Optional[str]:
-    refusal = _open_parent_refusal(conn, task_id, s)
-    if refusal:
-        return refusal
     if s == "done":
         if reason == "brief_changed":
             return f"cannot complete {task_id}: brief_changed (task brief or unacknowledged operator instructions changed since run started)"
         if reason == "unwitnessed_run":
             return f"cannot complete {task_id}: unwitnessed_run (reclaim and re-claim before completing)"
+    refusal = _open_parent_refusal(conn, task_id, s)
+    if refusal:
+        return refusal
     return None
 
 
@@ -1179,33 +1179,37 @@ def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: 
 def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict) -> None:
     """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
     remaining ops — except a rejected status verb (``_StatusRejected`` propagates)."""
+    errors: list[str] = []
+
+    def _fail(msg: str) -> None:
+        errors.append(msg)
+        entry["ok"] = False
+        entry["error"] = "; ".join(errors)
+
     if payload.archive and not kanban_db.archive_task(conn, tid):
-        entry.update(ok=False, error="archive refused")
+        _fail("archive refused")
     if payload.status is not None and not payload.archive:
         s = payload.status
         ok, reason = _apply_status_with_reason(conn, tid, s, payload, f"unknown status {s!r}")
         if not ok:
-            entry.update(
-                ok=False,
-                error=_status_refusal_message(conn, tid, s, reason) or f"transition to {s!r} refused",
-            )
+            _fail(_status_refusal_message(conn, tid, s, reason) or f"transition to {s!r} refused")
     if payload.assignee is not None:
         try:
             ok = (kanban_db.reassign_task(conn, tid, payload.assignee or None, reclaim_first=True) if payload.reclaim_first
                   else kanban_db.assign_task(conn, tid, payload.assignee or None))
             if not ok:
-                entry.update(ok=False, error="assign refused")
+                _fail("assign refused")
         except RuntimeError as e:
-            entry.update(ok=False, error=str(e))
+            _fail(str(e))
     if payload.priority is not None:
         _set_priority(conn, tid, payload.priority, board)
     for wanted, apply, refused in _OVERRIDE_OPS:
         if wanted(payload):
             try:
                 if not apply(conn, tid, payload):
-                    entry.update(ok=False, error=refused)
+                    _fail(refused)
             except (ValueError, RuntimeError) as e:
-                entry.update(ok=False, error=str(e))
+                _fail(str(e))
 
 
 @router.post("/tasks/bulk")

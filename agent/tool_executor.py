@@ -1255,6 +1255,11 @@ def _finalize_tool_batch(agent, messages: list, effective_task_id: str, num_tool
     sync_rewritten_tool_rows(agent, batch, contents_before)
     record_tool_batch(agent, batch, contents_before)
     release_replaced_skill_views(effective_task_id, batch, contents_before)
+    try:
+        from tools.kanban_tools import confirm_delivered_kanban_shows
+        confirm_delivered_kanban_shows(batch)
+    except Exception:
+        logging.debug("kanban_show delivery ack failed", exc_info=True)
     agent._apply_pending_steer_to_tool_results(messages, num_tools)
 
 
@@ -1644,18 +1649,20 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     agent._current_tool = tool_names_str
     agent._touch_activity(f"executing {num_tools} tools concurrently: {tool_names_str}")
 
-    spinner = _start_quiet_tool_spinner(agent, "", {}, label=f"⚡ running {num_tools} tools concurrently")
-    try:
-        batch.run()
-    finally:
-        if spinner:
-            finished = [r for r in batch.results if r is not None]
-            spinner.stop(f"⚡ {len(finished)}/{num_tools} tools completed in {sum(r.duration for r in finished):.1f}s total")
+    from tools.kanban_tools import defer_kanban_show_ack
+    with defer_kanban_show_ack():
+        spinner = _start_quiet_tool_spinner(agent, "", {}, label=f"⚡ running {num_tools} tools concurrently")
+        try:
+            batch.run()
+        finally:
+            if spinner:
+                finished = [r for r in batch.results if r is not None]
+                spinner.stop(f"⚡ {len(finished)}/{num_tools} tools completed in {sum(r.duration for r in finished):.1f}s total")
 
-    if not _append_batch_results(agent, messages, effective_task_id, batch, _tool_budget):
-        return
-    if finalize:
-        _finalize_tool_batch(agent, messages, effective_task_id, len(parsed_calls), _tool_budget)
+        if not _append_batch_results(agent, messages, effective_task_id, batch, _tool_budget):
+            return
+        if finalize:
+            _finalize_tool_batch(agent, messages, effective_task_id, len(parsed_calls), _tool_budget)
 
 
 # ── Sequential dispatch ─────────────────────────────────────────────────────
@@ -1902,13 +1909,15 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
     from types import SimpleNamespace
     from agent.terminal_approval_batch import terminal_approval_batch, terminal_approval_runs
-    for calls in terminal_approval_runs(agent, assistant_message.tool_calls):
-        with terminal_approval_batch(agent, calls, messages, effective_task_id):
-            _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id, api_call_count, finalize=False)
-        if getattr(agent, "_incremental_persistence_failed", False):
-            return
-    if finalize:
-        _finalize_tool_batch(agent, messages, effective_task_id, len(assistant_message.tool_calls), _budget_for_agent(agent))
+    from tools.kanban_tools import defer_kanban_show_ack
+    with defer_kanban_show_ack():
+        for calls in terminal_approval_runs(agent, assistant_message.tool_calls):
+            with terminal_approval_batch(agent, calls, messages, effective_task_id):
+                _execute_tool_calls_sequential(agent, SimpleNamespace(tool_calls=calls), messages, effective_task_id, api_call_count, finalize=False)
+            if getattr(agent, "_incremental_persistence_failed", False):
+                return
+        if finalize:
+            _finalize_tool_batch(agent, messages, effective_task_id, len(assistant_message.tool_calls), _budget_for_agent(agent))
 
 
 def _execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
@@ -1982,18 +1991,20 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
         _exec_cwd = Path(_active_env.cwd) if _active_env is not None and _active_env.cwd else None
         segments = _plan_tool_batch_segments(assistant_message.tool_calls, execution_cwd=_exec_cwd)
 
-    for kind, calls in segments:
-        if getattr(agent, "_incremental_persistence_failed", False):
-            return
-        segment_message = SimpleNamespace(tool_calls=list(calls))
-        run_segment = execute_tool_calls_concurrent if kind == "parallel" else execute_tool_calls_sequential
-        run_segment(agent, segment_message, messages, effective_task_id, api_call_count, finalize=False)
-        if getattr(agent, "_incremental_persistence_failed", False):
-            return
+    from tools.kanban_tools import defer_kanban_show_ack
+    with defer_kanban_show_ack():
+        for kind, calls in segments:
+            if getattr(agent, "_incremental_persistence_failed", False):
+                return
+            segment_message = SimpleNamespace(tool_calls=list(calls))
+            run_segment = execute_tool_calls_concurrent if kind == "parallel" else execute_tool_calls_sequential
+            run_segment(agent, segment_message, messages, effective_task_id, api_call_count, finalize=False)
+            if getattr(agent, "_incremental_persistence_failed", False):
+                return
 
-    total_tools = len(assistant_message.tool_calls)
-    if total_tools > 0:
-        _finalize_tool_batch(agent, messages, effective_task_id, total_tools, _budget_for_agent(agent))
+        total_tools = len(assistant_message.tool_calls)
+        if total_tools > 0:
+            _finalize_tool_batch(agent, messages, effective_task_id, total_tools, _budget_for_agent(agent))
 
 
 __all__ = [

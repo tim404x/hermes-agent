@@ -309,7 +309,7 @@ def _inject_steer_after_newest_tool_result(
                 agent._notice_work = None
                 try:
                     from tools.kanban_tools import confirm_delivered_comment_steers
-                    confirm_delivered_comment_steers(agent)
+                    confirm_delivered_comment_steers(agent, delivered_text=steer_text)
                 except Exception:
                     logger.debug("kanban steer delivery ack failed", exc_info=True)
                 logger.debug("Pre-API-call steer drain: appended user row after tool msg at index %d", idx)
@@ -395,7 +395,7 @@ def begin_iteration(
         _apply_active_turn_redirect(agent, messages, _redirect_text)
         try:
             from tools.kanban_tools import confirm_delivered_comment_steers
-            confirm_delivered_comment_steers(agent)
+            confirm_delivered_comment_steers(agent, delivered_text=_redirect_text)
         except Exception:
             logger.debug("kanban redirect steer delivery ack failed", exc_info=True)
         if isinstance(original_user_message, str):
