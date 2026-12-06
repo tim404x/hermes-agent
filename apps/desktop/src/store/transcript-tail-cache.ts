@@ -54,6 +54,27 @@ interface CacheEntry {
 }
 
 let legacyPurged = false
+let tailWriteSeq = 0
+let tailClearSeq = 0
+const tailWriteVersionBySuffix = new Map<string, number>()
+
+function bumpTailWriteVersion(suffix: string): void {
+  tailWriteSeq += 1
+  tailWriteVersionBySuffix.set(suffix, tailWriteSeq)
+}
+
+/** O(1) RAM-only monotonic write version for `(storedSessionId, scope)`. Lets
+ *  in-memory mirrors like `bot-sync-store` detect out-of-band `saveTranscriptTail`,
+ *  `dropTranscriptTail`, or `clearTranscriptTails` calls without touching localStorage. */
+export function getTranscriptTailWriteVersion(storedSessionId: string, scope?: TranscriptTailScope): number {
+  const id = (storedSessionId ?? '').trim()
+
+  if (!id) {
+    return tailClearSeq
+  }
+
+  return tailWriteVersionBySuffix.get(entrySuffix(id, scope)) ?? tailClearSeq
+}
 
 /** One-time sweep of pre-scoping v1 entries (#94828): a bare-id key cannot
  *  be attributed to a profile, so it must never paint again. Best effort —
@@ -202,6 +223,7 @@ export function saveTranscriptTail(
   }
 
   const suffix = entrySuffix(id, scope)
+  bumpTailWriteVersion(suffix)
 
   try {
     store.setItem(PREFIX + suffix, serialized)
@@ -278,6 +300,7 @@ export function dropTranscriptTail(storedSessionId: string, scope?: TranscriptTa
 
   try {
     const suffix = entrySuffix(id, scope)
+    bumpTailWriteVersion(suffix)
 
     store.removeItem(PREFIX + suffix)
     writeIndex(
@@ -324,6 +347,11 @@ export function dropTranscriptTailEverywhere(storedSessionId: string): void {
     }
 
     const index = readIndex(store)
+    for (const suffix of Array.from(tailWriteVersionBySuffix.keys())) {
+      if (namesId(suffix)) {
+        bumpTailWriteVersion(suffix)
+      }
+    }
 
     for (const entry of index.filter(namesId)) {
       store.removeItem(PREFIX + entry)
@@ -395,6 +423,10 @@ export function migrateTranscriptTailsForProfile(oldProfile: string, newProfile:
 
 /** Wipe the whole cache (connection/mode re-home, quota recovery). */
 export function clearTranscriptTails(): void {
+  tailWriteSeq += 1
+  tailClearSeq = tailWriteSeq
+  tailWriteVersionBySuffix.clear()
+
   const store = storage()
 
   if (!store) {
