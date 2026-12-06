@@ -289,6 +289,8 @@ def commit_local_session(store, *, epoch, receipt, owner=None):
         on_create.publish()
     elif on_create is not None:
         on_create.withdraw()
+    from gateway.session_local_recovery import clear_absent_completion_receipt
+    clear_absent_completion_receipt(None, binding.session_id)
 
 
 def staged_creation_follows(authority, actor, request_id):

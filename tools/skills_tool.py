@@ -177,32 +177,45 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
     memo = _ROOT_SIG_MEMO.get()
     sig: list = []
     for d in dirs_to_scan:
-        key = str(d)
+        raw_key = str(d)
+        try:
+            real_key = os.path.realpath(raw_key)
+        except OSError:
+            real_key = raw_key
+        if real_key != raw_key:
+            sig.append(("symlink", raw_key, real_key))
         if memo is None:
             entries: list = []
-            _dir_tree_signature(key, entries)
-            sig.append((key, tuple(entries)))
+            _dir_tree_signature(real_key, entries)
+            sig.append((raw_key, tuple(entries)))
             continue
-        if key in memo:
-            sig.append((key, memo[key]))
+        if raw_key in memo:
+            sig.append((raw_key, memo[raw_key]))
             continue
-        inode_key = _root_inode_key(key)
+        if real_key in memo:
+            cached_entries = memo[real_key]
+            memo[raw_key] = cached_entries
+            sig.append((raw_key, cached_entries))
+            continue
+        inode_key = _root_inode_key(raw_key)
         if inode_key is not None and inode_key in memo:
             cached_entries = memo[inode_key]
-            memo[key] = cached_entries
-            sig.append((key, cached_entries))
+            memo[raw_key] = cached_entries
+            memo[real_key] = cached_entries
+            sig.append((raw_key, cached_entries))
             continue
         entries = []
-        _dir_tree_signature(key, entries)
+        _dir_tree_signature(real_key, entries)
         frozen = tuple(entries)
-        memo[key] = frozen
+        memo[raw_key] = frozen
+        memo[real_key] = frozen
         if inode_key is not None:
             memo[inode_key] = frozen
-        sig.append((key, frozen))
+        sig.append((raw_key, frozen))
     # A revoked install hides like a disabled skill, with no file under the roots changing.
     home = _skills_dir().parent
     revoked = skill_revocation.revoked_skills(
-        (Path(root, rel, "SKILL.md") for root, rows in sig for rel, stamp, _names in rows if stamp), home)
+        (Path(root, rel, "SKILL.md") for root, rows in (row for row in sig if len(row) == 2) for rel, stamp, _names in rows if stamp), home)
     lists = (("revoked-lists", skill_revocation.list_version(home)),)
     return (tuple(sig), frozenset(disabled).union(revoked.items(), lists), platform)
 
