@@ -42,6 +42,13 @@ from typing import Any, NamedTuple, Optional
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store import messages as _messages
 from persistence.sqlite.conversation._store.identity import _uid_list
+from persistence.sqlite.conversation._store.list_revision import _internal_core, visible_list_revision
+from persistence.sqlite.conversation._store.tool_preview import (
+    _quote_ident,
+    cached_table_columns,
+    fetch_rows_by_ids_with_preview,
+    fetch_rows_single_step,
+)
 
 _MAX_LINEAGES = 64
 # A lineage that grew by more rows than this since it was last read is rebuilt, not extended.
@@ -88,6 +95,7 @@ class _Projection(NamedTuple):
     digest: Optional[Any]         # running blake2b hash over tip rows <= stamp[_TOP] (never mutate)
     first_ids: array              # durable first row id per shown row, aligned with order
     sort_positions: array         # lineage sort position per shown row, aligned with order
+    visible_rev: Optional[tuple[int, int]] = None  # visible_list_revision when every lineage segment is non-internal
 
 
 # (store file identity, lineage ids) -> _Projection
@@ -104,6 +112,7 @@ class _PageHit(NamedTuple):
     page: list[Any]
     has_more: bool
     oldest_meta: Optional[tuple[int, int]]
+    publishable: bool = True
 
 
 class _RebuildInput(NamedTuple):
@@ -113,6 +122,8 @@ class _RebuildInput(NamedTuple):
     digest_cols: tuple[str, ...]
     digest: Optional[Any]
     rows: list[Any]
+    visible_rev: Optional[tuple[int, int]] = None
+    publishable: bool = True
 
 
 class _WaitFlight(NamedTuple):
@@ -135,20 +146,40 @@ _STAMP_COLUMNS = frozenset({"active", "compacted", "display_order", "message_uid
 #   [10]      SUM(transcript_revision) an in-place rewrite of any row's content or display columns, bumped
 #                                      by the ``messages_*_revision_update`` triggers (``conversation_revision``).
 _STAMP_SQL = (
-    "SELECT top.id, live.n, live.ids, inactive.n, inactive.ids, shown.n, shown.ids, shown.slots, shown.slot_sum,"
-    " uids.n, revision.n FROM"
-    " (SELECT COALESCE(MAX(id), 0) AS id FROM messages WHERE session_id IN ({ids})) AS top,"
-    " (SELECT COUNT(*) AS n, COALESCE(SUM(id), 0) AS ids FROM messages WHERE session_id IN ({ids})"
-    " AND active = 1) AS live,"
-    " (SELECT COUNT(*) AS n, COALESCE(SUM(id), 0) AS ids FROM messages WHERE session_id IN ({ids})"
-    " AND active = 0) AS inactive,"
-    " (SELECT COUNT(*) AS n, COALESCE(SUM(id), 0) AS ids, COUNT(display_order) AS slots,"
-    " COALESCE(SUM(display_order), 0) AS slot_sum FROM messages WHERE session_id IN ({ids})"
-    " AND (active = 1 OR compacted = 1)) AS shown,"
-    " (SELECT COUNT(message_uid) AS n FROM messages WHERE session_id IN ({ids}) AND active = 1) AS uids,"
-    " (SELECT COALESCE(SUM(transcript_revision), 0) AS n FROM sessions WHERE id IN ({ids})) AS revision")
+    "SELECT"
+    " COALESCE(MAX(id), 0),"
+    " COALESCE(SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END), 0),"
+    " COALESCE(SUM(CASE WHEN active = 1 THEN id ELSE 0 END), 0),"
+    " COALESCE(SUM(CASE WHEN active = 0 THEN 1 ELSE 0 END), 0),"
+    " COALESCE(SUM(CASE WHEN active = 0 THEN id ELSE 0 END), 0),"
+    " COALESCE(SUM(CASE WHEN active = 1 OR compacted = 1 THEN 1 ELSE 0 END), 0),"
+    " COALESCE(SUM(CASE WHEN active = 1 OR compacted = 1 THEN id ELSE 0 END), 0),"
+    " COALESCE(SUM(CASE WHEN (active = 1 OR compacted = 1) AND display_order IS NOT NULL THEN 1 ELSE 0 END), 0),"
+    " COALESCE(SUM(CASE WHEN (active = 1 OR compacted = 1) AND display_order IS NOT NULL THEN display_order ELSE 0 END), 0),"
+    " COALESCE(SUM(CASE WHEN active = 1 AND message_uid IS NOT NULL THEN 1 ELSE 0 END), 0),"
+    " (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions WHERE id IN ({ids}))"
+    " FROM messages WHERE session_id IN ({ids})")
 _STAMP_PARTS = _STAMP_SQL.count("{ids}")
 _TOP, _INACTIVE, _REVISION = 0, slice(3, 5), 10
+
+
+def _lineage_visible_rev(conn, ids: tuple[str, ...]) -> Optional[tuple[int, int]]:
+    """``visible_list_revision(conn)`` when every segment in *ids* is non-internal (trigger-covered), else None."""
+    rev = visible_list_revision(conn)
+    if rev is None:
+        return None
+    has_internal = conn.execute(
+        f"SELECT 1 FROM sessions _lrq WHERE _lrq.id IN ({_marks(ids)}) AND ({_internal_core('_lrq')}) LIMIT 1",
+        ids,
+    ).fetchone()
+    if has_internal is not None:
+        return None
+    # Verify every segment in ids actually exists in sessions so an orphan message row cannot evade triggers.
+    present = conn.execute(
+        f"SELECT COUNT(*) FROM sessions WHERE id IN ({_marks(ids)})",
+        ids,
+    ).fetchone()[0]
+    return rev if present == len(ids) else None
 
 
 def _marks(values) -> str:
@@ -218,8 +249,10 @@ def _stampable(holder: StoreHolder, conn) -> bool:
     """Whether this store carries every column the stamp reads (a legacy read-only store may not)."""
     known = holder.__dict__.get("_lineage_page_stampable")
     if known is None:
-        known = (_STAMP_COLUMNS <= set(_messages._message_column_names(holder, conn)) and any(
-            row[1] == "transcript_revision" for row in conn.execute("PRAGMA table_info(sessions)")))
+        known = (
+            _STAMP_COLUMNS <= set(_messages._message_column_names(holder, conn))
+            and "transcript_revision" in cached_table_columns(conn, "sessions", holder=holder)
+        )
         holder.__dict__["_lineage_page_stampable"] = known
     return known
 
@@ -286,7 +319,7 @@ def _tip_digest(conn, tip: str, top_id: int, cols: tuple[str, ...]):
         f"SELECT {select_cols} FROM messages WHERE session_id = ? AND id <= ? ORDER BY id ASC",
         (tip, top_id),
     )) as cursor:
-        _digest_update(hasher, cursor, cols, positional=True)
+        _digest_update(hasher, cursor.fetchall(), cols, positional=True)
     return hasher
 
 
@@ -297,7 +330,7 @@ def _session_revisions(conn, ids: tuple[str, ...]) -> tuple[int, ...]:
         for row in conn.execute(
             f"SELECT id, transcript_revision FROM sessions WHERE id IN ({_marks(ids)})",
             ids,
-        )
+        ).fetchall()
     }
     return tuple(by_id.get(sid, 0) for sid in ids)
 
@@ -371,7 +404,7 @@ def _appended_within_limit(conn, old: tuple, stamp: tuple, ids: tuple) -> bool:
         for row in conn.execute(
             f"SELECT id FROM messages WHERE session_id IN ({_marks(ids)}) AND id > ? ORDER BY id ASC LIMIT ?",
             (*ids, old[_TOP], _MAX_APPENDED_ROWS + 1),
-        )
+        ).fetchall()
     ]
     return len(new_ids) == live_delta and len(new_ids) <= _MAX_APPENDED_ROWS and sum(new_ids) == stamp[2] - old[2]
 
@@ -474,12 +507,35 @@ def _publish_if_unchanged(key: tuple, projection: _Projection, expected: Optiona
         return True
 
 
-def _fetch_page_rows(conn, wanted: list[int]) -> Optional[list[Any]]:
+def _fetch_page_rows(
+    conn,
+    wanted: list[int],
+    *,
+    holder: Optional[StoreHolder] = None,
+    tool_preview_chars: Optional[int] = None,
+    extra_whole_tool_names: frozenset[str] = frozenset(),
+) -> Optional[list[Any]]:
+    if not wanted:
+        return []
+    if tool_preview_chars is not None:
+        rows = fetch_rows_by_ids_with_preview(
+            conn, wanted, tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
+            holder=holder,
+        )
+        return rows if len(rows) == len(wanted) else None
+    col_names = cached_table_columns(conn, "messages", holder=holder)
+    cols_sql = ", ".join(_quote_ident(c) for c in col_names)
     found: dict[int, Any] = {}
     for start in range(0, len(wanted), 900):  # SQLite's bound-variable ceiling
         chunk = wanted[start:start + 900]
-        found.update((row["id"], row) for row in conn.execute(
-            f"SELECT * FROM messages WHERE id IN ({_marks(chunk)})", chunk))
+        rows = fetch_rows_single_step(
+            conn,
+            f"SELECT {cols_sql} FROM messages WHERE id IN ({_marks(chunk)})",
+            chunk,
+            col_names,
+        )
+        for row in rows:
+            found[row["id"]] = row
     if len(found) != len(wanted):
         return None
     return [found[row_id] for row_id in wanted]
@@ -488,6 +544,9 @@ def _fetch_page_rows(conn, wanted: list[int]) -> Optional[list[Any]]:
 def _try_fast_page(
     holder: StoreHolder, conn, key: tuple, stamp: tuple, ids: tuple[str, ...],
     *, limit: Optional[int], offset: int, latest: bool, before_cursor: Optional[Any] = None,
+    tool_preview_chars: Optional[int] = None,
+    extra_whole_tool_names: frozenset[str] = frozenset(),
+    current_visible_rev: Optional[tuple[int, int]] = None,
 ) -> tuple[Optional[_Projection], Optional[_Projection], Optional[list[Any]], bool, Optional[tuple[int, int]]]:
     """Return ``(initial_kept, grown, page, has_more, oldest_meta)``; *page* is None when a full rebuild is needed."""
     with _lock:
@@ -498,6 +557,20 @@ def _try_fast_page(
     grown = None
     if kept is not None and kept.stamp != stamp:
         kept = grown = _extended(holder, conn, kept, stamp, ids)
+        if grown is not None:
+            # Always re-verify trigger coverage on grow: a lineage reclassified to internal must drop visible_rev.
+            grown = kept = grown._replace(visible_rev=_lineage_visible_rev(conn, ids))
+    elif (
+        kept is not None
+        and kept.visible_rev is not None
+        and current_visible_rev is not None
+        and kept.visible_rev != current_visible_rev
+    ):
+        # Some other visible session moved the store counter (or a segment was reclassified to internal):
+        # re-verify trigger coverage before refreshing the marker.
+        refreshed_vis = _lineage_visible_rev(conn, ids)
+        if refreshed_vis != kept.visible_rev:
+            kept = grown = kept._replace(visible_rev=refreshed_vis)
     if kept is None:
         return initial_kept, None, None, False, None
     sel, has_more, oldest_meta = _slice_indices(
@@ -505,7 +578,14 @@ def _try_fast_page(
         limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
     )
     wanted = [kept.order[i] for i in sel]
-    return initial_kept, grown, _fetch_page_rows(conn, wanted), has_more, oldest_meta
+    page = _fetch_page_rows(
+        conn,
+        wanted,
+        holder=holder,
+        tool_preview_chars=tool_preview_chars,
+        extra_whole_tool_names=extra_whole_tool_names,
+    )
+    return initial_kept, grown, page, has_more, oldest_meta
 
 
 def _ensure_flight(
@@ -555,10 +635,13 @@ def lineage_display_page_with_cursor(
     offset: int,
     latest: bool,
     before_cursor: Optional[Any] = None,
+    tool_preview_chars: Optional[int] = None,
+    extra_whole_tool_names: frozenset[str] = frozenset(),
 ) -> Optional[tuple[list[Any], bool, Optional[tuple[int, int]]]]:
     """One page of the lineage's deduped display rows with ``(rows, has_more, oldest_meta)``
     where *oldest_meta* is ``(sort_position, durable_first_id)`` of ``rows[0]`` (or None when empty).
-    Returns None when this store cannot be stamped: the caller reads the whole lineage as before."""
+    Returns None when this store cannot be stamped: the caller reads the whole lineage as before.
+    When *tool_preview_chars* is set, returned rows already carry SQL preview slicing from a single fetch."""
     store = _store_identity(holder)
     if store is None:
         return None
@@ -573,18 +656,54 @@ def lineage_display_page_with_cursor(
         nonlocal own_flight, has_slot
         if not _stampable(holder, conn):
             return None
-        began = not conn.in_transaction  # inside a transcript_read_snapshot: caller owns the transaction
+        began = not conn.in_transaction  # inside a transcript_read_snapshot or write tx: caller owns the transaction
+        # A caller-owned transaction on a writable holder may hold uncommitted writes that can later
+        # roll back — never trust visible_rev and never publish its view into the shared projection cache.
+        publishable = began or holder.read_only
         if began:
             conn.execute("BEGIN")
         try:
+            # Fast path: when every segment in the lineage is trigger-covered and the store's visible
+            # revision has not moved since the projection was validated, no row in the lineage changed —
+            # skip the full-lineage _STAMP_SQL scan completely (~0.03 ms vs ~55-70 ms).
+            with _lock:
+                kept_fast = _projections.get(key)
+                if kept_fast is not None:
+                    _projections.move_to_end(key)
+            cur_vis = (
+                visible_list_revision(conn)
+                if publishable and kept_fast is not None and kept_fast.visible_rev is not None
+                else None
+            )
+            if publishable and kept_fast is not None and kept_fast.visible_rev is not None and cur_vis == kept_fast.visible_rev:
+                sel, has_more, oldest_meta = _slice_indices(
+                    kept_fast.order, kept_fast.first_ids, kept_fast.sort_positions,
+                    limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
+                )
+                wanted = [kept_fast.order[i] for i in sel]
+                fast_page = _fetch_page_rows(
+                    conn,
+                    wanted,
+                    holder=holder,
+                    tool_preview_chars=tool_preview_chars,
+                    extra_whole_tool_names=extra_whole_tool_names,
+                )
+                if fast_page is not None:
+                    return _PageHit(kept_fast, None, fast_page, has_more, oldest_meta, publishable=True)
             # The stamp and the rows below are one snapshot: the stamp names exactly these rows.
             stamp = tuple(conn.execute(stamp_sql, ids * _STAMP_PARTS).fetchone())
             initial_kept, grown, page, has_more, oldest_meta = _try_fast_page(
                 holder, conn, key, stamp, ids,
                 limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
+                tool_preview_chars=tool_preview_chars,
+                extra_whole_tool_names=extra_whole_tool_names,
+                current_visible_rev=cur_vis if publishable else None,
             )
             if page is not None:
-                return _PageHit(initial_kept, grown, page, has_more, oldest_meta)
+                return _PageHit(
+                    initial_kept, grown if publishable else None, page, has_more, oldest_meta,
+                    publishable=publishable,
+                )
             if began:
                 # Register our flight BEFORE waiting for a rebuild slot so same-key callers queue on us.
                 own_flight, wait_action = _ensure_flight(key, initial_kept, own_flight)
@@ -600,8 +719,9 @@ def lineage_display_page_with_cursor(
             revisions = _session_revisions(conn, ids)
             digest_cols = _digest_columns(holder, conn)
             digest = _tip_digest(conn, ids[-1], stamp[_TOP], digest_cols)
+            vis_rev = _lineage_visible_rev(conn, ids) if publishable else None
             rows = _messages._with_removed_identities(holder, conn.execute(sql, ids).fetchall(), list(ids), conn)
-            return _RebuildInput(initial_kept, stamp, revisions, digest_cols, digest, rows)
+            return _RebuildInput(initial_kept, stamp, revisions, digest_cols, digest, rows, vis_rev, publishable)
         finally:
             if began and conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -612,7 +732,7 @@ def lineage_display_page_with_cursor(
             if result is None:
                 return None
             if isinstance(result, _PageHit):
-                if result.grown is not None:
+                if result.publishable and result.grown is not None:
                     _publish_if_unchanged(key, result.grown, result.initial_kept)
                 return result.page, result.has_more, result.oldest_meta
             if isinstance(result, _RebuildInput):
@@ -624,19 +744,33 @@ def lineage_display_page_with_cursor(
                 order = array("q", (row["id"] for row in shown))
                 first_arr = array("q", (first_ids.get(row["id"], row["id"]) for row in shown))
                 sort_arr = array("q", (sort_positions.get(row["id"], row["id"]) for row in shown))
-                projection = _Projection(
-                    result.stamp, order, *_identities(result.rows),
-                    ids[-1], result.revisions, result.digest_cols, result.digest, first_arr, sort_arr,
-                )
-                if own_flight is not None:
-                    _publish_for_flight(key, projection, own_flight)
-                else:
-                    _publish_if_unchanged(key, projection, result.initial_kept)
+                if result.publishable:
+                    projection = _Projection(
+                        result.stamp, order, *_identities(result.rows),
+                        ids[-1], result.revisions, result.digest_cols, result.digest,
+                        first_arr, sort_arr, result.visible_rev,
+                    )
+                    if own_flight is not None:
+                        _publish_for_flight(key, projection, own_flight)
+                    else:
+                        _publish_if_unchanged(key, projection, result.initial_kept)
                 sel, has_more, oldest_meta = _slice_indices(
                     order, first_arr, sort_arr,
                     limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
                 )
-                return [shown[i] for i in sel], has_more, oldest_meta
+                page_rows = [shown[i] for i in sel]
+                if tool_preview_chars is not None and page_rows:
+                    wanted_ids = [int(r["id"]) for r in page_rows]
+                    page_rows = holder._read_retrying_ioerr(
+                        lambda conn: fetch_rows_by_ids_with_preview(
+                            conn,
+                            wanted_ids,
+                            tool_preview_chars=tool_preview_chars,
+                            extra_whole_tool_names=extra_whole_tool_names,
+                            holder=holder,
+                        )
+                    )
+                return page_rows, has_more, oldest_meta
             if isinstance(result, _WaitFlight):
                 if has_slot:
                     has_slot = False
@@ -654,10 +788,17 @@ def lineage_display_page_with_cursor(
             own_flight = None
 
 
-def lineage_display_page(holder: StoreHolder, sql: str, session_ids: list[str], *, limit: int, offset: int,
-                         latest: bool) -> Optional[list[Any]]:
+def lineage_display_page(
+    holder: StoreHolder, sql: str, session_ids: list[str], *, limit: int, offset: int,
+    latest: bool,
+    tool_preview_chars: Optional[int] = None,
+    extra_whole_tool_names: frozenset[str] = frozenset(),
+) -> Optional[list[Any]]:
     """One page of the lineage's deduped display rows (``messages.get_messages`` multi-segment semantics:
     *sql* is its full-lineage display read). None when this store cannot be stamped: the caller reads
     the whole lineage as before."""
-    res = lineage_display_page_with_cursor(holder, sql, session_ids, limit=limit, offset=offset, latest=latest)
+    res = lineage_display_page_with_cursor(
+        holder, sql, session_ids, limit=limit, offset=offset, latest=latest,
+        tool_preview_chars=tool_preview_chars, extra_whole_tool_names=extra_whole_tool_names,
+    )
     return None if res is None else res[0]

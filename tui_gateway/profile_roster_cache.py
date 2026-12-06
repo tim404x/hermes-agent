@@ -52,7 +52,7 @@ def _file_parts(path: Path, *, with_inode: bool = False) -> Optional[tuple]:
     return (path.name, stat.st_mtime_ns, stat.st_size) + ((stat.st_ino,) if with_inode else ())
 
 
-def _cached(cache: dict, key: str, signature: Optional[tuple], compute: Callable[[], dict],
+def _cached(cache: dict, key: Any, signature: Optional[tuple], compute: Callable[[], dict],
             copier: Callable[[dict], dict]) -> dict[str, Any]:
     """``compute()``'s fields, reused while *signature* holds. No signature means no cache."""
     if signature is None:
@@ -88,15 +88,61 @@ def profile_yaml_signature(profile_dir: str | Path) -> Optional[tuple]:
     return _file_parts(Path(profile_dir) / "profile.yaml", with_inode=True)
 
 
-def cached_session_fields(profile_path: str | Path, compute: Callable[[], dict]) -> dict[str, Any]:
+def visible_store_signature(store: Any) -> Optional[tuple]:
+    """Revision-keyed store signature via ``visible_list_revision`` + indexed newest non-archived
+    session & max rowid (immune to ``mtime_is_racy`` on active WAL DBs, while observing cron and
+    internal worker sessions too), or ``None`` when the store lacks the triggers."""
+    try:
+        inner = getattr(store, "_store", None)
+        if inner is None:
+            inner = getattr(getattr(store, "sessions", None), "_store", None) or store
+        holder = inner.holder() if hasattr(inner, "holder") else inner
+        if holder is None or (getattr(holder, "_conn", None) is not None and holder._conn.in_transaction):
+            return None
+        from persistence.sqlite.conversation._store.list_revision import visible_list_revision
+
+        def _read_sig(conn):
+            rev = visible_list_revision(conn)
+            if rev is None:
+                return None
+            max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM sessions").fetchone()
+            freshest = conn.execute(
+                "SELECT id, source, title, COALESCE(last_activity_at, started_at) AS la FROM sessions "
+                "WHERE archived = 0 AND hidden = 0 "
+                "ORDER BY COALESCE(last_activity_at, started_at) DESC, started_at DESC LIMIT 1"
+            ).fetchone()
+            fresh_stamp = (freshest[0], freshest[1], freshest[2], freshest[3]) if freshest is not None else None
+            return (rev, int(max_row[0]) if max_row is not None else 0, fresh_stamp)
+
+        sig_parts = holder._read_retrying_ioerr(_read_sig)
+        if sig_parts is None:
+            return None
+        ident = getattr(holder, "_db_file_identity", None)
+        if ident is None:
+            path = getattr(holder, "db_path", None)
+            if path is not None:
+                st = Path(path).stat()
+                ident = (st.st_dev, st.st_ino)
+        if ident is None:
+            return None
+        return ("visible_rev", ident, *sig_parts)
+    except Exception:
+        return None
+
+
+def cached_session_fields(profile_path: str | Path, compute: Callable[[], dict],
+                          *, signature: Optional[tuple] = None) -> dict[str, Any]:
     """``compute()``'s fields, reused while the profile's session store has not moved."""
-    return _cached(_SESSION_CACHE, str(profile_path), store_signature(profile_path), compute, dict)
+    sig = signature if signature is not None else store_signature(profile_path)
+    return _cached(_SESSION_CACHE, str(profile_path), sig, compute, dict)
 
 
 def cached_reader_session_fields(profile_path: str | Path, reader: tuple,
-                                 compute: Callable[[], dict]) -> dict[str, Any]:
+                                 compute: Callable[[], dict],
+                                 *, signature: Optional[tuple] = None) -> dict[str, Any]:
     """``cached_session_fields`` for fields that also depend on *reader*, a hashable principal key."""
-    return _cached(_READER_SESSION_CACHE, (str(profile_path), reader), store_signature(profile_path),
+    sig = signature if signature is not None else store_signature(profile_path)
+    return _cached(_READER_SESSION_CACHE, (str(profile_path), reader), sig,
                    compute, dict)
 
 

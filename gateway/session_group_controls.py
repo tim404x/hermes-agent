@@ -423,10 +423,14 @@ def _bot_sessions(authority, actor):
     conversation, each only when the actor owns it or holds operator access. Reused while the
     store has not moved, as the pre-unified roster did (#117257): every connection polls every 5 s.
     Discovery is read-only: no restore/unarchive and no new store handle."""
-    from tui_gateway.profile_roster_cache import cached_reader_session_fields
+    from tui_gateway.profile_roster_cache import cached_reader_session_fields, visible_store_signature
     operator = 'session:operator' in actor.capabilities
-    return cached_reader_session_fields(_store(authority).scope.profile_dir, (actor.subject, operator),
-                                        lambda: _read_bot_sessions(_store(authority), actor.subject, operator))
+    store = _store(authority)
+    return cached_reader_session_fields(
+        store.scope.profile_dir, (actor.subject, operator),
+        lambda: _read_bot_sessions(store, actor.subject, operator),
+        signature=visible_store_signature(store),
+    )
 
 
 def _read_bot_sessions(store, subject, operator):
