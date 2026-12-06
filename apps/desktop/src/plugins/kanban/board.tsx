@@ -351,9 +351,13 @@ function Column({
   collapsed,
   column,
   columns,
+  doneHasMore,
+  doneLoadedCount,
+  doneTotal,
   onAdd,
   onDelete,
   onDropTask,
+  onLoadMoreDone,
   onMove,
   onOpen,
   onToggle,
@@ -364,9 +368,13 @@ function Column({
   collapsed: boolean
   column: { name: string; tasks: KanbanTask[] }
   columns: string[]
+  doneHasMore?: boolean
+  doneLoadedCount?: number
+  doneTotal?: number
   onAdd: (status: string) => void
   onDelete: (id: string) => void
   onDropTask: (id: string, status: string) => void
+  onLoadMoreDone?: (loadAll: boolean) => void
   onMove: (id: string, status: string) => void
   onOpen: (id: string) => void
   onToggle: () => void
@@ -467,7 +475,9 @@ function Column({
             {label}
           </span>
         </Tip>
-        <span className="text-[0.625rem] tabular-nums text-(--ui-text-quaternary)">{column.tasks.length}</span>
+        <span className="text-[0.625rem] tabular-nums text-(--ui-text-quaternary)">
+          {doneHasMore && typeof doneTotal === 'number' ? `${column.tasks.length}/${doneTotal}` : column.tasks.length}
+        </span>
         <button
           aria-label={k.collapse(label)}
           className="ml-auto grid size-5 place-items-center rounded text-(--ui-text-tertiary) opacity-0 transition-opacity hover:bg-(--chrome-action-hover) hover:text-foreground focus-visible:opacity-100 group-hover/col:opacity-100"
@@ -526,6 +536,24 @@ function Column({
           >
             <Codicon name="add" size="0.8rem" />
           </button>
+        )}
+        {doneHasMore && onLoadMoreDone && (
+          <div className="flex shrink-0 items-center justify-center gap-1.5 py-1.5">
+            <button
+              className="rounded border border-(--ui-stroke-secondary) px-2 py-0.5 text-[0.6875rem] text-(--ui-text-tertiary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground"
+              onClick={() => onLoadMoreDone(false)}
+              type="button"
+            >
+              +100 more ({Math.max(0, (doneTotal ?? 0) - (doneLoadedCount ?? column.tasks.length))} hidden)
+            </button>
+            <button
+              className="rounded border border-(--ui-stroke-secondary) px-2 py-0.5 text-[0.6875rem] text-(--ui-text-tertiary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground"
+              onClick={() => onLoadMoreDone(true)}
+              type="button"
+            >
+              All
+            </button>
+          </div>
         )}
         {column.tasks.length === 0 && (
           <div className="pointer-events-none absolute inset-0 grid place-items-center text-[0.6875rem] text-(--ui-text-quaternary)">
@@ -1105,15 +1133,7 @@ export function KanbanBoardPage() {
   const scope = useKanbanScope()
   const slug = useValue($boardSlug)
   const [archived, setArchived] = useState(false)
-
-  // Live updates ride the events socket (bindApi); this interval is only the
-  // slow heartbeat for socketless paths (OAuth remotes, dropped connections).
-  const { data: board, error } = useQuery({
-    queryFn: () => fetchBoard(archived),
-    queryKey: boardKey(scope, slug, archived),
-    refetchInterval: 60_000
-  })
-
+  const [doneLimit, setDoneLimit] = useState(50)
   const [openId, setOpenId] = useState<null | string>(null)
   const [addStatus, setAddStatus] = useState<null | string>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -1121,6 +1141,22 @@ export function KanbanBoardPage() {
   const [tenant, setTenant] = useState('')
   const [assignee, setAssignee] = useState('')
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set())
+
+  // Reset pagination when switching boards so "All" on one board never leaks to another.
+  useEffect(() => {
+    setDoneLimit(50)
+  }, [slug])
+
+  // Auto-expand done history while searching so older completed cards remain findable.
+  const effectiveDoneLimit = search.trim() ? 0 : doneLimit
+
+  // Live updates ride the events socket (bindApi); this interval is only the
+  // slow heartbeat for socketless paths (OAuth remotes, dropped connections).
+  const { data: board, error } = useQuery({
+    queryFn: () => fetchBoard(archived, effectiveDoneLimit),
+    queryKey: boardKey(scope, slug, archived, effectiveDoneLimit),
+    refetchInterval: 60_000
+  })
 
   // A new-task request raised from outside the page (⌘⌥N, the palette row).
   // The command navigates here and parks the lane; the page picks it up on
@@ -1209,18 +1245,19 @@ export function KanbanBoardPage() {
   const moveMut = useMutation({
     mutationFn: ({ id, status }: { id: string; status: string }) => patchTask(id, { status }),
     onMutate: async ({ id, status }) => {
-      await qc.cancelQueries({ queryKey: boardKey(scope, slug, archived) })
-      const previous = qc.getQueryData<KanbanBoard>(boardKey(scope, slug, archived))
+      const key = boardKey(scope, slug, archived, effectiveDoneLimit)
+      await qc.cancelQueries({ queryKey: key })
+      const previous = qc.getQueryData<KanbanBoard>(key)
 
       if (previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), moveCard(previous, id, status))
+        qc.setQueryData(key, moveCard(previous, id, status))
       }
 
       return { previous }
     },
     onError: (err, _vars, context) => {
       if (context?.previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), context.previous)
+        qc.setQueryData(boardKey(scope, slug, archived, effectiveDoneLimit), context.previous)
       }
 
       host.notify({ kind: 'error', message: errText(err) })
@@ -1234,18 +1271,19 @@ export function KanbanBoardPage() {
   const deleteMut = useMutation({
     mutationFn: (id: string) => deleteTask(id),
     onMutate: async id => {
-      await qc.cancelQueries({ queryKey: boardKey(scope, slug, archived) })
-      const previous = qc.getQueryData<KanbanBoard>(boardKey(scope, slug, archived))
+      const key = boardKey(scope, slug, archived, effectiveDoneLimit)
+      await qc.cancelQueries({ queryKey: key })
+      const previous = qc.getQueryData<KanbanBoard>(key)
 
       if (previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), removeCard(previous, id))
+        qc.setQueryData(key, removeCard(previous, id))
       }
 
       return { previous }
     },
     onError: (err, _id, context) => {
       if (context?.previous) {
-        qc.setQueryData(boardKey(scope, slug, archived), context.previous)
+        qc.setQueryData(boardKey(scope, slug, archived, effectiveDoneLimit), context.previous)
       }
 
       host.notify({ kind: 'error', message: errText(err) })
@@ -1415,16 +1453,33 @@ export function KanbanBoardPage() {
         >
           {filtered.columns.map(col => {
             const auto = boardHasWork && col.tasks.length === 0
+            const isDone = col.name === 'done'
+            const unfilteredDoneCount = board?.columns.find(c => c.name === 'done')?.tasks.length ?? col.tasks.length
 
             return (
               <Column
                 collapsed={laneOverrides[col.name] ?? auto}
                 column={col}
                 columns={columnNames}
+                doneHasMore={isDone ? Boolean(board?.done_has_more) : false}
+                doneLoadedCount={isDone ? unfilteredDoneCount : undefined}
+                doneTotal={isDone ? board?.done_total : undefined}
                 key={col.name}
                 onAdd={setAddStatus}
                 onDelete={id => deleteMut.mutate(id)}
                 onDropTask={onMove}
+                onLoadMoreDone={
+                  isDone
+                    ? loadAll =>
+                        setDoneLimit(prev => {
+                          if (loadAll || prev <= 0) {
+                            return 0
+                          }
+                          const next = prev + 100
+                          return typeof board?.done_total === 'number' && next >= board.done_total ? 0 : next
+                        })
+                    : undefined
+                }
                 onMove={onMove}
                 onOpen={setOpenId}
                 onToggle={() => toggleLane(col.name, auto)}

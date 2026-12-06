@@ -16,7 +16,29 @@ from hermes_cli._subprocess_compat import bounded_git_probe
 
 _GIT_TIMEOUT = 1.5
 _WARM_WORKERS = 8
-_NEG_TTL = 30.0  # "not a git repo" TTL: a fresh `git init` shows within seconds
+_NEG_TTL = 60.0  # "not a git repo" TTL (1 min); invalidate() clears on repo/worktree creation
+
+
+def _is_bare_git_dir(path: str) -> bool:
+    """Detect a bare Git repository directory (HEAD file + objects/ + refs/)."""
+    return (
+        os.path.isfile(os.path.join(path, "HEAD"))
+        and os.path.isdir(os.path.join(path, "objects"))
+        and os.path.isdir(os.path.join(path, "refs"))
+    )
+
+
+def _has_git_ancestor(cwd: str) -> bool:
+    """Fast pure-Python check (~15 µs) for any ``.git`` directory/file or bare repo on
+    ``realpath(cwd)`` or its ancestors, avoiding spawning ``git`` on non-repo directories."""
+    cur = os.path.realpath(cwd)
+    while True:
+        if os.path.exists(os.path.join(cur, ".git")) or _is_bare_git_dir(cur):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
 
 
 def run_git(cwd: str, *args: str) -> str:
@@ -30,6 +52,8 @@ def run_git(cwd: str, *args: str) -> str:
     # A missing dir can only fail at the price of a fork; deleted worktrees dominate a long
     # session history's cwds, so the stat pays off.
     if not cwd or not os.path.isdir(cwd):
+        return ""
+    if not _has_git_ancestor(cwd):
         return ""
     return bounded_git_probe(["git", "-C", cwd, *args], timeout=_GIT_TIMEOUT)
 

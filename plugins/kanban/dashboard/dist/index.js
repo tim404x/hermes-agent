@@ -646,6 +646,7 @@
     const [tenantFilter, setTenantFilter] = useState("");
     const [assigneeFilter, setAssigneeFilter] = useState("");
     const [includeArchived, setIncludeArchived] = useState(false);
+    const [doneLimit, setDoneLimit] = useState(50);
     const [search, setSearch] = useState("");
     const [laneByProfile, setLaneByProfile] = useState(true);
     const [configApplied, setConfigApplied] = useState(false);
@@ -684,23 +685,33 @@
         .catch(function () { setConfig({ render_markdown: true }); });
     }, []);  // eslint-disable-line react-hooks/exhaustive-deps
 
+    const loadGenRef = useRef(0);
+    const lastHeartbeatReloadRef = useRef(0);
+
     // --- fetch full board ---------------------------------------------------
     const loadBoard = useCallback(() => {
+      const gen = ++loadGenRef.current;
+      const effectiveDoneLimit = search.trim() ? 0 : doneLimit;
       const qs = new URLSearchParams();
       if (tenantFilter) qs.set("tenant", tenantFilter);
       if (includeArchived) qs.set("include_archived", "true");
+      if (effectiveDoneLimit !== null && effectiveDoneLimit !== undefined) qs.set("done_limit", String(effectiveDoneLimit));
       const url = qs.toString() ? `${API}/board?${qs}` : `${API}/board`;
       return SDK.fetchJSON(withBoard(url, board))
         .then(function (data) {
+          if (gen !== loadGenRef.current) return;
           setBoardData(data);
           cursorRef.current = data.latest_event_id || 0;
           setError(null);
         })
         .catch(function (err) {
+          if (gen !== loadGenRef.current) return;
           setError(String(err && err.message ? err.message : err));
         })
-        .finally(function () { setLoading(false); });
-    }, [tenantFilter, includeArchived, board]);
+        .finally(function () {
+          if (gen === loadGenRef.current) setLoading(false);
+        });
+    }, [tenantFilter, includeArchived, doneLimit, search, board]);
 
     // --- load list of boards for the switcher ------------------------------
     const loadBoardList = useCallback(function () {
@@ -783,7 +794,18 @@
                   }
                   return next;
                 });
-                scheduleReload();
+                // Worker heartbeats fire frequently and do not change board layout;
+                // re-fetch immediately for any non-heartbeat event, and at most once
+                // every 30s on heartbeat-only batches so liveness badges stay fresh.
+                if (msg.events.some(function (e) { return !e || e.kind !== "heartbeat"; })) {
+                  scheduleReload();
+                } else {
+                  const nowMs = Date.now();
+                  if (nowMs - lastHeartbeatReloadRef.current >= 30000) {
+                    lastHeartbeatReloadRef.current = nowMs;
+                    scheduleReload();
+                  }
+                }
               }
             } catch (_e) { /* ignore */ }
           };
@@ -1175,6 +1197,7 @@
       setTenantFilter("");
       setAssigneeFilter("");
       setIncludeArchived(false);
+      setDoneLimit(50);
       clearSelected();
     }, [board, clearSelected]);
 
@@ -1342,6 +1365,19 @@
           board: filteredBoard,
           boardMeta: boardList.find(function (item) { return item.slug === board; }) || null,
           laneByProfile,
+          doneTotal: typeof boardData.done_total === "number" ? boardData.done_total : null,
+          doneLoadedCount: (function () {
+            const dc = (boardData.columns || []).find(function (c) { return c.name === "done"; });
+            return dc && Array.isArray(dc.tasks) ? dc.tasks.length : 0;
+          })(),
+          doneHasMore: !!boardData.done_has_more,
+          onLoadMoreDone: function (loadAll) {
+            setDoneLimit(function (prev) {
+              if (loadAll || prev <= 0) return 0;
+              const next = prev + 100;
+              return (typeof boardData.done_total === "number" && next >= boardData.done_total) ? 0 : next;
+            });
+          },
           selectedIds,
           failedIds,
           draggingTaskId,
@@ -2926,6 +2962,10 @@
           column: col,
           boardMeta: props.boardMeta,
           laneByProfile: props.laneByProfile,
+          doneTotal: col.name === "done" ? props.doneTotal : null,
+          doneLoadedCount: col.name === "done" ? props.doneLoadedCount : null,
+          doneHasMore: col.name === "done" ? props.doneHasMore : false,
+          onLoadMoreDone: col.name === "done" ? props.onLoadMoreDone : null,
           selectedIds: props.selectedIds,
           failedIds: props.failedIds,
           draggingTaskId: props.draggingTaskId,
@@ -3032,8 +3072,12 @@
         h("span", { className: "hermes-kanban-column-label" },
           colLabel || props.column.name),
         h("span", { className: "hermes-kanban-column-count",
-                    title: `${props.column.tasks.length} task${props.column.tasks.length === 1 ? "" : "s"} in this column` },
-          props.column.tasks.length),
+                    title: props.doneHasMore && typeof props.doneTotal === "number"
+                      ? `Showing ${props.column.tasks.length} of ${props.doneTotal} done tasks`
+                      : `${props.column.tasks.length} task${props.column.tasks.length === 1 ? "" : "s"} in this column` },
+          props.doneHasMore && typeof props.doneTotal === "number"
+            ? `${props.column.tasks.length}/${props.doneTotal}`
+            : props.column.tasks.length),
         h("button", {
           type: "button",
           className: "hermes-kanban-column-add",
@@ -3089,6 +3133,20 @@
                   onOpen: props.onOpen,
                 });
               }),
+        props.doneHasMore && props.onLoadMoreDone
+          ? h("div", { className: "flex items-center justify-center gap-2 py-2 px-1" },
+              h("button", {
+                type: "button",
+                className: "text-xs px-2.5 py-1 rounded border border-border bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition-colors",
+                onClick: function () { props.onLoadMoreDone(false); },
+              }, `+100 more (${Math.max(0, (props.doneTotal || 0) - (typeof props.doneLoadedCount === "number" ? props.doneLoadedCount : props.column.tasks.length))} hidden)`),
+              h("button", {
+                type: "button",
+                className: "text-xs px-2 py-1 rounded border border-border bg-card hover:bg-accent text-muted-foreground hover:text-foreground transition-colors",
+                onClick: function () { props.onLoadMoreDone(true); },
+              }, "All"),
+            )
+          : null,
       ),
     );
   }
