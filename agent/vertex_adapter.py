@@ -10,10 +10,18 @@ import hashlib
 import json
 import logging
 import os
+import re
+import threading
 import time
 from typing import Any, Optional, Tuple
+from urllib.parse import urlparse
 
-from agent.credential_source import VERTEX_OAUTH, tag_credential_source
+from agent.credential_source import (
+    VERTEX_OAUTH,
+    get_credential_source,
+    tag_credential_source,
+    tag_credential_str,
+)
 from agent.secret_scope import get_secret as _get_secret, is_multiplex_active
 
 try:
@@ -52,8 +60,157 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_REGION = "global"
 _CLOUD_PLATFORM_SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
+_VERTEX_REGIONAL_HOST_RE = re.compile(r"^[a-z0-9-]+-aiplatform\.googleapis\.com$")
+_VERTEX_ROUTE_PATH_RE = re.compile(
+    r"^/v1(?:beta1)?/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)(?:/|$)"
+)
 
 _creds_cache: dict = {}
+_creds_lock = threading.RLock()
+_creds_refresh_locks: dict[str, threading.Lock] = {}
+
+
+def _adc_refused_in_multiplex() -> bool:
+    """True when ADC must be refused because multiplex mode is active and raw ``os.environ``
+    carries another profile's ``GOOGLE_APPLICATION_CREDENTIALS``."""
+    return bool(is_multiplex_active() and os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"))
+
+
+def _log_multiplex_adc_refused() -> None:
+    logger.warning(
+        "Vertex ADC skipped for this profile: GOOGLE_APPLICATION_CREDENTIALS is set in the process environment "
+        "(from another profile's .env) but not in this profile's own config. Set VERTEX_CREDENTIALS_PATH in this "
+        "profile's .env instead of relying on ADC."
+    )
+
+
+def _slot_refresh_lock(slot: str) -> threading.Lock:
+    """Per-credential-slot lock serializing OAuth refresh without blocking unrelated profiles."""
+    with _creds_lock:
+        lock = _creds_refresh_locks.get(slot)
+        if lock is None:
+            lock = threading.Lock()
+            _creds_refresh_locks[slot] = lock
+        return lock
+
+
+def is_vertex_base_url(base_url: Any) -> bool:
+    """True when *base_url* targets an official Google Vertex AI HTTPS endpoint
+    (``aiplatform.googleapis.com`` or ``<region>-aiplatform.googleapis.com``)."""
+    raw = str(base_url or "").strip()
+    if not raw:
+        return False
+    if "://" in raw and urlparse(raw).scheme.lower() != "https":
+        return False
+    from utils import base_url_hostname
+
+    host = base_url_hostname(raw)
+    return host == "aiplatform.googleapis.com" or bool(_VERTEX_REGIONAL_HOST_RE.fullmatch(host))
+
+
+def vertex_route_identity(base_url: Any) -> Optional[tuple[str, str, str]]:
+    """Canonical ``(origin, project, location)`` for an official Vertex AI HTTPS URL, or ``None``.
+
+    Origin is ``https://<host>`` (lowercased, default port 443 normalized away); ``project`` and
+    ``location`` come from ``/v1[beta1]/projects/<project>/locations/<location>/...``.
+    Returns ``None`` if *base_url* is not an official Vertex HTTPS endpoint or lacks a valid
+    project/location prefix.
+    """
+    raw = str(base_url or "").strip()
+    if not raw or not is_vertex_base_url(raw):
+        return None
+    try:
+        parsed = urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https":
+        return None
+    if "@" in (parsed.netloc or "") or "\\" in raw:
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host or (port is not None and port != 443):
+        return None
+    match = _VERTEX_ROUTE_PATH_RE.match(parsed.path or "")
+    if not match:
+        return None
+    project = match.group("project").strip()
+    location = match.group("location").strip()
+    if not project or not location:
+        return None
+    return (f"https://{host}", project, location)
+
+
+def vertex_credential_identity(credentials_path: Optional[str] = None) -> Optional[str]:
+    """Non-secret owner identity for the active profile's Vertex credential, or ``None`` if unproven.
+
+    - Service-account JSON file: ``"sa:<content_sha256>"`` — two different SAs (or a replaced
+      same-path SA file) produce distinct identities, while hourly bearer rotations for the same
+      SA file keep an identical identity.
+    - Application Default Credentials: ``"adc"`` (refused -> ``None`` under multiplex foreign env).
+    - Unreadable SA file or refused ADC: ``None`` (callers fail closed).
+    """
+    resolved_path = _resolve_credentials_path(credentials_path)
+    if not resolved_path:
+        if _adc_refused_in_multiplex():
+            return None
+        return "adc"
+    sa_raw, cache_key = _sa_snapshot(resolved_path)
+    if sa_raw is None or len(cache_key) < 2:
+        return None
+    return f"sa:{cache_key[1]}"
+
+
+def peek_cached_vertex_token(credentials_path: Optional[str] = None) -> Optional[str]:
+    """Return the cached, non-expiring Vertex access token for the current profile, or ``None``.
+
+    Zero network calls on the hot path: enforces multiplex ADC refusal BEFORE touching
+    ``_creds_cache``, validates SA file content fingerprint so same-path SA replacements never
+    hit a stale cached token, and returns ``creds.token`` only outside the 5-minute pre-expiry
+    refresh window.
+    """
+    resolved_path = _resolve_credentials_path(credentials_path)
+    if not resolved_path:
+        if _adc_refused_in_multiplex():
+            return None
+        cache_key: tuple[Any, ...] = ("__adc__",)
+    else:
+        _sa_raw, cache_key = _sa_snapshot(resolved_path)
+    with _creds_lock:
+        cached = _creds_cache.get(cache_key)
+        if cached is None:
+            return None
+        creds = cached[0]
+        return creds.token if not _needs_refresh(creds) else None
+
+
+def is_managed_vertex_credential(
+    key: Any,
+    *,
+    allow_empty: bool = False,
+    vertex_managed: bool = False,
+) -> bool:
+    """True iff *key* is provably a Hermes-managed Vertex OAuth credential (never an arbitrary
+    opaque explicit string key supplied on an official Vertex URL).
+
+    Accepts:
+    - Empty/None when ``allow_empty=True`` (caller left auth resolution to Vertex).
+    - Explicit ``vertex_managed=True`` marker (e.g. already-verified managed Vertex state).
+    - Callable or string tagged ``VERTEX_OAUTH`` (e.g. ``vertex_access_token`` or a bearer
+      minted by ``get_vertex_credentials`` / ``get_vertex_config``).
+    - A string matching the profile's currently cached Vertex token (``peek_cached_vertex_token``).
+    """
+    if key is None or (isinstance(key, str) and not key.strip()):
+        return bool(allow_empty)
+    if vertex_managed:
+        return True
+    if get_credential_source(key) == VERTEX_OAUTH:
+        return True
+    if isinstance(key, str):
+        cached = peek_cached_vertex_token()
+        if cached and cached == key.strip():
+            return True
+    return False
 
 
 def _vertex_config() -> dict:
@@ -127,12 +284,8 @@ def _load_credentials(resolved_path: Optional[str], sa_raw: Optional[bytes]) -> 
         return creds, creds.project_id
     # google.auth.default() reads GOOGLE_APPLICATION_CREDENTIALS from os.environ (set by whichever
     # profile loaded first); this profile doesn't define it, so refuse a stranger's identity.
-    if is_multiplex_active() and os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
-        logger.warning(
-            "Vertex ADC skipped for this profile: GOOGLE_APPLICATION_CREDENTIALS is set in the process environment "
-            "(from another profile's .env) but not in this profile's own config. Set VERTEX_CREDENTIALS_PATH in this "
-            "profile's .env instead of relying on ADC."
-        )
+    if _adc_refused_in_multiplex():
+        _log_multiplex_adc_refused()
         return None
     return google.auth.default(scopes=_CLOUD_PLATFORM_SCOPES)
 
@@ -148,45 +301,71 @@ def _needs_refresh(creds) -> bool:
 
 def _cached_credentials(resolved_path: Optional[str], sa_raw: Optional[bytes], cache_key: tuple[Any, ...]):
     """(credentials, project_id) from the per-content cache, loading on a miss; None when refused."""
-    cached = _creds_cache.get(cache_key)
+    if not resolved_path and _adc_refused_in_multiplex():
+        _log_multiplex_adc_refused()
+        return None
+    with _creds_lock:
+        cached = _creds_cache.get(cache_key)
     if cached is None:
-        cached = _load_credentials(resolved_path, sa_raw)
-        if cached is None:
+        loaded = _load_credentials(resolved_path, sa_raw)
+        if loaded is None:
             return None
-        _creds_cache[cache_key] = cached
-        # A rotation leaves the old signature's entry behind; keep at most
-        # one Credentials per file so stale identities can't be reused.
-        for k in [k for k in _creds_cache if k != cache_key and k[0] == cache_key[0]]:
-            _creds_cache.pop(k, None)
+        with _creds_lock:
+            existing = _creds_cache.get(cache_key)
+            if existing is not None:
+                return existing
+            _creds_cache[cache_key] = loaded
+            # A rotation leaves the old signature's entry behind; keep at most
+            # one Credentials per file so stale identities can't be reused.
+            for k in [k for k in _creds_cache if k != cache_key and k[0] == cache_key[0]]:
+                _creds_cache.pop(k, None)
+            return loaded
     return cached
 
 
-def get_vertex_credentials(credentials_path: Optional[str] = None) -> tuple[Optional[str], Optional[str]]:
+def get_vertex_credentials(
+    credentials_path: Optional[str] = None,
+    *,
+    force_refresh: bool = False,
+) -> tuple[Optional[str], Optional[str]]:
     """Return (fresh access_token, project_id) or (None, None); Credentials cached per file content."""
     if not _ensure_google_auth():
         return None, None
 
     resolved_path = _resolve_credentials_path(credentials_path)
+    if not resolved_path and _adc_refused_in_multiplex():
+        _log_multiplex_adc_refused()
+        return None, None
+
     # One read serves both the cache key and credential construction (creds always match the fingerprint).
     sa_raw, cache_key = _sa_snapshot(resolved_path)
+    slot = resolved_path or "__adc__"
 
     try:
-        cached = _cached_credentials(resolved_path, sa_raw, cache_key)
-        if cached is None:
-            return None, None
-        creds, project_id = cached
-        if _needs_refresh(creds):
-            creds.refresh(google.auth.transport.requests.Request())
-        return creds.token, _resolve_project_override() or project_id
+        with _slot_refresh_lock(slot):
+            cached = _cached_credentials(resolved_path, sa_raw, cache_key)
+            if cached is None:
+                return None, None
+            creds, project_id = cached
+            if force_refresh or _needs_refresh(creds):
+                creds.refresh(google.auth.transport.requests.Request())
+                with _creds_lock:
+                    if _creds_cache.get(cache_key) is cached:
+                        _creds_cache[cache_key] = (creds, project_id)
+            token = creds.token
+        if isinstance(token, str) and token:
+            token = tag_credential_str(token, VERTEX_OAUTH)
+        return token, _resolve_project_override() or project_id
     except Exception as e:
         logger.error(f"Failed to resolve Vertex AI credentials: {e}")
-        _creds_cache.pop(cache_key, None)
+        with _creds_lock:
+            _creds_cache.pop(cache_key, None)
         # If ADC failed (e.g. expired refresh token), try the SA file before giving
         # up — it may have been added after startup. Keyed on this attempt being ADC.
         sa_path = None if resolved_path else _resolve_credentials_path(credentials_path)
         if sa_path:
             logger.info("ADC failed, retrying with service account: %s", sa_path)
-            return get_vertex_credentials(sa_path)
+            return get_vertex_credentials(sa_path, force_refresh=force_refresh)
         return None, None
 
 
@@ -197,12 +376,17 @@ def build_vertex_base_url(project_id: str, region: str = DEFAULT_REGION) -> str:
 
 
 def get_vertex_config(
-    credentials_path: Optional[str] = None, region: Optional[str] = None
+    credentials_path: Optional[str] = None,
+    region: Optional[str] = None,
+    *,
+    force_refresh: bool = False,
 ) -> tuple[Optional[str], Optional[str]]:
     """Resolve (access_token, base_url) for Vertex AI, or (None, None) on failure."""
-    token, project_id = get_vertex_credentials(credentials_path)
+    token, project_id = get_vertex_credentials(credentials_path, force_refresh=force_refresh)
     if not token or not project_id:
         return None, None
+    if isinstance(token, str) and get_credential_source(token) != VERTEX_OAUTH:
+        token = tag_credential_str(token, VERTEX_OAUTH)
     return token, build_vertex_base_url(project_id, _resolve_region(region))
 
 
@@ -213,12 +397,16 @@ def get_vertex_base_url(credentials_path: Optional[str] = None, region: Optional
     if not _ensure_google_auth():
         return None
     resolved_path = _resolve_credentials_path(credentials_path)
+    if not resolved_path and _adc_refused_in_multiplex():
+        _log_multiplex_adc_refused()
+        return None
     sa_raw, cache_key = _sa_snapshot(resolved_path)
     try:
         cached = _cached_credentials(resolved_path, sa_raw, cache_key)
     except Exception:  # health: allow BLE001 -- same boundary as get_vertex_credentials: unloadable credentials are main's AuthError copy
         logger.debug("Vertex AI credentials could not be loaded", exc_info=True)
-        _creds_cache.pop(cache_key, None)
+        with _creds_lock:
+            _creds_cache.pop(cache_key, None)
         return None
     project_id = _resolve_project_override() or (cached[1] if cached else None)
     return build_vertex_base_url(project_id, _resolve_region(region)) if cached and project_id else None

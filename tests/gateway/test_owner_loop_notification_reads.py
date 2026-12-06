@@ -9,7 +9,7 @@ envelope, and ``SessionAuthority.logical_owner`` walked the whole compression li
 read its root, several times per notification. Under a busy owner each row and query re-takes the GIL, so each
 read took seconds.
 
-Pinned here on a real owner: those reads go through ``admissions.mentioning``, ``admissions.latest_admission``
+Pinned here on a real owner: those reads go through ``admissions.admitting``, ``admissions.latest_admission``
 (newest first, stopping at the answer) and ``lineage.lineage_root``; the full-history verbs are never called on
 that path, and the answers are unchanged.
 """
@@ -40,12 +40,15 @@ def _forbid_full_history_reads(monkeypatch):
 def _count_decoded_rows(monkeypatch):
     import persistence.sqlite.authority._admission_store as admission_store
     decoded = []
+    import persistence.sqlite.authority._admission_owner as admission_owner
     real_row = admission_store._row
+    assert admission_owner._row is real_row
 
     def counting(row):
         decoded.append(row['admission_id'] if row is not None else None)
         return real_row(row)
     monkeypatch.setattr(admission_store, '_row', counting)
+    monkeypatch.setattr(admission_owner, '_row', counting)
     return decoded
 
 
