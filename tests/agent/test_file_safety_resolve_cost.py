@@ -24,8 +24,10 @@ def test_resolved_children_and_read_denials_match_full_resolution(tmp_path, monk
     monkeypatch.setattr(safety, "_hermes_home_path", lambda: alias)
     homes = [root, home, alias]
     names = (*safety._CREDENTIAL_FILE_NAMES, *(name for name, *_ in safety._READ_DENIED_DIRS))
-    assert safety._resolved_children(homes, names) == safety._resolve_each(
-        hd / name for hd in homes for name in names)
+    import os
+    from agent.read_deny_index import resolve_below
+    assert [resolve_below(os.path.realpath(hd), name) for hd in homes for name in names] == [
+        os.path.realpath(hd / name) for hd in homes for name in names]
 
     def check(path, reason):
         expected = f"Access denied: {path} {reason}{safety._DID_SUFFIX}" if reason else None

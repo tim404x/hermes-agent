@@ -22,13 +22,20 @@
 import { atom, map } from 'nanostores'
 
 import { getApiRequestConnection } from '@/api/client'
-import { type SessionInfo, setSessionUnreadRemote } from '@/hermes'
+import { setSessionUnreadRemote } from '@/hermes'
 import { isMessagingSource } from '@/lib/session-source'
+import type { SessionInfo } from '@/types/hermes'
 
 import { nextDeltaFenceTick } from './delta-refresh-watermarks'
 import { ownerLookupSessionRows, sessionMatchesStoredId, setCronSessions, setMessagingSessions, setSessions } from './session'
 
 export const UNREAD_WRITE_GUARD_MS = 10_000
+
+export interface UnreadOwnerScope {
+  connectionId?: null | string
+  profile?: null | string
+  targetProfile?: null | string
+}
 
 /** id -> the value we wrote and when. Guarded rows outrank list pages. */
 type UnreadWrite = { at: number; value: boolean; pending?: boolean; owner?: string; savedAt?: number }
@@ -87,20 +94,48 @@ export function setHiddenChatReadRows(source: string, chats: readonly HiddenChat
 
 const ownerKey = (row: SessionInfo) => JSON.stringify([row.connection_id || getApiRequestConnection(), row.profile || 'default'])
 
-export function guardedUnread(row: SessionInfo, entry?: UnreadWrite): boolean {
+export function guardedUnread(row: SessionInfo, entry?: UnreadWrite, unreadIfUnknown = false): boolean {
   return entry && (!entry.owner || entry.owner === ownerKey(row)) && (entry.pending || Date.now() - entry.at < UNREAD_WRITE_GUARD_MS)
     ? entry.value
-    : row.unread === true
+    : row.unread === true || (row.unread == null && unreadIfUnknown)
 }
 
 // Keep clicks responsive but send writes for one conversation in order. Each settled
 // request hands the next one its last confirmed value, including on rejection.
 const saving = new Map<string, Promise<boolean>>()
 
-function rowFor(storedId: string, owned: (row: SessionInfo) => boolean = () => true) {
+export type UnreadRowMatcher = ((row: SessionInfo) => boolean) | UnreadOwnerScope | null | undefined
+
+function normalizeOwnerProfile(profile: null | string | undefined): string {
+  return (profile ?? '').trim() || 'default'
+}
+
+function rowMatchesOwnerScope(row: SessionInfo, scope: UnreadOwnerScope): boolean {
+  const scopedConn = (scope.connectionId ?? '').trim()
+
+  if (scopedConn && (row.connection_id ?? '').trim() !== scopedConn) {
+    return false
+  }
+
+  const scopedProfile = (scope.targetProfile ?? scope.profile ?? '').trim()
+
+  return !scopedProfile || normalizeOwnerProfile(row.profile) === normalizeOwnerProfile(scopedProfile)
+}
+
+function rowFor(storedId: string, owner?: UnreadRowMatcher) {
   // Messaging rows (telegram, …) live outside recents — resolve across every
   // slice or their unread toggle silently no-ops (#126732).
-  const matches = (row: SessionInfo) => row.id === storedId && owned(row)
+  const matches = (row: SessionInfo) => {
+    if (row.id !== storedId) {
+      return false
+    }
+
+    if (typeof owner === 'function') {
+      return owner(row)
+    }
+
+    return !owner || rowMatchesOwnerScope(row, owner)
+  }
 
   return (
     // A hidden chat is in no list; its only other copy is the stub an open leaves, older than the
@@ -122,7 +157,7 @@ function writtenReadAt(row: SessionInfo, unread: boolean): SessionInfo['last_rea
 
 function patchUnread(row: SessionInfo, unread: boolean, owner: string, readAt = writtenReadAt(row, unread)): void {
   const patch = (rows: SessionInfo[]) => {
-    const index = rows.findIndex(r => r.id === row.id && ownerKey(r) === owner)
+    const index = rows.findIndex(candidate => candidate.id === row.id && ownerKey(candidate) === owner)
 
     return index < 0 || (rows[index].unread === unread && rows[index].last_read_at === readAt)
       ? rows
@@ -136,16 +171,37 @@ function patchUnread(row: SessionInfo, unread: boolean, owner: string, readAt = 
 
 /** Toggle the persisted unread flag: optimistic row update, then PATCH, then
  *  roll back visibly if the write fails. No-op for runtime-only sessions (a
- *  brand-new chat with no persisted row yet — there is nothing to flag). */
-export async function markSessionUnread(target: string | SessionInfo, unread: boolean): Promise<void> {
+ *  brand-new chat with no persisted row yet — there is nothing to flag),
+ *  unless an explicit confirmed owner scope (`allowUnlisted`) targets a hidden
+ *  session absent from the sidebar lists. */
+export async function markSessionUnread(
+  target: string | SessionInfo,
+  unread: boolean,
+  ownerScope?: UnreadOwnerScope | null,
+  options?: { allowUnlisted?: boolean }
+): Promise<void> {
+  const storedId = typeof target === 'string' ? target : target.id
   // A Portal search or project row need not be in recents. Keep its exact write route.
-  const row = typeof target === 'string' ? rowFor(target) : target
+  const row = typeof target !== 'string' && (!ownerScope || rowMatchesOwnerScope(target, ownerScope))
+    ? target
+    : rowFor(storedId, ownerScope)
 
-  if (!row) {
+  if (!row && !options?.allowUnlisted) {
     return
   }
 
-  const storedId = row.id
+  const connectionId = ownerScope?.connectionId?.trim() || row?.connection_id?.trim() || undefined
+  const profile = (ownerScope?.targetProfile ?? ownerScope?.profile)?.trim() || row?.profile
+  const owner = connectionId || typeof target !== 'string'
+    ? { connectionId, profile: normalizeOwnerProfile(profile) }
+    : profile
+
+  if (!row) {
+    await setSessionUnreadRemote(storedId, unread, owner)
+
+    return
+  }
+
   const route = ownerKey(row)
   const key = JSON.stringify([route, storedId])
   const previous = saving.get(key)
@@ -161,12 +217,6 @@ export async function markSessionUnread(target: string | SessionInfo, unread: bo
   patchUnread(row, unread, route)
 
   try {
-    // A row listed from another gateway names its owner: the write must go
-    // there, not to the window's connection, whose backend may lack the profile.
-    const owner = typeof target !== 'string' || row.connection_id?.trim()
-      ? { connectionId: row.connection_id || undefined, profile: row.profile || 'default' }
-      : row.profile
-
     await setSessionUnreadRemote(storedId, unread, owner, previous)
     confirmed = unread
     // Only a subsequent list page can confirm the write, not our own optimistic patch.
@@ -205,21 +255,42 @@ const neverTracked = (row: SessionInfo) => row.last_read_at === null && !isMessa
 
 /** Opening a session records the read on its gateway (auto-mark-read).
  *  Best-effort: a failed PATCH is healed by the next honest refresh. */
-export async function clearUnreadOnOpen(storedId: string, owned?: (row: SessionInfo) => boolean): Promise<void> {
-  const row = rowFor(storedId, owned)
+export async function clearUnreadOnOpen(
+  storedId: string,
+  owner?: UnreadRowMatcher,
+  options?: { allowUnlisted?: boolean }
+): Promise<void> {
+  const ownerScope = typeof owner === 'function' ? undefined : owner
+  const row = rowFor(storedId, owner)
 
-  if (row && (guardedUnread(row, $unreadWriteGuard.get().get(row.id)) || neverTracked(row))) {
-    await stampRead(row)
+  if (row) {
+    if (guardedUnread(row, $unreadWriteGuard.get().get(row.id), options?.allowUnlisted) || neverTracked(row)) {
+      await stampRead(row, ownerScope, options)
+    }
+
+    return
+  }
+
+  if (!options?.allowUnlisted) {
+    return
+  }
+
+  try {
+    await markSessionUnread(storedId, false, ownerScope, options)
+  } catch {
+    // Ignore: the dot simply returns until a refresh reconciles.
   }
 }
 
-let onOpen: (storedId: string) => void = storedId => void clearUnreadOnOpen(storedId)
+let onOpen: (storedId: string, ownerScope?: UnreadOwnerScope | null) => void = (storedId, ownerScope) =>
+  void clearUnreadOnOpen(storedId, ownerScope)
 
 /** A chat was selected. Read at once, unless this window waits for its transcript to show. */
-export const readOpenedChat = (storedId: string): void => onOpen(storedId)
+export const readOpenedChat = (storedId: string, ownerScope?: UnreadOwnerScope | null): void =>
+  onOpen(storedId, ownerScope)
 
 /** open-chat-read.ts takes the reads over here: `session` importing it would be a load cycle. */
-export function holdOpenReads(open: (storedId: string) => void): void {
+export function holdOpenReads(open: (storedId: string, ownerScope?: UnreadOwnerScope | null) => void): void {
   onOpen = open
 }
 
@@ -253,12 +324,16 @@ export function keepOpenChatRead(isOpen: (row: SessionInfo) => boolean): void {
   }
 }
 
-async function stampRead(row: SessionInfo): Promise<void> {
+async function stampRead(
+  row: SessionInfo,
+  ownerScope?: UnreadOwnerScope | null,
+  options?: { allowUnlisted?: boolean }
+): Promise<void> {
   stamped.set(stampKey(row), stampState(row))
 
   try {
     // A connection-less row routes by its profile, as an id does.
-    await markSessionUnread(rowFor(row.id) === row ? row.id : row, false)
+    await markSessionUnread(rowFor(row.id, ownerScope) === row ? row.id : row, false, ownerScope, options)
   } catch {
     // Ignore: the dot simply returns until a refresh reconciles.
   }

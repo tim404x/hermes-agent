@@ -212,7 +212,8 @@ async def context_breakdown(connection, ref, params) -> dict:
                 result['prompt_cache_miss'] = miss
             return result
 
-    return await asyncio.to_thread(build)
+    from gateway.read_executor import read_to_thread
+    return await read_to_thread(build)
 
 
 def _stored_breakdown(row, conversation, usage, *, tip, store, replay: NativeReplayRoute | None) -> dict:
