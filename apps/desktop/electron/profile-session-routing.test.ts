@@ -6,6 +6,7 @@ import {
   applyRegistrySessionTotals,
   assembleSidebarSessionSlices,
   buildSidebarSessionSliceParams,
+  canPassthroughBatchedSidebarRequest,
   composeUnifiedSessionResponse,
   fetchAllProfilesAggregatePerProfile,
   fetchAllProfilesSessionsPerProfile,
@@ -25,6 +26,7 @@ import {
   remoteProfileQueryScope,
   settleRemoteProfileSessions,
   shouldIncludeLocalRegistrySessionSource,
+  sidebarBackendEndpointKey,
   spliceRegistrySessionRows,
   tagPrimaryAggregateRows,
   tagPrimarySessionRows,
@@ -1977,4 +1979,276 @@ test('global remote without a primary override reuses the primary backend', asyn
   )
 
   assert.deepEqual(calls, ['primary'])
+})
+
+test('batched sidebar passthrough allows single global remote and preserves multi-source fan-out', () => {
+  const singleRemote = [
+    {
+      backendId: 'install-vps',
+      backends: [{ descriptor: 'vps-desc', profileLabel: null }],
+      connectionId: 'vps',
+      kind: 'remote'
+    }
+  ]
+
+  // Single global remote (unpinned) matching primary connection or backend id -> passthrough (1 batched request).
+  assert.equal(
+    canPassthroughBatchedSidebarRequest({
+      globalRemote: true,
+      primaryBackendId: 'install-vps',
+      primaryConnectionId: 'vps',
+      registryConnectionId: null,
+      registrySources: singleRemote,
+      remoteProfiles: []
+    }),
+    true
+  )
+
+  // Single global remote (pinned to that connection) -> passthrough.
+  assert.equal(
+    canPassthroughBatchedSidebarRequest({
+      globalRemote: true,
+      primaryBackendId: undefined,
+      primaryConnectionId: 'vps',
+      registryConnectionId: 'vps',
+      registrySources: singleRemote,
+      remoteProfiles: []
+    }),
+    true
+  )
+
+  // Per-profile remote overrides require fan-out merge.
+  assert.equal(
+    canPassthroughBatchedSidebarRequest({
+      globalRemote: true,
+      primaryBackendId: 'install-vps',
+      primaryConnectionId: 'vps',
+      registryConnectionId: null,
+      registrySources: singleRemote,
+      remoteProfiles: ['work']
+    }),
+    false
+  )
+
+  // Multiple connected registry sources require fan-out merge.
+  assert.equal(
+    canPassthroughBatchedSidebarRequest({
+      globalRemote: true,
+      primaryBackendId: 'install-vps',
+      primaryConnectionId: 'vps',
+      registryConnectionId: null,
+      registrySources: [
+        ...singleRemote,
+        {
+          backendId: 'install-mac',
+          backends: [{ descriptor: 'mac-desc', profileLabel: null }],
+          connectionId: 'mac',
+          kind: 'remote'
+        }
+      ],
+      remoteProfiles: []
+    }),
+    false
+  )
+
+  // Local primary + connected remote gateway requires fan-out merge.
+  assert.equal(
+    canPassthroughBatchedSidebarRequest({
+      globalRemote: false,
+      primaryBackendId: 'install-local',
+      primaryConnectionId: 'local',
+      registryConnectionId: null,
+      registrySources: singleRemote,
+      remoteProfiles: []
+    }),
+    false
+  )
+
+  // Single SSH source with multiple separate per-profile backends requires fan-out merge.
+  assert.equal(
+    canPassthroughBatchedSidebarRequest({
+      globalRemote: true,
+      primaryBackendId: 'install-ssh',
+      primaryConnectionId: 'ssh-box',
+      registryConnectionId: 'ssh-box',
+      registrySources: [
+        {
+          backendId: 'install-ssh',
+          backends: [
+            { descriptor: 'ssh-default', profileLabel: 'default' },
+            { descriptor: 'ssh-work', profileLabel: 'work' }
+          ],
+          connectionId: 'ssh-box',
+          kind: 'ssh'
+        }
+      ],
+      remoteProfiles: []
+    }),
+    false
+  )
+
+  // Pinning an all-profiles sidebar to source B while effective primary is A MUST NOT pass through.
+  const sourceB = [
+    {
+      backendId: 'install-b',
+      backends: [{ descriptor: { baseUrl: 'https://b.example', mode: 'remote', token: 'tok-b' }, profileLabel: null }],
+      connectionId: 'conn-b',
+      kind: 'remote' as const
+    }
+  ]
+
+  assert.equal(
+    canPassthroughBatchedSidebarRequest({
+      effectivePrimaryConnectionId: 'conn-a',
+      effectivePrimaryEndpointKey: sidebarBackendEndpointKey({ baseUrl: 'https://a.example', mode: 'remote', token: 'tok-a' }),
+      globalRemote: true,
+      isAllProfiles: true,
+      primaryBackendId: 'install-a',
+      primaryConnectionId: 'conn-a',
+      registryConnectionId: 'conn-b',
+      registrySources: sourceB,
+      remoteProfiles: []
+    }),
+    false
+  )
+
+  // Disagreeing install IDs MUST reject passthrough EVEN if connectionId matches.
+  assert.equal(
+    canPassthroughBatchedSidebarRequest({
+      effectivePrimaryConnectionId: 'vps',
+      globalRemote: true,
+      primaryBackendId: 'install-a',
+      primaryConnectionId: 'vps',
+      registryConnectionId: null,
+      registrySources: [
+        {
+          backendId: 'install-b',
+          backends: [{ descriptor: { baseUrl: 'https://vps.example', mode: 'remote' }, profileLabel: null }],
+          connectionId: 'vps',
+          kind: 'remote'
+        }
+      ],
+      remoteProfiles: []
+    }),
+    false
+  )
+
+  // Effective primary endpoint/auth mismatch MUST reject passthrough even if connectionId matches.
+  assert.equal(
+    canPassthroughBatchedSidebarRequest({
+      effectivePrimaryConnectionId: 'vps',
+      effectivePrimaryEndpointKey: sidebarBackendEndpointKey({ baseUrl: 'https://override.example', mode: 'remote', token: 'tok-1' }),
+      globalRemote: true,
+      primaryBackendId: undefined,
+      primaryConnectionId: 'vps',
+      registryConnectionId: null,
+      registrySources: [
+        {
+          backendId: undefined,
+          backends: [{ descriptor: { baseUrl: 'https://vps.example', mode: 'remote', token: 'tok-1' }, profileLabel: null }],
+          connectionId: 'vps',
+          kind: 'remote'
+        }
+      ],
+      remoteProfiles: []
+    }),
+    false
+  )
+
+  // A single per-profile backend (profileLabel set or kind=ssh) cannot prove all-profiles scope equivalence.
+  assert.equal(
+    canPassthroughBatchedSidebarRequest({
+      effectivePrimaryConnectionId: 'vps',
+      globalRemote: true,
+      primaryBackendId: 'install-vps',
+      primaryConnectionId: 'vps',
+      registryConnectionId: null,
+      registrySources: [
+        {
+          backendId: 'install-vps',
+          backends: [{ descriptor: { baseUrl: 'https://vps.example', mode: 'remote' }, profileLabel: 'default' }],
+          connectionId: 'vps',
+          kind: 'remote'
+        }
+      ],
+      remoteProfiles: []
+    }),
+    false
+  )
+
+  assert.equal(
+    canPassthroughBatchedSidebarRequest({
+      effectivePrimaryConnectionId: 'ssh-box',
+      globalRemote: true,
+      primaryBackendId: 'install-ssh',
+      primaryConnectionId: 'ssh-box',
+      registryConnectionId: null,
+      registrySources: [
+        {
+          backendId: 'install-ssh',
+          backends: [{ descriptor: { host: 'ssh.example', mode: 'ssh' }, profileLabel: null }],
+          connectionId: 'ssh-box',
+          kind: 'ssh'
+        }
+      ],
+      remoteProfiles: []
+    }),
+    false
+  )
+})
+
+test('withUncoveredConnections attaches connection-wide uncovered_connections ONLY to all-profiles slices, never single named-profile slices', () => {
+  const saved = [
+    { id: 'local', kind: 'local' },
+    { id: 'vps', kind: 'remote' },
+    { id: 'mac', kind: 'remote' }
+  ]
+
+  // Single named-profile sidebar request: NO slice gets uncovered_connections!
+  const namedSidebar = withUncoveredConnections(
+    { method: 'GET', path: '/api/profiles/sessions/sidebar?recents_profile=neo' },
+    {
+      cron: { sessions: [] },
+      messaging: { sessions: [] },
+      recents: { sessions: [] }
+    },
+    saved,
+    'vps'
+  ) as Record<string, { uncovered_connections?: string[] }>
+
+  assert.equal(namedSidebar.recents.uncovered_connections, undefined)
+  assert.equal(namedSidebar.cron.uncovered_connections, undefined)
+  assert.equal(namedSidebar.messaging.uncovered_connections, undefined)
+
+  // Mixed sidebar request: ONLY slices requesting `all` receive uncovered_connections!
+  const mixedSidebar = withUncoveredConnections(
+    { method: 'GET', path: '/api/profiles/sessions/sidebar?recents_profile=all&cron_profile=neo&messaging_profile=all' },
+    {
+      cron: { sessions: [] },
+      messaging: { sessions: [] },
+      recents: { sessions: [] }
+    },
+    saved,
+    'vps'
+  ) as Record<string, { uncovered_connections?: string[] }>
+
+  assert.deepEqual(mixedSidebar.recents.uncovered_connections, ['mac'])
+  assert.equal(mixedSidebar.cron.uncovered_connections, undefined)
+  assert.deepEqual(mixedSidebar.messaging.uncovered_connections, ['mac'])
+
+  // All-profiles sidebar request: all three slices receive uncovered_connections excluding covered pinned source.
+  const allSidebar = withUncoveredConnections(
+    { method: 'GET', path: '/api/profiles/sessions/sidebar?recents_profile=all' },
+    {
+      cron: { sessions: [] },
+      messaging: { sessions: [] },
+      recents: { sessions: [] }
+    },
+    saved,
+    'vps'
+  ) as Record<string, { uncovered_connections?: string[] }>
+
+  assert.deepEqual(allSidebar.recents.uncovered_connections, ['mac'])
+  assert.deepEqual(allSidebar.cron.uncovered_connections, ['mac'])
+  assert.deepEqual(allSidebar.messaging.uncovered_connections, ['mac'])
 })

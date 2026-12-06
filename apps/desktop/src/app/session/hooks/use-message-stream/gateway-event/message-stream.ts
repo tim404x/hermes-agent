@@ -8,6 +8,7 @@ import { coerceGatewayText, coerceThinkingText } from '@/lib/chat-runtime'
 import { playCompletionSound } from '@/lib/completion-sound'
 import { parseErrorSurface } from '@/lib/error-surface'
 import { triggerHaptic } from '@/lib/haptics'
+import { bindPerfTraceTurn, markPerfTraceForSession } from '@/lib/perf-trace'
 import { billingCtaLabel, clearBillingBlock, runBillingRecovery, setBillingBlock } from '@/store/billing-block'
 import { clearSettledClarifyRequest } from '@/store/clarify'
 import { setSessionCompacting } from '@/store/compaction'
@@ -146,7 +147,7 @@ function chatOf(ctx: GatewayEventContext, runtimeId: string): string {
 
 /** message.start: arm the session for a new turn, unless it re-sends the current one. */
 function handleMessageStart(ctx: GatewayEventContext): boolean {
-  const { deps, payload, sessionId, isActiveEvent } = ctx
+  const { deps, event, payload, sessionId, isActiveEvent } = ctx
   const { compactedTurnRef, flushQueuedDeltas, dropQueuedDeltas, nativeSubagentSessionsRef } = deps
   const { sessionStateByRuntimeIdRef, updateSessionState } = deps
 
@@ -155,6 +156,8 @@ function handleMessageStart(ctx: GatewayEventContext): boolean {
   }
 
   const turnId = typeof payload?.turn_id === 'string' ? payload.turn_id : ''
+
+  bindPerfTraceTurn(sessionId, { admissionId: event.admission_id, turnId: turnId || undefined })
 
   // A re-sent start of the turn this session already has (reconnect replay,
   // a superseded attempt) is not a new occurrence: resetting here would let
@@ -278,7 +281,16 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
 
   if (event.type === 'message.delta') {
     if (sessionId) {
-      appendAssistantDelta(sessionId, coerceGatewayText(payload?.text), occurredAt, segmentStamp(payload))
+      const text = coerceGatewayText(payload?.text)
+
+      if (text) {
+        markPerfTraceForSession(sessionId, 'first_token', undefined, {
+          admissionId: event.admission_id,
+          turnId: sessionStateByRuntimeIdRef.current.get(sessionId)?.streamTurnId
+        })
+      }
+
+      appendAssistantDelta(sessionId, text, occurredAt, segmentStamp(payload))
     }
 
     return true
@@ -325,7 +337,16 @@ export function handleMessageStreamEvent(ctx: GatewayEventContext): boolean {
 
   if (event.type === 'reasoning.delta') {
     if (sessionId) {
-      appendReasoningDelta(sessionId, coerceThinkingText(payload?.text), false, occurredAt)
+      const text = coerceThinkingText(payload?.text)
+
+      if (text) {
+        markPerfTraceForSession(sessionId, 'first_token', undefined, {
+          admissionId: event.admission_id,
+          turnId: sessionStateByRuntimeIdRef.current.get(sessionId)?.streamTurnId
+        })
+      }
+
+      appendReasoningDelta(sessionId, text, false, occurredAt)
     }
 
     if (isActiveEvent) {

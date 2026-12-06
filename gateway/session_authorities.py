@@ -332,7 +332,8 @@ async def async_owner_scope(authority):
     if not home.is_absolute():
         yield  # owner_scope binds nothing for a symbolic id
         return
-    prepared = await asyncio.to_thread(_prepare_owner_scope, home)
+    from gateway.read_executor import read_to_thread
+    prepared = await read_to_thread(_prepare_owner_scope, home)
     if prepared is None:
         yield
         return

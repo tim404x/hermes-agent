@@ -634,7 +634,7 @@ export function getSessionMessages(
     includeCompacted?: boolean
     toolPreviewChars?: number
   } = {},
-  options: { passive?: boolean } = {}
+  options: { fresh?: boolean; passive?: boolean } = {}
 ): Promise<SessionMessagesResponse> {
   const query = new URLSearchParams()
 
@@ -670,6 +670,7 @@ export function getSessionMessages(
   return hermesApi<SessionMessagesResponse>({
     ...sessionScope,
     path: `/api/sessions/${encodeURIComponent(id)}/messages${suffix}`,
+    ...(options.fresh ? { fresh: true } : {}),
     ...(options.passive ? { passive: true } : {})
   })
 }
@@ -717,7 +718,7 @@ export const LATEST_SESSION_MESSAGES_LIMIT = 120
 export function getLatestSessionMessages(
   id: string,
   profile?: ProfileScope,
-  options: { passive?: boolean } = {}
+  options: { fresh?: boolean; passive?: boolean } = {}
 ): Promise<SessionMessagesResponse> {
   // Key pagination by the effective request owner, not the caller's spelling
   // (ambient, profile string, or explicit pin). Otherwise refreshes create

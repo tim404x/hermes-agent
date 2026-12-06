@@ -271,3 +271,132 @@ def test_metadata_preserving_rotation_invalidates_creds_cache(vertex_adapter, mo
     (key2,) = vertex_adapter._creds_cache
     assert key2 != key1, "content change must produce a new cache key"
     assert vertex_adapter._creds_cache[key2][0] is not creds_obj_1
+
+
+def test_multiplex_adc_refused_even_when_adc_cache_is_already_warm(vertex_adapter, monkeypatch, tmp_path):
+    """Warm __adc__ entry in _creds_cache must NEVER bypass multiplex ADC refusal."""
+    from agent import secret_scope
+
+    # Warm __adc__ before multiplex activates (e.g. default profile already used ADC).
+    tok, proj = vertex_adapter.get_vertex_credentials()
+    assert tok == "ya29.FAKE" and proj == "adc-project"
+    assert ("__adc__",) in vertex_adapter._creds_cache
+    assert vertex_adapter.peek_cached_vertex_token() == "ya29.FAKE"
+
+    # Now multiplex is active with foreign GOOGLE_APPLICATION_CREDENTIALS in raw os.environ,
+    # while this profile defines no Vertex credentials in its secret scope.
+    sa_file = tmp_path / "foreign_sa.json"
+    sa_file.write_text('{"project_id": "foreign"}')
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(sa_file))
+    secret_scope.set_multiplex_active(True)
+    scope_token = secret_scope.set_secret_scope({})
+    try:
+        assert vertex_adapter.peek_cached_vertex_token() is None
+        assert vertex_adapter.get_vertex_credentials() == (None, None)
+        assert vertex_adapter.get_vertex_config() == (None, None)
+        assert vertex_adapter.get_vertex_base_url() is None
+        assert vertex_adapter.vertex_credential_identity() is None
+    finally:
+        secret_scope.reset_secret_scope(scope_token)
+        secret_scope.set_multiplex_active(False)
+
+
+def test_peek_cached_vertex_token_invalidates_on_same_path_sa_replacement(vertex_adapter, monkeypatch, tmp_path):
+    """Same-path SA file replacement (even metadata-preserving) must miss peek_cached_vertex_token."""
+    import os as _os
+
+    sa_file = tmp_path / "sa.json"
+    sa_file.write_text('{"project_id": "AAAA-identity"}')
+    monkeypatch.setattr(vertex_adapter, "_resolve_credentials_path", lambda explicit=None: str(sa_file))
+
+    tok, _ = vertex_adapter.get_vertex_credentials()
+    assert tok == "ya29.FAKE"
+    assert vertex_adapter.peek_cached_vertex_token() == "ya29.FAKE"
+
+    # Replace file content at identical path with identical length and mtime.
+    st = _os.stat(sa_file)
+    replacement = tmp_path / "sa.json.new"
+    replacement.write_text('{"project_id": "BBBB-identity"}')
+    _os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    _os.replace(replacement, sa_file)
+
+    assert vertex_adapter.peek_cached_vertex_token() is None
+
+
+def test_get_vertex_config_force_refresh_remints_unexpired_cached_token(vertex_adapter):
+    """force_refresh=True forces creds.refresh() even when cached credentials are not expired."""
+    tokens = iter(["ya29.first", "ya29.forced"])
+    refresh_count = [0]
+
+    def _default(scopes=None):
+        class _Creds:
+            token = None
+            expiry = None
+            expired = False
+
+            def refresh(self, _req):
+                refresh_count[0] += 1
+                self.token = next(tokens)
+
+        return _Creds(), "adc-project"
+
+    vertex_adapter.google.auth.default = _default
+
+    t1, url1 = vertex_adapter.get_vertex_config()
+    assert t1 == "ya29.first" and "adc-project" in url1
+    assert refresh_count[0] == 1
+
+    # Non-forced call reuses cached token.
+    t1_again, _ = vertex_adapter.get_vertex_config()
+    assert t1_again == "ya29.first"
+    assert refresh_count[0] == 1
+
+    # Forced call (401 recovery) actually re-mints!
+    t2, url2 = vertex_adapter.get_vertex_config(force_refresh=True)
+    assert t2 == "ya29.forced" and url2 == url1
+    assert refresh_count[0] == 2
+
+
+def test_concurrent_get_vertex_credentials_serializes_refresh(vertex_adapter):
+    """Concurrent threads refreshing the same Vertex credential slot synchronize and mint once."""
+    import threading
+    import time
+
+    refresh_calls = [0]
+    gate = threading.Event()
+
+    def _default(scopes=None):
+        class _SlowCreds:
+            token = None
+            expiry = None
+            expired = False
+
+            def refresh(self, _req):
+                refresh_calls[0] += 1
+                gate.set()
+                time.sleep(0.05)
+                self.token = f"ya29.mint-{refresh_calls[0]}"
+
+        return _SlowCreds(), "adc-project"
+
+    vertex_adapter.google.auth.default = _default
+
+    results: list[tuple] = []
+    errors: list[BaseException] = []
+
+    def worker():
+        try:
+            results.append(vertex_adapter.get_vertex_credentials())
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert not errors
+    assert len(results) == 4
+    assert refresh_calls[0] == 1
+    assert all(r == ("ya29.mint-1", "adc-project") for r in results)
