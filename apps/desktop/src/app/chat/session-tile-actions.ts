@@ -21,13 +21,15 @@ import { rejectsSlashAttachments } from '@/lib/desktop-slash-commands'
 import { triggerHaptic } from '@/lib/haptics'
 import { isGatewayStagedKind } from '@/lib/media-attachments'
 import type { VoiceAside } from '@/lib/voice-aside'
-import type { ComposerAttachment } from '@/store/composer'
+import { type ComposerAttachment, migrateSessionDraft } from '@/store/composer'
 import { resetSessionBackground } from '@/store/composer-status'
 import { confirm } from '@/store/confirm'
 import { notify, notifyError } from '@/store/notifications'
 import { clearPreviewArtifacts } from '@/store/preview-status'
 import { isReadOnlyRuntimeId, isStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import { $sessions, knownSessionOwner, ownerLookupSessionRows, sessionMatchesStoredId } from '@/store/session'
+import { hasSessionOpenConfirmationHold } from '@/store/session-open-confirmation'
+import { resolveSessionConfirmationScope, waitForSteerConfirmation } from '@/store/session-open-confirmation-scope'
 import {
   requestForSessionProfile,
   type SessionOwnerScope,
@@ -436,9 +438,20 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
     async (rawText: string, voiceAside?: VoiceAside): Promise<boolean> => {
       const text = rawText.trim()
       const sessionId = runtimeIdRef.current
+      const storedId = storedIdRef.current
 
       if (!text || !sessionId) {
         return false
+      }
+
+      const holdScope = resolveSessionConfirmationScope(storedId, sessionId)
+
+      if (storedId && hasSessionOpenConfirmationHold(storedId, holdScope)) {
+        const gate = await waitForSteerConfirmation(storedId, holdScope)
+
+        if (!gate.allowed || runtimeIdRef.current !== sessionId || storedIdRef.current !== storedId) {
+          return false
+        }
       }
 
       try {
@@ -469,9 +482,30 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
     async (rawText: string, mode: 'interrupt' | 'steer' = 'interrupt', voiceAside?: VoiceAside): Promise<boolean> => {
       const text = rawText.trim()
       const sessionId = runtimeIdRef.current
+      const storedId = storedIdRef.current
 
       if (!text || !sessionId) {
         return false
+      }
+
+      const holdScope = resolveSessionConfirmationScope(storedId, sessionId)
+
+      if (storedId && hasSessionOpenConfirmationHold(storedId, holdScope)) {
+        const gate = await waitForSteerConfirmation(storedId, holdScope)
+
+        if (!gate.allowed) {
+          if (gate.status === 'redirected' && gate.redirectedTo) {
+            migrateSessionDraft(storedId, gate.redirectedTo)
+          } else {
+            notify({ kind: 'info', message: gate.reason || copy.promptFailed })
+          }
+
+          return false
+        }
+
+        if (runtimeIdRef.current !== sessionId || storedIdRef.current !== storedId) {
+          return false
+        }
       }
 
       const messageId = `user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`

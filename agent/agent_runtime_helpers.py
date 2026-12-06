@@ -691,6 +691,29 @@ def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
     if hasattr(agent, "_transport_cache"):
         agent._transport_cache.clear()
     agent.api_key = rt["api_key"]
+    agent._owns_credentials = bool(rt.get("owns_credentials", False))
+    if "vertex_pinned_route" in rt:
+        agent._vertex_pinned_route = rt["vertex_pinned_route"]
+    else:
+        from agent.vertex_adapter import vertex_route_identity
+        agent._vertex_pinned_route = (
+            vertex_route_identity(agent.base_url)
+            if agent.provider == "vertex" and agent.api_mode == "chat_completions"
+            else None
+        )
+    from agent.vertex_adapter import is_managed_vertex_credential
+    _vertex_managed = (
+        bool(rt["vertex_managed_oauth"])
+        if "vertex_managed_oauth" in rt
+        else is_managed_vertex_credential(agent.api_key, allow_empty=True)
+    )
+    agent._vertex_managed_oauth = bool(
+        agent.provider == "vertex"
+        and agent.api_mode == "chat_completions"
+        and not agent._owns_credentials
+        and agent._vertex_pinned_route is not None
+        and _vertex_managed
+    )
     agent._reasoning_echo_flag = rt.get("reasoning_echo_flag", False)
     agent.request_overrides = dict(rt.get("request_overrides") or {})
     agent._client_kwargs = dict(rt["client_kwargs"])
