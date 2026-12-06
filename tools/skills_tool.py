@@ -119,16 +119,22 @@ def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
     memo = _ROOT_SIG_MEMO.get()
     sig: list = []
     for d in dirs_to_scan:
-        key = str(d)
+        raw_key = str(d)
+        try:
+            real_key = os.path.realpath(raw_key)
+        except OSError:
+            real_key = raw_key
+        if real_key != raw_key:
+            sig.append(("symlink", raw_key, real_key))
         if memo is None:
-            _dir_tree_signature(key, sig)
+            _dir_tree_signature(real_key, sig)
             continue
-        if key in memo:
-            sig.extend(memo[key])
+        if real_key in memo:
+            sig.extend(memo[real_key])
             continue
         entries: list = []
-        _dir_tree_signature(key, entries)
-        memo[key] = tuple(entries)
+        _dir_tree_signature(real_key, entries)
+        memo[real_key] = tuple(entries)
         sig.extend(entries)
     return (tuple(sig), frozenset(disabled), platform)
 
