@@ -26,8 +26,13 @@ from. LOCAL rows (cron, CLI, TUI) restore from their private receipt and API row
 from datetime import datetime
 
 from gateway.config import Platform
-from gateway.session_persistence import authority_persistence, owner_rule
+from gateway import session_persistence as _session_persistence
+from gateway.session_persistence import owner_rule
 from persistence.authority.vocabulary import LEGACY_LOCAL_SOURCES
+
+
+def authority_persistence(authority):
+    return _session_persistence.authority_persistence(authority)
 
 
 def _messaging_platform(label):
@@ -40,16 +45,18 @@ def _messaging_platform(label):
     return None if platform in (Platform.LOCAL, Platform.API_SERVER) else platform
 
 
-def _routed_entry(authority, sid, route):
+def _routed_entry(authority, sid, route, *, known_owners=None):
     """The routing entry that still names *sid* under *route*, else None."""
     store = authority.runner.session_store
     store._ensure_loaded()
     with store._lock:
         entry = store._entries.get(route)
-    if (entry is None or entry.origin is None or entry.session_key != route
-            or authority.logical_owner(entry.session_id) != sid):
+    if entry is None or entry.origin is None or entry.session_key != route:
         return None
-    return entry
+    owner = known_owners.get(entry.session_id) if known_owners else None
+    if owner is None:
+        owner = authority.logical_owner(entry.session_id)
+    return entry if owner == sid else None
 
 
 def _row_source(row, platform, profile):
@@ -91,43 +98,64 @@ def _row_entry(row, platform, route, profile):
                         transport_profile=row.transport_profile)
 
 
-def _mount_plan(authority, sid):
+def _mount_plan(authority, sid, *, row=None, is_logical_root=False, known_owners=None):
     """``(route, entry, routed)`` for a row a route or a messaging-platform row can stand for, else
     None. Reads only: ``restore_routed_session`` mounts it, the stored picker lists it."""
-    row = authority_persistence(authority).sessions.get(sid)
+    if row is None:
+        row = authority_persistence(authority).sessions.get(sid)
     route = row.session_key if row is not None else None
     platform = _messaging_platform(row.source) if route else None
-    if platform is None or authority.logical_owner(sid) != sid:
+    if platform is None:
+        return None
+    if not is_logical_root and authority.logical_owner(sid) != sid:
         return None  # a compression continuation: its lineage root is the mount (session.resume maps it)
     store = authority.runner.session_store
     registry = getattr(authority.runner, 'session_authorities', None)
     profile = store._named_profile_for_key(route)
     if profile != (registry.profile_name(authority) if registry is not None else None):
         return None
-    routed = _routed_entry(authority, sid, route)
+    owners = {sid: sid, **(known_owners or {})}
+    routed = _routed_entry(authority, sid, route, known_owners=owners)
     entry = routed or _row_entry(row, platform, route, profile)
     return None if entry is None else (route, entry, routed)
+
+
+def route_snapshot(session_store, route):
+    """Pure in-memory snapshot of *route* for owner-loop revalidation (no SQLite I/O)."""
+    entry = session_store._entries.get(route)
+    if entry is None:
+        return None
+    origin = entry.origin.to_dict() if entry.origin is not None else None
+    epoch = getattr(session_store, '_route_epochs', {}).get(route, 0)
+    return (entry.session_id, origin, getattr(entry, 'transport_profile', None), epoch)
+
+
+def publish_routed_session(authority, sid, plan, *, other_conversation=False, source=None):
+    """Publish a pre-prepared messaging mount on the owner loop without storage reads."""
+    from gateway.session_authority import LiveSession
+    from gateway.session_contract import SessionRef
+    route, entry, routed = plan
+    authority._require_admission_open()
+    # Re-pin the persisted receiving bot so delivery after a restart goes through it or nowhere,
+    # never the default bot by heuristic (gateway/AGENTS.md § Identity survives the process).
+    restored = source if source is not None else authority.runner._restored_source(entry)
+    if sid not in authority.sessions:
+        live = authority.sessions[sid] = LiveSession(restored, route)
+        if routed is None and other_conversation:
+            from gateway.session_detached import detach
+            detach(authority, live, sid)  # the lane moved past it: its turns stay off the chat
+    return SessionRef(authority.profile_id, sid)
 
 
 def restore_routed_session(authority, sid):
     """Publish *sid* as its lane would after a restart; None when this row is not one a route or a
     messaging-platform row can stand for."""
-    from gateway.session_authority import LiveSession
-    from gateway.session_contract import SessionRef
     plan = _mount_plan(authority, sid)
     if plan is None:
         return None
-    route, entry, routed = plan
-    authority._require_admission_open()
-    # Re-pin the persisted receiving bot so delivery after a restart goes through it or nowhere,
-    # never the default bot by heuristic (gateway/AGENTS.md § Identity survives the process).
-    source = authority.runner._restored_source(entry)
-    if sid not in authority.sessions:
-        live = authority.sessions[sid] = LiveSession(source, route)
-        if routed is None and _names_another_conversation(authority, sid, route):
-            from gateway.session_detached import detach
-            detach(authority, live, sid)  # the lane moved past it: its turns stay off the chat
-    return SessionRef(authority.profile_id, sid)
+    route, _entry, routed = plan
+    other = routed is None and _names_another_conversation(authority, sid, route)
+    return publish_routed_session(authority, sid, plan, other_conversation=other)
 
 
 def mountable(authority, sid):
@@ -146,20 +174,91 @@ def messaging_owner_ref(authority, ref):
     return ref if owner == ref.session_id else SessionRef(ref.profile_id, owner)
 
 
-def handed_off_ref(authority, session_id):
+def _clone_entry(entry):
+    """Detached copy of a routing entry and its ``origin`` so off-loop preparation never
+    reads or mutates a shared ``session_store._entries`` entry outside ``_lock``."""
+    from copy import deepcopy
+    from dataclasses import is_dataclass, replace
+    from gateway.session_identity import replace_source
+    if not is_dataclass(entry):
+        return deepcopy(entry)
+    origin = replace_source(entry.origin) if getattr(entry, 'origin', None) is not None else None
+    updates = {'origin': origin}
+    for attr in ('metadata', 'model_override', 'prompt_pin'):
+        if hasattr(entry, attr):
+            val = getattr(entry, attr)
+            updates[attr] = deepcopy(val) if val else val
+    return replace(entry, **updates)
+
+
+def prepare_handed_off_mount(authority, session_id, *, tip_row=None, resolve_source=False):
+    """Off-loop read-only preparation of a handed-off messaging mount.
+
+    Returns ``(owner_id, owner_row, plan, route_snapshot, other_conversation, restored_source)``
+    or ``None``. Never mutates live authority state or ``session_store._entries`` and never holds
+    ``session_store._lock`` across SQLite I/O.
+    """
+    from session_rules.legacy_local import client_label
+    store = authority_persistence(authority)
+    row = tip_row if tip_row is not None else store.sessions.get(session_id)
+    if row is None or not row.session_key or _messaging_platform(row.source) is None:
+        return None
+    owner = authority.logical_owner(session_id)
+    owner_row = row if owner == session_id else store.sessions.get(owner)
+    created = owner_row.created_source if owner_row is not None else None
+    # An adopted phone-app chat keeps the app's label as its created_source (bind_legacy_target).
+    if created not in LEGACY_LOCAL_SOURCES and not client_label(created, owner_rule()):
+        return None
+    route = owner_row.session_key if owner_row is not None else None
+    platform = _messaging_platform(owner_row.source) if route else None
+    if platform is None:
+        return None
+    session_store = authority.runner.session_store
+    registry = getattr(authority.runner, 'session_authorities', None)
+    profile = session_store._named_profile_for_key(route)
+    if profile != (registry.profile_name(authority) if registry is not None else None):
+        return None
+    entry_locked = getattr(session_store, '_entry_locked', None)
+    if not callable(entry_locked) and not getattr(session_store, '_loaded', True):
+        session_store._ensure_loaded()
+    with session_store._lock:
+        current = entry_locked(route) if callable(entry_locked) else session_store._entries.get(route)
+        current_copy = _clone_entry(current) if current is not None else None
+        snapshot = route_snapshot(session_store, route)
+    current_sid = current_copy.session_id if current_copy is not None else None
+    current_valid = (
+        current_copy is not None
+        and current_copy.origin is not None
+        and current_copy.session_key == route
+    )
+    known_owners = {session_id: owner, owner: owner}
+    routed, other_conversation = None, False
+    if current_sid is not None:
+        current_owner = known_owners.get(current_sid)
+        if current_owner is None:
+            current_owner = authority.logical_owner(current_sid)
+        if current_valid and current_owner == owner:
+            routed = current_copy
+        elif current_owner != owner:
+            other_conversation = True
+    entry = routed or _row_entry(owner_row, platform, route, profile)
+    if entry is None:
+        return None
+    # Resolve the receiving bot off the owner loop and outside session_store._lock (Relay recovery
+    # may query SQLite admissions and lineage across served authorities). ``entry`` is detached so
+    # ``restore_identity`` inside ``_restored_source`` never mutates ``session_store._entries``.
+    restored_source = authority.runner._restored_source(entry) if resolve_source else None
+    return owner, owner_row, (route, entry, routed), snapshot, other_conversation, restored_source
+
+
+def handed_off_ref(authority, session_id, *, tip_row=None):
     """The mount of *session_id* when it is a local conversation a messaging lane took over
     (``/handoff``, a platform ``/resume``): created by a local surface, now routed on a lane this
     authority mounts. Its title stays the conversation's, so ``/resume <title>`` and the Bots roster's
     registry lookup open it on that lane (#143286). None for any other row."""
     from gateway.session_contract import SessionRef
-    from session_rules.legacy_local import client_label
-    ref = messaging_owner_ref(authority, SessionRef(authority.profile_id, session_id))
-    row = authority_persistence(authority).sessions.get(ref.session_id)
-    created = row.created_source if row is not None else None
-    # An adopted phone-app chat keeps the app's label as its created_source (bind_legacy_target).
-    if (created not in LEGACY_LOCAL_SOURCES and not client_label(created, owner_rule())) or not mountable(authority, ref.session_id):
-        return None
-    return ref
+    prepared = prepare_handed_off_mount(authority, session_id, tip_row=tip_row)
+    return None if prepared is None else SessionRef(authority.profile_id, prepared[0])
 
 
 def superseded_hand_off(authority, ref):

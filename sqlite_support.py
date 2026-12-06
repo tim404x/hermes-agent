@@ -764,13 +764,33 @@ def _apply_synchronous_pragma(conn: sqlite3.Connection, raw_value: Any, *, db_la
         conn.execute(f"PRAGMA synchronous={level}")
 
 
+# Named PRAGMA temp_store levels (case-insensitive) mapped to SQLite's integer codes.
+_TEMP_STORE_LEVELS: dict[str, int] = {"DEFAULT": 0, "FILE": 1, "MEMORY": 2}
+
+
+def resolve_temp_store(raw_value: Any) -> Optional[int]:
+    """Map ``database.temp_store`` (``DEFAULT``/``FILE``/``MEMORY`` any case, or an integer)
+    to its SQLite PRAGMA integer; ``None`` for invalid values or booleans."""
+    if isinstance(raw_value, bool) or raw_value is None:
+        return None
+    if isinstance(raw_value, int):
+        return raw_value
+    text = str(raw_value).strip()
+    if text.upper() in _TEMP_STORE_LEVELS:
+        return _TEMP_STORE_LEVELS[text.upper()]
+    with contextlib.suppress(TypeError, ValueError):
+        return int(text)
+    return None
+
+
 def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.db") -> None:
     """Apply optional performance and WAL-sizing PRAGMAs from ``config.yaml``.
 
     Journal mode is NOT handled here (owned by :func:`apply_wal_with_fallback`). ``database:`` keys: ``cache_size``
-    (negative = KiB, positive = pages), ``mmap_size`` (bytes, 0 = off), ``temp_store`` (0-3), ``wal_autocheckpoint``
-    (pages), ``journal_size_limit`` (bytes), ``synchronous`` (unset leaves the compile-time default, which differs
-    between bundled/distro/Homebrew builds). Best-effort: failures are ignored so DB init never breaks on a
+    (negative = KiB, positive = pages), ``mmap_size`` (bytes, 0 = off), ``temp_store`` (``DEFAULT``/0, ``FILE``/1,
+    ``MEMORY``/2, case-insensitive), ``wal_autocheckpoint`` (pages), ``journal_size_limit`` (bytes), ``synchronous``
+    (unset leaves the compile-time default, which differs between bundled/distro/Homebrew builds). Unset keys leave
+    SQLite's defaults untouched (config.yaml-driven). Best-effort: failures are ignored so DB init never breaks on a
     malformed section. Applied to ALL connection types: writer, read_only, WAL readers."""
     try:
         from hermes_cli.config import cfg_get, load_config_readonly  # local: avoids a circular import
@@ -780,11 +800,20 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
     for pragma_name in ("cache_size", "mmap_size", "temp_store", "wal_autocheckpoint", "journal_size_limit"):
         if (raw_value := cfg_get(cfg, "database", pragma_name, default=None)) is None:
             continue
-        try:
-            value = int(str(raw_value).strip())
-        except (TypeError, ValueError):
-            logger.warning("%s: ignoring non-integer database.%s=%r", db_label, pragma_name, raw_value)
-            continue
+        if pragma_name == "temp_store":
+            value = resolve_temp_store(raw_value)
+            if value is None:
+                logger.warning(
+                    "%s: ignoring unrecognized database.temp_store=%r (expected DEFAULT, FILE, MEMORY, or integer)",
+                    db_label, raw_value,
+                )
+                continue
+        else:
+            try:
+                value = int(str(raw_value).strip())
+            except (TypeError, ValueError):
+                logger.warning("%s: ignoring non-integer database.%s=%r", db_label, pragma_name, raw_value)
+                continue
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute(f"PRAGMA {pragma_name}={value}")
     # Last: sizing pragmas cannot change durability (see _apply_synchronous_pragma).

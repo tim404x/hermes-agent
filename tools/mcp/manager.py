@@ -407,21 +407,49 @@ def _select_new_servers(servers: dict[str, dict]) -> dict[str, dict]:
 
 
 def _register_lazy_from_cache(new_servers: dict[str, dict]) -> tuple[dict[str, dict], int, int]:
-    """Register ``lazy: true`` servers from a valid schema-cache entry without connecting
-    (missing/stale entry or failed registration -> eager). Returns (eager servers, lazy tool
-    count, lazy server count)."""
+    """Register ``lazy: true`` servers from a matching schema-cache entry without connecting
+    (missing/mismatched fingerprint or failed registration -> eager).
+
+    Batch-reads ``mcp_schema_cache.json`` once per pass. Servers with ``lazy: true`` whose
+    ``config_fingerprint`` matches a cached entry with ``ttl_ms == 0`` or an expired TTL still
+    register lazily (through the same trust/injection/filter pipeline) rather than blocking cold
+    start synchronously, EXCEPT ``cache_scope == "private"`` entries require a matching resolved
+    ``auth_fingerprint`` (switching accounts or lacking an auth fingerprint falls back to eager
+    discovery). Live discovery and phantom-tool reconciliation happen on first use via
+    :func:`_ensure_lazy_server_connected`. Returns ``(eager servers, lazy tool count, lazy server
+    count)``."""
     eager_servers: dict[str, dict] = dict(new_servers)
     lazy_registered = 0
     lazy_server_count = 0
     try:
-        from tools.mcp.schema import config_fingerprint, get_cached_entry
+        from tools.mcp.schema import (
+            auth_fingerprint,
+            config_fingerprint,
+            get_cached_entries,
+            tools_from_cache_entry,
+            utility_tools_from_cache_entry,
+        )
     except Exception:  # pragma: no cover - cache module missing
         return eager_servers, 0, 0
-    for name, cfg in new_servers.items():
-        if not _resolve_server_lazy(name, cfg):
+    lazy_candidates = {
+        name: cfg for name, cfg in new_servers.items() if _resolve_server_lazy(name, cfg)
+    }
+    if not lazy_candidates:
+        return eager_servers, 0, 0
+    fingerprints = {name: config_fingerprint(cfg) for name, cfg in lazy_candidates.items()}
+    with _owner_secret_scope():
+        auth_fingerprints = {name: auth_fingerprint(name, cfg) for name, cfg in lazy_candidates.items()}
+    cached_entries = get_cached_entries(
+        fingerprints,
+        auth_fingerprints=auth_fingerprints,
+        include_expired=True,
+    )
+    for name, cfg in lazy_candidates.items():
+        hit = cached_entries.get(name)
+        if not hit:
             continue
-        entry = get_cached_entry(name, config_fingerprint(cfg))
-        if not entry:
+        entry, is_expired = hit
+        if is_expired and not tools_from_cache_entry(entry) and not utility_tools_from_cache_entry(entry):
             continue
         with _store.lock:
             _store.connecting.discard(_server_key(name))
@@ -432,6 +460,21 @@ def _register_lazy_from_cache(new_servers: dict[str, dict]) -> tuple[dict[str, d
             with _store.lock:
                 _store.connecting.add(_server_key(name))
             continue
+        if not names:
+            logger.debug(
+                "MCP server '%s' (lazy): schema cache yielded 0 usable tools; falling back to eager discovery",
+                name,
+            )
+            with _store.lock:
+                _store.connecting.add(_server_key(name))
+            continue
+        if is_expired:
+            logger.info(
+                "MCP server '%s' (lazy): registered %d tool(s) from expired/zero-TTL schema cache; "
+                "deferring live revalidation to first use",
+                name,
+                len(names),
+            )
         eager_servers.pop(name, None)
         lazy_registered += len(names)
         lazy_server_count += 1

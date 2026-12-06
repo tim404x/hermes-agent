@@ -16,11 +16,14 @@ import logging
 import os
 import re
 import tempfile
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 from hermes_cli._subprocess_compat import bounded_git_probe
+from utils import file_cache_version, file_signature
 
 logger = logging.getLogger("hermes.coding_context")
 
@@ -481,40 +484,223 @@ class ProjectFacts:
     context_files: list[str]
 
 
+# Thread-safe replacement-aware caches so repeated Turn-1 builds in the same workspace avoid
+# re-walking ancestors, re-parsing manifests, and spawning extra git rev-parse / git log calls.
+# ``git status`` itself is NEVER cached across snapshots so tracked-file edits stay fresh.
+_CODING_CACHE_LOCK = threading.Lock()
+_FACTS_CACHE_MAX = 128
+_FACTS_CACHE: OrderedDict[tuple, ProjectFacts] = OrderedDict()
+_WORKSPACE_ROOTS_CACHE_MAX = 128
+_WORKSPACE_ROOTS_CACHE: OrderedDict[tuple, tuple[Optional[Path], Optional[Path]]] = OrderedDict()
+_RECENT_COMMITS_CACHE_MAX = 64
+_RECENT_COMMITS_CACHE: OrderedDict[tuple, str] = OrderedDict()
+
+# Every filename inspected by detect_project_facts(root), in fixed order for stat-keyed caching.
+_FACT_STAT_FILENAMES: tuple[str, ...] = tuple(dict.fromkeys((
+    *_PROJECT_MARKERS,
+    *(lock for lock, _ in _PY_LOCKFILES),
+    *(lock for lock, _ in _JS_LOCKFILES),
+    "pytest.ini",
+    os.path.join("scripts", "run_tests.sh"),
+)))
+
+
+def clear_coding_context_caches() -> None:
+    """Clear the process-local coding-context caches (used by tests)."""
+    with _CODING_CACHE_LOCK:
+        _FACTS_CACHE.clear()
+        _WORKSPACE_ROOTS_CACHE.clear()
+        _RECENT_COMMITS_CACHE.clear()
+
+
+def _lru_put(cache: OrderedDict, key: tuple, value: Any, max_size: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
+
+
+def _stat_sig(path: Path) -> Optional[tuple[int, int, int, int]]:
+    """Replacement-aware ``(st_mtime_ns, st_size, st_ino, st_ctime_ns)`` for *path*, or ``None``."""
+    try:
+        return file_signature(os.stat(path))
+    except OSError:
+        return None
+
+
+def _project_facts_sig(root: Path) -> tuple:
+    """Replacement-aware signature of every manifest/lockfile/context file inspected by
+    ``detect_project_facts`` (stat-only when settled; includes racy digest within 2s)."""
+    root_str = str(root)
+    sig: list[Optional[tuple]] = []
+    for rel in _FACT_STAT_FILENAMES:
+        path_str = os.path.join(root_str, rel)
+        try:
+            st = os.stat(path_str)
+            sig.append(file_cache_version(path_str, st, always_digest=False))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def _resolve_git_meta_dirs(root: Path) -> tuple[Optional[Path], Optional[Path], bool]:
+    """Resolve ``(git_dir, common_dir, is_linked_worktree)`` from ``root/.git`` without spawning git."""
+    dot_git = root / ".git"
+    try:
+        if dot_git.is_dir():
+            return dot_git, dot_git, False
+        if dot_git.is_file():
+            raw = _read_small(dot_git).strip()
+            if raw.startswith("gitdir:"):
+                raw_dir = raw[len("gitdir:"):].strip()
+                git_dir = Path(raw_dir)
+                if not git_dir.is_absolute():
+                    git_dir = (root / git_dir).resolve()
+                else:
+                    git_dir = git_dir.resolve()
+                common_raw = _read_small(git_dir / "commondir").strip()
+                if common_raw:
+                    cpath = Path(common_raw)
+                    common_dir = (git_dir / cpath).resolve() if not cpath.is_absolute() else cpath.resolve()
+                else:
+                    common_dir = git_dir
+                return git_dir, common_dir, git_dir != common_dir
+    except OSError:
+        pass
+    return None, None, False
+
+
+def _git_head_signature(root: Path) -> tuple:
+    """Replacement-aware signature of ``.git/HEAD``, the active ref (and its 40-char tip),
+    ``packed-refs``, and ``commondir`` so cached ``git log -3`` invalidates on any commit,
+    amend, checkout, reset, or worktree retarget without invalidating when ``git status``
+    touches ``.git/index.lock``."""
+    dot_git = root / ".git"
+    dot_git_stat = _stat_sig(dot_git)
+    if dot_git_stat is not None and dot_git.is_dir():
+        # ``git status`` creates/removes ``.git/index.lock``, bumping ``.git/``'s dir mtime/ctime
+        # on every run; track directory identity (inode) rather than dir mtime for normal repos.
+        dot_git_sig: Any = ("dir", dot_git_stat[2])
+    else:
+        dot_git_sig = dot_git_stat
+    git_dir, common_dir, is_linked = _resolve_git_meta_dirs(root)
+    if git_dir is None or common_dir is None:
+        return (dot_git_sig, None, None, None, None, None, None, is_linked)
+    head_path = git_dir / "HEAD"
+    head_stat = _stat_sig(head_path)
+    head_text = _read_small(head_path).strip()
+    ref_stat = None
+    ref_text = ""
+    if head_text.startswith("ref:"):
+        ref_rel = head_text[len("ref:"):].strip()
+        if ref_rel:
+            ref_path = common_dir / ref_rel
+            ref_stat = _stat_sig(ref_path)
+            ref_text = _read_small(ref_path).strip()
+    return (
+        dot_git_sig,
+        head_stat,
+        head_text,
+        ref_stat,
+        ref_text,
+        _stat_sig(common_dir / "packed-refs"),
+        _stat_sig(git_dir / "commondir"),
+        is_linked,
+    )
+
+
+def _cached_recent_commits(root: Path, resolved_root: Path, guarded: tuple[str, dict[str, str]]) -> str:
+    """``git log -3 --pretty=%h %s`` cached by replacement-aware HEAD/ref/packed-refs signature."""
+    key = (str(resolved_root), _git_head_signature(resolved_root))
+    with _CODING_CACHE_LOCK:
+        cached = _RECENT_COMMITS_CACHE.get(key)
+        if cached is not None:
+            _RECENT_COMMITS_CACHE.move_to_end(key)
+            return cached
+    git_binary, git_env = guarded
+    recent = bounded_git_probe(
+        [git_binary, "-C", str(root), "log", "--no-show-signature", "-3", "--pretty=%h %s"],
+        timeout=_GIT_TIMEOUT, env=git_env,
+    )
+    with _CODING_CACHE_LOCK:
+        _lru_put(_RECENT_COMMITS_CACHE, key, recent, _RECENT_COMMITS_CACHE_MAX)
+    return recent
+
+
+def _clone_facts(facts: ProjectFacts) -> ProjectFacts:
+    return ProjectFacts(
+        manifests=list(facts.manifests),
+        package_managers=list(facts.package_managers),
+        verify_commands=list(facts.verify_commands),
+        context_files=list(facts.context_files),
+    )
+
+
 def detect_project_facts(root: Path) -> ProjectFacts:
     """Detect manifests, package manager(s), verify commands, context files (single source of truth)."""
+    resolved = root.resolve()
+    cache_key = (str(resolved), _project_facts_sig(resolved))
+    with _CODING_CACHE_LOCK:
+        cached = _FACTS_CACHE.get(cache_key)
+        if cached is not None:
+            _FACTS_CACHE.move_to_end(cache_key)
+            return _clone_facts(cached)
     verify: list[str] = []
-    if (root / "scripts" / "run_tests.sh").is_file():
+    if (resolved / "scripts" / "run_tests.sh").is_file():
         verify.append("scripts/run_tests.sh")
-    if (root / "package.json").is_file():
+    if (resolved / "package.json").is_file():
         try:
-            scripts = json.loads(_read_small(root / "package.json") or "{}").get("scripts") or {}
+            scripts = json.loads(_read_small(resolved / "package.json") or "{}").get("scripts") or {}
         except (json.JSONDecodeError, AttributeError):
             scripts = {}
-        js_pm = next((pm for lock, pm in _JS_LOCKFILES if (root / lock).is_file()), "npm")
+        js_pm = next((pm for lock, pm in _JS_LOCKFILES if (resolved / lock).is_file()), "npm")
         verify.extend(f"{js_pm} run {name}" for name in _VERIFY_TARGETS if name in scripts)
-    if (root / "pytest.ini").is_file() or "[tool.pytest" in _read_small(root / "pyproject.toml"):
+    if (resolved / "pytest.ini").is_file() or "[tool.pytest" in _read_small(resolved / "pyproject.toml"):
         verify.append("pytest")
-    makefile = _read_small(root / "Makefile")
+    makefile = _read_small(resolved / "Makefile")
     verify.extend(
         f"make {name}" for name in _VERIFY_TARGETS
         if makefile and re.search(rf"^{re.escape(name)}\s*:", makefile, re.MULTILINE)
     )
-    return ProjectFacts(
-        manifests=[m for m in _PROJECT_MARKERS if m not in _CONTEXT_FILES and (root / m).is_file()],
+    facts = ProjectFacts(
+        manifests=[m for m in _PROJECT_MARKERS if m not in _CONTEXT_FILES and (resolved / m).is_file()],
         package_managers=list(dict.fromkeys(
-            pm for lock, pm in (*_PY_LOCKFILES, *_JS_LOCKFILES) if (root / lock).is_file()
+            pm for lock, pm in (*_PY_LOCKFILES, *_JS_LOCKFILES) if (resolved / lock).is_file()
         )),
         verify_commands=list(dict.fromkeys(verify))[:_MAX_VERIFY_COMMANDS],
-        context_files=[c for c in _CONTEXT_FILES if (root / c).is_file()],
+        context_files=[c for c in _CONTEXT_FILES if (resolved / c).is_file()],
     )
+    with _CODING_CACHE_LOCK:
+        _lru_put(_FACTS_CACHE, cache_key, facts, _FACTS_CACHE_MAX)
+    return _clone_facts(facts)
+
+
+def _ancestor_sigs(resolved: Path) -> tuple[Optional[tuple[int, int, int, int]], ...]:
+    """Replacement-aware stat signatures for *resolved* and its ancestors so creating/deleting
+    or replacing ``.git`` or a manifest invalidates the cached workspace root."""
+    return tuple(_stat_sig(parent) for parent in (resolved, *resolved.parents))
 
 
 def _workspace_roots(cwd: Optional[str | Path]) -> tuple[Optional[Path], Optional[Path]]:
     """(git_root, workspace_root) for *cwd*; workspace root is git root else marker root."""
-    resolved = _resolve_cwd(cwd)
+    resolved = _resolve_cwd(cwd).resolve()
+    home = _home()
+    try:
+        temp_root = Path(tempfile.gettempdir()).resolve()
+    except Exception:
+        temp_root = None
+    cache_key = (str(resolved), str(home) if home else None, str(temp_root) if temp_root else None,
+                 _ancestor_sigs(resolved))
+    with _CODING_CACHE_LOCK:
+        cached = _WORKSPACE_ROOTS_CACHE.get(cache_key)
+        if cached is not None:
+            _WORKSPACE_ROOTS_CACHE.move_to_end(cache_key)
+            return cached
     git_root = _git_root(resolved)
-    return git_root, git_root or _marker_root(resolved)
+    roots = (git_root, git_root or _marker_root(resolved))
+    with _CODING_CACHE_LOCK:
+        _lru_put(_WORKSPACE_ROOTS_CACHE, cache_key, roots, _WORKSPACE_ROOTS_CACHE_MAX)
+    return roots
 
 
 def project_facts_for(cwd: Optional[str | Path] = None) -> Optional[dict[str, Any]]:
@@ -544,11 +730,14 @@ def build_coding_workspace_block(cwd: Optional[str | Path] = None) -> str:
     git_root, root = _workspace_roots(cwd)
     if root is None:
         return ""
+    resolved_root = root.resolve()
     lines = [
         WORKSPACE_BLOCK_HEADER,
         f"- Root: {root}",
     ]
     if git_root is not None:
+        # Always run `git status` fresh per session snapshot so ordinary tracked-file edits
+        # in subdirectories are never masked by a stale dirty-tree cache.
         # ``status`` hashes re-timestamped files through the repo-named clean filter; skip it when
         # the filter overrides cannot be discovered rather than run it half-hardened.
         from hermes_cli._subprocess_compat import workspace_git
@@ -569,8 +758,14 @@ def build_coding_workspace_block(cwd: Optional[str | Path] = None) -> str:
         # the primary tree path — a second absolute path makes the model run commands
         # in the wrong directory. Derived from the session's own cwd, so every surface
         # opened in a worktree (``hermes -w``, Ink, Desktop, ACP) gets the same guidance.
-        git_dir, common_dir = _git(root, "rev-parse", "--git-dir"), _git(root, "rev-parse", "--git-common-dir")
-        if git_dir and common_dir and Path(git_dir).resolve() != Path(common_dir).resolve():
+        # A normal repo has a `.git` directory (never linked); only a `.git` file can be a worktree.
+        is_linked_worktree = False
+        if (root / ".git").is_file():
+            _gd, _cd, is_linked_worktree = _resolve_git_meta_dirs(resolved_root)
+            if _gd is None or _cd is None:
+                git_dir, common_dir = _git(root, "rev-parse", "--git-dir"), _git(root, "rev-parse", "--git-common-dir")
+                is_linked_worktree = bool(git_dir and common_dir and Path(git_dir).resolve() != Path(common_dir).resolve())
+        if is_linked_worktree:
             on_branch = f" on branch {head}" if head and head != "(detached)" else ""
             lines.append(
                 f"- Worktree: linked, isolated{on_branch} (git state shared with primary tree). Changes here do"
@@ -581,9 +776,7 @@ def build_coding_workspace_block(cwd: Optional[str | Path] = None) -> str:
         # No porcelain output at all (refused, failed or timed out) is not a clean tree.
         lines.append(f"- Status: {', '.join(dirty) if dirty else 'clean'}" if status else "- Status: unavailable")
 
-        recent = "" if guarded is None else bounded_git_probe(
-            [guarded[0], "-C", str(root), "log", "--no-show-signature", "-3", "--pretty=%h %s"], timeout=_GIT_TIMEOUT,
-            env=guarded[1])
+        recent = "" if guarded is None else _cached_recent_commits(root, resolved_root, guarded)
         if recent:
             lines.extend(["- Recent commits:", *(f"    {c}" for c in recent.splitlines())])
 

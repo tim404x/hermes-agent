@@ -34,7 +34,7 @@ logger = logging.getLogger("hermes_state")
 # number of short retries makes the open succeed instead of 500-ing the whole /api/sessions poll (or any
 # other read-only opener). Deliberately NOT attempted on writable opens: a writer owns the transition, so an
 # IOERR there means a real storage/fd problem.
-_READ_POOL_MAX = 7
+_READ_POOL_MAX = 16
 
 # Bounded wait for an in-flight pooled reader to return a connection before degrading to the
 # locked writer connection: short enough not to wedge under NFS/stalled readers, long enough
@@ -43,13 +43,13 @@ _READ_POOL_MAX = 7
 _READ_POOL_WAIT_S = 0.5
 
 # Ceiling ALIVE in this PROCESS across every state.db (a multiplexed gateway
-# opens one per profile); three profiles' worth, then readers degrade likewise.
+# opens one per profile); six profiles' worth, then readers degrade likewise.
 # _READ_POOL_MAX bounds one file. A multiplexed gateway serves N profiles from one process and each profile
 # has its OWN state.db, so a per-file ceiling still lets the descriptor cost grow with the profile count —
 # the same shape as the per-instance bug, one level out (#98573). Past it, readers on the (N+1)th file
 # degrade to their writer connection instead of opening descriptors, which is the same trade _READ_POOL_MAX
 # makes and for the same reason: a slow read path is recoverable, a process-wide EMFILE is not.
-_READ_POOL_PROCESS_MAX = 23
+_READ_POOL_PROCESS_MAX = 96
 
 # Warn past this many store holders on one file in one process (diagnostic:
 # writer connections cannot be rationed the way read connections can).
@@ -78,8 +78,14 @@ _long_reads_opening = 0
 _FD_HEADROOM_RESERVE = 64
 
 # The fd count is a directory listing; cache it briefly so a read burst isn't a
-# syscall per query (staleness lets through at most the ceiling's worth of opens).
+# syscall per query. Newly permitted opens debit ``_READ_CONN_FD_COST`` against the
+# cached count under ``_fd_usage_lock`` so a concurrent burst up to
+# ``_READ_POOL_PROCESS_MAX`` cannot blow past ``_FD_HEADROOM_RESERVE`` inside the window.
 _FD_USAGE_CACHE_SECONDS = 0.25
+
+# A SQLite WAL ``mode=ro`` connection opens both the main database file and ``-wal``
+# (2 descriptors per live reader); debiting 2 keeps burst headroom conservative.
+_READ_CONN_FD_COST = 2
 
 _process_read_permits = threading.BoundedSemaphore(_READ_POOL_PROCESS_MAX)
 _preparation_permit = threading.Lock()
@@ -87,13 +93,17 @@ _preparation_permit = threading.Lock()
 
 @contextmanager
 def reserved_preparation_reader(timeout):
-    """One non-pooled lease process-wide: seven ordinary readers + this one per file, 24 total."""
-    if not _fd_headroom_ok() or not _preparation_permit.acquire(timeout=timeout):
+    """One non-pooled lease process-wide: 16 ordinary readers + this one per file, 97 total."""
+    if not _fd_headroom_ok(debit=_READ_CONN_FD_COST):
+        raise sqlite3.OperationalError('database is busy: independent routing reader unavailable')
+    if not _preparation_permit.acquire(timeout=timeout):
+        _refund_fd_headroom(_READ_CONN_FD_COST)
         raise sqlite3.OperationalError('database is busy: independent routing reader unavailable')
     try:
         yield
     finally:
         _preparation_permit.release()
+        _refund_fd_headroom(_READ_CONN_FD_COST)
 
 # Process-wide generation counter + Condition for overflow readers: incremented whenever ANY
 # holder on ANY path returns a pooled read connection, releases a permit, or closes. Coupling
@@ -132,6 +142,7 @@ _read_open_denied_fd_headroom = 0
 
 _fd_usage_lock = threading.Lock()
 _fd_usage_cache: tuple[float, Optional[int]] = (0.0, None)
+_fd_usage_measured: tuple[float, Optional[int]] = (0.0, None)
 
 # Set once `import resource` has failed (Windows): see _fd_soft_limit.
 _resource_unavailable = False
@@ -183,26 +194,56 @@ def _fd_soft_limit() -> Optional[int]:
     return int(soft)
 
 
-def _fd_headroom_ok(*, need: int = 1, fresh: bool = False) -> bool:
+def _fd_headroom_ok(*, need: int = 1, fresh: bool = False, debit: int = 0) -> bool:
     """Can the process open ``need`` more descriptors (one: a new read connection)
     and keep the reserve? Fails OPEN when unmeasurable (refusing every read would
     be a self-inflicted convoy); fails CLOSED only on evidence (measured shortfall
-    or a starved probe). ``fresh`` recounts instead of answering from the cache."""
+    or a starved probe). ``fresh`` recounts instead of answering from the cache.
+
+    When *debit* > 0 and headroom is available, atomically debits *debit* against
+    the cached FD count under ``_fd_usage_lock`` (preserving the original probe
+    timestamp so the cache still refreshes every ``_FD_USAGE_CACHE_SECONDS``) so
+    a burst of concurrent opens up to ``_READ_POOL_PROCESS_MAX`` cannot blow past
+    ``_FD_HEADROOM_RESERVE`` inside the cache window."""
     soft = _fd_soft_limit()
     if soft is None:
         return True
-    global _fd_usage_cache
-    now = time.monotonic()
+    global _fd_usage_cache, _fd_usage_measured
     with _fd_usage_lock:
+        now = time.monotonic()
         stamp, cached = _fd_usage_cache
         cache_valid = not fresh and cached is not None and (now - stamp) < _FD_USAGE_CACHE_SECONDS
-    if not cache_valid:
-        cached = _open_fd_count()
-        with _fd_usage_lock:
-            _fd_usage_cache = (now, cached)
-    if cached is None:
+        if not cache_valid:
+            cached = _open_fd_count()
+            stamp = now
+            _fd_usage_cache = (stamp, cached)
+            _fd_usage_measured = (stamp, cached)
+        if cached is None:
+            return True
+        if cached < 0:
+            return False
+        needed = max(need, debit)
+        if soft - cached - needed < _FD_HEADROOM_RESERVE:
+            return False
+        if debit > 0:
+            _fd_usage_cache = (stamp, cached + debit)
         return True
-    return cached >= 0 and soft - cached - need >= _FD_HEADROOM_RESERVE
+
+
+def _refund_fd_headroom(credit: int = _READ_CONN_FD_COST) -> None:
+    """Credit back cached FD usage when a debited open is cancelled or closed within
+    the active cache window, clamped at the window's measured baseline so closing
+    pre-existing connections cannot under-count real open descriptors."""
+    if credit <= 0:
+        return
+    global _fd_usage_cache
+    with _fd_usage_lock:
+        stamp, cached = _fd_usage_cache
+        if cached is None or cached < 0 or (time.monotonic() - stamp) >= _FD_USAGE_CACHE_SECONDS:
+            return
+        measured_stamp, measured_base = _fd_usage_measured
+        floor = measured_base if (measured_stamp == stamp and measured_base is not None and measured_base >= 0) else 0
+        _fd_usage_cache = (stamp, max(floor, cached - credit))
 
 
 def _reclaim_idle_read_conn_anywhere() -> bool:
@@ -287,7 +328,7 @@ class _PathReadBudget:
         """Take a permit for a new read connection, or refuse (caller degrades to the
         locked writer connection). Gates, broadest first: fd headroom, process
         ceiling, this file's ceiling."""
-        if not _fd_headroom_ok():
+        if not _fd_headroom_ok(debit=_READ_CONN_FD_COST):
             global _read_open_denied_fd_headroom
             with _read_budgets_lock:
                 _read_open_denied_fd_headroom += 1
@@ -295,16 +336,19 @@ class _PathReadBudget:
         # Acquire the per-path permit first (both are non-blocking): a path-saturated reader
         # never takes and returns a temporary process permit, preventing missed cross-path wakeups.
         if not self._acquire_path_permit(requester):
+            _refund_fd_headroom(_READ_CONN_FD_COST)
             return False
         if self._acquire_process_permit():
             return True
         self.permits.release()
+        _refund_fd_headroom(_READ_CONN_FD_COST)
         return False
 
     def release(self) -> None:
         """Return one connection's permits. Pairs with a successful acquire()."""
         self.permits.release()
         _process_read_permits.release()
+        _refund_fd_headroom(_READ_CONN_FD_COST)
         self.notify_slot_returned()
 
     def _acquire_process_permit(self) -> bool:

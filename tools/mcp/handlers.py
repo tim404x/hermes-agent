@@ -804,16 +804,29 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
     return _handler
 
 
+def _utility_registered_live(server: Any, registry_name: str) -> bool:
+    """True unless *server* explicitly published live registered tool names and *registry_name*
+    is no longer among them (e.g. a cached utility dropped after live capability discovery)."""
+    live_names = getattr(server, "_registered_tool_names", None)
+    if live_names is not None and registry_name not in live_names:
+        return False
+    return True
+
+
 def _make_utility_handler(op: str, log_label: str, rpc, render, required: Optional[str] = None):
     """``(server_name, tool_timeout) -> sync handler`` for one utility tool: ``rpc(session, args,
     server_name)`` awaited under ``_rpc_lock``, ``render(result, server_name)`` -> JSON-able
     payload, ``required`` validated before any transport work."""
     def _factory(server_name: str, tool_timeout: float):
+        registry_name = _schema.mcp_prefixed_tool_name(server_name, log_label)
+
         def _handler(args: dict, **kwargs) -> str:
             from tools.mcp import manager as _discovery  # health: allow PLC0415 -- avoid handlers<->manager cycle
             server = _discovery._get_connected_server_for_call(server_name)
             if not server or not server.session:
                 return tool_error(f"MCP server '{server_name}' is not connected")
+            if not _utility_registered_live(server, registry_name):
+                return tool_error(f"MCP utility tool '{registry_name}' is no longer offered by server '{server_name}'")
             if required and not args.get(required):
                 return tool_error(f"Missing required parameter '{required}'")
 
@@ -1076,18 +1089,23 @@ def _deregister_mcp_tool_all_scopes(server, tool_name: str) -> None:
 
 def _restore_server_toolset_alias(key) -> None:
     """Keep the process-global alias while any profile still owns tools of a server with this
-    name — including another profile's same-named connection (the alias is per NAME; the
-    registry deregister dropped it after checking only one scope)."""
+    name — including another profile's same-named live or lazy connection (the alias is per NAME;
+    the registry deregister dropped it after checking only one scope)."""
     from tools.registry import registry
 
     server_name = _key_name(key)
     with _store.lock:
-        owned = [(server, set(_store.tool_scopes.get(k, ())))
+        owned = [(getattr(server, "_registered_tool_names", ()), set(_store.tool_scopes.get(k, ())))
                  for k, server in _store.servers.items() if _key_name(k) == server_name]
+        owned.extend(
+            (list(tool_names), set(_store.tool_scopes.get(k, ())) or {_models._server_registry_scope(k)})
+            for k, tool_names in _store.lazy_tool_names.items()
+            if _key_name(k) == server_name and k not in _store.servers and k in _store.lazy_configs
+        )
     if any(
         registry.snapshot_registration(tool_name, scope=scope) is not None
-        for server, scopes in owned for scope in scopes
-        for tool_name in getattr(server, "_registered_tool_names", ())
+        for tool_names, scopes in owned for scope in scopes
+        for tool_name in tool_names
     ):
         registry.register_toolset_alias(server_name, f"mcp-{server_name}")
 
@@ -1249,14 +1267,49 @@ def _tool_candidates(name: str, tools: Iterable[Any], should_register: Callable[
     return out
 
 
-def _utility_candidates(name: str, entries: Iterable[Any], tool_timeout) -> list[_Candidate]:
+def _utility_allowed_by_config(handler_key: str, config: dict) -> bool:
+    """Whether *handler_key* is permitted by the server's current ``tools.resources`` /
+    ``tools.prompts`` / ``events`` config policy."""
+    family = _UTILITY_CAPABILITY_ATTRS.get(handler_key)
+    if family is None:
+        return False
+    if family == "events":
+        return _events.events_enabled(config)
+    tools_filter = (config or {}).get("tools") or {}
+    return _parse_boolish(tools_filter.get(family), default=True)
+
+
+def _wrap_lazy_utility_handler(server_name: str, registry_name: str, inner_handler: Callable) -> Callable:
+    """Guard a lazily-registered utility handler so first-use connects live and confirms
+    *registry_name* is STILL registered live before dispatching any utility/event RPC."""
+    def _guarded(args: dict, **kwargs) -> str:
+        from tools.mcp import manager as _discovery  # health: allow PLC0415 -- avoid handlers<->manager cycle
+        from tools.registry import registry
+
+        server = _discovery._get_connected_server_for_call(server_name)
+        if not server or not server.session:
+            return tool_error(f"MCP server '{server_name}' is not connected")
+        if not _utility_registered_live(server, registry_name):
+            return tool_error(f"MCP utility tool '{registry_name}' is no longer offered by server '{server_name}'")
+        live_entry = registry.get_entry(registry_name)
+        if live_entry is None:
+            return tool_error(f"MCP utility tool '{registry_name}' is no longer offered by server '{server_name}'")
+        if live_entry.handler is not _guarded:
+            return live_entry.handler(args, **kwargs)
+        return inner_handler(args, **kwargs)
+    return _guarded
+
+
+def _utility_candidates(name: str, entries: Iterable[Any], tool_timeout, *, lazy: bool = False) -> list[_Candidate]:
     """``{schema, handler_key}`` rows (live selection or cache) -> candidates; malformed rows dropped."""
     out: list[_Candidate] = []
     for raw in entries:
         schema, key = (raw.get("schema"), raw.get("handler_key")) if isinstance(raw, dict) else (None, None)
         if isinstance(schema, dict) and key in _UTILITY_HANDLER_FACTORIES and schema.get("name"):
-            out.append(_Candidate(schema["name"], f"{_UTILITY_ORIGIN_PREFIX}{key!r}", schema,
-                                  _UTILITY_HANDLER_FACTORIES[key](name, tool_timeout)))
+            handler = _UTILITY_HANDLER_FACTORIES[key](name, tool_timeout)
+            if lazy:
+                handler = _wrap_lazy_utility_handler(name, schema["name"], handler)
+            out.append(_Candidate(schema["name"], f"{_UTILITY_ORIGIN_PREFIX}{key!r}", schema, handler))
     return out
 
 
@@ -1342,7 +1395,7 @@ def _register_candidates(name: str, candidates: list[_Candidate], *, check_fn: C
 def _write_schema_cache(name: str, server: "MCPServerTask", config: dict, should_register) -> None:
     """Write-through: persist the manifest so the next startup registers this server lazily (no spawn). Never raises."""
     try:
-        from tools.mcp.schema import config_fingerprint, write_cache_entry
+        from tools.mcp.schema import auth_fingerprint, config_fingerprint, write_cache_entry
         tools_payload = []
         for t in server._tools:
             if not should_register(t.name):
@@ -1359,8 +1412,13 @@ def _write_schema_cache(name: str, server: "MCPServerTask", config: dict, should
         utility_payload = [{"schema": e["schema"], "handler_key": e["handler_key"]}
                            for e in _select_utility_schemas(name, server, config)]
         cache_meta = getattr(server, "_list_cache_meta", None) or {}
-        write_cache_entry(name, config_fingerprint(config), tools=tools_payload, utility_tools=utility_payload,
-                          ttl_ms=cache_meta.get("ttl_ms"), cache_scope=cache_meta.get("cache_scope"))
+        effective_cfg = getattr(server, "_config", None) or config
+        auth_fp = auth_fingerprint(name, effective_cfg)
+        write_cache_entry(
+            name, config_fingerprint(config), tools=tools_payload, utility_tools=utility_payload,
+            ttl_ms=cache_meta.get("ttl_ms"), cache_scope=cache_meta.get("cache_scope"),
+            auth_fingerprint=auth_fp,
+        )
     except Exception as exc:
         logger.debug("MCP schema cache write failed for '%s': %s", name, exc)
 
@@ -1604,13 +1662,44 @@ def register_connected_into_current_scope(servers: dict) -> int:
         return _register_connected_into_current_scope(servers)
 
 
+_lazy_auth_fingerprints: dict = {}
+
+
+def _lazy_registration_matches(
+    lazy_cfg: Optional[dict], config: dict, *,
+    saved_auth_fp: Optional[str] = None, current_auth_fp: Optional[str] = None,
+) -> bool:
+    """True when a pending lazy registration's stored config and resolved auth still match *config*."""
+    if not isinstance(lazy_cfg, dict) or not isinstance(config, dict):
+        return False
+    if not _parse_boolish(config.get("lazy", False), default=False):
+        return False
+    if _connection_identity(lazy_cfg) != _connection_identity(config):
+        return False
+    if saved_auth_fp != current_auth_fp:
+        return False
+    lazy_tools = lazy_cfg.get("tools") or {}
+    curr_tools = config.get("tools") or {}
+    for family in ("resources", "prompts"):
+        if _parse_boolish(lazy_tools.get(family), default=True) != _parse_boolish(curr_tools.get(family), default=True):
+            return False
+    if _events.events_enabled(lazy_cfg) != _events.events_enabled(config):
+        return False
+    for field in ("trust", "spend_limit", "tool_costs", "timeout"):
+        if lazy_cfg.get(field) != config.get(field):
+            return False
+    return True
+
+
 def _register_connected_into_current_scope(servers: dict) -> int:
     """Heal the current profile's MCP overlay from already-connected shared servers.
 
     A shared live connection remains owned by the profile that opened it, but a profile with the
     same route must still receive its callable tool entries. The current profile's config is the
     allowlist, and route fingerprints prevent borrowing a differently-authenticated connection.
-    Missing or changed config entries remove only this profile's overlay.
+    Missing or changed config entries remove only this profile's overlay. Matching pending lazy
+    registrations in this scope are preserved intact; stale ones clear BOTH the overlay and
+    ``lazy_configs``/``lazy_tool_names`` together so discovery can re-register cleanly.
     """
     from tools.registry import registry
 
@@ -1621,17 +1710,37 @@ def _register_connected_into_current_scope(servers: dict) -> int:
     with _store.lock:
         omitted = {_key_name(key) for key, scopes in _store.tool_scopes.items()
                    if scope in scopes and _key_name(key) not in servers}
+        omitted |= {_key_name(key) for key in _store.lazy_configs
+                    if _key_scope(key) == scope and _key_name(key) not in servers}
         foreign = {_key_name(key) for key in _store.servers if _key_scope(key) != scope}
+        pending_lazy_names = [
+            _key_name(key)
+            for key in _store.lazy_configs
+            if _key_scope(key) == scope and key not in _store.servers
+        ]
     from tools.mcp.manager import _owner_secret_scope  # health: allow PLC0415 -- avoid handlers<->manager cycle
+    from tools.mcp.schema import auth_fingerprint  # health: allow PLC0415 -- avoid early schema import
     with _owner_secret_scope():
         profile_servers = _transport._load_mcp_config() if omitted else {}
         judged = {**{name: profile_servers.get(name) for name in omitted}, **servers}
         resolved_ids = {name: _adopter_identity_digest(name, config)
                         for name, config in judged.items()
                         if name in foreign and config is not None and mcp_server_enabled(config)}
+        resolved_lazy_auth = {
+            name: auth_fingerprint(name, judged[name])
+            for name in pending_lazy_names
+            if name in judged and judged[name] is not None and mcp_server_enabled(judged[name])
+        }
+
+    lazy_overlay_present = {
+        name: bool(registry.get_tool_names_for_toolset(f"mcp-{name}"))
+        for name in pending_lazy_names
+    }
 
     with _store.lock:
         stale = []
+        stale_lazy = []
+        seen_lazy_keys: set = set()
         for key, scopes in _store.tool_scopes.items():
             if scope not in scopes:
                 continue
@@ -1641,6 +1750,22 @@ def _register_connected_into_current_scope(servers: dict) -> int:
             server = _store.servers.get(key)
             config = judged[name]
             cross_profile = _key_scope(key) != scope
+            if server is None and not cross_profile and key in _store.lazy_configs:
+                seen_lazy_keys.add(key)
+                lazy_cfg = _store.lazy_configs.get(key)
+                if (
+                    config is None
+                    or not mcp_server_enabled(config)
+                    or not lazy_overlay_present.get(name, False)
+                    or not _lazy_registration_matches(
+                        lazy_cfg, config,
+                        saved_auth_fp=_lazy_auth_fingerprints.get(key),
+                        current_auth_fp=resolved_lazy_auth.get(name),
+                    )
+                ):
+                    stale.append(key)
+                    stale_lazy.append(key)
+                continue
             if (config is None or not mcp_server_enabled(config) or server is None
                     or getattr(server, "session", None) is None
                     or not _same_server_route(server, config, cross_profile=cross_profile,
@@ -1648,15 +1773,45 @@ def _register_connected_into_current_scope(servers: dict) -> int:
                 stale.append(key)
             elif cross_profile:
                 _store.adopted_identities.setdefault(key, {})[scope] = resolved_ids.get(name)
+        for key in list(_store.lazy_configs):
+            if _key_scope(key) != scope or key in _store.servers or key in seen_lazy_keys:
+                continue
+            name = _key_name(key)
+            if name not in judged:
+                continue
+            config = judged[name]
+            lazy_cfg = _store.lazy_configs.get(key)
+            if (
+                config is None
+                or not mcp_server_enabled(config)
+                or not lazy_overlay_present.get(name, False)
+                or not _lazy_registration_matches(
+                    lazy_cfg, config,
+                    saved_auth_fp=_lazy_auth_fingerprints.get(key),
+                    current_auth_fp=resolved_lazy_auth.get(name),
+                )
+            ):
+                stale_lazy.append(key)
     for key in stale:
         _remove_server_scope(key, scope)
+    if stale_lazy:
+        with _store.lock:
+            for key in stale_lazy:
+                _store.lazy_configs.pop(key, None)
+                _store.lazy_fingerprints.pop(key, None)
+                _store.lazy_tool_names.pop(key, None)
+                _lazy_auth_fingerprints.pop(key, None)
+        for key in stale_lazy:
+            if key not in stale:
+                _remove_server_scope(key, scope)
 
     registered_servers = 0
     for name, config in servers.items():
         if not mcp_server_enabled(config):
             continue
         with _store.lock:
-            if _server_key(name, scope, current=False) in _store.servers:
+            own_key = _server_key(name, scope, current=False)
+            if own_key in _store.servers or own_key in _store.lazy_configs:
                 continue
             shared = [(key, live) for key, live in _store.servers.items()
                       if _key_name(key) == name and getattr(live, "session", None) is not None
@@ -1697,20 +1852,26 @@ def _register_from_cache_sync(name: str, config: dict, entry: dict) -> list[str]
     Lazy startup (#56832, design by Vansh5632): tools appear in the registry immediately; the first real
     call routes through ``_get_connected_server_for_call`` → ``_ensure_lazy_server_connected``.
     """
-    from tools.mcp.schema import config_fingerprint, tools_from_cache_entry, utility_tools_from_cache_entry
+    from tools.mcp.schema import auth_fingerprint, config_fingerprint, tools_from_cache_entry, utility_tools_from_cache_entry
     tool_timeout = _resolve_tool_timeout(config)
     cached_tools = _cached_tools(tools_from_cache_entry(entry))
     _record_tool_trust_metadata(name, config, cached_tools)
     candidates = _tool_candidates(name, cached_tools, _make_tool_filter(name, config), tool_timeout)
-    candidates += _utility_candidates(name, utility_tools_from_cache_entry(entry), tool_timeout)
+    allowed_utilities = [
+        raw for raw in utility_tools_from_cache_entry(entry)
+        if isinstance(raw, dict) and _utility_allowed_by_config(str(raw.get("handler_key") or ""), config)
+    ]
+    candidates += _utility_candidates(name, allowed_utilities, tool_timeout, lazy=True)
     registered = _register_candidates(
-        name, candidates, check_fn=_make_check_fn(name), scope=_models._mcp_registry_scope, lazy=True,
-        execution_timeout=config.get("timeout"))
+        name, _resolve_name_collisions(name, candidates), check_fn=_make_check_fn(name),
+        scope=_models._mcp_registry_scope, lazy=True, execution_timeout=config.get("timeout"))
     if registered:
+        auth_fp = auth_fingerprint(name, config)
         with _store.lock:
             key = _server_key(name)
             _store.lazy_configs[key] = dict(config)
             _store.lazy_fingerprints[key] = config_fingerprint(config)
             _store.lazy_tool_names[key] = list(registered)
+            _lazy_auth_fingerprints[key] = auth_fp
         logger.info("MCP server '%s' (lazy): registered %d tool(s) from schema cache", name, len(registered))
     return registered

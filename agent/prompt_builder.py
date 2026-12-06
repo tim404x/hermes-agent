@@ -1085,8 +1085,18 @@ def drain_truncation_warnings() -> list:
 # per profile × platform), so the old cap of 8 could thrash on a gateway multiplexing default + several bots
 # (each miss = full os.walk manifest rebuild). ~32 costs low single-digit MB worst case.
 _SKILLS_PROMPT_CACHE_MAX = 32
-_SKILLS_PROMPT_CACHE: OrderedDict[tuple, str] = OrderedDict()
+_SKILLS_PROMPT_CACHE: OrderedDict[tuple, tuple[str, bool]] = OrderedDict()
 _SKILLS_PROMPT_CACHE_LOCK = threading.Lock()
+_SOUL_MD_CACHE_MAX = 32
+# Keyed by (resolved_soul_path, soul_file_sig, dist_manifest_sig, max_chars) -> (rendered_or_none, trunc_warning_or_none)
+_SOUL_MD_CACHE: OrderedDict[tuple, tuple[Optional[str], Optional[str]]] = OrderedDict()
+_SOUL_MD_CACHE_LOCK = threading.Lock()
+
+
+def clear_soul_md_cache() -> None:
+    """Drop the in-process mtime-keyed SOUL.md cache."""
+    with _SOUL_MD_CACHE_LOCK:
+        _SOUL_MD_CACHE.clear()
 # v2 added org provenance fields (org_id/org_author); v4 adds ``rel`` (SKILL.md path relative to its root) for
 # duplicate-name resolution; v5 stores descriptions clipped at a word boundary. Older snapshots are rebuilt.
 # ``desc_limit`` records the skills.index_desc_limit the rows were clipped at (absent = the 60 default).
@@ -1113,7 +1123,7 @@ def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:
 
 
 def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
-    """File-signature manifest of every SKILL.md and DESCRIPTION.md."""
+    """File-signature manifest of every SKILL.md and DESCRIPTION.md (stat-only for settled files)."""
     manifest: dict[str, list[int]] = {}
     skills_dir_str = str(skills_dir)
     prefix_len = len(os.path.join(skills_dir_str, ""))
@@ -1121,13 +1131,13 @@ def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
         has_skill_md = "SKILL.md" in files
         dirs[:] = [d for d in dirs if d not in EXCLUDED_SKILL_DIRS and not (has_skill_md and d in SKILL_SUPPORT_DIRS)]
         for filename in ("SKILL.md", "DESCRIPTION.md"):
-            path = os.path.join(root, filename)
-            try:
-                if filename in files:
+            if filename in files:
+                path = os.path.join(root, filename)
+                try:
                     st = os.stat(path)
-                    manifest[path[prefix_len:]] = list(file_cache_version(path, st, always_digest=True))
-            except OSError:
-                pass
+                    manifest[path[prefix_len:]] = list(file_cache_version(path, st, always_digest=False))
+                except OSError:
+                    pass
     return manifest
 
 
@@ -1404,15 +1414,12 @@ def _build_skills_system_prompt_inner(
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
         _oneshot_prompt_variant(), tuple(plugin_rows), get_skill_desc_limit(),
     )
-    snapshot = _load_skills_snapshot(skills_dir, manifest)
-    app_gated = snapshot is not None and any(
-        entry.get("requires_apps") for entry in snapshot.get("skills", []) if isinstance(entry, dict)
-    )
     with _SKILLS_PROMPT_CACHE_LOCK:
-        cached = _SKILLS_PROMPT_CACHE.get(cache_key)
-        if cached is not None and not app_gated:
+        cached_entry = _SKILLS_PROMPT_CACHE.get(cache_key)
+        if cached_entry is not None and not cached_entry[1]:
             _SKILLS_PROMPT_CACHE.move_to_end(cache_key)
-            return cached
+            return cached_entry[0]
+    snapshot = _load_skills_snapshot(skills_dir, manifest)
 
     def hides(skill_name: str, conditions: dict) -> bool:
         """Per-build visibility rule shared by every skill source (snapshot, scan, project, external)."""
@@ -1461,16 +1468,17 @@ def _build_skills_system_prompt_inner(
         try:
             atomic_json_write(_skills_prompt_snapshot_path(), {
                 "version": _SKILLS_SNAPSHOT_VERSION, "desc_limit": get_skill_desc_limit(),
-                "manifest": _build_skills_manifest(skills_dir),
+                "manifest": manifest,
                 "skills": [entry for entry, _ in candidates],
             })
         except Exception as e:
             logger.debug("Could not write skills prompt snapshot: %s", e)
 
+    app_gated = any(entry.get("requires_apps") for entry, _ in rows if isinstance(entry, dict))
     unloadable = sorted({e["name"] for e in visible_entries if not e["load_name"]})
     result = _render_skills_index(skills_by_category, compact_categories, available_tools, unloadable)
     with _SKILLS_PROMPT_CACHE_LOCK:
-        _SKILLS_PROMPT_CACHE[cache_key] = result
+        _SKILLS_PROMPT_CACHE[cache_key] = (result, app_gated)
         _SKILLS_PROMPT_CACHE.move_to_end(cache_key)
         while len(_SKILLS_PROMPT_CACHE) > _SKILLS_PROMPT_CACHE_MAX:
             _SKILLS_PROMPT_CACHE.popitem(last=False)
@@ -1549,31 +1557,90 @@ def load_soul_md(context_length: Optional[int] = None, home_override: Path | Non
     except Exception as e:
         logger.debug("Could not ensure HERMES_HOME before loading SOUL.md: %s", e)
     soul_path = (Path(home_override) if home_override is not None else get_hermes_home()) / "SOUL.md"
-    if not soul_path.exists():
+    try:
+        soul_stat = os.stat(soul_path)
+    except OSError:
         return None
     try:
-        content = (_read_text_with_timeout(soul_path) or "").strip()
+        resolved_soul = str(soul_path.resolve())
+    except OSError:
+        resolved_soul = str(soul_path)
+    dist_manifest_path = soul_path.parent / "distribution.yaml"
+    try:
+        dist_stat: Optional[os.stat_result] = os.stat(dist_manifest_path)
+    except OSError:
+        dist_stat = None
+    # Pure stat-only key: never read/hash SOUL.md synchronously before `_read_text_with_timeout()`
+    # (a cloud-evicted or NFS file would block startup unboundedly). Skip caching while either
+    # file's mtime/ctime is within the racy window so back-to-back edits never serve stale text.
+    from utils import files as _ufiles
+    soul_sig = (soul_stat.st_mtime_ns, soul_stat.st_size, soul_stat.st_ino, soul_stat.st_ctime_ns)
+    dist_sig = (
+        (dist_stat.st_mtime_ns, dist_stat.st_size, dist_stat.st_ino, dist_stat.st_ctime_ns)
+        if dist_stat is not None else None
+    )
+    cacheable = not _ufiles.mtime_is_racy(max(soul_stat.st_mtime_ns, soul_stat.st_ctime_ns)) and (
+        dist_stat is None or not _ufiles.mtime_is_racy(max(dist_stat.st_mtime_ns, dist_stat.st_ctime_ns))
+    )
+    max_chars = _get_context_file_max_chars(context_length)
+    cache_key = (resolved_soul, soul_sig, dist_sig, max_chars)
+    if cacheable:
+        with _SOUL_MD_CACHE_LOCK:
+            cached = _SOUL_MD_CACHE.get(cache_key)
+            if cached is not None:
+                _SOUL_MD_CACHE.move_to_end(cache_key)
+                rendered, trunc_warning = cached
+                if trunc_warning is not None:
+                    if (warnings := _truncation_warnings.get()) is None:
+                        _truncation_warnings.set(warnings := [])
+                    warnings.append(trunc_warning)
+                return rendered
+    try:
+        raw_content = _read_text_with_timeout(soul_path)
+        # Never cache a bounded-read timeout (None) as empty/absent — the next turn must retry.
+        if raw_content is None:
+            return None
+        content = raw_content.strip()
         if content:
             # Plugin-era desktop builds appended a frozen Bot Mode roster to SOUL.md; the server
             # now injects the live section in Bot Chat only, so the copy is dead weight everywhere.
             from bots.roster_probe import strip_legacy_protocol
             content = strip_legacy_protocol(content).strip()
         if not content:
-            return None
-        # `hermes profile install <git-url>` / `profile update` plant a third-party SOUL.md into a
-        # distribution profile (hermes_cli/profile_distribution.py, DEFAULT_DIST_OWNED) with no scan and no
-        # approval gate, so it is NOT the user's own file: when distribution.yaml owns SOUL.md (a manifest
-        # with no `distribution_owned` list owns the whole payload) a scanner hit keeps BLOCKING.
-        from hermes_cli.profile_distribution import read_manifest
-        try:
-            manifest = read_manifest(soul_path.parent)
-            user_authored = manifest is None or (bool(manifest.distribution_owned)
-                                                 and "SOUL.md" not in manifest.distribution_owned)
-        except Exception as e:  # unparseable manifest is still a distribution: fail closed
-            logger.debug("Could not read distribution manifest next to %s: %s", soul_path, e)
-            user_authored = False
-        return _truncate_content(_scan_context_content(content, "SOUL.md", user_authored=user_authored), "SOUL.md",
-                                 context_length=context_length, read_path=str(soul_path))
+            rendered = None
+            trunc_warning = None
+        else:
+            # `hermes profile install <git-url>` / `profile update` plant a third-party SOUL.md into a
+            # distribution profile (hermes_cli/profile_distribution.py, DEFAULT_DIST_OWNED) with no scan and no
+            # approval gate, so it is NOT the user's own file: when distribution.yaml owns SOUL.md (a manifest
+            # with no `distribution_owned` list owns the whole payload) a scanner hit keeps BLOCKING.
+            from hermes_cli.profile_distribution import read_manifest
+            try:
+                manifest = read_manifest(soul_path.parent)
+                user_authored = manifest is None or (bool(manifest.distribution_owned)
+                                                     and "SOUL.md" not in manifest.distribution_owned)
+            except Exception as e:  # unparseable manifest is still a distribution: fail closed
+                logger.debug("Could not read distribution manifest next to %s: %s", soul_path, e)
+                user_authored = False
+            scanned = _scan_context_content(content, "SOUL.md", user_authored=user_authored)
+            existing_warnings = _truncation_warnings.get()
+            before_count = len(existing_warnings) if existing_warnings is not None else 0
+            rendered = _truncate_content(
+                scanned, "SOUL.md", max_chars=max_chars, context_length=context_length, read_path=str(soul_path),
+            )
+            after_warnings = _truncation_warnings.get()
+            trunc_warning = (
+                after_warnings[-1]
+                if after_warnings is not None and len(after_warnings) > before_count
+                else None
+            )
+        if cacheable:
+            with _SOUL_MD_CACHE_LOCK:
+                _SOUL_MD_CACHE[cache_key] = (rendered, trunc_warning)
+                _SOUL_MD_CACHE.move_to_end(cache_key)
+                while len(_SOUL_MD_CACHE) > _SOUL_MD_CACHE_MAX:
+                    _SOUL_MD_CACHE.popitem(last=False)
+        return rendered
     except Exception as e:
         logger.debug("Could not read SOUL.md from %s: %s", soul_path, e)
         return None

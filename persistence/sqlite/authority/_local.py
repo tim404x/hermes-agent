@@ -35,14 +35,14 @@ def commit_local_session(holder, *, epoch, receipt, client_request, created_sour
     encoded = _json(receipt)
     receipt = json.loads(encoded)
     sid, route = receipt['session_id'], receipt['route']
-    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local import POLICY_PREFIX, rehydrate_local_policy_receipt
     key = POLICY_PREFIX + sid
     def write(conn):
         _epoch(conn, epoch)
         old = conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()
         if old is not None:
             try:
-                saved = json.loads(old[0])
+                saved = rehydrate_local_policy_receipt(conn, json.loads(old[0]))
                 same = all(saved[k] == receipt[k] for k in (
                     'profile_id', 'principal_id', 'request_id', 'session_id', 'route'))
                 same = same and same_create_retry(saved['policy'], receipt['policy']['request_json'], request)
@@ -126,18 +126,25 @@ def release_handed_off_receipts(holder, *, epoch, lanes):
 
 
 def local_receipt(holder, session_id):
-    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local import POLICY_PREFIX, rehydrate_local_policy_receipt
     with holder._read_ctx() as conn:
-        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
-    if row is None:
-        raise AuthorityRefusal('storage_unavailable')
-    try:
-        value = json.loads(row[0])
-        if not isinstance(value, dict):
-            raise ValueError('invalid receipt')
-        return value
-    except (TypeError, ValueError) as exc:
-        raise AuthorityRefusal('storage_unavailable') from exc
+        began = not conn.in_transaction
+        if began:
+            conn.execute('BEGIN')
+        try:
+            row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
+            if row is None:
+                raise AuthorityRefusal('storage_unavailable')
+            try:
+                value = json.loads(row[0])
+                if not isinstance(value, dict):
+                    raise ValueError('invalid receipt')
+                return rehydrate_local_policy_receipt(conn, value)
+            except (TypeError, ValueError, KeyError) as exc:
+                raise AuthorityRefusal('storage_unavailable') from exc
+        finally:
+            if began and conn.in_transaction:
+                conn.rollback()
 
 
 def binding_record(receipt):
@@ -331,16 +338,16 @@ def adopt_untracked_compression(holder, *, epoch, session_id, expected):
     it, nothing else. The stored receipt must still be *expected* (a ``SessionBinding``), the copy the
     caller checked against its owner. Anything else is left for validation to refuse, unchanged.
     """
-    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local import POLICY_PREFIX, rehydrate_local_policy_receipt
     from ..conversation._store.local_lineage import _commit_local_target, validate_local_lineage
     def write(conn):
         _epoch(conn, epoch)
         saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
         receipt = json.loads(saved[0])
         try:
-            if binding_record(receipt) != expected:
+            if binding_record(rehydrate_local_policy_receipt(conn, receipt)) != expected:
                 return
-        except AuthorityRefusal:  # a receipt missing an identity field is not the expected one
+        except (AuthorityRefusal, KeyError):  # a receipt missing an identity field or ref is not the expected one
             return
         adoptable = adoptable_compression(conn, receipt)
         if adoptable is None:

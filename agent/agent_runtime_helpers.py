@@ -3045,15 +3045,26 @@ def _iter_pool_sockets(client: Any):
             raw_conns = getattr(pool, "_pool", None)
         # A process-shared pool carries other clients' idle + in-flight connections: only this
         # client's own in-flight requests (stamped by ``_SharedTransport.handle_request``) may be
-        # shut down.
+        # shut down. Shared transports stay on HTTP/1.1, and we also skip any connection actively
+        # serving another owner's in-flight request as defense-in-depth if a custom/caller
+        # transport ever multiplexes connections.
+        reqs = list(getattr(pool, "_requests", None) or [])
+        foreign_conn_ids: set[int] = set()
+        if owner is not None:
+            for pool_req in reqs:
+                exts = getattr(getattr(pool_req, "request", None), "extensions", None) or {}
+                if exts.get(HERMES_TRANSPORT_OWNER_EXT) != owner:
+                    fconn = getattr(pool_req, "connection", None)
+                    if fconn is not None:
+                        foreign_conn_ids.add(id(fconn))
         connections = [] if owner is not None else list(raw_conns or [])
-        for pool_req in list(getattr(pool, "_requests", None) or []):
+        for pool_req in reqs:
             if owner is not None:
                 exts = getattr(getattr(pool_req, "request", None), "extensions", None) or {}
                 if exts.get(HERMES_TRANSPORT_OWNER_EXT) != owner:
                     continue
             conn = getattr(pool_req, "connection", None)
-            if conn is not None:
+            if conn is not None and id(conn) not in foreign_conn_ids:
                 connections.append(conn)
         for conn in connections:
             for candidate in _connection_candidates(conn):

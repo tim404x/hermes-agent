@@ -165,12 +165,47 @@ def _answers_open_request(req: Any) -> bool:
     from tui_gateway.server_requests import is_response_frame
     return isinstance(req, dict) and (req.get("method") in _WS_ANSWER_METHODS or is_response_frame(req))
 
-# Per-token streaming frames (STREAMING_EVENT_TYPES) are coalesced: buffered and flushed as a batch on
-# a short timer instead of waking the loop once per token (each wakeup competes with the agent turn for
-# the GIL). Anything a client must see promptly (tool/approval/status/completion) is non-streaming and
-# flushes the buffer ahead of itself, so ordering is preserved. _TOKEN_COALESCE_S: max buffer wait
-# (~30 fps; imperceptible).
+_STREAMING_CHANNEL_BY_TYPE = {
+    event_type: "reasoning" if event_type == "thinking.delta" else event_type.removesuffix(".delta")
+    for event_type in STREAMING_EVENT_TYPES
+}
 _TOKEN_COALESCE_S = 0.033
+
+
+def _streaming_channel(obj: Any) -> str | None:
+    params = obj.get("params") if isinstance(obj, dict) else None
+    event_type = params.get("type") if isinstance(params, dict) else None
+    return _STREAMING_CHANNEL_BY_TYPE.get(event_type) if isinstance(event_type, str) else None
+
+
+def _frame_session_id(obj: Any) -> str | None:
+    """Session id scoped by an outbound JSON-RPC frame, or ``None`` for socket-wide frames."""
+    if not isinstance(obj, dict):
+        return None
+    params = obj.get("params")
+    if isinstance(params, dict):
+        sid = params.get("session_id")
+        if isinstance(sid, str) and sid:
+            return sid
+        payload = params.get("payload")
+        if isinstance(payload, dict):
+            sid = payload.get("session_id") or payload.get("stored_session_id")
+            if isinstance(sid, str) and sid:
+                return sid
+    result = obj.get("result")
+    if isinstance(result, dict):
+        sid = result.get("session_id") or result.get("stored_session_id")
+        if isinstance(sid, str) and sid:
+            return sid
+    return None
+
+
+def _streaming_latch_key(obj: Any) -> tuple[str | None, str] | None:
+    channel = _streaming_channel(obj)
+    return None if channel is None else (_frame_session_id(obj), channel)
+
+
+_FIRST_TOKEN_LATCH_MAX_KEYS = 256
 
 # starlette stays optional at import time; fall back to a generic sentinel.
 try:
@@ -210,13 +245,23 @@ class WSTransport:
         #: The served profile home whose skin this peer follows (None = the launch home); see change_watcher.
         self.skin_home: str | None = None
         self._closed = False
-        # Token-coalescing buffer. The lock guards the buffer + "armed" flag against worker threads
-        # calling write(); the timer handle is only ever touched on the loop thread.
+        # Token-coalescing buffer + single strictly-ordered FIFO outbound batch queue.
+        # ``_token_lock`` guards ``_pending_tokens``, ``_token_flush_armed``, ``_first_token_flushed``,
+        # ``_outbound``, and ``_drain_scheduled`` across worker threads and the owning loop;
+        # ``_token_flush_handle`` and ``_drain_task`` are touched ONLY on the loop thread.
         self._token_lock = threading.Lock()
         self._pending_tokens: list[str] = []
         self._token_flush_handle: asyncio.TimerHandle | None = None
         self._token_flush_armed = False
-        # Socket writes need an async boundary: several batches can queue on the loop during a stall.
+        # Keyed by (session_id, channel) so concurrent sessions each get 0 ms first-token flush
+        # and unrelated frames never cross-reset another session's latch.
+        self._first_token_flushed: dict[tuple[str | None, str], None] = {}
+        self._outbound: collections.deque[
+            tuple[list[str], Callable[[], bool] | None, int, concurrent.futures.Future | asyncio.Future | None]
+        ] = collections.deque()
+        self._drain_scheduled = False
+        self._drain_task: asyncio.Task | None = None
+        # Socket writes serialize through _safe_send_many's lock (also inspected by tests).
         self._send_lock = asyncio.Lock()
         self._abort_requested = False
         # One socket close per transport: the send-deadline path and abort() both reach for a 1011,
@@ -229,42 +274,183 @@ class WSTransport:
         except RuntimeError:
             return False
 
+    def _mark_first_token_flushed_locked(self, key: tuple[str | None, str]) -> None:
+        self._first_token_flushed.pop(key, None)
+        self._first_token_flushed[key] = None
+        if len(self._first_token_flushed) > _FIRST_TOKEN_LATCH_MAX_KEYS:
+            self._first_token_flushed.pop(next(iter(self._first_token_flushed)))
+
+    def _reset_first_token_latch_locked(self, obj: Any) -> None:
+        sid = _frame_session_id(obj)
+        for key in [k for k in self._first_token_flushed if k[0] == sid]:
+            self._first_token_flushed.pop(key, None)
+
+    @staticmethod
+    def _resolve_async_waiter(waiter: asyncio.Future, value: bool) -> None:
+        if not waiter.done():
+            waiter.set_result(value)
+
+    def _resolve_waiter(self, waiter: concurrent.futures.Future | asyncio.Future | None, value: bool) -> None:
+        if waiter is None:
+            return
+        if isinstance(waiter, concurrent.futures.Future):
+            if not waiter.done():
+                waiter.set_result(value)
+            return
+        if self._on_loop():
+            if not waiter.done():
+                waiter.set_result(value)
+            return
+        with contextlib.suppress(RuntimeError):
+            self._loop.call_soon_threadsafe(self._resolve_async_waiter, waiter, value)
+
+    def _fail_outbound_locked(self) -> None:
+        """Resolve all queued waiters as False when closing or on loop teardown. Caller holds ``_token_lock``."""
+        while self._outbound:
+            _lines, _is_current, _prefix, waiter = self._outbound.popleft()
+            self._resolve_waiter(waiter, False)
+
+    def _enqueue_batch_locked(
+        self,
+        lines: list[str],
+        *,
+        on_loop: bool,
+        is_current: Callable[[], bool] | None = None,
+        unguarded_prefix: int = 0,
+        waiter: concurrent.futures.Future | asyncio.Future | None = None,
+    ) -> bool:
+        """Append one indivisible batch to the single FIFO send queue and schedule the loop drainer.
+        Caller MUST hold ``self._token_lock``."""
+        if self._closed:
+            self._resolve_waiter(waiter, False)
+            return False
+        if not lines:
+            self._resolve_waiter(waiter, True)
+            return True
+        self._outbound.append((lines, is_current, unguarded_prefix, waiter))
+        if not self._drain_scheduled:
+            self._drain_scheduled = True
+            try:
+                if on_loop:
+                    self._loop.call_soon(self._start_drain)
+                else:
+                    self._loop.call_soon_threadsafe(self._start_drain)
+            except RuntimeError:
+                self._drain_scheduled = False
+                self._closed = True
+                self._fail_outbound_locked()
+                return False
+        return True
+
+    def _start_drain(self) -> None:  # loop thread
+        if self._closed:
+            with self._token_lock:
+                self._drain_scheduled = False
+                self._fail_outbound_locked()
+            return
+        if self._drain_task is None or self._drain_task.done():
+            self._drain_task = self._loop.create_task(self._drain_outbound())
+
+    async def _drain_outbound(self) -> None:  # loop thread
+        in_flight_waiter = None
+        try:
+            while True:
+                with self._token_lock:
+                    if not self._pending_tokens and self._token_flush_handle is not None:
+                        self._token_flush_handle.cancel()
+                        self._token_flush_handle = None
+                    if self._closed or not self._outbound:
+                        if self._closed:
+                            self._fail_outbound_locked()
+                        self._drain_scheduled = False
+                        self._drain_task = None
+                        return
+                    lines, is_current, unguarded_prefix, in_flight_waiter = self._outbound.popleft()
+                await self._safe_send_many(lines, is_current=is_current, unguarded_prefix=unguarded_prefix)
+                ok = not self._closed
+                self._resolve_waiter(in_flight_waiter, ok)
+                in_flight_waiter = None
+                if not ok:
+                    with self._token_lock:
+                        self._fail_outbound_locked()
+                        self._drain_scheduled = False
+                        self._drain_task = None
+                    return
+        finally:
+            if in_flight_waiter is not None:
+                self._resolve_waiter(in_flight_waiter, False)
+            with self._token_lock:
+                if self._closed:
+                    self._fail_outbound_locked()
+                    self._drain_scheduled = False
+                    self._drain_task = None
+                elif not self._outbound:
+                    self._drain_scheduled = False
+                    self._drain_task = None
+                else:
+                    # Cancelled mid-drain while still open: fail closed so no waiter hangs.
+                    self._closed = True
+                    self._fail_outbound_locked()
+                    self._drain_scheduled = False
+                    self._drain_task = None
+
     def write(self, obj: dict) -> bool:
         if self._closed:
             return False
         line = serialize_frame(obj, self._peer, _log)
         on_loop = self._on_loop()
-        # Streamed token: buffer it and arm the flush timer; the worker returns immediately.
-        # call_soon_threadsafe is safe from a worker or the loop.
-        params = obj.get("params") if isinstance(obj, dict) else None
-        if isinstance(params, dict) and params.get("type") in STREAMING_EVENT_TYPES:
+        latch_key = _streaming_latch_key(obj)
+        if latch_key is not None:
+            arm_timer = False
             with self._token_lock:
+                if self._closed:
+                    return False
                 self._pending_tokens.append(line)
+                if latch_key not in self._first_token_flushed:
+                    self._mark_first_token_flushed_locked(latch_key)
+                    if on_loop and self._token_flush_handle is not None:
+                        self._token_flush_handle.cancel()
+                        self._token_flush_handle = None
+                    self._token_flush_armed = False
+                    batch, self._pending_tokens = self._pending_tokens, []
+                    return self._enqueue_batch_locked(batch, on_loop=on_loop)
                 if not self._token_flush_armed:
                     self._token_flush_armed = True
-                    self._loop.call_soon_threadsafe(self._arm_token_flush)
+                    arm_timer = True
+            if arm_timer:
+                try:
+                    if on_loop:
+                        self._arm_token_flush()
+                    else:
+                        self._loop.call_soon_threadsafe(self._arm_token_flush)
+                except RuntimeError:
+                    self._closed = True
+                    return False
             return not self._closed
-        # Non-streaming frame: append behind any buffered tokens and flush the whole batch NOW so it
-        # can never overtake them. The send is scheduled INSIDE the lock so wire order matches buffer
-        # order even if the coalesce timer fires on the loop at the same moment.
-        from agent.async_utils import safe_schedule_threadsafe
+        # Non-streaming frame: reset ONLY this frame's session latch, append behind any buffered
+        # tokens, and enqueue the whole batch onto the single FIFO outbound queue under _token_lock.
         with self._token_lock:
+            if self._closed:
+                return False
+            self._reset_first_token_latch_locked(obj)
             self._pending_tokens.append(line)
             batch, self._pending_tokens = self._pending_tokens, []
             if on_loop:
-                self._loop.create_task(self._safe_send_many(batch))
-                return True
-            fut = safe_schedule_threadsafe(self._safe_send_many(batch), self._loop)
-            if fut is None:
-                self._closed = True
+                if self._token_flush_handle is not None:
+                    self._token_flush_handle.cancel()
+                    self._token_flush_handle = None
+                self._token_flush_armed = False
+                return self._enqueue_batch_locked(batch, on_loop=True)
+            self._token_flush_armed = False
+            fut: concurrent.futures.Future = concurrent.futures.Future()
+            if not self._enqueue_batch_locked(batch, on_loop=False, waiter=fut):
                 return False
         try:
-            fut.result(timeout=_WS_WRITE_TIMEOUT_S)
-            return not self._closed
+            return bool(fut.result(timeout=_WS_WRITE_TIMEOUT_S)) and not self._closed
         except concurrent.futures.TimeoutError:  # builtin TimeoutError on 3.11+
             # The loop is stalled (GIL-heavy turn, delegation), NOT the socket dead: the send is already
-            # scheduled and flushes once the loop breathes. Latching _closed here permanently silenced
-            # live windows after one slow write; _safe_send_many latches on a real error.
+            # queued in _outbound and flushes once the loop breathes. Latching _closed here permanently
+            # silenced live windows after one slow write; _safe_send_many latches on a real error.
             _log.warning("ws write slow (loop stalled >%ss) peer=%s — frame left in flight", _WS_WRITE_TIMEOUT_S, self._peer)
             return not self._closed
         except Exception as exc:
@@ -273,18 +459,26 @@ class WSTransport:
             return False
 
     def _arm_token_flush(self) -> None:  # loop thread
-        if not self._closed:
-            self._token_flush_handle = self._loop.call_later(_TOKEN_COALESCE_S, self._flush_tokens)
+        if self._closed:
+            return
+        with self._token_lock:
+            if not self._pending_tokens:
+                self._token_flush_armed = False
+                return
+            if self._token_flush_handle is None:
+                self._token_flush_handle = self._loop.call_later(_TOKEN_COALESCE_S, self._flush_tokens)
 
     def _flush_tokens(self) -> None:
-        """Timer callback (loop thread): send buffered tokens as one batch, scheduled under the lock so
-        wire order is fixed relative to a concurrent ``write``."""
+        """Timer callback (loop thread): move buffered tokens into the single FIFO outbound queue
+        under ``_token_lock`` so wire order is strictly preserved relative to concurrent writers."""
         with self._token_lock:
-            self._token_flush_handle = None
+            if self._token_flush_handle is not None:
+                self._token_flush_handle.cancel()
+                self._token_flush_handle = None
             self._token_flush_armed = False
             batch, self._pending_tokens = self._pending_tokens, []
             if batch and not self._closed:
-                self._loop.create_task(self._safe_send_many(batch))
+                self._enqueue_batch_locked(batch, on_loop=True)
 
     @property
     def closed(self) -> bool:
@@ -296,30 +490,58 @@ class WSTransport:
         return self._ws
 
     async def write_async(self, obj: dict) -> bool:
-        """Send from the owning loop; awaits until the frame is on the wire. Buffered tokens are flushed
-        ahead of it in the SAME batch so nothing slips between."""
+        """Send from the owning loop; awaits until the frame is on the wire. Goes through the same
+        FIFO outbound queue as streaming flushes so a completion/reply can never overtake delta #1."""
         if self._closed:
             return False
+        line = serialize_frame(obj, self._peer, _log)
+        waiter = self._loop.create_future()
         with self._token_lock:
+            if self._closed:
+                return False
+            if _streaming_latch_key(obj) is None:
+                self._reset_first_token_latch_locked(obj)
+            if self._token_flush_handle is not None:
+                self._token_flush_handle.cancel()
+                self._token_flush_handle = None
+            self._token_flush_armed = False
             batch, self._pending_tokens = self._pending_tokens, []
-            batch.append(serialize_frame(obj, self._peer, _log))
-        await self._safe_send_many(batch)
-        return not self._closed
+            batch.append(line)
+            if not self._enqueue_batch_locked(batch, on_loop=True, waiter=waiter):
+                return False
+        return bool(await waiter) and not self._closed
 
     async def write_many_async(self, frames: list[dict]) -> bool:
         """``write_async`` for an ordered batch: buffered tokens, then *frames*, in one send batch."""
         return await self.write_many_if_current_async(frames, None)
 
     async def write_many_if_current_async(self, frames: list[dict], is_current: Callable[[], bool] | None) -> bool:
-        """Recheck the batch's owner at each send without gating other producers' buffered tokens."""
+        """Recheck the batch's owner at each send without gating other producers' buffered tokens.
+        Enqueued onto the single FIFO outbound queue so wire order is strictly preserved."""
         if self._closed:
             return False
+        serialized = [serialize_frame(frame, self._peer, _log) for frame in frames]
+        waiter = self._loop.create_future()
         with self._token_lock:
+            if self._closed:
+                return False
+            for frame in frames:
+                if _streaming_latch_key(frame) is None:
+                    self._reset_first_token_latch_locked(frame)
+            if self._token_flush_handle is not None:
+                self._token_flush_handle.cancel()
+                self._token_flush_handle = None
+            self._token_flush_armed = False
             batch, self._pending_tokens = self._pending_tokens, []
             unguarded_prefix = len(batch)
-            batch.extend(serialize_frame(frame, self._peer, _log) for frame in frames)
-        await self._safe_send_many(batch, is_current=is_current, unguarded_prefix=unguarded_prefix)
-        return not self._closed
+            batch.extend(serialized)
+            if not batch:
+                return not self._closed
+            if not self._enqueue_batch_locked(
+                batch, on_loop=True, is_current=is_current, unguarded_prefix=unguarded_prefix, waiter=waiter,
+            ):
+                return False
+        return bool(await waiter) and not self._closed
 
     async def _safe_send_many(self, lines: list[str], *, is_current: Callable[[], bool] | None = None,
                               unguarded_prefix: int = 0) -> None:
@@ -357,15 +579,21 @@ class WSTransport:
 
     def close(self) -> None:  # loop thread (handle_ws finally), so the TimerHandle is safe
         self._closed = True
-        if self._token_flush_handle is not None:
-            self._token_flush_handle.cancel()
-            self._token_flush_handle = None
+        with self._token_lock:
+            if self._token_flush_handle is not None:
+                self._token_flush_handle.cancel()
+                self._token_flush_handle = None
+            self._token_flush_armed = False
+            self._pending_tokens.clear()
+            self._fail_outbound_locked()
 
     def abort(self) -> None:
         """Close from any thread and drop the socket with 1011 so the client reconnects and replays
         (fanout overflow). One-shot: N mirrored sessions overflowing on this socket schedule one close."""
         self._closed = True
         with self._token_lock:
+            self._pending_tokens.clear()
+            self._fail_outbound_locked()
             if self._abort_requested:
                 return
             self._abort_requested = True

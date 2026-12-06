@@ -21,7 +21,11 @@ an adapter rebuild.
 from __future__ import annotations
 
 import asyncio
+import datetime
+import hashlib
+import json
 import logging
+import math
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -39,6 +43,48 @@ _PROFILE_SIGNATURE_FILES = (".env",)  # config.yaml: the config backend's versio
 # read it can end in has no timeout of its own — on Windows the named pipe stalls there until
 # its peer answers — so the await needs one. A healthy identify answers in milliseconds.
 _OWN_GATEWAY_PROBE_TIMEOUT_SECS = 5.0
+# Max secondary profiles reconciled concurrently in ``_apply_profile_diff``.
+_PROFILE_RECONCILE_CONCURRENCY = 4
+# Non-adapter-edit shortcut applies ONLY to file-watcher rescans (never plugin-loaded,
+# reconnect-settled, control-socket, or explicit platform reconciles).
+_WATCHER_RECONCILE_REASONS = frozenset({"watcher"})
+# ``display.*`` keys snapshotted onto the runner/adapters in ``_snapshot_profile_busy_modes``
+# and ``_configure_profile_adapter``: edits to these MUST trigger profile reconciliation.
+_ADAPTER_DISPLAY_KEYS = frozenset({
+    "busy_input_mode",
+    "busy_text_mode",
+    "busy_text_debounce_seconds",
+    "busy_text_hard_cap_seconds",
+})
+# Verified purely non-adapter top-level ``config.yaml`` sections (never read by gateway
+# adapter construction, routing, hooks, plugins, or busy-mode snapshots). ``display`` is
+# filtered separately above so ``display.busy_*`` changes are always included; any key outside
+# this allowlist (``platforms``, ``gateway``, ``hooks``, ``plugins``, ``voice``, ``tts``,
+# ``stt``, ``delivery``, ``bot_mode``, ``relay``, ``secret_sources``, ``human_delay``, or any
+# unknown key) is treated as adapter-relevant (fail-safe).
+_NON_ADAPTER_CONFIG_KEYS = frozenset({
+    "model", "models", "model_catalog", "model_overrides", "providers", "custom_providers",
+    "fallback_model", "fallback_models", "lsp", "auxiliary", "mcp_servers",
+    "database", "memory", "skills", "terminal", "compression", "delegation",
+    "honcho", "onboarding", "ui", "skin", "theme", "privacy", "telemetry",
+    "observability", "analytics", "checkpoints", "i18n", "locale", "language",
+    "billing", "usage", "budget", "cost", "limits", "fast_mode", "reasoning",
+    "thinking", "context", "file_safety", "prompt_cache", "review", "background_review",
+})
+# ``.env`` variables strictly belonging to LLM/tool providers (never platform adapters or gateway).
+# Every other ``.env`` key (platform tokens, custom plugin tokens, gateway flags) triggers adapter reconcile.
+_NON_ADAPTER_ENV_KEYS = frozenset({
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
+    "GOOGLE_API_KEY", "XAI_API_KEY", "DEEPSEEK_API_KEY", "MISTRAL_API_KEY",
+    "GROQ_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY", "PERPLEXITY_API_KEY",
+    "COHERE_API_KEY", "ZAI_API_KEY", "GLM_API_KEY", "MINIMAX_API_KEY",
+    "MOONSHOT_API_KEY", "KIMI_API_KEY", "DASHSCOPE_API_KEY", "HF_TOKEN",
+    "HUGGINGFACE_TOKEN", "FIRECRAWL_API_KEY", "EXA_API_KEY", "TAVILY_API_KEY",
+    "BRAVE_API_KEY", "SERPER_API_KEY", "BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID",
+    "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "OPENROUTER_BASE_URL",
+    "HERMES_MODEL", "HERMES_INFERENCE_MODEL", "HERMES_INFERENCE_PROVIDER",
+    "HERMES_PROVIDER", "HERMES_MAX_ITERATIONS", "HERMES_LOG_LEVEL",
+})
 
 
 def _stat_signature(path: Path) -> Optional[tuple]:
@@ -46,6 +92,102 @@ def _stat_signature(path: Path) -> Optional[tuple]:
         return file_cache_version(path, always_digest=True)  # stored, compared on a later tick
     except OSError:
         return None
+
+
+def _canonicalize_fingerprint_value(value: Any) -> Any:
+    """Convert parsed YAML/env values into a JSON-serializable, deterministically sorted form
+    that handles mixed numeric/string dict keys safely and fails on unrepresentable objects."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return [type(value).__name__, value]
+    if isinstance(value, float):
+        return ["float", value if math.isfinite(value) else str(value)]
+    if isinstance(value, (datetime.datetime, datetime.date)):
+        return [type(value).__name__, value.isoformat()]
+    if isinstance(value, (bytes, bytearray)):
+        return ["bytes", value.hex()]
+    if isinstance(value, dict):
+        items = [
+            [type(k).__name__, str(k), _canonicalize_fingerprint_value(v)]
+            for k, v in value.items()
+        ]
+        items.sort(key=lambda item: (item[0], item[1]))
+        return ["dict", items]
+    if isinstance(value, (list, tuple)):
+        return [type(value).__name__, [_canonicalize_fingerprint_value(v) for v in value]]
+    if isinstance(value, (set, frozenset)):
+        canon = [_canonicalize_fingerprint_value(v) for v in value]
+        canon.sort(key=lambda item: json.dumps(item, allow_nan=False, separators=(",", ":")))
+        return ["set", canon]
+    raise TypeError(f"unrepresentable fingerprint value: {type(value).__name__}")
+
+
+def _extract_adapter_config(raw: dict[Any, Any]) -> dict[Any, Any]:
+    adapter_cfg: dict[Any, Any] = {}
+    for k, v in raw.items():
+        if k == "display":
+            if isinstance(v, dict):
+                adapter_display = {dk: dv for dk, dv in v.items() if dk in _ADAPTER_DISPLAY_KEYS}
+                if adapter_display:
+                    adapter_cfg["display"] = adapter_display
+            elif v is not None:
+                adapter_cfg["display"] = v
+        elif k not in _NON_ADAPTER_CONFIG_KEYS:
+            adapter_cfg[k] = v
+    return adapter_cfg
+
+
+def profile_adapter_fingerprint(home: Path) -> Optional[str]:
+    """Digest of adapter-relevant sections of ``home``'s ``config.yaml`` and ``.env``, excluding
+    verified purely non-adapter keys (``model``, ``lsp``, ``auxiliary``, ``mcp_servers``,
+    ``database``, non-busy ``display`` keys, LLM API keys, etc.).
+
+    Returns ``None`` when ``config.yaml`` is unreadable/malformed, contains unrepresentable
+    values, or uses a non-file config backend, so callers fall through to full adapter
+    reconciliation (fail-safe). Blocking: run off-loop."""
+    from agent.secret_scope import load_env_file
+    from hermes_cli.config_backend import config_exists, read_config_doc, supports_file_tooling
+
+    if not supports_file_tooling():
+        return None
+    home = Path(home)
+    cfg_path = home / "config.yaml"
+    adapter_cfg: dict[Any, Any] = {}
+    if config_exists(cfg_path):
+        try:
+            raw = read_config_doc(cfg_path)
+        except Exception:
+            return None
+        if raw is None:
+            raw = {}
+        if not isinstance(raw, dict):
+            return None
+        adapter_cfg = _extract_adapter_config(raw)
+    adapter_env: dict[str, str] = {}
+    env_path = home / ".env"
+    if env_path.exists():
+        try:
+            env_map = load_env_file(env_path)
+        except Exception:
+            return None
+        adapter_env = {k: v for k, v in env_map.items() if k not in _NON_ADAPTER_ENV_KEYS}
+    try:
+        canonical = _canonicalize_fingerprint_value({"config": adapter_cfg, "env": adapter_env})
+        encoded = json.dumps(canonical, allow_nan=False, separators=(",", ":"))
+    except Exception:
+        return None
+    return hashlib.sha256(encoded.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+
+
+def _profile_scan_snapshot(home: Path) -> tuple[tuple, Optional[str]]:
+    """Capture ``(serve_signature, adapter_fingerprint)`` from one consistent pre-connect snapshot.
+    If ``config.yaml`` or ``.env`` changes between reads, returns ``(sig_before, None)`` so a
+    post-edit fingerprint is never recorded alongside a pre-edit signature."""
+    sig_before = profile_serve_signature(home)
+    fp = profile_adapter_fingerprint(home)
+    if fp is None:
+        return sig_before, None
+    sig_after = profile_serve_signature(home)
+    return (sig_before, fp) if sig_after == sig_before else (sig_before, None)
 
 
 def profile_serve_signature(home: Path) -> tuple:
@@ -68,14 +210,20 @@ def profile_serve_signature(home: Path) -> tuple:
 
 async def record_served_profiles_off_loop(runner, active: str, profile_homes) -> None:
     """``runner._record_served_profiles`` with any missing signature hashed in a worker first, so
-    ``_note_served_profiles``'s refill (the launch profile at startup) reads no file on the loop."""
+    ``_note_served_profiles``'s refill (the launch profile at startup) reads no file on the loop.
+
+    Never backfills ``_served_profile_adapter_fingerprints`` post-connect: a credential edit
+    landing during startup must trigger a full reconcile rather than matching a post-connect hash."""
     profile_homes = list(profile_homes)
     sigs = getattr(runner, "_served_profile_signatures", None)
     sigs = sigs if isinstance(sigs, dict) else {}
-    missing = [(str(name), Path(home)) for name, home in profile_homes if not sigs.get(str(name))]
-    if missing:
-        fresh = await asyncio.to_thread(lambda: {name: profile_serve_signature(home) for name, home in missing})
-        runner._served_profile_signatures = {**sigs, **fresh}
+    missing_sigs = [(str(name), Path(home)) for name, home in profile_homes if not sigs.get(str(name))]
+    if missing_sigs:
+        fresh_sigs = await asyncio.to_thread(
+            lambda: {name: profile_serve_signature(home) for name, home in missing_sigs}
+        )
+        if fresh_sigs:
+            runner._served_profile_signatures = {**sigs, **fresh_sigs}
     runner._record_served_profiles(active, profile_homes)
 
 
@@ -105,6 +253,20 @@ def _added_profile_candidate() -> Optional[Path]:
     return launch
 
 
+async def _gather_profile_tasks(coros) -> list:
+    """Run per-profile tasks concurrently; on cancellation or any fatal BaseException, cancel and
+    drain every sibling task before returning so the reconcile lock is never released with live tasks."""
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 def _added_profile_blocker(launch: Path) -> Optional[str]:
     """Why a single-profile boot must not start multiplexing now that a second profile exists: the
     ``gateway.auto_multiplex_migration: false`` opt-out on the default profile, else boot's preflight."""
@@ -121,6 +283,7 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
 
     _served_profile_homes: Optional[dict[str, Path]] = None
     _served_profile_signatures: Optional[dict[str, tuple]] = None
+    _served_profile_adapter_fingerprints: Optional[dict[str, str]] = None
     _profile_reconcile_lock: Optional[asyncio.Lock] = None
     _profile_own_gateway_warned: Optional[set[str]] = None
     _profile_probe_timeout_warned: Optional[set[str]] = None
@@ -147,6 +310,11 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         sigs = self._served_profile_signatures if isinstance(self._served_profile_signatures, dict) else {}
         self._served_profile_signatures = {name: sigs.get(name) or profile_serve_signature(home)
                                            for name, home in homes.items()}
+        fps = self._served_profile_adapter_fingerprints
+        if isinstance(fps, dict):
+            self._served_profile_adapter_fingerprints = {
+                name: fps[name] for name in homes if name in fps
+            }
 
     # ── watcher ───────────────────────────────────────────────────────────────────────────────────
 
@@ -296,12 +464,171 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
             current, added, removed, changed, reason=reason, live=live, result=result)
         return result
 
+    def _can_batch_secondary_connects(self) -> bool:
+        """True when ``_start_one_profile_adapters`` is the unpatched batch implementation, so we
+        can prepare resource claims deterministically on one shared ``_SecondaryConnectBatch``
+        before connecting non-conflicting adapters in parallel waves."""
+        from gateway.run_adapters import GatewayAdapterLifecycleMixin
+        return (
+            "_start_one_profile_adapters" not in self.__dict__
+            and getattr(type(self), "_start_one_profile_adapters", None)
+            is GatewayAdapterLifecycleMixin._start_one_profile_adapters
+            and callable(getattr(self, "_prepare_one_profile_adapters", None))
+            and callable(getattr(self, "_connect_staged_profile_adapters", None))
+        )
+
+    @staticmethod
+    def _can_skip_non_adapter_change(
+        name: str, live_fp: Optional[str], *, allow_skip: bool, added_set: set[str],
+        changed_set: set[str], cached_configs: dict, unreadable_sigs: dict, adapter_fps: dict[str, str],
+    ) -> bool:
+        prev_fp = adapter_fps.get(name)
+        return (
+            allow_skip
+            and name in changed_set
+            and name not in added_set
+            and name in cached_configs
+            and name not in unreadable_sigs
+            and prev_fp is not None
+            and live_fp is not None
+            and live_fp == prev_fp
+        )
+
+    async def _scan_reconcile_targets(
+        self, targets: list[str], current: dict[str, Path], *, allow_skip: bool,
+        added_set: set[str], changed_set: set[str], cached_configs: dict,
+        unreadable_sigs: dict, adapter_fps: dict[str, str],
+    ) -> list[tuple]:
+        sem = asyncio.Semaphore(_PROFILE_RECONCILE_CONCURRENCY)
+
+        async def _scan_one(name: str) -> tuple:
+            home = current[name]
+            async with sem:
+                try:
+                    scan_sig, live_fp = await asyncio.to_thread(_profile_scan_snapshot, home)
+                except (Exception, ConfigBackendUnavailable) as exc:
+                    logger.error("[MULTIPLEX] Failed to scan config for profile '%s'", name, exc_info=True)
+                    return (name, "transient_error", None, None, 0, exc)
+                if self._can_skip_non_adapter_change(
+                    name, live_fp, allow_skip=allow_skip, added_set=added_set, changed_set=changed_set,
+                    cached_configs=cached_configs, unreadable_sigs=unreadable_sigs, adapter_fps=adapter_fps,
+                ):
+                    return (name, "skipped_non_adapter", scan_sig, live_fp, 0, None)
+                return (name, "ready", scan_sig, live_fp, 0, None)
+
+        return await _gather_profile_tasks(_scan_one(name) for name in targets)
+
+    async def _reconcile_targets_batched(
+        self, targets: list[str], current: dict[str, Path], claimed: dict[tuple, str], *,
+        allow_skip: bool, added_set: set[str], changed_set: set[str], cached_configs: dict,
+        unreadable_sigs: dict, adapter_fps: dict[str, str],
+    ) -> list[tuple]:
+        """Scan pre-connect snapshots off-loop, prepare claims in deterministic profile order on
+        ONE shared ``_SecondaryConnectBatch``, then connect conflict-free adapter waves in parallel."""
+        from gateway.run import MultiplexConfigError
+        from gateway.run_adapters_recovery import _SecondaryConnectBatch
+        from gateway.run_platform_reconcile import PlatformConfigUnreadable
+
+        scanned = await self._scan_reconcile_targets(
+            targets, current, allow_skip=allow_skip, added_set=added_set, changed_set=changed_set,
+            cached_configs=cached_configs, unreadable_sigs=unreadable_sigs, adapter_fps=adapter_fps,
+        )
+        batch = _SecondaryConnectBatch()
+        prepared_entries: dict[str, tuple[tuple, Optional[str]]] = {}
+        final_outcomes: dict[str, tuple] = {}
+        try:
+            for name, status, scan_sig, live_fp, connected, exc in scanned:
+                if status != "ready":
+                    final_outcomes[name] = (name, status, scan_sig, live_fp, connected, exc)
+                    continue
+                if name in changed_set:
+                    self._drop_stale_platform_verdicts(name)
+                try:
+                    await self._prepare_one_profile_adapters(name, current[name], claimed, batch)
+                except MultiplexConfigError as err:
+                    final_outcomes[name] = (name, "config_error", scan_sig, live_fp, 0, err)
+                except PlatformConfigUnreadable as err:
+                    final_outcomes[name] = (name, "unreadable", scan_sig, live_fp, 0, err)
+                except (Exception, ConfigBackendUnavailable) as err:
+                    logger.error("[MULTIPLEX] Failed to prepare adapters for profile '%s'", name, exc_info=True)
+                    final_outcomes[name] = (name, "transient_error", scan_sig, live_fp, 0, err)
+                else:
+                    prepared_entries[name] = (scan_sig, live_fp)
+        except BaseException:
+            batch.rollback(self._release_secondary_claims)
+            raise
+
+        batch_items = [*batch.staged, *batch.deferred]
+        connect_transient_failed: set[str] = set()
+        if batch.has_work():
+            try:
+                await self._connect_staged_profile_adapters(batch, claimed, connect_transient_failed)
+            except ConfigBackendUnavailable as err:
+                batch.rollback(self._release_secondary_claims)
+                logger.error("[MULTIPLEX] Config backend unavailable during adapter connect: %s", err)
+                for item in batch_items:
+                    live_ad = (getattr(self, "_profile_adapters", None) or {}).get(item.profile_name, {}).get(item.platform)
+                    if live_ad is not item.adapter:
+                        connect_transient_failed.add(item.profile_name)
+            except BaseException:
+                batch.rollback(self._release_secondary_claims)
+                raise
+
+        for name, (scan_sig, live_fp) in prepared_entries.items():
+            if name in connect_transient_failed:
+                final_outcomes[name] = (name, "transient_error", scan_sig, live_fp, 0, None)
+                continue
+            live_map = (getattr(self, "_profile_adapters", None) or {}).get(name) or {}
+            connected = sum(
+                1 for item in batch_items
+                if item.profile_name == name and live_map.get(item.platform) is item.adapter
+            )
+            final_outcomes[name] = (name, "ok", scan_sig, live_fp, connected, None)
+        return [final_outcomes[name] for name in targets]
+
+    async def _reconcile_targets_direct(
+        self, targets: list[str], current: dict[str, Path], claimed: dict[tuple, str], *,
+        allow_skip: bool, added_set: set[str], changed_set: set[str], cached_configs: dict,
+        unreadable_sigs: dict, adapter_fps: dict[str, str],
+    ) -> list[tuple]:
+        """Fallback path when ``_start_one_profile_adapters`` is overridden (e.g. unit-test seams)."""
+        from gateway.run import MultiplexConfigError
+        from gateway.run_platform_reconcile import PlatformConfigUnreadable
+
+        sem = asyncio.Semaphore(_PROFILE_RECONCILE_CONCURRENCY)
+
+        async def _reconcile_one(name: str) -> tuple:
+            home = current[name]
+            async with sem:
+                try:
+                    scan_signature, live_fp = await asyncio.to_thread(_profile_scan_snapshot, home)
+                except (Exception, ConfigBackendUnavailable) as exc:
+                    logger.error("[MULTIPLEX] Failed to scan config for profile '%s'", name, exc_info=True)
+                    return (name, "transient_error", None, None, 0, exc)
+                if self._can_skip_non_adapter_change(
+                    name, live_fp, allow_skip=allow_skip, added_set=added_set, changed_set=changed_set,
+                    cached_configs=cached_configs, unreadable_sigs=unreadable_sigs, adapter_fps=adapter_fps,
+                ):
+                    return (name, "skipped_non_adapter", scan_signature, live_fp, 0, None)
+                if name in changed_set:
+                    self._drop_stale_platform_verdicts(name)
+                try:
+                    connected = await self._start_one_profile_adapters(name, home, claimed)
+                except MultiplexConfigError as exc:
+                    return (name, "config_error", scan_signature, live_fp, 0, exc)
+                except PlatformConfigUnreadable as exc:
+                    return (name, "unreadable", scan_signature, live_fp, 0, exc)
+                except (Exception, ConfigBackendUnavailable) as exc:
+                    logger.error("[MULTIPLEX] Failed to start adapters for profile '%s'", name, exc_info=True)
+                    return (name, "transient_error", scan_signature, live_fp, 0, exc)
+                return (name, "ok", scan_signature, live_fp, connected, None)
+
+        return await _gather_profile_tasks(_reconcile_one(name) for name in targets)
+
     async def _apply_profile_diff(self, current, added, removed, changed, *, reason,
                                   live=None, result=None) -> tuple:
         """``(result, {profile: platform receipt})``: the one apply every named-profile path goes
         through; each served profile it applied records its receipt in the PlatformChangeLedger."""
-        from gateway.run import MultiplexConfigError
-        from gateway.run_platform_reconcile import PlatformConfigUnreadable
         from gateway.run_runtime import park_profile, unpark_profile
         active = getattr(self, "_primary_profile_name", None) or "default"
         result = dict(result or {"added": [], "removed": [], "rescanned": [], "parked": [], "reason": reason})
@@ -327,46 +654,75 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         claimed = self._live_resource_claims(active)
         transient_failed = set()
         config_parked = set()
-        for name in added + changed:
-            # Only acknowledge the configuration observed before connecting;
-            # a setup save during an awaited handshake needs another scan.
-            # Off the loop for the same reason as the watcher's signatures above.
-            scan_signature = await asyncio.to_thread(profile_serve_signature, current[name])
-            if name in changed:
-                self._drop_stale_platform_verdicts(name)
-            try:
-                connected = await self._start_one_profile_adapters(name, current[name], claimed)
-            except MultiplexConfigError as exc:
-                # Runtime config refusal is a real park, not an adapter-less served profile:
-                # withdraw the authority/tickets, release the reservation and publish the
-                # terminal parked verdict.  A control-socket rescan can explicitly retry it.
-                logger.error("[MULTIPLEX] Profile '%s' not served: %s", name, exc)
-                home = current.pop(name)
-                await self._unserve_profile(name, home)
-                park_profile(self, name, str(exc))
-                result["parked"].append(name)
-                config_parked.add(name)
-                continue
-            except PlatformConfigUnreadable as exc:
-                # Its adapters and cached config stay as they are; the signature stays unacknowledged.
-                self._note_unreadable_platform_config(name, scan_signature, exc)
-                result.setdefault("unreadable", {})[name] = str(exc)
-                continue
-            except Exception:
-                logger.error("[MULTIPLEX] Failed to start adapters for profile '%s'", name, exc_info=True)
-                connected = 0
-                # A transient failure is not the deliberate park above: leave the signature
-                # unacknowledged so the next reconcile retries the connect.
-                transient_failed.add(name)
+        targets = list(added) + list(changed)
+        if targets:
+            added_set = set(added)
+            changed_set = set(changed)
+            cached_configs = getattr(self, "_profile_configs", None)
+            cached_configs = cached_configs if isinstance(cached_configs, dict) else {}
+            raw_fps = getattr(self, "_served_profile_adapter_fingerprints", None)
+            adapter_fps: dict[str, str]
+            if isinstance(raw_fps, dict):
+                adapter_fps = raw_fps
             else:
-                sigs[name] = scan_signature
-                (getattr(self, "_unreadable_signatures", None) or {}).pop(name, None)
-            if name in added:
-                logger.info("[MULTIPLEX] Now serving profile '%s' (%s adapter(s) connected; %s)", name, connected, reason)
-                result["added"].append(name)
-            else:
-                logger.info("[MULTIPLEX] Re-scanned profile '%s' after config/.env change (%s adapter(s) connected)", name, connected)
-                result["rescanned"].append(name)
+                adapter_fps = self._served_profile_adapter_fingerprints = {}
+            unreadable_sigs = getattr(self, "_unreadable_signatures", None) or {}
+            allow_skip = reason in _WATCHER_RECONCILE_REASONS
+            reconcile_fn = (
+                self._reconcile_targets_batched if self._can_batch_secondary_connects()
+                else self._reconcile_targets_direct
+            )
+            outcomes = await reconcile_fn(
+                targets, current, claimed, allow_skip=allow_skip, added_set=added_set,
+                changed_set=changed_set, cached_configs=cached_configs,
+                unreadable_sigs=unreadable_sigs, adapter_fps=adapter_fps,
+            )
+            for name, status, scan_signature, live_fp, connected, exc in outcomes:
+                if status == "skipped_non_adapter":
+                    sigs[name] = scan_signature
+                    if live_fp is not None:
+                        adapter_fps[name] = live_fp
+                    logger.debug(
+                        "[MULTIPLEX] Profile '%s' non-adapter config/.env change acknowledged without adapter rebuild",
+                        name,
+                    )
+                    continue
+                if status == "config_error":
+                    # Runtime config refusal is a real park, not an adapter-less served profile:
+                    # withdraw the authority/tickets, release the reservation and publish the
+                    # terminal parked verdict.  A control-socket rescan can explicitly retry it.
+                    logger.error("[MULTIPLEX] Profile '%s' not served: %s", name, exc)
+                    home = current.pop(name)
+                    await self._unserve_profile(name, home)
+                    sigs.pop(name, None)
+                    adapter_fps.pop(name, None)
+                    park_profile(self, name, str(exc))
+                    result["parked"].append(name)
+                    config_parked.add(name)
+                    continue
+                if status == "unreadable":
+                    # Its adapters and cached config stay as they are; the signature stays unacknowledged.
+                    self._note_unreadable_platform_config(name, scan_signature, exc)
+                    result.setdefault("unreadable", {})[name] = str(exc)
+                    continue
+                if status == "transient_error":
+                    # A transient failure is not the deliberate park above: leave the signature
+                    # unacknowledged so the next reconcile retries the connect.
+                    transient_failed.add(name)
+                    adapter_fps.pop(name, None)
+                else:
+                    sigs[name] = scan_signature
+                    if live_fp is not None:
+                        adapter_fps[name] = live_fp
+                    else:
+                        adapter_fps.pop(name, None)
+                    (getattr(self, "_unreadable_signatures", None) or {}).pop(name, None)
+                if name in added_set:
+                    logger.info("[MULTIPLEX] Now serving profile '%s' (%s adapter(s) connected; %s)", name, connected, reason)
+                    result["added"].append(name)
+                else:
+                    logger.info("[MULTIPLEX] Re-scanned profile '%s' after config/.env change (%s adapter(s) connected)", name, connected)
+                    result["rescanned"].append(name)
         if config_parked:
             added = [name for name in added if name not in config_parked]
         self._served_profile_signatures = sigs
@@ -383,6 +739,9 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
         for name in transient_failed:
             if isinstance(self._served_profile_signatures, dict):
                 self._served_profile_signatures.pop(name, None)
+            fps_map = getattr(self, "_served_profile_adapter_fingerprints", None)
+            if isinstance(fps_map, dict):
+                fps_map.pop(name, None)
             # A cached config with no live adapters is owed a home-channel notice nothing can
             # deliver, and the planned-restart marker then never clears.
             configs = getattr(self, "_profile_configs", None)
@@ -600,6 +959,9 @@ class GatewayProfileReconcileMixin(GatewayPlatformReconcileMixin):
                 self._served_profile_homes.pop(name, None)
             if isinstance(self._served_profile_signatures, dict):
                 self._served_profile_signatures.pop(name, None)
+            fps_map = getattr(self, "_served_profile_adapter_fingerprints", None)
+            if isinstance(fps_map, dict):
+                fps_map.pop(name, None)
             from gateway.session import _session_key_namespace
             prefix = _session_key_namespace(name) + ":"
             cache = getattr(self, "_agent_cache", None)

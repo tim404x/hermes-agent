@@ -7,10 +7,12 @@ its own probe in agent/prompt_builder). Toggle: ``agent.environment_probe`` in c
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import subprocess
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -89,7 +91,7 @@ def _py_out(binary: str, *args: str) -> Optional[str]:
 def _python_version_of(binary: str) -> Optional[str]:
     """Return a short version string like ``3.12.4`` for ``binary``, or None."""
     code = "import sys; print('.'.join(map(str, sys.version_info[:3])))"
-    return _py_out(binary, "-c", code) or None
+    return _py_out(binary, "-S", "-c", code) or None
 
 
 def _has_pip_module(binary: str) -> bool:
@@ -102,16 +104,64 @@ def _detect_pep668(binary: str) -> bool:
     marker next to the stdlib, as Debian/Ubuntu ship)."""
     code = ("import os; print('yes' if os.path.exists(os.path.join("
             "os.path.dirname(os.__file__), 'EXTERNALLY-MANAGED')) else 'no')")
-    return (_py_out(binary, "-c", code) or "").strip() == "yes"
+    return (_py_out(binary, "-S", "-c", code) or "").strip() == "yes"
 
 
 def _pip_python_version() -> Optional[str]:
-    """If ``pip`` is on PATH, the Python version it's bound to — the trailing
+    """If ``pip`` is on PATH and executes cleanly, the Python version it's bound to — the trailing
     ``(python X.Y)`` of ``pip --version`` (e.g. ``"3.12"``), else None."""
     out = _py_out("pip", "--version") or ""
     if "(python " in out and out.endswith(")"):
         return out.rsplit("(python ", 1)[1][:-1].strip()
     return None
+
+
+def _probe_python3_bundle() -> tuple[Optional[str], bool, bool]:
+    """Probe python3 version, working ``pip`` execution (equivalent to ``python3 -m pip --version``),
+    and PEP 668 in ONE subprocess so broken/partial pip packages are never misreported as usable."""
+    if not shutil.which("python3"):
+        return None, False, False
+    code = (
+        "import contextlib, io, os, runpy, sys\n"
+        "v = '.'.join(map(str, sys.version_info[:3]))\n"
+        "e = '1' if os.path.exists(os.path.join(os.path.dirname(os.__file__), 'EXTERNALLY-MANAGED')) else '0'\n"
+        "p = '0'\n"
+        "buf = io.StringIO()\n"
+        "sys.argv = ['pip', '--version']\n"
+        "try:\n"
+        "    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):\n"
+        "        runpy.run_module('pip', run_name='__main__', alter_sys=True)\n"
+        "    p = '1' if buf.getvalue().strip() else '0'\n"
+        "except SystemExit as exc:\n"
+        "    p = '1' if exc.code in (0, None) and buf.getvalue().strip() else '0'\n"
+        "except BaseException:\n"
+        "    p = '0'\n"
+        "print('__ENV_PROBE__', v, p, e)\n"
+    )
+    out = _py_out("python3", "-c", code)
+    if not out:
+        return None, False, False
+    for line in reversed(out.splitlines()):
+        if line.startswith("__ENV_PROBE__ "):
+            parts = line.split()
+            if len(parts) == 4:
+                return parts[1], parts[2] == "1", parts[3] == "1"
+    return None, False, False
+
+
+def _same_executable(path_a: Optional[str], path_b: Optional[str]) -> bool:
+    if not path_a or not path_b:
+        return False
+    try:
+        return os.path.samefile(path_a, path_b)
+    except OSError:
+        return False
+
+
+_DEFAULT_PYTHON_VERSION_OF = _python_version_of
+_DEFAULT_HAS_PIP_MODULE = _has_pip_module
+_DEFAULT_DETECT_PEP668 = _detect_pep668
+_DEFAULT_PIP_PYTHON_VERSION = _pip_python_version
 
 
 def _resolve_terminal_backend() -> str:
@@ -125,14 +175,36 @@ def _resolve_terminal_backend() -> str:
         return "local"
 
 
+def _is_remote_backend(backend: str) -> bool:
+    return backend in _REMOTE_BACKENDS or _plugin_backend_is_remote(backend)
+
+
 def _build_probe_line() -> str:
     """Build the one-liner; "" when nothing notable is detected — the goal is to
     save the model from an avoidable wall, not narrate a healthy environment."""
-    py3_ver = _python_version_of("python3")
-    py_ver = _python_version_of("python")  # for systems with a `python` alias
-    py3_has_pip = _has_pip_module("python3") if py3_ver else False
-    pip_bound_to = _pip_python_version()
-    py3_pep668 = _detect_pep668("python3") if py3_ver else False
+    unpatched = (
+        _python_version_of is _DEFAULT_PYTHON_VERSION_OF
+        and _has_pip_module is _DEFAULT_HAS_PIP_MODULE
+        and _detect_pep668 is _DEFAULT_DETECT_PEP668
+        and _pip_python_version is _DEFAULT_PIP_PYTHON_VERSION
+    )
+    if unpatched:
+        py3_path = shutil.which("python3")
+        py_path = shutil.which("python")
+        same_py = _same_executable(py3_path, py_path)
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="env-probe-sub") as pool:
+            f_py3 = pool.submit(_probe_python3_bundle)
+            f_pip = pool.submit(_pip_python_version)
+            f_py = None if (same_py or not py_path) else pool.submit(_python_version_of, "python")
+            py3_ver, py3_has_pip, py3_pep668 = f_py3.result()
+            pip_bound_to = f_pip.result()
+            py_ver = py3_ver if same_py else (f_py.result() if f_py is not None else None)
+    else:
+        py3_ver = _python_version_of("python3")
+        py_ver = _python_version_of("python")  # for systems with a `python` alias
+        py3_has_pip = _has_pip_module("python3") if py3_ver else False
+        pip_bound_to = _pip_python_version()
+        py3_pep668 = _detect_pep668("python3") if py3_ver else False
     # Bare which() is correct here (unlike Hermes's own uv call sites): this reports
     # the environment *the model will see* in the terminal tool, whose PATH includes
     # the Hermes-managed $HERMES_HOME/bin via local.py.
@@ -228,8 +300,10 @@ def _ensure_probe_started() -> None:
 
 def warm_environment_probe_async() -> None:
     """Start the probe in the background so the first system-prompt build doesn't
-    pay the ~0.5s of subprocess calls on the time-to-first-token path. Idempotent;
-    ``get_environment_probe_line`` waits (bounded) on the same worker."""
+    pay subprocess latency on the time-to-first-token path. Idempotent; skipped on
+    remote backends; ``get_environment_probe_line`` waits (bounded) on the same worker."""
+    if _is_remote_backend(_resolve_terminal_backend()):
+        return
     _ensure_probe_started()
 
 

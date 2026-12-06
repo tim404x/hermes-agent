@@ -36,6 +36,11 @@ from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, CorruptSto
 _CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0
 # Longest a settled turn's adapter may hold its adopted crash marker before the follower is claimed.
 _MARKER_RELEASE_WAIT_S = 60.0
+# Streaming deltas do not mutate durable handle, pending rows, or transcript history during attach().
+_ATTACH_BENIGN_EVENTS = frozenset({'message.delta', 'reasoning.delta', 'thinking.delta'})
+# Bounded off-loop attach retries before committing with replay-from-watermark under contention.
+_ATTACH_OFFLOOP_RETRIES = 6
+_ATTACH_OVERFLOW_RETRIES = 4
 # True in the admitting task once ``admit_native``'s shielded ledger write began: a caller cancelled
 # after that may still see the row commit, so it must not release the media the write commits.
 native_write_started = ContextVar('native_write_started', default=False)
@@ -412,42 +417,180 @@ class SessionAuthority:
                 raise AuthorityRefusal('not_found') from None
             raise
 
+    @staticmethod
+    def _read_attach_history_readonly(store, target, prepared):
+        """Read-only display history for *target* using an optional *prepared* lineage snapshot.
+        Never mutates routes, receipts, or live authority state; safe to run off the owner loop."""
+        from gateway import session_local_recovery as _rec
+        read_live, display, truncated = (
+            prepared[1] if prepared is not None and prepared[0] == target
+            else _rec.display_rows(store, target)
+        )
+        live_rows = _rec._live_rows(store, target)
+        live_ids = {r['_row_id'] for r in live_rows}
+        if not read_live <= live_ids:
+            read_live, display, truncated = _rec.display_rows(store, target)
+            live_rows = _rec._live_rows(store, target)
+        elif live_ids - read_live:
+            display, cut = _rec._fit_archive(live_rows, display)
+            truncated = truncated or cut
+        rows = [{**{k: v for k, v in r.items() if k != '_row_id'}, 'row_id': r['_row_id']}
+                for r in _rec._merge_live_in_stored_order(display, live_rows)]
+        if truncated and rows:
+            rows[0]['archived_truncated'] = True
+        return tuple(rows)
+
+    def _read_attach_off_loop(self, ref, *, is_local, steer_ids, known_launch_sources, history, prepared):
+        """Strictly read-only off-loop storage gather for ``attach()``. Never mutates
+        ``self.launch_sources``, routes, receipts, or live session state."""
+        from gateway.session_local_recovery import _CatchUpPending, prepare_local_session
+        store = authority_persistence(self)
+        row = store.sessions.get(ref.session_id)
+        if row is None:  # deleted after ``authorize``: the commit lands before the retirement runs
+            raise AuthorityRefusal('not_found')
+        raw_pending = [admission_row(r) for r in store.admissions.list(session_id=ref.session_id)]
+        steer_rows = {}
+        for admission_id in steer_ids:
+            steer_row = store.admissions.get(admission_id=admission_id)
+            if steer_row is not None and steer_row.status == 'terminal' and steer_row.outcome == STEERING:
+                steer_rows[admission_id] = admission_row(steer_row)
+        needed_sources = {ref.session_id}
+        needed_sources.update(r['target_session_id'] for r in raw_pending)
+        needed_sources.update(r['target_session_id'] for r in steer_rows.values())
+        discovered_sources = {}
+        for sid in needed_sources - known_launch_sources:
+            found = store.sessions.list_row(sid)
+            if found is not None:
+                discovered_sources[sid] = found.source
+        local_prepared = None
+        if is_local:
+            try:
+                local_prepared = prepare_local_session(self, ref.session_id, catch_up=False)
+            except _CatchUpPending:
+                return row, raw_pending, steer_rows, discovered_sources, (), None, None, True
+            except AuthorityRefusal:
+                if store.sessions.get(ref.session_id) is None:
+                    raise AuthorityRefusal('not_found') from None
+                raise
+            target = local_prepared[3].session_id
+        else:
+            target = store.lineage.tip(ref.session_id)
+        if history:
+            hist = self.unless_deleted(ref, lambda: self._read_attach_history_readonly(store, target, prepared))
+            return row, raw_pending, steer_rows, discovered_sources, hist, None, local_prepared, False
+        return row, raw_pending, steer_rows, discovered_sources, (), target, local_prepared, False
+
+    @staticmethod
+    def _attach_catchup_cursor(replay_from, epoch_before, seq_before, epoch, sequence):
+        """Select the earliest cursor under ``event_stream.lock`` so neither reconnect replay nor
+        first-time attaches miss deltas that landed during the off-loop read."""
+        if replay_from is not None:
+            if epoch == epoch_before and replay_from[0] == epoch_before and replay_from[1] > seq_before:
+                return (epoch_before, seq_before)
+            return replay_from
+        if epoch == epoch_before and sequence != seq_before:
+            return (epoch_before, seq_before)
+        return None
+
     async def attach(self, actor, ref, *, history=True, replay_from=None):
         """Join *ref*'s event stream and snapshot it. ``history=False``: the snapshot carries no transcript
         (``history == ()``), only the physical ``transcript_target``, so the display-row lineage read is
         skipped; for a viewer that pages the transcript itself (Desktop over REST).
         *replay_from*: ``(epoch, sequence)`` this connection's reconnect replay answered (SessionEvents.catch_up)."""
         self.authorize(actor, ref, 'session:read')
+        from gateway.config import Platform
         from gateway.session_events import Overtaken
-        from gateway.session_local_recovery import prepare_history, transcript_target
+        from gateway.session_local_adoption import adopt_before_restore
+        from gateway.session_local_recovery import prepare_history, publish_local_session, restore_local_session
         from gateway.session_onboarding import keep_from_discard
-        # The lineage read stays off the loop; resolving the target restores a local route (on the loop).
+        from gateway.session_viewer_close import cancel_persisted_close
+
+        session_id = ref.session_id
         prepared = await prepare_history(self, ref) if history else None
-        if not history:
-            self.unless_deleted(ref, lambda: transcript_target(self, ref))
-        # Storage is read in a worker with no lock; the loop then joins under the stream lock, which no
-        # holder keeps across storage I/O (``persistence.core.io_guard``), if no durable frame landed
-        # during the read (``SessionEvents.read_then_lock``: what the snapshot shows and the frames the
-        # viewer gets after it then cover every write exactly once).
-        for _ in range(READ_THEN_LOCK_READS):
-            # A delete or eviction can land during the awaits: it answers not_found, never a KeyError.
+        await keep_from_discard(self, session_id)
+
+        def pending_state(live):
+            entry = self.steer_transfers.get(session_id)
+            steer = None if entry is None else (entry[0], frozenset(entry[1]))
+            return (frozenset(live.shown), steer, frozenset(live.settling),
+                    self.executing.get(session_id), dict(live.event_stream.execution))
+
+        overtaken_reads = 0
+
+        def read_is_current(live, fence, state_before):
+            nonlocal overtaken_reads
+            if live.event_stream.durable_watermark() != fence:
+                overtaken_reads += 1
+                if overtaken_reads >= READ_THEN_LOCK_READS:
+                    raise AuthorityRefusal('storage_unavailable') from Overtaken()
+                return False
+            return pending_state(live) == state_before
+
+        contention_retries = 0
+        for _ in range(_ATTACH_OFFLOOP_RETRIES + _ATTACH_OVERFLOW_RETRIES + 4):
             self.authorize(actor, ref, 'session:read')
-            live = self.sessions[ref.session_id]
-            fence = live.event_stream.durable_watermark()
-            facts = await asyncio.to_thread(self._read_attach, ref, live, history, prepared)
-            # The last await before the join: the take-back of a chat a fresh launch was about to delete
-            # never yields, so the viewer joins in the same loop step. A wait for a delete in flight
-            # leaves the read stale: read again.
-            if await keep_from_discard(self, ref.session_id) or self.sessions.get(ref.session_id) is not live:
+            live = self.sessions[session_id]
+            source, route = live.source, live.route
+            events = live.event_stream
+            with events.lock:
+                fence = events.durable_watermark()
+                epoch_before, seq_before = events.watermark()
+                state_before = pending_state(live)
+                shown_before, steer_before = state_before[:2]
+            row, raw_pending, steer_rows, sources, hist, target, local_prepared, needs_restore = await asyncio.to_thread(
+                self._read_attach_off_loop, ref, is_local=source is not None and source.platform == Platform.LOCAL,
+                steer_ids=() if steer_before is None else steer_before[1],
+                known_launch_sources=frozenset(self.launch_sources), history=history, prepared=prepared)
+            if await keep_from_discard(self, session_id) or self.sessions.get(session_id) is not live:
                 continue
-            self.authorize(actor, ref, 'session:read')  # re-check serving/permissions after awaits (in-memory)
-            with live.event_stream.lock:
-                if live.event_stream.durable_watermark() == fence:
-                    snapshot = self._join_viewer(actor, ref, live, replay_from, *facts)
-                    break
+            self.authorize(actor, ref, 'session:read')
+            if live.source is not source or live.route != route:
+                continue
+            with events.lock:
+                if not read_is_current(live, fence, state_before):
+                    continue
+                masked = masked_pending(live, raw_pending, shown_before)
+            if needs_restore:
+                await adopt_before_restore(self, session_id)
+                self.authorize(actor, ref, 'session:read')
+                if self.sessions.get(session_id) is not live or live.source is not source or live.route != route:
+                    continue
+                self.unless_deleted(ref, lambda: restore_local_session(self, session_id))
+                if history:
+                    prepared = await prepare_history(self, ref)
+                continue
+            if local_prepared is not None:
+                self.unless_deleted(ref, lambda: publish_local_session(self, session_id, local_prepared))
+                self.authorize(actor, ref, 'session:read')
+                if self.sessions.get(session_id) is not live:
+                    continue
+            for sid, discovered in sources.items():
+                self.launch_sources.setdefault(sid, discovered)
+            state = 'unknown' if any(item['status'] == 'unknown' for item in masked) else (
+                'running' if any(item['status'] == 'started' for item in masked) else 'idle')
+            handle = SessionHandle(ref, self.instance_id, self.epoch, row.runtime_revision, row.runtime_generation, state)
+            merged = {item['admission_id']: item for item in masked}
+            merged.update(steer_rows)
+            pending = tuple(self._pending_receipt(item) for item in sorted(merged.values(), key=lambda item: item['seq']))
+            with events.lock:
+                if not read_is_current(live, fence, state_before):
+                    continue
+                epoch, sequence = events.watermark()
+                if epoch != epoch_before:
+                    continue
+                if sequence != seq_before:
+                    replay = events.since(epoch_before, seq_before)
+                    if replay['snapshot_required']:
+                        continue
+                    if (contention_retries < _ATTACH_OFFLOOP_RETRIES - 1
+                            and any(event.get('type') not in _ATTACH_BENIGN_EVENTS for event in replay['events'])):
+                        contention_retries += 1
+                        continue
+                cursor = self._attach_catchup_cursor(replay_from, epoch_before, seq_before, epoch, sequence)
+                snapshot = self._join_viewer(actor, ref, live, cursor, handle, pending, hist, target)
+                break
         else:
             raise AuthorityRefusal('storage_unavailable') from Overtaken()
-        from gateway.session_viewer_close import cancel_persisted_close
         await asyncio.to_thread(cancel_persisted_close, self, ref.session_id)  # the viewer cancels it
         from gateway.session_deferred_pick import reask_on_attach
         await reask_on_attach(self, ref, live)
