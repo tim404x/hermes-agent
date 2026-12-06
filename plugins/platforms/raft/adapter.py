@@ -76,16 +76,50 @@ _RAFT_TURN_IDS: set[str] = set()
 _RAFT_PROMPT_TURN_IDS: set[str] = set()
 
 
-def _resolve_raft_profile() -> str:
-    """Scope-aware ``RAFT_PROFILE``: a secondary multiplex profile configures Raft only via its own ``.env``
-    (secret scope) — ``os.environ`` would return the DEFAULT profile's value. Unscoped ``get_secret()`` raises."""
+def _resolve_raft_env(name: str) -> str:
+    """Scope-aware env lookup for Raft settings (profile secret scope under multiplex, else ``os.environ``)."""
     if _profile_scoped():
         try:
             from agent.secret_scope import get_secret
-            return (get_secret("RAFT_PROFILE") or "").strip()
+            return (get_secret(name) or "").strip()
         except Exception:
             return ""
-    return os.environ.get("RAFT_PROFILE", "").strip()
+    return os.environ.get(name, "").strip()
+
+
+def _resolve_raft_profile() -> str:
+    """Scope-aware ``RAFT_PROFILE``: a secondary multiplex profile configures Raft only via its own ``.env``
+    (secret scope) — ``os.environ`` would return the DEFAULT profile's value. Unscoped ``get_secret()`` raises."""
+    return _resolve_raft_env("RAFT_PROFILE")
+
+
+def _raft_config_block() -> dict[str, Any]:
+    """Read the active profile's saved ``raft`` platform block without triggering plugin discovery."""
+    try:
+        from gateway.config_loader import platform_blocks
+        from hermes_constants import get_hermes_home
+        block = platform_blocks(get_hermes_home()).get("raft")
+        return block if isinstance(block, dict) else {}
+    except Exception:
+        return {}
+
+
+def _is_raft_configured() -> bool:
+    """True when Raft is configured or enabled in the active profile: via ``RAFT_PROFILE``,
+    ``RAFT_BRIDGE_TOKEN``, or saved ``platforms.raft`` config (``enabled``, ``extra.enabled``,
+    ``bridge_token``, or token/api_key). Respects explicit ``platforms.raft.enabled: false``."""
+    block = _raft_config_block()
+    if block:
+        if block.get("enabled") is False:
+            return False
+        try:
+            cfg = PlatformConfig.from_dict(block)
+            if cfg.enabled or cfg.token or cfg.api_key or _is_connected(cfg):
+                return True
+        except Exception:
+            if block.get("enabled") or block.get("bridge_token"):
+                return True
+    return bool(_resolve_raft_profile() or _resolve_raft_env("RAFT_BRIDGE_TOKEN"))
 
 
 def check_raft_requirements() -> bool:
@@ -302,6 +336,53 @@ def _on_session_finalize(**kwargs: Any) -> None:
     _forget_raft_context(kwargs.get("session_id"), kwargs.get("turn_id"), forget_session=True)
 
 
+_RAFT_HOOKS: tuple[tuple[str, Any], ...] = (
+    ("on_session_start", _on_session_start),
+    ("pre_llm_call", _on_pre_llm_call),
+    ("pre_tool_call", _on_pre_tool_call),
+    ("post_tool_call", _on_post_tool_call),
+    ("post_llm_call", _on_post_llm_call),
+    ("on_session_end", _on_session_end),
+    ("on_session_finalize", _on_session_finalize),
+)
+
+
+def _ensure_raft_hooks_registered() -> bool:
+    """Idempotently register Raft's lifecycle hooks on the active profile's PluginManager.
+
+    Ensures wake-only or runtime-activated Raft adapters still emit activity telemetry even
+    when ``register(ctx)`` skipped eager hook registration because Raft was unconfigured at
+    plugin-discovery time.
+    """
+    try:
+        from hermes_cli.plugins import PluginContext, get_plugin_manager
+    except Exception:
+        return False
+    manager = get_plugin_manager()
+    missing = [
+        (hook_name, callback)
+        for hook_name, callback in _RAFT_HOOKS
+        if not any(cb is callback for cb in manager._hooks.get(hook_name, ()))
+    ]
+    if not missing:
+        return True
+    loaded = (
+        manager._plugins.get("platforms/raft")
+        or next(
+            (p for p in manager._plugins.values() if getattr(p.manifest, "name", "") == "raft-platform"),
+            None,
+        )
+    )
+    if loaded is not None:
+        ctx = PluginContext(loaded.manifest, manager)
+        for hook_name, callback in missing:
+            ctx.register_hook(hook_name, callback)
+    else:
+        for hook_name, callback in missing:
+            manager._hooks.setdefault(hook_name, []).append(callback)
+    return True
+
+
 def _error_response(error: str, status: int) -> web.Response:
     return web.json_response({"ok": False, "error": error}, status=status)
 
@@ -354,6 +435,7 @@ class RaftAdapter(BasePlatformAdapter):
         self._mark_connected()
         with _ACTIVE_ADAPTERS_LOCK:
             _ACTIVE_ADAPTERS.add(self)
+        _ensure_raft_hooks_registered()
         logger.info("[raft] Raft channel listening on %s:%d%s", self._host, bound_port, self._path)
         self._spawn_bridge(bound_port)
         self._wire_plugin_handlers(None)  # plugin-registered native handlers
@@ -560,6 +642,7 @@ def interactive_setup() -> None:
 
 def register(ctx) -> None:
     """Plugin entry point — called by the Hermes plugin system."""
+    raft_profile = _resolve_raft_profile()
     ctx.register_platform(
         name="raft",
         dashboard_description="Join a Raft workspace as an external agent.",
@@ -580,9 +663,8 @@ def register(ctx) -> None:
             "Run `raft --profile {profile} profile show` to confirm which agent profile is active. "
             "Run `raft --profile {profile} manual get raft-cli-overview` to learn available Raft commands. "
             "Always pass `--profile {profile}` to every raft CLI call."
-        ).format(profile=_resolve_raft_profile() or "your-agent-profile"))
-    for hook_name, callback in (("on_session_start", _on_session_start), ("pre_llm_call", _on_pre_llm_call),
-                                ("pre_tool_call", _on_pre_tool_call), ("post_tool_call", _on_post_tool_call),
-                                ("post_llm_call", _on_post_llm_call), ("on_session_end", _on_session_end),
-                                ("on_session_finalize", _on_session_finalize)):
+        ).format(profile=raft_profile or "your-agent-profile"))
+    if not _is_raft_configured():
+        return
+    for hook_name, callback in _RAFT_HOOKS:
         ctx.register_hook(hook_name, callback)

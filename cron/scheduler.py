@@ -3762,27 +3762,38 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
 
     previous_multiplex = is_multiplex_active()
     home_token = secret_token = None
+    clean_probe_cm = None
+    is_no_agent = bool(job.get("no_agent"))
     try:
         home_token = set_hermes_home_override(profile_home)
         multiplex_active = bool(payload.get("multiplex_active", False))
         set_multiplex_active(multiplex_active)
-        # Plugin secret sources (``ctx.register_secret_source()``) only exist after plugin
-        # discovery; this process starts with the builtin registry alone, so hydrating without it
-        # silently dropped every plugin-sourced credential (#121929). Runs under the home override
-        # so a multiplexed worker loads the OWNING profile's plugins, not the launch profile's.
-        from hermes_cli.plugins import discover_plugins
+        needs_plugins = (not is_no_agent) or _no_agent_worker_needs_plugin_discovery(profile_home, job)
+        if needs_plugins:
+            # Plugin secret sources (``ctx.register_secret_source()``), terminal-backend
+            # ``strip_env_keys`` policies, and plugin delivery platforms only exist after plugin
+            # discovery; this process starts with the builtin registries alone (#121929). Runs
+            # under the home override so a multiplexed worker loads the OWNING profile's plugins.
+            # ``no_agent`` script jobs skip full discovery only after an import-free manifest +
+            # delivery check confirms none of those three surfaces needs plugins.
+            from hermes_cli.plugins import discover_plugins
 
-        discover_plugins()
+            discover_plugins()
+        elif is_no_agent:
+            clean_probe_cm = no_agent_plugin_probe_clean_scope(profile_home)
+            clean_probe_cm.__enter__()
         hydrate_profile_secret_sources(profile_home)
         secret_token = set_secret_scope(build_profile_secret_scope(profile_home), profile_home=str(profile_home))
-        # This process never ran gateway startup, so the OWNING profile's ``hooks:`` block (shell
-        # hooks + ``hooks.outbound``) was never registered and cron sessions silently lost it
-        # (#131764). Same helper the gateway uses per profile; it must run inside the secret scope
-        # because ``secret_env`` targets resolve through ``get_secret`` (raises unscoped under multiplex).
-        from gateway.run_startup import GatewayStartupMixin
+        if not is_no_agent:
+            # This process never ran gateway startup, so the OWNING profile's ``hooks:`` block (shell
+            # hooks + ``hooks.outbound``) was never registered and cron sessions silently lost it
+            # (#131764). Same helper the gateway uses per profile; it must run inside the secret scope
+            # because ``secret_env`` targets resolve through ``get_secret`` (raises unscoped under multiplex).
+            # ``no_agent`` script jobs never construct an agent or fire lifecycle/tool hooks.
+            from gateway.run_startup import GatewayStartupMixin
 
-        GatewayStartupMixin._register_config_hooks(
-            "Cron external worker: config hook registration failed", level=logging.WARNING)
+            GatewayStartupMixin._register_config_hooks(
+                "Cron external worker: config hook registration failed", level=logging.WARNING)
         with use_cron_store(profile_home):
             if adopt_with_retry(execution_id) is None:
                 logger.error(
@@ -3831,6 +3842,8 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
                 else:
                     os.environ["_HERMES_CRON_EXTERNAL_WORKER"] = old_external_execution
     finally:
+        if clean_probe_cm is not None:
+            clean_probe_cm.__exit__(None, None, None)
         if secret_token is not None:
             reset_secret_scope(secret_token)
         set_multiplex_active(previous_multiplex)
@@ -4271,7 +4284,10 @@ from cron.scheduler_prompt import (
 )
 from cron.scheduler_preflight import (
     BLOCKED_CONFIG_MARKER, BLOCKED_CONFIG_SILENT_MARKER, _cron_preflight_enabled,
-    _empty_requested_mcp_toolsets, _is_transient_provider_resolve_error, _preflight_job_config,
+    _empty_requested_mcp_toolsets, _is_transient_provider_resolve_error,
+    _no_agent_plugins_probe_clean, _no_agent_worker_needs_plugin_discovery,
+    _preflight_job_config, _profile_needs_plugin_secret_sources,
+    _profile_needs_terminal_backend_plugins, no_agent_plugin_probe_clean_scope,
     prepare_no_agent_delivery,
 )
 

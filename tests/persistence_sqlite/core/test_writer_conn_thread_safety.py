@@ -165,6 +165,7 @@ class TestSystemErrorTransactionBoundary:
         monkeypatch.setattr(_schema, "_merge_fts_incrementally", fail_once)
 
         message_id = append_message(db, "s1", "user", "exactly-once")
+        assert db.flush_maintenance() is True
         matching = [
             row for row in get_messages(db, "s1")
             if row["content"] == "exactly-once"
