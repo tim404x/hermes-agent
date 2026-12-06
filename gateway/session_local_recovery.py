@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 
 from gateway.config import Platform
 from gateway.session import SessionEntry, SessionSource, _session_key_namespace
@@ -295,6 +296,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             # A read-only view opened before the adoption (a metadata read, another viewer) becomes the
             # adopted conversation in place, so its viewers keep their subscriptions (as restore_api_session).
             live.source, live.route = source, route
+        clear_absent_completion_receipt(authority, sid)
         adapter.register_source(source)
     elif (not adapter.authorize_source(live.source)
           or live.source.to_dict() != source.to_dict()
@@ -555,6 +557,44 @@ def _authority_for_local_route(runner, session_key, profile):
     return None
 
 
+# Negative cache for completion-route lookups on legacy local sessions with no stored policy
+# receipt (e.g. orphaned oneshot subscriptions polled every 5s by the Kanban notifier). Entries
+# expire quickly and are bypassed immediately once the session is live in ``authority.sessions``.
+_ABSENT_COMPLETION_RECEIPT_TTL_S = 60.0
+_ABSENT_COMPLETION_RECEIPTS: dict[tuple[int, str], float] = {}
+_ABSENT_COMPLETION_RECEIPTS_MAX = 512
+
+
+def _has_completion_receipt(authority, chat_id: str) -> bool:
+    """True when *chat_id* has a local policy or legacy binding receipt worth restoring."""
+    now = time.monotonic()
+    key = (id(authority), chat_id)
+    expires = _ABSENT_COMPLETION_RECEIPTS.get(key)
+    if expires is not None:
+        if now < expires:
+            return False
+        _ABSENT_COMPLETION_RECEIPTS.pop(key, None)
+    try:
+        marks = authority_persistence(authority).bindings.binding_marks(chat_id)
+    except Exception:
+        return True
+    if marks.policy or marks.legacy:
+        return True
+    if len(_ABSENT_COMPLETION_RECEIPTS) >= _ABSENT_COMPLETION_RECEIPTS_MAX:
+        _ABSENT_COMPLETION_RECEIPTS.clear()
+    _ABSENT_COMPLETION_RECEIPTS[key] = now + _ABSENT_COMPLETION_RECEIPT_TTL_S
+    return False
+
+
+def clear_absent_completion_receipt(authority, chat_id: str) -> None:
+    """Clear a negative completion-receipt cache entry (tests or newly created local routes)."""
+    if authority is None:
+        for k in [k for k in _ABSENT_COMPLETION_RECEIPTS if k[1] == chat_id]:
+            _ABSENT_COMPLETION_RECEIPTS.pop(k, None)
+    else:
+        _ABSENT_COMPLETION_RECEIPTS.pop((id(authority), chat_id), None)
+
+
 def restore_completion_route(runner, session_key):
     """Background work that outlived its local session reports after a restart: boot left that ended
     session unrestored, so restore it first, as ``authorize`` does on a viewer's first touch, and its
@@ -570,9 +610,58 @@ def restore_completion_route(runner, session_key):
     authority = _authority_for_local_route(runner, session_key, None if ns == 'main' else ns)
     if authority is None or chat_id in authority.sessions:
         return
+    if not _has_completion_receipt(authority, chat_id):
+        return
     with contextlib.suppress(AuthorityRefusal):
         with owner_scope(authority):
             restore_local_session(authority, chat_id)
+
+
+async def restore_completion_route_async(runner, session_key):
+    """Async off-loop counterpart of :func:`restore_completion_route`: runs read-only SQLite
+    receipt checks and preparation in a tracked owner thread (``catch_up=False``), then verifies
+    no concurrent delete/prune/retirement intervened before publishing on the event loop."""
+    from gateway.session_authorities import owner_scope
+    from gateway.session_cold_routes import _parse_local_dm_owner_id
+    from gateway.session_runtime_workers import run_in_owner_thread
+    from persistence.gateway.routing import route_namespace
+
+    chat_id = _parse_local_dm_owner_id(session_key)
+    if not chat_id:
+        return
+    ns = route_namespace(session_key)
+    scope_ns = None if ns == 'main' else ns
+    authority = _authority_for_local_route(runner, session_key, scope_ns)
+    if authority is None or chat_id in authority.sessions:
+        return
+    now = time.monotonic()
+    neg_key = (id(authority), chat_id)
+    expires = _ABSENT_COMPLETION_RECEIPTS.get(neg_key)
+    if expires is not None and now < expires:
+        return
+    seq_before = getattr(authority, '_local_mutation_seq', 0)
+
+    def _prepare():
+        if not _has_completion_receipt(authority, chat_id):
+            return None
+        with owner_scope(authority):
+            return prepare_local_session(authority, chat_id, catch_up=False)
+
+    with contextlib.suppress(AuthorityRefusal):
+        prepared = await run_in_owner_thread(authority, _prepare, name='hermes-local-restore')
+        if prepared is None:
+            return
+        # Re-verify on the event loop that this authority is still active, the session was not
+        # concurrently published, and no delete/prune ran while we were off-loop.
+        if _authority_for_local_route(runner, session_key, scope_ns) is not authority:
+            return
+        if chat_id in authority.sessions:
+            return
+        if getattr(authority, '_local_mutation_seq', 0) != seq_before:
+            # A prune/delete ran during the off-loop read; never resurrect a deleted session.
+            return
+        with owner_scope(authority):
+            publish_local_session(authority, chat_id, prepared)
 
 
 def _messaging_lanes():

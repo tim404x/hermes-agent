@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import nullcontext, suppress
 import logging
+import threading
 
 from gateway.session_authorities import all_authorities
 
@@ -338,6 +339,34 @@ def owner_threads(authority):
     """The tracked owner threads that have not finished (one not yet started counts as running)."""
     return [thread for thread in getattr(authority, '_owner_threads', ())
             if thread.is_alive() or thread.ident is None]
+
+
+async def run_in_owner_thread(authority, fn, *args, name: str = 'hermes-owner-op'):
+    """Run blocking *fn(*args)* off the event loop in a thread tracked by ``track_owner_thread``
+    so ``join_authority_work`` waits for it before releasing the profile store/reservation."""
+    if authority is None:
+        return await asyncio.to_thread(fn, *args)
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+
+    def _run():
+        try:
+            res = fn(*args)
+        except BaseException as exc:
+            if not fut.done():
+                loop.call_soon_threadsafe(fut.set_exception, exc)
+        else:
+            if not fut.done():
+                loop.call_soon_threadsafe(fut.set_result, res)
+
+    thread = threading.Thread(target=_run, name=name, daemon=True)
+    track_owner_thread(authority, thread)
+    try:
+        thread.start()
+    except BaseException:
+        untrack_owner_thread(authority, thread)
+        raise
+    return await fut
 
 
 def stop_authority_work(authority):

@@ -3,6 +3,7 @@
 Reuse the private native route envelope and FIFO, retaining nonhuman turn semantics.
 A producer ACK means committed input, not successful inference or outbound delivery.
 """
+import asyncio
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -985,13 +986,53 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     that names its own ``request_id`` (a plugin card's id) gets the admission's replay dedupe and
     reads created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``."""
     from gateway.session_authorities import active_authority
-    from gateway.session_local_recovery import restore_completion_route
-    from gateway.session_detached import detached_live, detached_route_of, route_entry
+    from gateway.session_local_recovery import restore_completion_route_async
+    from gateway.session_detached import detached_live, detached_route_of, detached_session_id, route_entry
+    from gateway.session_runtime_workers import run_in_owner_thread
     authority = active_authority(runner)
     key = runner._session_key_for_source(source)
-    restore_completion_route(runner, key)  # a closed local session boot left unrestored has no store entry yet
-    entry = route_entry(authority, key) if authority is not None else None
-    if authority is None or entry is None:
+    await restore_completion_route_async(runner, key)  # off-loop: closed local session restore
+    if authority is None:
+        return False
+    session_store = getattr(runner, 'session_store', None)
+    hot_entries = getattr(session_store, '_entries', None)
+    if isinstance(hot_entries, dict) and key in hot_entries:
+        entry = route_entry(authority, key)
+    elif session_store is not None:
+        # Pure cold lookup off-loop first (never mutates detached owner hints from a worker thread).
+        entry = await run_in_owner_thread(
+            authority, session_store.lookup_by_session_key, key, name='hermes-route-lookup',
+        )
+        if entry is None and (found := detached_live(authority, key)) is not None:
+            # Detached route: fetch row + lineage tip purely off-loop, then re-verify detached_live
+            # on the event loop before installing owner hints (so a retired route is never resurrected).
+            det_source = found[1].source
+            det_sid = str(detached_session_id(det_source.detached_route))
+
+            def _read_detached():
+                persistence = session_store._persistence_for_key(det_source.detached_route)
+                if persistence is None:
+                    return None, det_sid
+                row = persistence.sessions.get(det_sid)
+                tip = persistence.lineage.tip(det_sid) or det_sid
+                return row, tip
+
+            row, tip = await run_in_owner_thread(authority, _read_detached, name='hermes-detached-lookup')
+            if detached_live(authority, key) is None:
+                return False
+            from datetime import datetime, timedelta
+            from gateway.session import SessionEntry
+            hints = session_store._lazy('_session_owner_hints', dict)
+            hints[det_sid] = hints[tip] = det_source.detached_route
+            now = datetime.now()
+            started = datetime.fromtimestamp(row.started_at) if row and row.started_at else now - timedelta(seconds=1)
+            entry = SessionEntry(
+                session_key=det_source.detached_route, session_id=tip, created_at=started, updated_at=now,
+                origin=det_source, platform=det_source.platform, chat_type=det_source.chat_type,
+            )
+    else:
+        entry = None
+    if entry is None:
         return False
     identity = route_wake_identity(runner, source, producer, request_id)
     if source.platform == Platform.LOCAL or detached_route_of(source):

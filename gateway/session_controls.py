@@ -522,17 +522,26 @@ class AuthorityConnection:
         from gateway.session_cron import rpc
         return await rpc(self, 'cancel', params)
 
-    async def bot_roster(self, ref, params):
+    async def _run_relay(self, operation: str, params):
         from gateway.session_bot import relay_operation
-        return relay_operation(self, 'roster', params)
+        from gateway.session_runtime_workers import run_in_owner_thread
+        lock = getattr(self, '_relay_lock', None)
+        if lock is None:
+            lock = self._relay_lock = asyncio.Lock()
+        async with lock:
+            authority = getattr(self, 'authority', None)
+            return await run_in_owner_thread(
+                authority, relay_operation, self, operation, params, name=f'hermes-relay-{operation}',
+            )
+
+    async def bot_roster(self, ref, params):
+        return await self._run_relay('roster', params)
 
     async def bot_outbox(self, ref, params):
-        from gateway.session_bot import relay_operation
-        return relay_operation(self, 'outbox', params)
+        return await self._run_relay('outbox', params)
 
     async def bot_reply(self, ref, params):
-        from gateway.session_bot import relay_operation
-        return relay_operation(self, 'reply', params)
+        return await self._run_relay('reply', params)
 
     async def bot_deliver(self, ref, params):
         from gateway.session_bot import deliver

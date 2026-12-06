@@ -97,6 +97,8 @@ def _(rid, params: dict) -> dict:
             # See #81723.
             if params.get("scan") and policy["enabled"]:
                 _scan_discovered_repos_remote(conn, policy)
+                from tui_gateway import project_tree
+                project_tree.invalidate_cache()
             repos = _discover_repos_payload(db, conn=conn, include_cached=policy["enabled"])
         return _ok(rid, {"repos": repos, "discovery_policy": policy})
 
@@ -122,7 +124,9 @@ def _(rid, params: dict) -> dict:
             pdb.record_discovered_repos(conn, pairs, replace=True, policy_key=policy_key)
         elif not policy["enabled"]:
             pdb.clear_discovered_repos(conn, policy_key=policy_key)
-    with _profile_db(params) as db:
+    from tui_gateway import project_tree
+    project_tree.invalidate_cache()
+    with _profile_db(params, read_only=True) as db:
         repos = _discover_repos_payload(db, include_cached=policy["enabled"])
         return _ok(rid, {"repos": repos, "accepted": accepted, "discovery_policy": policy})
 
@@ -149,7 +153,7 @@ def _(rid, params: dict) -> dict:
     """Project -> repo -> lane overview with counts + a few preview sessions per project, plus the
     flat set of session ids claimed by any project (excluded from flat Recents). Lanes carry no
     session rows; drill-in uses ``projects.project_sessions``."""
-    with _profile_db(params) as db:
+    with _profile_db(params, read_only=True) as db:
         if db is None:
             return _ok(rid, {"projects": [], "active_id": None, "scoped_session_ids": []})
         if params.get("per_project_limit") is not None:
@@ -170,7 +174,7 @@ def _(rid, params: dict) -> dict:
     project_id = str(params.get("project_id") or "")
     if not project_id:
         return _err(rid, 5063, "project_id required")
-    with _profile_db(params) as db:
+    with _profile_db(params, read_only=True) as db:
         if db is None:
             return _ok(rid, {"project": None})
         if params.get("limit") is not None or params.get("cursor") is not None:

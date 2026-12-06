@@ -361,18 +361,41 @@ def _open_profile_session_db(profile_home):
 
 
 @contextlib.contextmanager
-def _profile_db(params: dict | None = None, *, writer: bool = False):
+def _profile_db(params: dict | None = None, *, writer: bool = False, read_only: bool = False):
     """Yield the store for ``params['profile']`` (None when unavailable); closes dedicated
     profile handles, leaves the launch-profile shared handle open.
 
     Foreign-profile handles are read-only unless ``writer=True``: that store belongs to ITS
     gateway/dashboard, and a writer here would take its write lock per RPC. Mirrors
-    hermes_cli.web_routers.profiles._read_profile_db."""
+    hermes_cli.web_routers.profiles._read_profile_db.
+
+    When ``read_only=True`` (and ``not writer``), even the launch profile yields a read-only
+    handle on its ``state.db`` so ``listing_memo`` applies instead of bypassing on a writable
+    holder (``listing_memo._memo_store`` skips non-read-only holders)."""
     profile = (params.get("profile") or "").strip() or None if isinstance(params, dict) else None
-    # Launch/own profile → the shared _get_db() handle (left open); another profile → a dedicated
-    # handle closed below (app-global remote mode). db is None when unavailable.
+    # Launch/own profile → the shared _get_db() handle (left open) or a read-only browse handle
+    # when read_only=True; another profile → a dedicated handle closed below (app-global remote mode).
     if (profile_home := _profile_home(profile)) is None:
-        db, owns = _get_db(), False
+        launch_db = _get_db()
+        if read_only and not writer and launch_db is not None and not getattr(launch_db, "read_only", False):
+            launch_path = None
+            scope = getattr(launch_db, "scope", None)
+            if scope is not None:
+                with contextlib.suppress(Exception):
+                    from persistence_assembly import store_location
+                    launch_path = store_location(scope)
+            if launch_path is None:
+                launch_path = getattr(launch_db, "db_path", None)
+            if launch_path is not None and os.path.isfile(str(launch_path)):
+                try:
+                    from hermes_cli.web_server_sessions import _open_session_db_at_path
+                    db, owns = _open_session_db_at_path(Path(launch_path), read_only=True), True
+                except Exception:
+                    db, owns = launch_db, False
+            else:
+                db, owns = launch_db, False
+        else:
+            db, owns = launch_db, False
     else:
         try:
             if writer:

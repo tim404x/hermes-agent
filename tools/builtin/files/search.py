@@ -681,6 +681,8 @@ class Searcher:
         stderr is drained on its own pipe so diagnostics never use up the
         ``fetch_limit`` lines meant for results; it is prepended to stdout. ``row_mark``
         prefixes each stdout line, like the shell path's ``| sed``."""
+        from terminal_backends.local import _normalize_child_priority
+
         args = shlex.split(" ".join(argv))
         cwd, refusal = self._rg_spawn_cwd(args)
         if refusal:
@@ -693,6 +695,7 @@ class Searcher:
                 start_new_session=True)
         except OSError as exc:
             return ExecuteResult(stdout=f"rg: {exc}", exit_code=2)
+        _normalize_child_priority(proc.pid, process_group=True)
         # Record the group at spawn, as LocalEnvironment._run_bash does: rg can exit between the
         # poll and the kill below, and on macOS a not-yet-reaped child has no pgid any more. It is
         # rg's pid by construction (start_new_session), never a getpgid read-back that same race loses.

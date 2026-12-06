@@ -60,6 +60,21 @@ logger = logging.getLogger(__name__)
 TERMINAL_TEMP_MAX_IDLE_HOURS = 24
 _terminal_temp_prune_lock = threading.Lock()
 _terminal_temp_pruned_once = False
+
+
+def _normalize_child_priority(pid: int, *, process_group: bool = False) -> None:
+    """Reset spawned child (or process group) niceness back to >= 0 when this parent runs at
+    elevated interactive priority (e.g. ``hermes-gateway.service`` with ``Nice=-5``), so tool
+    subprocesses never inherit high CPU priority over the gateway event loop."""
+    if _IS_WINDOWS or not hasattr(os, "getpriority") or not hasattr(os, "setpriority"):
+        return
+    try:
+        if os.getpriority(os.PRIO_PROCESS, 0) >= 0:
+            return
+        which = os.PRIO_PGRP if process_group else os.PRIO_PROCESS
+        os.setpriority(which, pid, 0)
+    except OSError:
+        pass
 # Background artifacts come in triplets (hermes_bg_<id>.log/.pid/.exit). A live
 # server's .pid never changes mtime while its .log does, so age is judged per
 # GROUP (newest mtime sharing a stem) to keep pid/exit files of live sessions.
@@ -1653,6 +1668,7 @@ class LocalEnvironment(BaseEnvironment):
         proc._hermes_command_file = command_file
         proc._hermes_secret_reader = secret_reader
         if not _IS_WINDOWS:
+            _normalize_child_priority(proc.pid, process_group=True)
             # The command dies with this process however it dies: a SIGKILLed / OOM-killed host left a
             # running `npm run dev` or `sleep` on init. Released once the wait returns (see below).
             own_process_groups([proc.pid])
@@ -1702,6 +1718,7 @@ class LocalEnvironment(BaseEnvironment):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             **({"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}))
         if not _IS_WINDOWS:
+            _normalize_child_priority(proc.pid, process_group=True)
             # spawn_owned starts a new session, so the group is the leader's pid by construction.
             # Never read back with getpgid: a leader that already exited (a fast `cmd &; exit`) has
             # no pgid on macOS, and the stop could then never reach the descendants it left behind.

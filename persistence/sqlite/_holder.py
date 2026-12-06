@@ -87,6 +87,12 @@ _READ_OPEN_RETRY_SECONDS = 60.0
 # Deliberately NOT for writable opens: a writer owns the transition, so an IOERR there is a real
 # storage/fd problem. A persistent IOERR still exhausts the budget and propagates.
 _READ_ONLY_IOERR_RETRY_ATTEMPTS, _READ_ONLY_IOERR_RETRY_BACKOFF_S = 3, 0.05
+# Process-wide cache of read-only FTS probe results keyed by (st_dev, st_ino, schema_version)
+# so frequent short-lived RO opens skip 4 redundant FTS table probes per open while staying
+# invalidated on any schema DDL or file replacement.
+_RO_FTS_PROBE_LOCK = threading.Lock()
+_RO_FTS_PROBE_CACHE: dict[tuple[int, int, int, int], tuple[bool, bool]] = {}
+_RO_FTS_PROBE_MAX = 128
 # SQLite busy handler budget for reads. Under DELETE (rollback-journal) mode a reader needs a SHARED
 # lock, which every commit from another process blocks across its journal+db fsyncs; the writer
 # connection's 1 s timeout exists for writes (they retry at application level) and starved readers
@@ -607,12 +613,30 @@ class StoreHolder:
                     apply_database_pragmas(conn, db_label="state.db")
                     if self._check_drift and (drift := declared_schema_drift(conn, self.db_path.parent)):
                         raise DeclarativeDrift(drift)
-                    cursor = conn.cursor()
-                    self._fts_enabled = _fts_table_probe(self, cursor, "messages_fts") is True
-                    if self._fts_enabled:
-                        self._trigram_available = (
-                            _fts_table_probe(self, cursor, "messages_fts_trigram") is True
-                        )
+                    ident = _stat_db_file_identity(self.db_path)
+                    app_row = conn.execute("PRAGMA application_id").fetchone()
+                    app_id = int(app_row[0]) if app_row and app_row[0] else 0
+                    if app_id:
+                        self._db_file_application_id = app_id
+                    sv_row = conn.execute("PRAGMA main.schema_version").fetchone()
+                    sv = int(sv_row[0]) if sv_row is not None else 0
+                    fts_key = (ident[0], ident[1], app_id, sv) if ident is not None and app_id > 0 and sv > 0 else None
+                    with _RO_FTS_PROBE_LOCK:
+                        cached_fts = _RO_FTS_PROBE_CACHE.get(fts_key) if fts_key is not None else None
+                    if cached_fts is not None:
+                        self._fts_enabled, self._trigram_available = cached_fts
+                    else:
+                        cursor = conn.cursor()
+                        self._fts_enabled = _fts_table_probe(self, cursor, "messages_fts") is True
+                        if self._fts_enabled:
+                            self._trigram_available = (
+                                _fts_table_probe(self, cursor, "messages_fts_trigram") is True
+                            )
+                        if fts_key is not None:
+                            with _RO_FTS_PROBE_LOCK:
+                                if len(_RO_FTS_PROBE_CACHE) >= _RO_FTS_PROBE_MAX:
+                                    _RO_FTS_PROBE_CACHE.clear()
+                                _RO_FTS_PROBE_CACHE[fts_key] = (self._fts_enabled, self._trigram_available)
                 except BaseException:
                     self._conn = None
                     self._close_connection_quietly(conn)

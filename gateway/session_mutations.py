@@ -482,6 +482,7 @@ def retire_live_sessions(authority, session_ids, *, require_fence=False):
     release_session_workspaces(authority, session_ids)
     from agent.subagents.background import allow_for_session
     from gateway.session_vault_prompt import release_unlocks
+    authority._local_mutation_seq = getattr(authority, '_local_mutation_seq', 0) + 1
     for sid in session_ids:
         # A closed session's refusal of new delegations (session_viewer_close) goes with its live state.
         allow_for_session((authority.profile_id, sid))

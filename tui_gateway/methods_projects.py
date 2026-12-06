@@ -304,65 +304,78 @@ def _discover_repos_payload(
     """Merge cached filesystem-scanned repos with session-derived roots, junk-filtered, with
     session totals. ``backfill`` persists resolved roots onto session rows — kept OFF the
     per-turn tree path and done only on explicit refresh."""
-    repos: dict[str, dict] = {}
+    from tui_gateway import project_tree
 
-    def _agg(root: str) -> dict:
-        return repos.setdefault(
-            root, {"root": root, "label": "", "sessions": 0, "last_active": 0.0})
-    with contextlib.nullcontext(persistence) if persistence is not None else _persistence_for(db) as persistence:
-        # No handle for a profile whose session store was never initialized (read-only foreign
-        # handles never bootstrap it): the scan cache in projects.db is still authoritative.
-        cwd_rows = list(persistence.sessions.distinct_session_cwds()) if persistence is not None else []
-        # Skip cwds that have no .git/bare ancestor before spawning git probes (e.g. thousands of
-        # ephemeral outbox/workspace directories under HERMES_HOME), while preserving linked
-        # worktrees located under HERMES_HOME whose common repo root lives outside HERMES_HOME.
-        probe_cwds = [
-            str(r.cwd or "")
-            for r in cwd_rows
-            if r.cwd and os.path.isdir(str(r.cwd)) and git_probe._has_git_ancestor(str(r.cwd))
-        ]
-        # Parallel-warm the per-cwd git probes so a cold first paint doesn't serialize them.
-        git_probe.warm_roots(probe_cwds)
-        probe_set = set(probe_cwds)
-        cwd_to_root: dict[str, str] = {}
-        for row in cwd_rows:
-            cwd = str(row.cwd or "")
-            if not cwd or cwd not in probe_set:
-                continue
-            root = git_probe.common_repo_root(cwd)
-            if not root:
-                continue
-            cwd_to_root[cwd] = root
-            if _is_repo_junk(root):
-                continue
-            agg = _agg(root)
-            agg["sessions"] += int(row.sessions or 0)
-            agg["last_active"] = max(agg["last_active"], float(row.last_active or 0))
-        # A read-only handle (foreign-profile RPC) must not attempt the persistence write: it would
-        # raise and be swallowed here, silently dropping the backfill. That profile's own gateway
-        # backfills on its own refreshes.
-        if backfill and persistence is not None and not persistence.read_only:
-            try:
-                persistence.sessions.backfill_repo_roots(cwd_to_root)
-            except Exception:
-                logger.debug("failed to backfill repo roots", exc_info=True)
-    if include_cached:
-        # `last_seen` is scan time, not user activity — never fold it into `last_active`.
-        try:
-            from hermes_cli import projects_db as pdb
-            with (contextlib.nullcontext(conn) if conn is not None else pdb.connect_closing()) as c:
-                for entry in pdb.list_discovered_repos(c):
-                    root = str(entry.get("root") or "")
-                    if root and not _is_repo_junk(root):
-                        agg = _agg(root)
-                        if entry.get("label"):
-                            agg["label"] = entry["label"]
-        except Exception:
-            logger.debug("failed to read discovered repo cache", exc_info=True)
-    out = sorted(repos.values(), key=lambda r: r["last_active"], reverse=True)
-    for r in out:
-        r["label"] = r["label"] or os.path.basename(r["root"].rstrip("/\\")) or r["root"]
-    return out
+    with contextlib.nullcontext(persistence) if persistence is not None else _persistence_for(db) as active_persistence:
+        cache_key = None
+        if not backfill:
+            store_sig = _store_cache_signature(active_persistence)
+            pdb_sig = _projects_db_signature(conn) if include_cached else ("no_cache",)
+            if store_sig is not None and pdb_sig is not None:
+                cache_key = (store_sig, pdb_sig, include_cached)
+
+        def _compute() -> list[dict]:
+            repos: dict[str, dict] = {}
+
+            def _agg(root: str) -> dict:
+                return repos.setdefault(
+                    root, {"root": root, "label": "", "sessions": 0, "last_active": 0.0})
+
+            # No handle for a profile whose session store was never initialized (read-only foreign
+            # handles never bootstrap it): the scan cache in projects.db is still authoritative.
+            cwd_rows = list(active_persistence.sessions.distinct_session_cwds()) if active_persistence is not None else []
+            # Skip cwds that have no .git/bare ancestor before spawning git probes (e.g. thousands of
+            # ephemeral outbox/workspace directories under HERMES_HOME), while preserving linked
+            # worktrees located under HERMES_HOME whose common repo root lives outside HERMES_HOME.
+            probe_cwds = [
+                str(r.cwd or "")
+                for r in cwd_rows
+                if r.cwd and os.path.isdir(str(r.cwd)) and git_probe._has_git_ancestor(str(r.cwd))
+            ]
+            # Parallel-warm the per-cwd git probes so a cold first paint doesn't serialize them.
+            git_probe.warm_roots(probe_cwds)
+            probe_set = set(probe_cwds)
+            cwd_to_root: dict[str, str] = {}
+            for row in cwd_rows:
+                cwd = str(row.cwd or "")
+                if not cwd or cwd not in probe_set:
+                    continue
+                root = git_probe.common_repo_root(cwd)
+                if not root:
+                    continue
+                cwd_to_root[cwd] = root
+                if _is_repo_junk(root):
+                    continue
+                agg = _agg(root)
+                agg["sessions"] += int(row.sessions or 0)
+                agg["last_active"] = max(agg["last_active"], float(row.last_active or 0))
+            # A read-only handle (foreign-profile RPC) must not attempt the persistence write: it would
+            # raise and be swallowed here, silently dropping the backfill. That profile's own gateway
+            # backfills on its own refreshes.
+            if backfill and active_persistence is not None and not active_persistence.read_only:
+                try:
+                    active_persistence.sessions.backfill_repo_roots(cwd_to_root)
+                except Exception:
+                    logger.debug("failed to backfill repo roots", exc_info=True)
+            if include_cached:
+                # `last_seen` is scan time, not user activity — never fold it into `last_active`.
+                try:
+                    from hermes_cli import projects_db as pdb
+                    with (contextlib.nullcontext(conn) if conn is not None else pdb.connect_closing()) as c:
+                        for entry in pdb.list_discovered_repos(c):
+                            root = str(entry.get("root") or "")
+                            if root and not _is_repo_junk(root):
+                                agg = _agg(root)
+                                if entry.get("label"):
+                                    agg["label"] = entry["label"]
+                except Exception:
+                    logger.debug("failed to read discovered repo cache", exc_info=True)
+            out = sorted(repos.values(), key=lambda r: r["last_active"], reverse=True)
+            for r in out:
+                r["label"] = r["label"] or os.path.basename(r["root"].rstrip("/\\")) or r["root"]
+            return out
+
+        return project_tree.cached_discover_repos(cache_key, _compute)
 
 
 # Not user conversations; subagent/compression children are dropped by include_children=False.
@@ -377,7 +390,7 @@ _MESSAGING_SESSION_SOURCES = (
     "simplex", "buzz", "ntfy", "raft", "webhook", "api_server", "googlechat", "google_chat",
     "weixin", "wecom", "qqbot", "yuanbao", "dingtalk", "feishu",
 )
-_PROJECT_TREE_EXCLUDED_SOURCES = ["cron", "kanban", "oneshot", *_MESSAGING_SESSION_SOURCES]
+_PROJECT_TREE_EXCLUDED_SOURCES = ["cron", "kanban", "oneshot", "tool", *_MESSAGING_SESSION_SOURCES]
 
 
 def _project_tree_row(entry) -> dict:
@@ -501,6 +514,66 @@ _TREE_BUILD_CAP = 2
 _TREE_BUILD_SLOTS = threading.BoundedSemaphore(_TREE_BUILD_CAP)
 
 
+def _store_cache_signature(persistence) -> tuple | None:
+    """Revision-keyed signature for *persistence* (immune to racy WAL mtimes while observing cron
+    and internal worker sessions/cwds too), or stat fallback."""
+    if persistence is None:
+        return ("none",)
+    try:
+        inner = getattr(persistence, "_store", None)
+        if inner is None:
+            inner = getattr(getattr(persistence, "sessions", None), "_store", None) or persistence
+        holder = inner.holder() if hasattr(inner, "holder") else inner
+        if holder is None or (getattr(holder, "_conn", None) is not None and holder._conn.in_transaction):
+            return None
+        from persistence.sqlite.conversation._store.list_revision import visible_list_revision
+
+        def _read_sig(conn):
+            rev = visible_list_revision(conn)
+            if rev is None:
+                return None
+            max_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM sessions").fetchone()
+            freshest = conn.execute(
+                "SELECT id, source, cwd, COALESCE(last_activity_at, started_at) AS la FROM sessions "
+                "WHERE archived = 0 "
+                "ORDER BY COALESCE(last_activity_at, started_at) DESC, started_at DESC LIMIT 1"
+            ).fetchone()
+            fresh_stamp = (freshest[0], freshest[1], freshest[2], freshest[3]) if freshest is not None else None
+            return (rev, int(max_row[0]) if max_row is not None else 0, fresh_stamp)
+
+        sig_parts = holder._read_retrying_ioerr(_read_sig)
+        path = getattr(holder, "db_path", None)
+        ident = getattr(holder, "_db_file_identity", None)
+        if ident is None and path is not None:
+            st = os.stat(path)
+            ident = (st.st_dev, st.st_ino)
+        if sig_parts is not None and ident is not None:
+            return ("visible_rev", ident, *sig_parts)
+        if path is not None:
+            from persistence.sqlite.conversation._store.listing_memo import store_signature
+            sig = store_signature(path)
+            if sig is not None:
+                return ("stat", sig)
+    except Exception:
+        return None
+    return None
+
+
+def _projects_db_signature(conn=None) -> tuple | None:
+    from tui_gateway import project_tree
+    try:
+        if conn is not None:
+            rows = conn.execute("PRAGMA database_list").fetchall()
+            main_path = next((r[2] for r in rows if r[1] == "main"), "")
+            if main_path:
+                return project_tree.files_signature(main_path)
+            return None
+        from hermes_cli import projects_db as pdb
+        return project_tree.files_signature(str(pdb.projects_db_path()))
+    except Exception:
+        return None
+
+
 def _build_project_tree(
     db, *, preview_limit: int, hydrate: bool, session_limit: int | None, include_discovered: bool, persistence=None,
     only_project_id: str | None = None, include_pinned: bool = False, include_lane_counts: bool = False,
@@ -508,23 +581,52 @@ def _build_project_tree(
 ) -> tuple[dict, str | None]:
     """Gather inputs and run the one authoritative builder. Returns (tree, active_id)."""
     from tui_gateway import project_tree
-    with contextlib.nullcontext(persistence) if persistence is not None else _persistence_for(db) as persistence:
-        sessions, projects, discovered, active_id = _project_tree_inputs(
-            persistence, session_limit, include_discovered=include_discovered, include_pinned=include_pinned,
-            include_preview=include_preview)
-    if fetched_count_out is not None:
-        fetched_count_out[:] = [len(sessions)]
-    # build_tree also resolves declared project folders and discovered roots — warm them too.
-    git_probe.warm_roots(
-        [str(f.get("path") or "") for p in projects for f in (p.get("folders") or [])]
-        + [str(r.get("root") or "") for r in discovered])
-    tree = project_tree.build_tree(
-        projects, sessions, discovered, git_probe.resolve, preview_limit=preview_limit,
-        hydrate=hydrate, is_junk_root=_per_build_memo(_is_repo_junk),
-        is_junk_cwd=_per_build_memo(_is_session_cwd_junk), exists=_per_build_memo(os.path.isdir),
-        only_project_id=only_project_id, include_lane_counts=include_lane_counts,
-        collect_sessions=collect_sessions)
-    return tree, active_id
+    with contextlib.nullcontext(persistence) if persistence is not None else _persistence_for(db) as active_persistence:
+        store_sig = _store_cache_signature(active_persistence)
+        pdb_sig = _projects_db_signature()
+        policy = _repo_discovery_policy()
+        policy_key = _repo_discovery_policy_key(policy)
+        want_out = collect_sessions is not None or fetched_count_out is not None
+        cache_key = (
+            (
+                store_sig, pdb_sig, preview_limit, hydrate, session_limit,
+                include_discovered, only_project_id,
+                include_pinned, include_lane_counts, include_preview,
+                policy_key, want_out,
+            )
+            if store_sig is not None and pdb_sig is not None
+            else None
+        )
+
+        def _compute():
+            sessions, projects, discovered, active_id = _project_tree_inputs(
+                active_persistence, session_limit, include_discovered=include_discovered,
+                include_pinned=include_pinned, include_preview=include_preview,
+            )
+            # build_tree also resolves declared project folders and discovered roots — warm them too.
+            git_probe.warm_roots(
+                [str(f.get("path") or "") for p in projects for f in (p.get("folders") or [])]
+                + [str(r.get("root") or "") for r in discovered])
+            local_collected: dict[str, list[dict]] | None = {} if want_out else None
+            tree = project_tree.build_tree(
+                projects, sessions, discovered, git_probe.resolve, preview_limit=preview_limit,
+                hydrate=hydrate, is_junk_root=_per_build_memo(_is_repo_junk),
+                is_junk_cwd=_per_build_memo(_is_session_cwd_junk), exists=_per_build_memo(os.path.isdir),
+                only_project_id=only_project_id, include_lane_counts=include_lane_counts,
+                collect_sessions=local_collected)
+            if want_out:
+                return tree, active_id, local_collected, len(sessions)
+            return tree, active_id
+
+        result = project_tree.cached_project_tree(cache_key, _compute)
+        if want_out:
+            tree, active_id, local_collected, fetched_len = result
+            if collect_sessions is not None and local_collected is not None:
+                collect_sessions.update(local_collected)
+            if fetched_count_out is not None:
+                fetched_count_out[:] = [fetched_len]
+            return tree, active_id
+        return result
 
 
 def register(server) -> None:
