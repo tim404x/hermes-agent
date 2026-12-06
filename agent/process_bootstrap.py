@@ -31,6 +31,9 @@ _OPENAI_CLS_CACHE = None
 _SHARED_TRANSPORTS: dict[tuple, Any] = {}
 _SHARED_TRANSPORTS_LOCK = threading.Lock()
 _SHARED_TRANSPORTS_MAX = 32
+# Keep warm TLS/TCP connections alive across multi-minute think/tool pauses so Turn N+1
+# avoids paying a fresh TCP + TLS handshake (~150-300ms).
+_SHARED_KEEPALIVE_EXPIRY = 300.0
 # ``request.extensions`` key stamped by ``_SharedTransport.handle_request``;
 # the socket-abort walker in agent_runtime_helpers uses it to find only the
 # owning client's in-flight connections on a shared pool.
@@ -272,15 +275,18 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
 
     Explicit no-proxy mounts disable httpx's ``trust_env`` path so macOS system
     proxies (which omit the ExceptionsList) are never applied. ``keepalive_expiry``
-    reaps idle connections before reverse proxies' 30-60 s timeouts (a custom
+    keeps warm TLS/TCP connections alive across multi-minute think/tool pauses (a custom
     socket_options transport broke streaming and stripped TCP_NODELAY). ``verify``
     goes on the client AND the mounts, since a mounted transport owns its SSL context.
 
     Every call returns a NEW ``httpx.Client`` (per-client close semantics), but sync clients
     with the same (verify, proxy, happy-eyeballs) identity mount the SAME underlying
     ``HTTPTransport`` through a ``_SharedTransport`` view, so N delegated children share one
-    connection pool + SSL context. Async clients are never shared: an httpcore async pool is
-    bound to the event loop that first used it. Proxy-backed clients keep httpx's own transport.
+    connection pool + SSL context. Shared transports stay strictly on HTTP/1.1 (``http2=False``):
+    ``chat_completion_helpers._shutdown_stale_attempt_socket`` shuts down a stale stream's raw
+    socket directly, which would kill sibling multiplexed HTTP/2 streams on a shared pool.
+    Async clients are never shared: an httpcore async pool is bound to the event loop that
+    first used it. Proxy-backed clients keep httpx's own transport.
 
     See #12952, #54049.
     See #10933.
@@ -288,7 +294,9 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
     try:
         import httpx
         proxy = _get_proxy_for_base_url(base_url)
-        limits = httpx.Limits(max_keepalive_connections=20, max_connections=100, keepalive_expiry=20.0)
+        limits = httpx.Limits(
+            max_keepalive_connections=20, max_connections=100, keepalive_expiry=_SHARED_KEEPALIVE_EXPIRY,
+        )
         timeout = httpx.Timeout(connect=15.0, read=None, write=15.0, pool=10.0)  # read=None for SSE streaming
         transport_cls = httpx.AsyncHTTPTransport if async_mode else httpx.HTTPTransport
         client_cls = httpx.AsyncClient if async_mode else httpx.Client
@@ -303,11 +311,13 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
             # fan-out of concurrently streaming children. (Client-level ``limits`` never reach
             # mounted transports — they used to run on httpx defaults, keepalive_expiry=5s.)
             direct_limits = limits if async_mode else httpx.Limits(
-                max_keepalive_connections=50, max_connections=1000, keepalive_expiry=20.0,
+                max_keepalive_connections=50, max_connections=1000, keepalive_expiry=_SHARED_KEEPALIVE_EXPIRY,
             )
 
             def _build_direct():
-                transport = transport_cls(verify=verify, limits=direct_limits)
+                # Keep direct/shared transports strictly HTTP/1.1 (http2=False): stale-stream
+                # abort closes the raw socket directly and would kill sibling H2 streams.
+                transport = transport_cls(verify=verify, limits=direct_limits, http2=False)
                 # Async transports race natively (anyio happy_eyeballs_delay=0.25).
                 if happy_eyeballs:
                     _enable_happy_eyeballs(transport)
@@ -325,7 +335,9 @@ def build_keepalive_http_client(base_url: str = "", *, async_mode: bool = False,
                 # Default transport = the https view; otherwise httpx builds a third, never-used
                 # direct transport (pool + SSL context) per client.
                 return client_cls(limits=limits, timeout=timeout, transport=mounts["https://"], mounts=mounts)
-        return client_cls(limits=limits, timeout=timeout, proxy=proxy, mounts=mounts or None, verify=verify)
+        return client_cls(
+            limits=limits, timeout=timeout, proxy=proxy, mounts=mounts or None, verify=verify, http2=False,
+        )
     except Exception:
         return None
 

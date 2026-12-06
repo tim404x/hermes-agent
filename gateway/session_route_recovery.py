@@ -172,12 +172,29 @@ def messaging_owner_ref(authority, ref):
     return ref if owner == ref.session_id else SessionRef(ref.profile_id, owner)
 
 
+def _clone_entry(entry):
+    """Detached copy of a routing entry and its ``origin`` so off-loop preparation never
+    reads or mutates a shared ``session_store._entries`` entry outside ``_lock``."""
+    from copy import deepcopy
+    from dataclasses import is_dataclass, replace
+    from gateway.session_identity import replace_source
+    if not is_dataclass(entry):
+        return deepcopy(entry)
+    origin = replace_source(entry.origin) if getattr(entry, 'origin', None) is not None else None
+    updates = {'origin': origin}
+    for attr in ('metadata', 'model_override', 'prompt_pin'):
+        if hasattr(entry, attr):
+            val = getattr(entry, attr)
+            updates[attr] = deepcopy(val) if val else val
+    return replace(entry, **updates)
+
+
 def prepare_handed_off_mount(authority, session_id, *, tip_row=None, resolve_source=False):
     """Off-loop read-only preparation of a handed-off messaging mount.
 
     Returns ``(owner_id, owner_row, plan, route_snapshot, other_conversation, restored_source)``
-    or ``None``. Never mutates live authority state and never holds ``session_store._lock`` across
-    SQLite I/O.
+    or ``None``. Never mutates live authority state or ``session_store._entries`` and never holds
+    ``session_store._lock`` across SQLite I/O.
     """
     from session_rules.legacy_local import client_label
     store = authority_persistence(authority)
@@ -199,13 +216,19 @@ def prepare_handed_off_mount(authority, session_id, *, tip_row=None, resolve_sou
     profile = session_store._named_profile_for_key(route)
     if profile != (registry.profile_name(authority) if registry is not None else None):
         return None
-    if not getattr(session_store, '_loaded', True):
+    entry_locked = getattr(session_store, '_entry_locked', None)
+    if not callable(entry_locked) and not getattr(session_store, '_loaded', True):
         session_store._ensure_loaded()
     with session_store._lock:
-        current = session_store._entries.get(route)
-        current_sid = current.session_id if current is not None else None
-        current_valid = current is not None and current.origin is not None and current.session_key == route
+        current = entry_locked(route) if callable(entry_locked) else session_store._entries.get(route)
+        current_copy = _clone_entry(current) if current is not None else None
         snapshot = route_snapshot(session_store, route)
+    current_sid = current_copy.session_id if current_copy is not None else None
+    current_valid = (
+        current_copy is not None
+        and current_copy.origin is not None
+        and current_copy.session_key == route
+    )
     known_owners = {session_id: owner, owner: owner}
     routed, other_conversation = None, False
     if current_sid is not None:
@@ -213,14 +236,15 @@ def prepare_handed_off_mount(authority, session_id, *, tip_row=None, resolve_sou
         if current_owner is None:
             current_owner = authority.logical_owner(current_sid)
         if current_valid and current_owner == owner:
-            routed = current
+            routed = current_copy
         elif current_owner != owner:
             other_conversation = True
     entry = routed or _row_entry(owner_row, platform, route, profile)
     if entry is None:
         return None
     # Resolve the receiving bot off the owner loop and outside session_store._lock (Relay recovery
-    # may query SQLite admissions and lineage across served authorities).
+    # may query SQLite admissions and lineage across served authorities). ``entry`` is detached so
+    # ``restore_identity`` inside ``_restored_source`` never mutates ``session_store._entries``.
     restored_source = authority.runner._restored_source(entry) if resolve_source else None
     return owner, owner_row, (route, entry, routed), snapshot, other_conversation, restored_source
 

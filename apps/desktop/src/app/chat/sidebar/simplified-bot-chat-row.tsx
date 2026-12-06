@@ -38,6 +38,58 @@ function botChatAriaProps(ariaLabel: string | undefined, nameId: string, subtitl
   }
 }
 
+function matchesExactRosterOwner(base: RosterRow, row: RosterRow, key: string): boolean {
+  if (botRosterKey(row) !== key) {
+    return false
+  }
+
+  const expectedConnectionId = (base.connectionId ?? '').trim()
+  const rowConnectionId = (row.connectionId ?? '').trim()
+  const routeConnectionId = (row.route?.connectionId ?? '').trim()
+
+  if (!expectedConnectionId || rowConnectionId !== expectedConnectionId) {
+    return false
+  }
+
+  if (routeConnectionId && routeConnectionId !== expectedConnectionId) {
+    return false
+  }
+
+  const expectedTargetProfile = (base.targetProfile || base.name || '').trim()
+  const rowTargetProfile = (row.targetProfile ?? '').trim()
+  const routeTargetProfile = (row.route?.targetProfile ?? '').trim()
+
+  if (!expectedTargetProfile) {
+    return false
+  }
+
+  if (rowTargetProfile && routeTargetProfile && rowTargetProfile !== routeTargetProfile) {
+    return false
+  }
+
+  const provenTargetProfile = routeTargetProfile || rowTargetProfile
+
+  return Boolean(provenTargetProfile) && provenTargetProfile === expectedTargetProfile
+}
+
+function hydrateRosterSessionHints(base: RosterRow, match: RosterRow | undefined): RosterRow {
+  if (!match) {
+    return base
+  }
+
+  const hydrated: RosterRow & { active_session?: unknown } = {
+    ...base,
+    ...(match.canonical_session !== undefined ? { canonical_session: match.canonical_session } : {}),
+    ...(match.last_session !== undefined ? { last_session: match.last_session } : {})
+  }
+
+  if ('active_session' in match && (match as { active_session?: unknown }).active_session !== undefined) {
+    hydrated.active_session = (match as { active_session?: unknown }).active_session
+  }
+
+  return hydrated
+}
+
 interface SimplifiedBotChatRowProps {
   agent: SimplifiedAgent
   appearance?: 'card' | 'hidden'
@@ -67,7 +119,7 @@ export function SimplifiedBotChatRow({
   const nameId = useId()
   const subtitleId = useId()
 
-  const bot: RosterRow = {
+  const baseBot: RosterRow = {
     name: agent.profile,
     connectionId: agent.connectionId ?? undefined,
     connectionKind: agent.connectionKind,
@@ -76,8 +128,14 @@ export function SimplifiedBotChatRow({
     sourceScoped: Boolean(agent.connectionId)
   }
 
-  const key = botRosterKey(bot)
-  const description = roster.find(row => botRosterKey(row) === key)?.description
+  const key = botRosterKey(baseBot)
+  const rosterRow = roster.find(row => matchesExactRosterOwner(baseBot, row, key))
+  // Pass the exact-owner roster row's canonical_session (and session hints) so
+  // openRosterBot -> focusExistingBotTab fronts an already-open tab immediately
+  // and revalidates in the background via refreshOpenBotChat. Omit hints when
+  // exact connectionId + targetProfile ownership cannot be proven.
+  const bot = hydrateRosterSessionHints(baseBot, rosterRow)
+  const description = rosterRow?.description
   const subtitle = summary || (appearance === 'card' ? description || fallbackSummary : undefined)
   const loading = pending?.key === key
 

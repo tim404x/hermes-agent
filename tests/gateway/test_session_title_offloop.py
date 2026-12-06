@@ -648,6 +648,108 @@ async def test_title_lookup_never_undoes_midflight_reset_or_leaks_cold_catchup_o
         assert len(restore_calls) == 2, f'expected transport_profile change to trigger re-prepare: {restore_calls}'
         assert [c[0] for c in restore_calls] == ['bot-a', 'bot-b']
         assert all(tid != loop_tid and unlocked for _, tid, unlocked in restore_calls)
+
+        # 5. Real untracked compression (child NOT in receipt lineage): foreign gets not_found without
+        #    writing, while legitimate owner adopts via 4-tuple owned_receipt() and resolves cleanly.
+        ut_sid = await _create_bot_chat(owner_conn, authority, request_id='ut-cold', title='Untracked Chat')
+        ut_receipt = db.bindings.receipt(ut_sid)
+        ut_route = ut_receipt.route
+        authority.sessions.clear()
+        with store._lock:
+            store._entries.pop(ut_route, None)
+        seed_session(db, 'ut-child', 'local', chat_id=ut_sid, user_id=ut_receipt.principal_id,
+                     session_key=ut_route, parent_session_id=ut_sid)
+        db.sessions.end(ut_sid, 'compression')
+        assert db.bindings.compression_adoptable(ut_receipt), 'fixture must create a genuine untracked compression'
+
+        adopt_calls.clear()
+        foreign_ut = await stranger_conn.dispatch({'id': 34, 'method': 'session.list', 'params': {'title': 'Untracked Chat'}})
+        assert foreign_ut['error']['message'] == 'not_found', foreign_ut
+        assert adopt_calls == [], 'foreign actor triggered untracked compression adoption'
+
+        owner_ut = await owner_conn.dispatch({'id': 35, 'method': 'session.list', 'params': {'title': 'Untracked Chat'}})
+        assert 'result' in owner_ut, owner_ut
+        assert adopt_calls == [ut_sid]
+        assert owner_ut['result']['sessions'][0]['session_id'] == ut_sid
+
+        # 6. Stale cold title publication is fenced on durable delete/rename/archive/receipt-reset
+        #    even when the cold route was absent (route_snapshot == None before and after).
+        from gateway import session_local_title
+        for case_idx, mutation in enumerate(('delete', 'rename', 'archive', 'receipt_reset'), start=1):
+            title_name = 'Bot Chat' if mutation == 'archive' else f'Fenced Cold {case_idx}'
+            fenced_sid = await _create_bot_chat(
+                owner_conn, authority, request_id=f'fence-{case_idx}', title=title_name,
+            )
+            fenced_route = db.bindings.receipt(fenced_sid).route
+            authority.sessions.clear()
+            with store._lock:
+                store._entries.pop(fenced_route, None)
+            orig_prepare = session_local_title._prepare_titled_lookup
+            prepare_calls = 0
+
+            def prepare_then_mutate(auth, name, *, include_root=False):
+                nonlocal prepare_calls
+                res = orig_prepare(auth, name, include_root=include_root)
+                if name == title_name:
+                    prepare_calls += 1
+                    if prepare_calls == 1:
+                        if mutation == 'delete':
+                            db.sessions.delete(fenced_sid, media_root=tmp_path)
+                        elif mutation == 'rename':
+                            db.sessions.set_title(fenced_sid, f'Renamed {case_idx}')
+                        elif mutation == 'archive':
+                            raw_holder(db)._execute_write(
+                                lambda c: c.execute(
+                                    'UPDATE sessions SET archived = 1, auto_archived = 0 WHERE id = ?',
+                                    (fenced_sid,),
+                                ),
+                            )
+                        else:
+                            rec = db.bindings.receipt(fenced_sid)
+                            db.bindings.reset_target(
+                                epoch=authority.epoch, parent_session_id=fenced_sid,
+                                entry=dict(rec.entry, session_id='cold-reset-child'),
+                            )
+                return res
+
+            monkeypatch.setattr(session_local_title, '_prepare_titled_lookup', prepare_then_mutate)
+            resp = await owner_conn.dispatch({'id': 40 + case_idx, 'method': 'session.list', 'params': {'title': title_name}})
+            monkeypatch.setattr(session_local_title, '_prepare_titled_lookup', orig_prepare)
+            assert prepare_calls == 2, f'{mutation} did not trip durable fence: prepare_calls={prepare_calls}'
+            if mutation == 'receipt_reset':
+                assert 'result' in resp and store._entries[fenced_route].session_id == 'cold-reset-child'
+            else:
+                assert resp.get('result', {}).get('sessions') == [], f'{mutation} republished stale session: {resp}'
+                assert fenced_sid not in authority.sessions, f'{mutation} resurrected live session'
+                assert fenced_route not in store._entries, f'{mutation} resurrected route entry'
+
+        # 7. prepare_handed_off_mount deep-copies the route entry and origin so _restored_source
+        #    mutations never leak onto shared session_store._entries[route].
+        ho_route2 = 'agent:main:telegram:dm:1001'
+        shared_origin = SessionSource(platform=Platform.TELEGRAM, chat_id='1001', user_id='owner', chat_type='dm')
+        seed_session(db, 'relay-copy', 'telegram', chat_id='1001', user_id='owner', session_key=ho_route2,
+                     title='Relay Copy')
+        raw_holder(db)._execute_write(
+            lambda c: c.execute("UPDATE sessions SET created_source = 'gui' WHERE id = 'relay-copy'"),
+        )
+        shared_entry = SessionEntry(
+            session_key=ho_route2, session_id='relay-copy', created_at=now, updated_at=now,
+            origin=shared_origin, platform=Platform.TELEGRAM, chat_type='dm', transport_profile='bot-x',
+        )
+        with store._lock:
+            store._entries[ho_route2] = shared_entry
+
+        def mutating_restored_source(entry):
+            entry.origin.user_name = 'mutated-offloop'
+            entry.session_id = 'mutated-id'
+            return entry.origin
+
+        monkeypatch.setattr(runner, '_restored_source', mutating_restored_source)
+        from gateway.session_route_recovery import prepare_handed_off_mount
+        prepared_ho = prepare_handed_off_mount(authority, 'relay-copy', resolve_source=True)
+        assert prepared_ho is not None
+        assert shared_entry.origin.user_name is None, 'shared store entry origin was mutated off-loop'
+        assert shared_entry.session_id == 'relay-copy', 'shared store entry was mutated off-loop'
     finally:
         await owner_conn.close()
         await stranger_conn.close()

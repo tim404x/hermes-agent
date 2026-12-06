@@ -12,9 +12,10 @@ import logging
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Set
 
@@ -219,6 +220,7 @@ _check_fn_cache: dict[tuple[Callable, Optional[str]], tuple[float, bool]] = {}
 _check_fn_last_good: dict[tuple[Callable, Optional[str]], float] = {}
 _check_fn_ever_good: set[tuple[Callable, Optional[str]]] = set()  # probes that admitted tools this process
 _check_fn_core_drop_warned: set[tuple[Callable, Optional[str]]] = set()  # once-per-process WARNING gate
+_check_fn_scope_config_sig: dict[Optional[str], object] = {}  # scope -> config.yaml stat sig
 _check_fn_cache_lock = threading.Lock()
 CHECK_FN_CACHE_BYPASS = ""
 _NO_CACHE_CHECK_FNS: set[Callable] = set()
@@ -307,10 +309,11 @@ _ProbeThread = threading.Thread
 class _Probe:
     """One in-flight ``check_fn`` run, shared by every caller that asks for the same key meanwhile."""
 
-    __slots__ = ("before", "ctx", "done", "outcome", "timed_out")
+    __slots__ = ("before", "ctx", "done", "epoch", "outcome", "timed_out")
 
-    def __init__(self) -> None:
+    def __init__(self, *, epoch: Optional[int] = None) -> None:
         self.ctx, self.done, self.outcome, self.timed_out = copy_context(), threading.Event(), {}, False
+        self.epoch = epoch
         # What the starter's context held: only the probe's OWN writes are published, so a caller
         # that joined this run never adopts the starter's session-bound values.
         self.before = dict(self.ctx.items())
@@ -325,7 +328,7 @@ class CheckFnTimeout(Exception):
     """A ``check_fn`` did not answer within ``_CHECK_FN_PROBE_TIMEOUT_SECONDS``."""
 
 
-def _call_check_fn(fn: Callable, *, shared: bool = True) -> bool:
+def _call_check_fn(fn: Callable, *, shared: bool = True, expected_epoch: Optional[int] = None) -> bool:
     """``bool(fn())`` on a daemon worker under the caller's contextvars, bounded. The probe's
     contextvar writes are published back (``memory_tool`` hands its availability snapshot to the
     schema build that follows). ``shared`` callers for one key (cached probes: profile-invariant by
@@ -337,10 +340,15 @@ def _call_check_fn(fn: Callable, *, shared: bool = True) -> bool:
         current = _check_fn_inflight.get(key)
         if current is not None and current.timed_out:
             raise CheckFnTimeout("is still not answering")
-        if shared and current is not None:
+        can_join = (
+            shared
+            and current is not None
+            and (expected_epoch is None or current.epoch == expected_epoch)
+        )
+        if can_join:
             probe, start = current, False
         else:
-            probe, start = _Probe(), True
+            probe, start = _Probe(epoch=expected_epoch), True
             if shared:
                 _check_fn_inflight[key] = probe
 
@@ -417,25 +425,59 @@ def _run_check_fn_uncached(fn: Callable) -> bool:
     return False
 
 
+def _current_config_sig() -> object:
+    """Stat-based signature of the active profile's config.yaml, or None if unavailable."""
+    try:
+        from hermes_cli.config import get_config_path
+        from hermes_cli.config_backend import config_version
+        return config_version(get_config_path())
+    except Exception:
+        return None
+
+
+def _sync_scope_config_sig_locked(scope: Optional[str], cfg_sig: object) -> None:
+    """Drop *scope*'s cached check_fn verdicts if config.yaml changed since they were recorded.
+    Caller holds ``_check_fn_cache_lock``."""
+    global _check_fn_epoch
+    prev = _check_fn_scope_config_sig.get(scope, _UNSET)
+    if prev is _UNSET:
+        _check_fn_scope_config_sig[scope] = cfg_sig
+        return
+    if prev != cfg_sig:
+        _check_fn_scope_config_sig[scope] = cfg_sig
+        _check_fn_epoch += 1
+        for key in [k for k in _check_fn_cache if k[1] == scope]:
+            _check_fn_cache.pop(key, None)
+        for key in [k for k in _check_fn_last_good if k[1] == scope]:
+            _check_fn_last_good.pop(key, None)
+
+
 def _check_fn_cached(fn: Callable) -> bool:
-    """Return bool(fn()), TTL-cached across calls."""
+    """Return bool(fn()), TTL-cached across calls (and invalidated on config.yaml change).
+
+    In-flight probes are fenced by ``(_check_fn_epoch, cfg_sig)`` so a probe started before
+    a config edit or ``invalidate_check_fn_cache()`` can never populate the cache with a stale
+    verdict after invalidation."""
     now = time.monotonic()
     if fn in _NO_CACHE_CHECK_FNS:
         return _run_check_fn_uncached(fn)
     scope = check_fn_cache_scope()
     if scope == CHECK_FN_CACHE_BYPASS:
         return _run_check_fn_uncached(fn)
+    cfg_sig = _current_config_sig()
     cache_key = (fn, scope)
     with _check_fn_cache_lock:
+        _sync_scope_config_sig_locked(scope, cfg_sig)
         _prune_check_fn_caches(now)  # leaves only entries within TTL
         cached = _check_fn_cache.get(cache_key)
         if cached is not None:
             _note_verdict_expiry(cached[0] + _CHECK_FN_TTL_SECONDS)
             return cached[1]
+        start_epoch = _check_fn_epoch
     exc_info = None
     timed_out = False
     try:
-        value, outcome = _call_check_fn(fn), "returned False"
+        value, outcome = _call_check_fn(fn, expected_epoch=start_epoch), "returned False"
     except CheckFnTimeout as exc:
         value, outcome, timed_out = False, str(exc), True
     except Exception as exc:
@@ -445,11 +487,22 @@ def _check_fn_cached(fn: Callable) -> bool:
         value, outcome, exc_info = False, "raised", exc
     # Resolved outside the cache lock: the registry snapshot takes its own lock.
     core_dropped = sorted(_core_tools_gated_by(fn)) if not value else []
+    post_cfg_sig = _current_config_sig()
     # Stamped at completion: a probe that fails by timing out has spent its timeout, and a window
     # measured from its start would already be over when it returns, so every read would re-probe.
     now = time.monotonic()
     with _check_fn_cache_lock:
+        _sync_scope_config_sig_locked(scope, post_cfg_sig)
         _prune_check_fn_caches(now)
+        # Generation fence: if config changed or invalidate_check_fn_cache() ran while this probe
+        # was in flight, return the verdict to this caller without polluting the fresh generation.
+        stale_generation = (
+            _check_fn_epoch != start_epoch
+            or _check_fn_scope_config_sig.get(scope, _UNSET) != cfg_sig
+        )
+        if stale_generation:
+            _note_verdict_expiry(now)
+            return bool(value)
         if value:
             _check_fn_last_good[cache_key] = now
             _check_fn_ever_good.add(cache_key)
@@ -504,6 +557,58 @@ def _memo_check(fn: Callable, memo: dict[Callable, bool]) -> bool:
     return memo[fn]
 
 
+def _prefetch_cold_check_fns(
+    fns: list[Callable],
+    check_results: dict[Callable, bool],
+) -> None:
+    """Run multiple cold cacheable ``check_fn`` probes concurrently instead of serially.
+
+    Leaves ``_NO_CACHE_CHECK_FNS`` on the caller thread, propagates any ``ContextVar`` writes
+    made by a prefetched probe back onto the caller's context in deterministic order, and
+    forwards each prefetched verdict's expiry into the caller's :func:`check_fn_verdict_window`.
+    """
+    scope = check_fn_cache_scope()
+    if scope == CHECK_FN_CACHE_BYPASS:
+        return
+    now = time.monotonic()
+    cfg_sig = _current_config_sig()
+    cold: list[Callable] = []
+    seen: set[Callable] = set()
+    with _check_fn_cache_lock:
+        _sync_scope_config_sig_locked(scope, cfg_sig)
+        _prune_check_fn_caches(now)
+        for fn in fns:
+            if fn in seen or fn in _NO_CACHE_CHECK_FNS:
+                continue
+            seen.add(fn)
+            if (fn, scope) not in _check_fn_cache:
+                cold.append(fn)
+    if len(cold) < 2:
+        return
+
+    def _run_one(fn: Callable) -> tuple[Callable, bool, float]:
+        with check_fn_verdict_window() as window:
+            val = _check_fn_cached(fn)
+        return fn, val, window[0]
+
+    ctx_runs = []
+    for fn in cold:
+        ctx = copy_context()
+        ctx_runs.append((fn, ctx, dict(ctx.items())))
+    with ThreadPoolExecutor(max_workers=min(8, len(ctx_runs)), thread_name_prefix="check-fn-batch") as pool:
+        submitted = [(fn, ctx, before, pool.submit(ctx.run, _run_one, fn)) for fn, ctx, before in ctx_runs]
+        for _fn, ctx, before, fut in submitted:
+            fn, val, expiry = fut.result()
+            caller = copy_context()
+            for var, cval in ctx.items():
+                if var is _verdict_expiry:
+                    continue
+                if before.get(var, _UNSET) is not cval and caller.get(var, _UNSET) is not cval:
+                    var.set(cval)
+            check_results[fn] = val
+            _note_verdict_expiry(expiry)
+
+
 def invalidate_check_fn_cache() -> None:
     """Drop all cached ``check_fn`` results (after config changes like ``hermes tools enable``)."""
     global _check_fn_epoch
@@ -513,6 +618,7 @@ def invalidate_check_fn_cache() -> None:
         _check_fn_last_good.clear()
         _check_fn_ever_good.clear()
         _check_fn_core_drop_warned.clear()
+        _check_fn_scope_config_sig.clear()
 
 
 def get_cached_check_fn_result(fn: Callable) -> Optional[bool]:
@@ -523,7 +629,9 @@ def get_cached_check_fn_result(fn: Callable) -> Optional[bool]:
     if scope == CHECK_FN_CACHE_BYPASS:
         # Unresolved profile identity bypasses the cache; nothing trustworthy to report.
         return None
+    cfg_sig = _current_config_sig()
     with _check_fn_cache_lock:
+        _sync_scope_config_sig_locked(scope, cfg_sig)
         cached = _check_fn_cache.get((fn, scope))
     return cached[1] if cached is not None and now - cached[0] < _CHECK_FN_TTL_SECONDS else None
 
@@ -953,11 +1061,20 @@ class ToolRegistry:
 
     def get_definitions(self, tool_names: set[str], quiet: bool = False) -> list[dict]:
         """OpenAI-format schemas for the requested tools whose ``check_fn`` passes (or is
-        absent). Probes use the ~30 s TTL cache so ``hermes tools enable`` lands quickly."""
+        absent). Probes use the ~30 s TTL cache (plus config-sig invalidation) and cold
+        cacheable probes run concurrently so Turn 1 doesn't pay sum(probe_times) serially."""
         result = []
         check_results: dict[Callable, bool] = {}
         entries_by_name = {entry.name: entry for entry in self._snapshot_entries()}
-        for name in sorted(tool_names):
+        ordered_names = sorted(tool_names)
+        candidate_fns = [
+            entry.check_fn
+            for name in ordered_names
+            if (entry := entries_by_name.get(name)) is not None and entry.check_fn is not None
+        ]
+        if len(candidate_fns) >= 2:
+            _prefetch_cold_check_fns(candidate_fns, check_results)
+        for name in ordered_names:
             entry = entries_by_name.get(name)
             if not entry:
                 continue
