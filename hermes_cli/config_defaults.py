@@ -983,6 +983,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "ws_ping_interval": 20.0,
         "ws_ping_timeout": 20.0,
         "replay_coalesce_deltas": True,  # reconnect replay: one entry per streamed block; False = per token
+        # Optional bool override for uvicorn's permessage-deflate on WebSockets. None = auto
+        # (disabled on unauthenticated loopback, enabled for remote/gated listeners). Set False on
+        # loopback listeners behind a native edge proxy (Caddy/Nginx) so streamed tokens never burn
+        # Python event-loop GIL CPU on per-frame zlib.
+        "ws_per_message_deflate": None,
         # Grace (seconds) before a WS-orphaned gateway session is interrupted/reaped after its
         # client disconnects. 0 = park forever. Env: HERMES_TUI_WS_ORPHAN_REAP_GRACE_S.
         "ws_orphan_reap_grace_s": 20.0,

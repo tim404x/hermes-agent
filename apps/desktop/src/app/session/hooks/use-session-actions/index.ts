@@ -31,6 +31,12 @@ import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { bindRuntimeToSessionPerfTraces, markPerfTraceForSession } from '@/lib/perf-trace'
 import { setSessionYolo } from '@/lib/yolo-session'
+import {
+  dropBotSyncEntry,
+  getBotSyncEntryRevision,
+  isTrackedBotSyncSession,
+  recordLiveBotSyncMessages
+} from '@/store/bot-sync-store'
 import { $clarifyRequests, clearClarifyRequest } from '@/store/clarify'
 import { migrateSessionDraft } from '@/store/composer'
 import { migrateQueuedPrompts } from '@/store/composer-queue'
@@ -1317,8 +1323,12 @@ export function useSessionActions({
         () => isCurrentResume() && !resumedSameSelectedSession && !takeWarmCache()
       )
 
-      const hoistedColdPrefetch = startHoistedTranscriptPrefetch(storedSessionId, entryRestScope, {
-        authoritativeSnapshot: options?.authoritativeSnapshot, warmAtEntry: warmAtEntry !== null, watchWindow: isWatchWindow()
+      const hoistedRestScope = entryRestScope
+      const botSyncRevAtHoist = getBotSyncEntryRevision(storedSessionId, hoistedRestScope)
+      const hoistedColdPrefetch = startHoistedTranscriptPrefetch(storedSessionId, hoistedRestScope, {
+        authoritativeSnapshot: options?.authoritativeSnapshot,
+        warmAtEntry: warmAtEntry !== null,
+        watchWindow: isWatchWindow()
       })
       // The click-time read paints when it lands, not when the gateway swap below settles.
       const closeEarlyReadPaint = paintEarlyRead(provisional, ownerRoute || listedStored?.profile ? entryRestScope : undefined, hoistedColdPrefetch, listedStored?.id)
@@ -1927,16 +1937,21 @@ export function useSessionActions({
               hydration.release()
               // Always save the activated transcript tail so later in-memory turns
               // are persisted, LRU recency stays accurate, and cleared caches refill.
-              saveTranscriptTail(
-                storedSessionId,
-                stripPendingClarifyProjectionForCache(
-                  activatedMessages,
-                  pendingClarify?.requestId ??
-                    pendingClarifyState.cleared?.requestId ??
-                    $clarifyRequests.get()[cachedRuntimeId]?.requestId
-                ),
-                sessionRestScope
+              // Cache backend transcript truth only. The pending/running bit and
+              // any synthetic clarify row are a live resume projection and must
+              // not survive after the server-side request expires.
+              const cachedActivatedMessages = stripPendingClarifyProjectionForCache(
+                activatedMessages,
+                pendingClarify?.requestId ??
+                  pendingClarifyState.cleared?.requestId ??
+                  $clarifyRequests.get()[cachedRuntimeId]?.requestId
               )
+              saveTranscriptTail(storedSessionId, cachedActivatedMessages, sessionRestScope)
+              if (isTrackedBotSyncSession(storedSessionId, sessionRestScope)) {
+                recordLiveBotSyncMessages(storedSessionId, sessionRestScope, cachedActivatedMessages, {
+                  source: 'rest-open'
+                })
+              }
 
               return
             }
@@ -2048,7 +2063,14 @@ export function useSessionActions({
 
         // REST paints history and the resume reply paints the labels independently; binding waits for both.
         // Watch windows skip the prefetch — lazy resume attaches the live mirror.
-        const prefetchPromise = coldTranscriptPrefetch(storedSessionId, hoistedColdPrefetch, sessionRestScope, { authoritativeSnapshot: options?.authoritativeSnapshot, watchWindow })
+        const botSyncRevAtPrefetchStart =
+          hoistedColdPrefetch && JSON.stringify(hoistedRestScope) === JSON.stringify(sessionRestScope)
+            ? botSyncRevAtHoist
+            : getBotSyncEntryRevision(storedSessionId, sessionRestScope)
+        const prefetchPromise = coldTranscriptPrefetch(storedSessionId, hoistedColdPrefetch, sessionRestScope, {
+          authoritativeSnapshot: options?.authoritativeSnapshot,
+          watchWindow
+        })
 
         let resumeRuntimeBaselineMessages: ChatMessage[] = []
         const resumeStartedAt = Date.now() / 1000
@@ -2109,7 +2131,18 @@ export function useSessionActions({
           displayRead.owns() &&
           (!prefetchedResult.session_id || prefetchedResult.session_id === stored.id)
         ) {
-          saveTranscriptTail(storedSessionId, toChatMessages(prefetchedResult.messages), sessionRestScope)
+          const prefetchedChatMessages = toChatMessages(prefetchedResult.messages)
+          const botSyncUnchanged = getBotSyncEntryRevision(storedSessionId, sessionRestScope) === botSyncRevAtPrefetchStart
+
+          if (botSyncUnchanged) {
+            saveTranscriptTail(storedSessionId, prefetchedChatMessages, sessionRestScope)
+
+            if (isTrackedBotSyncSession(storedSessionId, sessionRestScope)) {
+              recordLiveBotSyncMessages(storedSessionId, sessionRestScope, prefetchedChatMessages, {
+                source: 'rest-open'
+              })
+            }
+          }
         }
 
         // Paint the persisted transcript as soon as REST returns instead of
@@ -2226,6 +2259,7 @@ export function useSessionActions({
           // wake) as a transcript that loaded.
           if (cachedTailPaint !== null && $messages.get() === cachedTailPaint) {
             setMessages([])
+            dropBotSyncEntry(storedSessionId, sessionRestScope)
             dropTranscriptTail(storedSessionId, sessionRestScope)
           }
 
@@ -2332,16 +2366,18 @@ export function useSessionActions({
 
         // Refresh the durable tail cache with backend transcript truth only;
         // the live pending clarify projection expires with the server request.
-        saveTranscriptTail(
-          storedSessionId,
-          stripPendingClarifyProjectionForCache(
-            messagesForView,
-            pendingClarify?.requestId ??
-              pendingClarifyState.cleared?.requestId ??
-              $clarifyRequests.get()[resumed.session_id]?.requestId
-          ),
-          sessionRestScope
+        const cachedResumedMessages = stripPendingClarifyProjectionForCache(
+          messagesForView,
+          pendingClarify?.requestId ??
+            pendingClarifyState.cleared?.requestId ??
+            $clarifyRequests.get()[resumed.session_id]?.requestId
         )
+        saveTranscriptTail(storedSessionId, cachedResumedMessages, sessionRestScope)
+        if (isTrackedBotSyncSession(storedSessionId, sessionRestScope)) {
+          recordLiveBotSyncMessages(storedSessionId, sessionRestScope, cachedResumedMessages, {
+            source: 'rest-open'
+          })
+        }
       } catch (err) {
         if (!isCurrentResume()) {
           return
