@@ -26,7 +26,7 @@ ROUTE_LEARNED_LEVEL_FIELDS = ("_reasoning_effort_levels",)
 # Everything ``reset_route_verdicts`` touches, for code that saves and restores a route's verdicts.
 ROUTE_VERDICT_FIELDS = (
     *ROUTE_REJECTION_FIELDS, *ROUTE_LEARNED_LEVEL_FIELDS, "_disable_streaming", "_codex_reasoning_replay_enabled",
-    "_codex_reasoning_replay_rejected",
+    "_codex_reasoning_replay_rejected", "_rejected_adaptive_efforts",
 )
 
 
@@ -37,6 +37,8 @@ def reset_route_verdicts(agent: Any) -> None:
         setattr(agent, name, False)
     for name in ROUTE_LEARNED_LEVEL_FIELDS:
         setattr(agent, name, ())
+    if hasattr(agent, "_rejected_adaptive_efforts"):
+        agent._rejected_adaptive_efforts = set()
     if hasattr(agent, "_disable_streaming"):  # back to the configured ``model.streaming`` seed (agent_init)
         agent._disable_streaming = bool(getattr(agent, "_disable_streaming_seed", False))
     from agent.turn_recovery_codex import reset_codex_reasoning_replay
