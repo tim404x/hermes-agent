@@ -153,17 +153,32 @@ class InsightsEngine:
         carried the other representation (#9814)."""
         with self._analytics() as analytics:
             tool_names = analytics.insight_tool_result_counts(started_since=cutoff, source=source)
-            tool_calls = analytics.insight_tool_call_payloads(started_since=cutoff, source=source)
+            sql_counts = None
+            counts_fn = getattr(analytics, "insight_tool_call_counts", None)
+            if callable(counts_fn):
+                try:
+                    sql_counts = counts_fn(started_since=cutoff, source=source)
+                except Exception:
+                    sql_counts = None
+            tool_calls = None if sql_counts is not None else analytics.insight_tool_call_payloads(
+                started_since=cutoff, source=source
+            )
         by_session_tool = Counter()
         for row in tool_names:
             by_session_tool[(row["session_id"], row["tool_name"])] += row["count"]
         calls_by_session_tool = Counter()
-        for row in tool_calls:
-            try:
-                names = filter(None, (fn.get("name") for fn in _iter_functions(row["tool_calls"])))
-                calls_by_session_tool.update((row["session_id"], name) for name in names)
-            except (TypeError, AttributeError):
-                continue
+        if sql_counts is not None:
+            for row in sql_counts:
+                tname = row.get("call_tool_name") or row.get("tool_name")
+                if tname:
+                    calls_by_session_tool[(row["session_id"], tname)] += int(row["count"] or 0)
+        else:
+            for row in tool_calls or ():
+                try:
+                    names = filter(None, (fn.get("name") for fn in _iter_functions(row["tool_calls"])))
+                    calls_by_session_tool.update((row["session_id"], name) for name in names)
+                except (TypeError, AttributeError):
+                    continue
         tool_counts = Counter()
         for key in set(by_session_tool) | set(calls_by_session_tool):
             tool_counts[key[1]] += max(by_session_tool.get(key, 0), calls_by_session_tool.get(key, 0))
