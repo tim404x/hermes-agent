@@ -98,13 +98,16 @@ def _child_policy(policy, child, prepared):
 
 
 def branch_in_transaction(holder, conn, session_id, payload, prepared=None):
-    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local import POLICY_PREFIX, rehydrate_local_policy_receipt
     from ..conversation._store.local_lineage import validate_local_lineage
     row = conn.execute('SELECT value FROM state_meta WHERE key=?',
                        (POLICY_PREFIX + session_id,)).fetchone()
     if row is None:
         raise AuthorityRefusal('runtime_coordination_required')
-    saved = json.loads(row[0])
+    try:
+        saved = rehydrate_local_policy_receipt(conn, json.loads(row[0]))
+    except (TypeError, ValueError, KeyError) as exc:
+        raise AuthorityRefusal('storage_unavailable') from exc
     target = validate_local_lineage(conn, saved)
     require_idle(holder, conn, list({session_id, target}))
     request_id = prepared['request_id'] if prepared else 'branch:' + uuid.uuid4().hex

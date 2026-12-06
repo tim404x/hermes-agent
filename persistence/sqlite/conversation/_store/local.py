@@ -33,6 +33,85 @@ API_BINDING_PREFIX = 'gateway.api.binding.v1.'
 API_DECLARED_PREFIX = 'gateway.api.conversation.v1.'
 
 
+POLICY_CONFIG_REF_PREFIX = 'gateway.policy_config_ref.v1:'
+POLICY_SKILLS_REF_PREFIX = 'gateway.policy_skills_ref.v1:'
+
+_POLICY_REF_FIELDS = (
+    ('config_json', 'config_json_ref', POLICY_CONFIG_REF_PREFIX),
+    ('skills_prompt', 'skills_prompt_ref', POLICY_SKILLS_REF_PREFIX),
+)
+
+
+def policy_config_ref_key(digest: str) -> str:
+    """``state_meta`` key for a deduplicated ``policy.config_json`` blob."""
+    return POLICY_CONFIG_REF_PREFIX + digest
+
+
+def policy_skills_ref_key(digest: str) -> str:
+    """``state_meta`` key for a deduplicated ``policy.skills_prompt`` blob."""
+    return POLICY_SKILLS_REF_PREFIX + digest
+
+
+def rehydrate_local_policy_receipt(conn, receipt):
+    """Transparently resolve ``policy.config_json_ref`` and ``policy.skills_prompt_ref`` back to
+    ``policy.config_json`` and ``policy.skills_prompt``.
+
+    Compacted ended finite-worker receipts store deduplicated ``config_json`` and ``skills_prompt``
+    blobs once under ``gateway.policy_config_ref.v1:<sha256>`` and
+    ``gateway.policy_skills_ref.v1:<sha256>`` and replace the inline fields with ``*_ref`` digests.
+    Returns a receipt dict with each referenced field restored (and its ``*_ref`` stripped) when
+    present; returns *receipt* unchanged when no ref needs rehydration. Raises ``KeyError`` if any
+    referenced blob is missing from ``state_meta``."""
+    if not isinstance(receipt, dict):
+        return receipt
+    policy = receipt.get('policy')
+    if not isinstance(policy, dict):
+        return receipt
+    restored_policy = None
+    for field, ref_field, prefix in _POLICY_REF_FIELDS:
+        if field in policy or ref_field not in policy:
+            continue
+        ref = policy.get(ref_field)
+        if not isinstance(ref, str) or not ref:
+            raise KeyError(f'invalid {ref_field}')
+        if ref.startswith(prefix):
+            digest = ref[len(prefix):]
+            ref_key = ref
+        else:
+            digest = ref
+            ref_key = prefix + ref
+        if not digest:
+            raise KeyError(f'invalid {ref_field}')
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (ref_key,)).fetchone()
+        if row is None or not isinstance(row[0], str):
+            raise KeyError(f'missing policy {field} ref: {ref_key}')
+        if restored_policy is None:
+            restored_policy = dict(policy)
+        restored_policy.pop(ref_field, None)
+        restored_policy[field] = row[0]
+    if restored_policy is None:
+        return receipt
+    return {**receipt, 'policy': restored_policy}
+
+
+def load_local_policy_receipt(conn, session_id):
+    """Read and decode ``gateway.local_policy.v1:<session_id>`` from *conn* inside a single read
+    snapshot, transparently rehydrating ``policy.config_json_ref`` and ``policy.skills_prompt_ref``
+    back into ``policy.config_json`` and ``policy.skills_prompt``."""
+    began = not conn.in_transaction
+    if began:
+        conn.execute('BEGIN')
+    try:
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
+        if row is None:
+            return None
+        receipt = json.loads(row[0])
+        return rehydrate_local_policy_receipt(conn, receipt)
+    finally:
+        if began and conn.in_transaction:
+            conn.rollback()
+
+
 def _policy_target(raw):
     """Current physical target a creation receipt routes to; None for a malformed receipt, which
     then stays (its own reads already refuse it as ``storage_unavailable``) and cannot abort

@@ -309,6 +309,36 @@ def _decoded_repair_row(holder: StoreHolder, row) -> dict[str, Any]:
     return msg
 
 
+# Bind ``id`` and inline ``display_order`` directly on INSERT so ``messages_display_order_insert``
+# (``WHEN new.display_order IS NULL``) does NOT fire a redundant post-insert UPDATE + cascading
+# ``messages_visible_list_rev_v1_update`` trigger + duplicate display-index maintenance on every row.
+# Legacy/external inserts that omit ``display_order`` still fall through to the trigger identically.
+_NEXT_MESSAGE_ID_SQL = (
+    "SELECT MAX("
+    "COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), 0), "
+    "COALESCE((SELECT MAX(id) FROM messages), 0)"
+    ") + 1"
+)
+_DISPLAY_IDENTITY_PARAM_INDEX = _MESSAGE_WRITE_COLUMNS.index("display_identity")
+_INSERT_MESSAGE_WITH_ORDER_SQL = (
+    "INSERT INTO messages (id, "
+    + _INSERT_MESSAGE_SQL.split("(", 1)[1].split(")", 1)[0]
+    + ", display_order) VALUES (?, "
+    + _INSERT_MESSAGE_SQL.split("VALUES (", 1)[1].rstrip(")")
+    + ", COALESCE(("
+    "SELECT display_order FROM messages "
+    "WHERE session_id = ? AND (active = 1 OR compacted = 1) "
+    "AND display_identity = ? AND display_order IS NOT NULL "
+    "ORDER BY display_order LIMIT 1"
+    "), ?))"
+)
+
+
+def _next_message_id(conn) -> int:
+    """Next ``messages.id`` inside the caller's write transaction, matching SQLite AUTOINCREMENT."""
+    return int(conn.execute(_NEXT_MESSAGE_ID_SQL).fetchone()[0])
+
+
 def _bump_session_counters(conn, session_id: str, inserted: int, tool_calls: int, *, unit: bool) -> None:
     """Bump sessions.* counters after an insert; *unit* bakes the ``+ 1`` literal into the SQL."""
     inc, params = ("1", ()) if unit else ("?", (inserted,))
@@ -346,10 +376,15 @@ def append_message(
     _stamp_tool_call_uids(msg, tool_calls, {})
     params = _message_row_params(holder,
         session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=True)
+    display_identity = params[_DISPLAY_IDENTITY_PARAM_INDEX]
     def _do(conn):
         _check_transcript_write_guards(holder, conn, session_id, compression_lock_holder,
             turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
-        msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
+        next_id = _next_message_id(conn)
+        msg_id = conn.execute(
+            _INSERT_MESSAGE_WITH_ORDER_SQL,
+            (next_id, *params, session_id, display_identity, next_id),
+        ).lastrowid
         _bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True)
         return msg_id
     # THE critical write (failure aborts the turn): long patience so a sibling legitimately
@@ -601,6 +636,7 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
     now_ts = time.time()
     inserted = tool_calls_total = 0
     batch_tool_index: dict[str, str] = {}
+    next_id = _next_message_id(conn) if messages else 0
     for msg in messages:
         role = msg.get("role", "unknown")
         tool_calls = _parse_tool_calls(msg.get("tool_calls"))
@@ -610,8 +646,14 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
         # the live dict never disagree. Tool calls get their per-occurrence ids the same way.
         stamp_message_uid(msg)
         _stamp_tool_call_uids(msg, tool_calls, batch_tool_index)
-        cur = conn.execute(_INSERT_MESSAGE_SQL, _message_row_params(holder,
-            session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=role == "assistant"))
+        row_params = _message_row_params(holder,
+            session_id, role, msg, tool_calls, message_timestamp, keep_reasoning=role == "assistant")
+        display_identity = row_params[_DISPLAY_IDENTITY_PARAM_INDEX]
+        cur = conn.execute(
+            _INSERT_MESSAGE_WITH_ORDER_SQL,
+            (next_id, *row_params, session_id, display_identity, next_id),
+        )
+        next_id += 1
         # Keep the caller's live row aligned with the durable identity. Rows created without an explicit
         # timestamp (notably mid-turn steers) may be carried through several compaction generations; if
         # the generated timestamp exists only in SQLite, every copy receives a new identity and renders

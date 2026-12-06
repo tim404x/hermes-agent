@@ -13,13 +13,16 @@ DEFERRED_PICK_PREFIX = 'gateway.deferred_pick.v1.'
 
 
 def local_snapshot(holder, conn, session_id):
-    from ..conversation._store.local import POLICY_PREFIX
+    from ..conversation._store.local import POLICY_PREFIX, rehydrate_local_policy_receipt
     from ..conversation._store.local_lineage import validate_local_lineage
     from ._runtime_guards import require_target_advanceable
     row = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
     if row is None:
         raise AuthorityRefusal('runtime_coordination_required')
-    saved = json.loads(row[0])
+    try:
+        saved = rehydrate_local_policy_receipt(conn, json.loads(row[0]))
+    except (TypeError, ValueError, KeyError) as exc:
+        raise AuthorityRefusal('storage_unavailable') from exc
     target = validate_local_lineage(conn, saved)
     require_target_advanceable(holder, conn, list({session_id, target}))
     revision = conn.execute('SELECT runtime_revision FROM sessions WHERE id=?', (target,)).fetchone()[0]
