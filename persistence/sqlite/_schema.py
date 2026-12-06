@@ -17,6 +17,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -1902,20 +1903,49 @@ def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_command
         max_commands = holder._FTS_MERGE_COMMANDS_PER_PASS
     _positive_int("max_commands", max_commands)
     executed = 0
+    state = getattr(holder, "_maintenance_state", None)
+    is_bg_maintenance = state is not None and threading.current_thread() is state.thread
+
+    def _unsafe_locked() -> bool:
+        check = getattr(holder, "_maintenance_unsafe_reason_locked", None)
+        if check is not None:
+            return check() is not None
+        return holder._conn is None or holder._quarantine_reason() is not None
+
     with holder._lock:
-        conn = holder._conn
-        if conn is None:
+        if _unsafe_locked():
             return 0
-        for tbl in _present_fts_tables(holder):
-            if not holder._fts_usermerge_floor_applied:
+        tables = _present_fts_tables(holder)
+    for tbl in tables:
+        if not holder._fts_usermerge_floor_applied:
+            with holder._lock:
+                if _unsafe_locked():
+                    return executed
+                conn = holder._conn
+                if conn is None:
+                    return executed
                 conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('usermerge', 2)")
-            for _ in range(max_commands):
+        for _ in range(max_commands):
+            if is_bg_maintenance and state is not None:
+                if state.stop:
+                    return executed
+                if getattr(holder, "_writers_waiting", 0) > 0:
+                    holder._requeue_fts_merge_on_yield(state)
+                    return executed
+            with holder._lock:
+                if _unsafe_locked():
+                    return executed
+                conn = holder._conn
+                if conn is None:
+                    return executed
                 before = conn.total_changes
                 conn.execute(f"INSERT INTO {tbl}({tbl}, rank) VALUES('merge', ?)", (max_pages,))
                 executed += 1
                 if conn.total_changes - before < 2:
                     break
-        holder._fts_usermerge_floor_applied = True
+    with holder._lock:
+        if holder._conn is not None:
+            holder._fts_usermerge_floor_applied = True
     return executed
 
 

@@ -198,7 +198,8 @@ async def context_breakdown(connection, ref, params) -> dict:
             # A window edit alone doesn't change the categories. Apply it even on a cache hit.
             return {**payload, **_idle_gauge(payload, window)} if agent is None else dict(payload)
 
-    return await asyncio.to_thread(build)
+    from gateway.read_executor import read_to_thread
+    return await read_to_thread(build)
 
 
 def _stored_breakdown(row, conversation, usage, *, tip, store, replay: NativeReplayRoute | None) -> dict:

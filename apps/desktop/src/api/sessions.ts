@@ -700,7 +700,7 @@ export function getSessionMessages(
     includeCompacted?: boolean
     toolPreviewChars?: number
   } = {},
-  options: { passive?: boolean } = {}
+  options: { fresh?: boolean; passive?: boolean } = {}
 ): Promise<SessionMessagesResponse> {
   const query = new URLSearchParams()
 
@@ -740,6 +740,7 @@ export function getSessionMessages(
   return hermesApi<SessionMessagesResponse>({
     ...sessionScope,
     path: `/api/sessions/${encodeURIComponent(id)}/messages${suffix}`,
+    ...(options.fresh ? { fresh: true } : {}),
     ...(options.passive ? { passive: true } : {})
   })
 }
@@ -845,6 +846,7 @@ export function getLatestSessionMessages(
   id: string,
   profile?: ProfileScope,
   options: {
+    fresh?: boolean
     /** Click-time producer (`seed`) or resume consumer (`consume`). A settled
      *  seed is adopted ONCE; consumer-started reads never settle into a cache. */
     handoff?: 'consume' | 'seed'
@@ -861,7 +863,7 @@ export function getLatestSessionMessages(
   const ambientConnectionId = route.connectionId || ambientOwnerConnectionId()
   const ambientProfile = getApiRequestProfile() || 'default'
   const { tailCapture, ...requestOptions } = options
-  const coalesce = !tailCapture
+  const coalesce = !tailCapture && !options.fresh
   const effectiveConnectionId = route.connectionId || ambientConnectionId || ''
   const effectiveProfile = route.profile || getApiRequestProfile() || 'default'
   const handoff = options.handoff

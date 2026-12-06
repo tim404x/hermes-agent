@@ -16,15 +16,84 @@ import collections
 import contextlib
 import copy
 import dataclasses
+import hashlib
+import json
 import logging
 import os
 import sys
+import threading
 import time
+import weakref
 from pathlib import Path
 
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
+
+
+def _prompt_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _skills_digest(skills: dict) -> str:
+    return hashlib.sha256(json.dumps(skills, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _viewer_digests_lock(authority) -> threading.Lock:
+    """Per-authority lock guarding viewer-scoped sent inventory digests across loop + worker threads."""
+    return vars(authority).setdefault("_viewer_inventory_digests_lock", threading.Lock())
+
+
+def _viewer_digests_map(authority) -> dict[tuple[str, str], dict[str, str]]:
+    """``(viewer_id, session_id) -> {"system_prompt": sha256, "skills": sha256}`` on *authority*."""
+    return vars(authority).setdefault("_viewer_inventory_digests", {})
+
+
+def clear_viewer_inventory_digests(authority, viewer_id: str, session_id: str | None = None) -> None:
+    """Drop recorded inventory digests for a viewer (all sessions on disconnect, or one on overflow)."""
+    if authority is None or not viewer_id:
+        return
+    with _viewer_digests_lock(authority):
+        dmap = _viewer_digests_map(authority)
+        if session_id is not None:
+            dmap.pop((viewer_id, session_id), None)
+        else:
+            for key in [k for k in dmap if k[0] == viewer_id]:
+                dmap.pop(key, None)
+
+
+def _dedupe_inventory_for_bucket(
+    inventory: dict,
+    bucket: dict[str, str],
+    *,
+    omit_unchanged: bool = True,
+) -> None:
+    if "system_prompt" in inventory:
+        prompt = inventory.get("system_prompt")
+        if isinstance(prompt, str):
+            digest = _prompt_digest(prompt)
+            if prompt:
+                if omit_unchanged and bucket.get("system_prompt") == digest:
+                    inventory.pop("system_prompt", None)
+                else:
+                    bucket["system_prompt"] = digest
+            else:
+                # Always deliver empty values and update the stored digest so
+                # populated -> empty -> original re-delivers the original value.
+                bucket["system_prompt"] = digest
+    if "skills" in inventory:
+        skills = inventory.get("skills")
+        if isinstance(skills, dict):
+            digest = _skills_digest(skills)
+            if skills:
+                if omit_unchanged and bucket.get("skills") == digest:
+                    inventory.pop("skills", None)
+                else:
+                    bucket["skills"] = digest
+            else:
+                # Always deliver empty dicts and update the stored digest so
+                # populated -> empty -> original re-delivers the original value.
+                bucket["skills"] = digest
 
 _update_prefetch_started = False
 
@@ -247,24 +316,35 @@ def volatile_inventory(cwd) -> dict:
         from hermes_cli.banner import get_update_result
         from hermes_cli.config import recommended_update_command
         _start_update_prefetch()
-        fields["update_behind"] = get_update_result(timeout=0.5)
+        # Non-blocking read of the prefetched result: never stall up to 500ms on a session switch
+        # while the background check is still running. Two assignments, as on main: a failing
+        # command lookup still reports update_behind.
+        fields["update_behind"] = get_update_result(timeout=0)
         fields["update_command"] = recommended_update_command()
     return fields
 
 
-def session_inventory(authority, policy, agent, cwd):
+def session_inventory(authority, policy, agent, cwd, *, slim: bool = False):
     """Main's banner/status fields for one session. Each section degrades to main's empty value on
-    its own, so one failing builder never blanks the others (main wrapped each in ``suppress``)."""
+    its own, so one failing builder never blanks the others (main wrapped each in ``suppress``).
+
+    ``slim=True`` omits heavy fields (``system_prompt`` and the ``skills`` tree walk) that warm
+    session switches (``session.activate`` / ``omit_messages=True``) do not render, avoiding
+    55–82 KB prompt + 200-skill payloads on every switch.
+    """
     from gateway.session_authorities import owner_scope
-    info: dict = {"tools": {}, "skills": {}, "mcp_servers": [], "version": "", "release_date": "",
+    info: dict = {"tools": {}, "mcp_servers": [], "version": "", "release_date": "",
                   "update_behind": None, "update_command": "", "branch": "", "project": None}
+    if not slim:
+        info["skills"] = {}
     with owner_scope(authority):
         config = policy.config(authority, secrets=False) if policy is not None else {}
         if agent is not None:
             from agent.voice_turn_route import session_runtime_view
             info["provider"] = _session_provider(session_runtime_view(agent), config if policy is not None else None)
             info["tools"] = _grouped(getattr(agent, "tools", None))
-            info["system_prompt"] = getattr(agent, "_cached_system_prompt", "") or ""
+            if not slim:
+                info["system_prompt"] = getattr(agent, "_cached_system_prompt", "") or ""
             compressor = getattr(agent, "context_compressor", None)
             if compressor is not None and getattr(compressor, "context_length", None):
                 info["context_length"] = compressor.context_length
@@ -285,12 +365,13 @@ def session_inventory(authority, policy, agent, cwd):
             info["tool_availability"] = compute_toolset_availability(enabled)
         if policy is not None and policy.source == "cli":
             info.update(_cli_startup_notices(enabled), unknown_toolsets=_unknown_toolsets(enabled, config))
-        with contextlib.suppress(Exception):
-            if policy is not None and policy.source == "cli":
-                info["skills"] = _cli_skills()
-            else:
-                from hermes_cli.banner import get_available_skills
-                info["skills"] = get_available_skills()
+        if not slim:
+            with contextlib.suppress(Exception):
+                if policy is not None and policy.source == "cli":
+                    info["skills"] = _cli_skills()
+                else:
+                    from hermes_cli.banner import get_available_skills
+                    info["skills"] = get_available_skills()
         with contextlib.suppress(Exception):
             from tools.mcp.manager import get_mcp_status
             info["mcp_servers"] = get_mcp_status()
@@ -302,28 +383,51 @@ def session_inventory(authority, policy, agent, cwd):
     return info
 
 
-async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s: float = _FRESH_INVENTORY_TTL_S,
-                                    serve_stale: bool = False) -> tuple[dict, bool]:
+def _agent_weakref(agent):
+    if agent is None:
+        return True, None
+    try:
+        return True, weakref.ref(agent)
+    except TypeError:
+        return False, None
+
+
+async def _cached_session_inventory(
+    authority, policy, agent, cwd, *, max_age_s: float = _FRESH_INVENTORY_TTL_S,
+    serve_stale: bool = False, slim: bool = False,
+) -> tuple[dict, bool]:
     """Reuse banner/toolset inventory within *max_age_s* and coalesce concurrent builds (#165070).
     *serve_stale*: an expired entry for the same key answers at once while the rebuild refreshes the
     cache in the background (#166279).
 
     Returns ``(inventory, from_cache)`` so callers can overlay cheap volatile fields on cache hits.
     """
+    def _build_sync():
+        return session_inventory(authority, policy, agent, cwd, slim=True) if slim else session_inventory(
+            authority, policy, agent, cwd)
+
+    cacheable, agent_ref = _agent_weakref(agent)
+    if not cacheable:
+        return await asyncio.to_thread(_build_sync), False
+
     cache = getattr(authority, '_inventory_cache', None)
     if cache is None:
         cache = authority._inventory_cache = collections.OrderedDict()
     inflight = getattr(authority, '_inventory_inflight', None)
     if inflight is None:
         inflight = authority._inventory_inflight = {}
-    key = _inventory_cache_key(authority, policy, agent, cwd)
+    key = (_inventory_cache_key(authority, policy, agent, cwd), slim)
     now = time.monotonic()
     entry = cache.get(key)
     if entry is not None:
-        cached_at, cached_val = entry
-        if now - cached_at < max_age_s:
+        cached_at, cached_val, cached_ref = entry
+        same_agent = (cached_ref is None and agent is None) or (cached_ref is not None and cached_ref() is agent)
+        if same_agent and now - cached_at < max_age_s:
             cache.move_to_end(key)
             return copy.deepcopy(cached_val), True
+        if not same_agent:
+            cache.pop(key, None)
+            entry = None
     loop = asyncio.get_running_loop()
     task = inflight.get(key)
     if task is not None and (task.get_loop() is not loop or task.done()):
@@ -334,10 +438,10 @@ async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s:
 
         async def _build():
             try:
-                result = await asyncio.to_thread(session_inventory, authority, policy, agent, cwd)
-                post_key = _inventory_cache_key(authority, policy, agent, cwd)
+                result = await asyncio.to_thread(_build_sync)
+                post_key = (_inventory_cache_key(authority, policy, agent, cwd), slim)
                 if post_key == key or not schemas_loaded_before:
-                    cache[post_key] = (time.monotonic(), copy.deepcopy(result))
+                    cache[post_key] = (time.monotonic(), copy.deepcopy(result), agent_ref)
                     cache.move_to_end(post_key)
                     while len(cache) > _INVENTORY_CACHE_MAX:
                         cache.popitem(last=False)
@@ -354,12 +458,29 @@ async def _cached_session_inventory(authority, policy, agent, cwd, *, max_age_s:
     return copy.deepcopy(await asyncio.shield(task)), False
 
 
-async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume: bool = False):
+async def snapshot_info(
+    authority,
+    ref,
+    *,
+    live_reconnect: bool = False,
+    resume: bool = False,
+    slim: bool = False,
+    sent_digests: dict[str, str] | None = None,
+    viewer_id: str | None = None,
+    omit_unchanged: bool = True,
+):
     """``local_session_info`` plus main's inventory, every read off the owner loop. The inventory is
     cached and single-flight (:func:`_cached_session_inventory`); a cache hit still overlays fresh
     :func:`volatile_inventory`. *live_reconnect*: a live same-epoch WS reconnect, which reuses the
     inventory for the longer reconnect window (#165070). *resume*: never wait on a rebuild when an
     expired inventory for the same key exists (#166279).
+
+    Transcript omission (``omit_messages``) is separate from inventory omission: pass ``viewer_id``
+    (a connection's ``transport_id``) or a mutable ``sent_digests`` dict so the FIRST resume/open
+    for any viewer ALWAYS delivers baseline ``system_prompt`` and ``skills``, while subsequent warm
+    switches (``omit_unchanged=True``) for the same viewer omit unchanged heavy fields. Pass
+    ``omit_unchanged=False`` on full snapshot requests (``session.create`` / full ``session.resume``)
+    to deliver full inventory while still recording the viewer's baseline digests.
 
     A delete or prune can retire *ref* between the caller's ``authorize`` and the off-loop read; that
     answers ``not_found`` (a ``KeyError`` here would escape the RPC)."""
@@ -383,10 +504,18 @@ async def snapshot_info(authority, ref, *, live_reconnect: bool = False, resume:
     info, usage = await asyncio.to_thread(_read_local_and_usage)
     cwd = info.get("cwd")
     max_age_s = _RECONNECT_INVENTORY_TTL_S if live_reconnect else _FRESH_INVENTORY_TTL_S
-    inventory, from_cache = await _cached_session_inventory(authority, policy, agent, cwd, max_age_s=max_age_s,
-                                                              serve_stale=resume)
+    inventory, from_cache = await _cached_session_inventory(
+        authority, policy, agent, cwd, max_age_s=max_age_s, serve_stale=resume, slim=slim,
+    )
     if from_cache:
         inventory.update(await asyncio.to_thread(volatile_inventory, cwd))
+    if not slim:
+        if viewer_id is not None:
+            with _viewer_digests_lock(authority):
+                bucket = _viewer_digests_map(authority).setdefault((viewer_id, ref.session_id), {})
+                _dedupe_inventory_for_bucket(inventory, bucket, omit_unchanged=omit_unchanged)
+        elif sent_digests is not None:
+            _dedupe_inventory_for_bucket(inventory, sent_digests, omit_unchanged=omit_unchanged)
     if info.get('tool_count') is None:
         # A lazy session: the tools its first turn loads (the banner's own count).
         info['tool_count'] = sum(len(names) for names in (inventory.get('tools') or {}).values())
@@ -442,7 +571,43 @@ def publish_settled_info(turn, agent) -> None:
                 except Exception:
                     logger.debug("one-turn agent cache drop failed", exc_info=True)
         ref = SessionRef(authority.profile_id, session_id)
-        info = {**agent_inventory(agent), **local_session_info(authority, ref)}
+        inv = agent_inventory(agent)
+        # Viewer-scoped omission: skip re-shipping the identical 55–82 KB system_prompt on turns
+        # 2..N ONLY when every live subscribed viewer has already received this exact digest (and
+        # no untracked event observers are attached). A newly joined / late viewer never has the
+        # digest recorded yet and therefore ALWAYS receives the full baseline. Empty system_prompt
+        # is never omitted, and its empty digest is still recorded for accepted viewers so
+        # populated -> empty -> original re-delivers the original prompt.
+        prompt = inv.get("system_prompt")
+        prompt_digest = _prompt_digest(prompt) if isinstance(prompt, str) else None
+        live_entry = None
+        live_sub_ids: list[str] = []
+        can_omit = False
+        if prompt_digest is not None:
+            sessions = getattr(authority, "sessions", None)
+            live_entry = sessions.get(session_id) if hasattr(sessions, "get") else None
+            if live_entry is not None:
+                subscribers = getattr(live_entry, "subscribers", None)
+                stream = getattr(live_entry, "event_stream", None)
+                observers = getattr(stream, "observers", None) or ()
+                if isinstance(subscribers, dict) and subscribers:
+                    sub_ids = [
+                        tid
+                        for actor in list(subscribers.values())
+                        if isinstance((tid := getattr(actor, "transport_id", None)), str) and tid
+                    ]
+                    if sub_ids:
+                        live_sub_ids = sub_ids
+                    if bool(prompt) and sub_ids and len(sub_ids) == len(subscribers) and not observers:
+                        with _viewer_digests_lock(authority):
+                            dmap = _viewer_digests_map(authority)
+                            can_omit = all(
+                                dmap.get((tid, session_id), {}).get("system_prompt") == prompt_digest
+                                for tid in live_sub_ids
+                            )
+        if can_omit:
+            inv.pop("system_prompt", None)
+        info = {**inv, **local_session_info(authority, ref)}
         if one_turn and live is not None:
             try:
                 runner = getattr(authority, "runner", None) or turn._runner
@@ -456,4 +621,33 @@ def publish_settled_info(turn, agent) -> None:
                 provider = section.get("provider") if isinstance(section, dict) else None
                 if provider:
                     info["provider"] = provider
-        turn._publish_execution("session.info", info)
+        from agent.interrupt_compat import _accepts_keyword
+        publish_fn = turn._publish_execution
+        tracks_delivered = _accepts_keyword(publish_fn, "delivered_transport_ids")
+        delivered_tids: set[str] = set()
+        if tracks_delivered:
+            delivered = publish_fn("session.info", info, delivered_transport_ids=delivered_tids)
+        else:
+            delivered = publish_fn("session.info", info)
+        if prompt_digest is not None and not can_omit and delivered is not False:
+            if tracks_delivered:
+                accepted_tids = delivered_tids
+            elif live_sub_ids:
+                # Legacy 2-arg publish stub: exclude any viewer retired/overflowed during publish.
+                cur_subs = getattr(live_entry, "subscribers", None) if live_entry is not None else None
+                if isinstance(cur_subs, dict):
+                    still_live = {
+                        tid
+                        for actor in list(cur_subs.values())
+                        if isinstance((tid := getattr(actor, "transport_id", None)), str) and tid
+                    }
+                    accepted_tids = [tid for tid in live_sub_ids if tid in still_live]
+                else:
+                    accepted_tids = live_sub_ids
+            else:
+                accepted_tids = ()
+            if accepted_tids:
+                with _viewer_digests_lock(authority):
+                    dmap = _viewer_digests_map(authority)
+                    for tid in accepted_tids:
+                        dmap.setdefault((tid, session_id), {})["system_prompt"] = prompt_digest

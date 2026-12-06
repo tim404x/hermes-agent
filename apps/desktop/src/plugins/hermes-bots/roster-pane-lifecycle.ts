@@ -34,7 +34,39 @@ export function publishRosterSnapshot({
 }: Omit<RosterSnapshotInput, 'live'>) {
   // Offline-owner ghosts belong only to the pane's render. Shared roster state
   // feeds merge caching, group membership, creation, and durable sync.
-  $lastRoster.set(roster.filter(row => !row?.ghost))
+  const liveRows = roster.filter(row => !row?.ghost)
+  $lastRoster.set(liveRows)
+  host.publishBotRosterCanonical?.(
+    liveRows.flatMap(bot => {
+      const canonical = bot.canonical_session as
+        | (NonNullable<RosterRow['canonical_session']> & {
+            live_message_count?: number
+            message_count?: number
+            updated_at?: number
+          })
+        | null
+        | undefined
+
+      if (!canonical?.id) {
+        return []
+      }
+
+      return [
+        {
+          canonicalId: String(canonical.id),
+          connectionId: bot.connectionId ?? bot.route?.connectionId,
+          lastActive: canonical.last_active,
+          liveMessageCount: canonical.live_message_count,
+          messageCount: canonical.message_count,
+          preview: canonical.preview,
+          profile: bot.name,
+          resolvedId: canonical.resolved_id ? String(canonical.resolved_id) : undefined,
+          targetProfile: bot.route?.targetProfile || bot.targetProfile,
+          updatedAt: canonical.updated_at
+        }
+      ]
+    })
+  )
   // Tabs caption a bot chat by its bot (#99152); republished with the
   // roster so a rename follows and tiles restored at boot resolve.
   roster.forEach(bot => {

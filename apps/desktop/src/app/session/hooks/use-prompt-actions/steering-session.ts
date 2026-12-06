@@ -91,6 +91,7 @@ export function captureSteeringSession(deps: SteeringSessionDeps) {
     requestForSessionProfile(owner, deps.requestGateway, method, params, timeoutMs)
 
   return {
+    owner,
     sessionId,
     storedSessionId,
     requestGateway,
