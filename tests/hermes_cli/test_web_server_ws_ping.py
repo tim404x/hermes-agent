@@ -640,3 +640,49 @@ def test_gateway_listener_keeps_idle_http_sockets():
     config, _server = build_listener_server(lambda scope, receive, send: None, "127.0.0.1", 0,
                                             auth_required=False)
     assert config.timeout_keep_alive == 75
+
+
+@pytest.mark.parametrize("configured, default, expected", [
+    (None, True, True),
+    (None, False, False),
+    (False, True, False),
+    (True, False, True),
+    ("false", True, False),
+    ("off", True, False),
+    ("true", False, True),
+    ("invalid", True, True),
+    (123, False, False),
+])
+def test_ws_per_message_deflate_override_parsing(configured, default, expected):
+    from hermes_cli.web_server_lifecycle import _dashboard_ws_per_message_deflate
+
+    cfg = {} if configured is None else {"ws_per_message_deflate": configured}
+    assert _dashboard_ws_per_message_deflate(cfg, default=default) is expected
+
+
+def test_gateway_listener_honors_explicit_ws_per_message_deflate_false_even_when_gated(monkeypatch):
+    """A loopback gateway behind a native edge proxy (Caddy/Nginx) has auth_required=True yet
+    must disable synchronous Python zlib permessage-deflate when configured."""
+    import hermes_cli.config as cfg_mod
+    from hermes_cli.web_server_lifecycle import build_listener_server
+
+    monkeypatch.setattr(cfg_mod, "load_config", lambda: {"dashboard": {"ws_per_message_deflate": False}})
+    config, _server = build_listener_server(
+        lambda scope, receive, send: None, "127.0.0.1", 0, auth_required=True
+    )
+    assert config.ws_per_message_deflate is False
+
+
+def test_start_server_honors_explicit_ws_per_message_deflate_false_on_gated_loopback(monkeypatch):
+    captured = _stub_uvicorn(monkeypatch)
+    monkeypatch.setattr(web_server, "load_config", lambda: {"dashboard": {"ws_per_message_deflate": False}})
+    monkeypatch.setattr(
+        web_server,
+        "_configure_auth_gate",
+        lambda *a, **k: monkeypatch.setattr(web_server.app.state, "auth_required", True, raising=False),
+    )
+
+    web_server.start_server(host="127.0.0.1", port=0, open_browser=False)
+
+    assert captured["ws_per_message_deflate"] is False
+

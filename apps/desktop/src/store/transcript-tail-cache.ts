@@ -34,6 +34,7 @@ import { withUniqueToolCallIdsWithinMessage } from '@/lib/chat-messages'
 const PREFIX = 'hermes.transcript-tail.v2:'
 const LEGACY_ROOT = 'hermes.transcript-tail.v1'
 const INDEX_KEY = 'hermes.transcript-tail.v2-index'
+const DROP_SIGNAL_KEY = 'hermes.transcript-tail.v2-drop'
 const TAIL_MESSAGES = 40
 // Preserve the existing serialized-string limit (UTF-16 code units).
 const MAX_ENTRY_LENGTH = 256 * 1024
@@ -56,6 +57,110 @@ interface CacheEntry {
 }
 
 let legacyPurged = false
+let tailWriteSeq = 0
+let tailClearSeq = 0
+const tailWriteVersionBySuffix = new Map<string, number>()
+let storageSyncBound = false
+
+function bumpTailWriteVersion(suffix: string): void {
+  tailWriteSeq += 1
+  tailWriteVersionBySuffix.set(suffix, tailWriteSeq)
+}
+
+function bumpAllTailWriteVersions(): void {
+  tailWriteSeq += 1
+  tailClearSeq = tailWriteSeq
+  tailWriteVersionBySuffix.clear()
+}
+
+function bumpMatchingSessionIdVersions(id: string): void {
+  const namesId = (entry: string): boolean => {
+    if (entry === id) {
+      return true
+    }
+
+    if (!entry.startsWith('[')) {
+      return false
+    }
+
+    try {
+      const parsed = JSON.parse(entry)
+
+      return Array.isArray(parsed) && parsed[2] === id
+    } catch {
+      return false
+    }
+  }
+
+  for (const suffix of Array.from(tailWriteVersionBySuffix.keys())) {
+    if (namesId(suffix)) {
+      bumpTailWriteVersion(suffix)
+    }
+  }
+
+  // Also bump the bare-id slot in case an entry only existed in a peer's RAM.
+  bumpTailWriteVersion(id)
+}
+
+function broadcastRamOnlyDrop(store: Storage, payload: { id?: string; suffix?: string }): void {
+  try {
+    store.setItem(DROP_SIGNAL_KEY, JSON.stringify({ ...payload, nonce: `${Date.now()}:${tailWriteSeq}` }))
+  } catch {
+    // best effort
+  }
+}
+
+function ensureCrossWindowStorageSync(): void {
+  if (storageSyncBound || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+    return
+  }
+
+  storageSyncBound = true
+  window.addEventListener('storage', (event: StorageEvent) => {
+    // Only invalidate ALL tails on an actual storage clear or index deletion —
+    // ordinary LRU index rewrites for chat A must not disturb chat B's hot tail.
+    if (event.key === null || (event.key === INDEX_KEY && event.newValue === null)) {
+      bumpAllTailWriteVersions()
+
+      return
+    }
+
+    if (event.key === DROP_SIGNAL_KEY && event.newValue) {
+      try {
+        const parsed = JSON.parse(event.newValue) as { id?: string; suffix?: string }
+
+        if (typeof parsed.suffix === 'string' && parsed.suffix) {
+          bumpTailWriteVersion(parsed.suffix)
+        } else if (typeof parsed.id === 'string' && parsed.id) {
+          bumpMatchingSessionIdVersions(parsed.id)
+        }
+      } catch {
+        bumpAllTailWriteVersions()
+      }
+
+      return
+    }
+
+    if (event.key.startsWith(PREFIX)) {
+      bumpTailWriteVersion(event.key.slice(PREFIX.length))
+    }
+  })
+}
+
+/** O(1) RAM-only monotonic write version for `(storedSessionId, scope)`. Lets
+ *  in-memory mirrors like `bot-sync-store` detect out-of-band `saveTranscriptTail`,
+ *  `dropTranscriptTail`, `clearTranscriptTails`, profile renames, or peer-window
+ *  `storage` mutations without touching localStorage on the hot path. */
+export function getTranscriptTailWriteVersion(storedSessionId: string, scope?: TranscriptTailScope): number {
+  ensureCrossWindowStorageSync()
+  const id = (storedSessionId ?? '').trim()
+
+  if (!id) {
+    return tailClearSeq
+  }
+
+  return tailWriteVersionBySuffix.get(entrySuffix(id, scope)) ?? tailClearSeq
+}
 
 /** One-time sweep of pre-scoping v1 entries (#94828): a bare-id key cannot
  *  be attributed to a profile, so it must never paint again. Best effort —
@@ -223,6 +328,7 @@ export function saveTranscriptTail(
   }
 
   const suffix = entrySuffix(id, scope)
+  bumpTailWriteVersion(suffix)
 
   try {
     store.setItem(PREFIX + suffix, serialized)
@@ -299,12 +405,19 @@ export function dropTranscriptTail(storedSessionId: string, scope?: TranscriptTa
 
   try {
     const suffix = entrySuffix(id, scope)
+    bumpTailWriteVersion(suffix)
 
+    const hadDurable = store.getItem(PREFIX + suffix) !== null
     store.removeItem(PREFIX + suffix)
     writeIndex(
       store,
       readIndex(store).filter(entry => entry !== suffix)
     )
+
+    // Notify peer renderers even when the dropped tail only lived in RAM (no storage key changed).
+    if (!hadDurable) {
+      broadcastRamOnlyDrop(store, { suffix })
+    }
   } catch {
     // best effort
   }
@@ -345,8 +458,11 @@ export function dropTranscriptTailEverywhere(storedSessionId: string): void {
     }
 
     const index = readIndex(store)
+    bumpMatchingSessionIdVersions(id)
 
-    for (const entry of index.filter(namesId)) {
+    const removedEntries = index.filter(namesId)
+
+    for (const entry of removedEntries) {
       store.removeItem(PREFIX + entry)
     }
 
@@ -354,6 +470,10 @@ export function dropTranscriptTailEverywhere(storedSessionId: string): void {
       store,
       index.filter(entry => !namesId(entry))
     )
+
+    if (removedEntries.length === 0) {
+      broadcastRamOnlyDrop(store, { id })
+    }
   } catch {
     // best effort
   }
@@ -364,11 +484,20 @@ export function dropTranscriptTailEverywhere(storedSessionId: string): void {
  *  stay unreachable under the old name by construction, so without this a
  *  rename costs a cold paint for every open chat. Local connection only. Best effort. */
 export function migrateTranscriptTailsForProfile(oldProfile: string, newProfile: string): void {
-  const store = storage()
   const from = oldProfile.trim() || 'default'
   const to = newProfile.trim() || 'default'
 
-  if (!store || from === to) {
+  if (from === to) {
+    return
+  }
+
+  // Invalidate any renderer-local RAM mirrors (including entries that existed only in RAM)
+  // before rewriting localStorage keys so the old profile name can never paint stale data.
+  bumpAllTailWriteVersions()
+
+  const store = storage()
+
+  if (!store) {
     return
   }
 
@@ -416,6 +545,10 @@ export function migrateTranscriptTailsForProfile(oldProfile: string, newProfile:
 
 /** Wipe the whole cache (connection/mode re-home, quota recovery). */
 export function clearTranscriptTails(): void {
+  tailWriteSeq += 1
+  tailClearSeq = tailWriteSeq
+  tailWriteVersionBySuffix.clear()
+
   const store = storage()
 
   if (!store) {

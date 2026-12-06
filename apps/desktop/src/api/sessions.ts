@@ -974,6 +974,36 @@ export function getLatestSessionMessages(
 }
 
 /**
+ * Side-effect-free, bounded tail prefetch for background cache warming (Wave 4B).
+ * Never mutates foreground "Show earlier" pagination state (`recordTranscriptTail`)
+ * and never falls back to walking unbounded full history on legacy orderless backends
+ * (returns `null` if the backend did not honor `order=latest`).
+ */
+export async function prefetchLatestSessionTail(
+  id: string,
+  profile?: ProfileScope,
+  options: { fresh?: boolean; passive?: boolean } = {}
+): Promise<SessionMessagesResponse | null> {
+  const page = await getSessionMessages(
+    id,
+    profile,
+    {
+      limit: LATEST_SESSION_MESSAGES_LIMIT,
+      order: 'latest',
+      includeCompacted: true,
+      toolPreviewChars: TOOL_OUTPUT_PREVIEW_CHARS
+    },
+    options
+  )
+
+  if (!pageHonorsLatestOrder(page)) {
+    return null
+  }
+
+  return page
+}
+
+/**
  * Complete chronological transcript for a backend that did not honour
  * `order=latest` (#92508).
  *

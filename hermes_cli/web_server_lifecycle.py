@@ -652,6 +652,26 @@ def _uvicorn_console_logging() -> None:
     logging.getLogger("uvicorn").setLevel(logging.INFO)
 
 
+def _dashboard_ws_per_message_deflate(dashboard_config: dict, *, default: bool) -> bool:
+    """Resolve ``dashboard.ws_per_message_deflate`` with safe fallback to *default*.
+
+    An explicit boolean (``True`` / ``False``) overrides the listener heuristic so a
+    loopback backend behind a native edge proxy (Caddy/Nginx) can disable Python
+    per-frame zlib even when ``auth_required`` is True. Missing or non-bool values
+    preserve *default*.
+    """
+    raw = (dashboard_config or {}).get("ws_per_message_deflate")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"false", "0", "no", "off"}:
+            return False
+        if norm in {"true", "1", "yes", "on"}:
+            return True
+    return default
+
+
 def build_listener_server(served_app, host: str, port: int, *, auth_required: bool,
                           ws_ping: Optional[tuple[Optional[float], Optional[float]]] = None,
                           timeout_graceful_shutdown: Optional[float] = 3, lifespan: str = "auto"):
@@ -684,7 +704,10 @@ def build_listener_server(served_app, host: str, port: int, *, auth_required: bo
     # one frame per streamed token of every running session: under load it was the largest single
     # cost on the loop. Loopback bytes are free, so only a listener remote peers reach (a non-loopback
     # bind, or a loopback bind behind a public URL / tunnel, which engages the auth gate) compresses.
-    per_message_deflate = auth_required or host not in _LOOPBACK_HOST_VALUES
+    per_message_deflate = _dashboard_ws_per_message_deflate(
+        dash_cfg,
+        default=auth_required or host not in _LOOPBACK_HOST_VALUES,
+    )
     if ws_ping is None:
         ws_ping = listener_ws_ping(host, dash_cfg)
     _uvicorn_console_logging()

@@ -4,6 +4,7 @@ import { clearLatestSessionMessagesPrefetch } from '@/api/sessions'
 import type { ClientSessionState } from '@/app/types'
 import { purgeInFlightTurnJournals } from '@/lib/inflight-turn-journal'
 import { stampRowsWithOwningConnection } from '@/lib/session-owner-stamp'
+import { dropBotSyncEntry, getBotSyncOwnerRoutesForSession } from '@/store/bot-sync-store'
 import { clearQueuedPrompts } from '@/store/composer-queue'
 import { resetSessionBackground } from '@/store/composer-status'
 import { clearSessionGoal } from '@/store/goals'
@@ -206,6 +207,10 @@ function ownerScopedDeletion(
       return false
     }
 
+    if (getBotSyncOwnerRoutesForSession(id).some(conflicts)) {
+      return false
+    }
+
     return !Object.entries($sessionStates.get()).some(
       ([runtimeId, state]) => state?.storedSessionId === id && conflicts(runtimeSessionOwner(runtimeId))
     )
@@ -294,9 +299,12 @@ function ownerScopedDeletion(
     // With no twin claiming the id, sweep every scope (#94914: the save-path and delete-path
     // scopes derive from different sources); a twin keeps its own tail.
     if (canClearId(storedSessionId)) {
+      dropBotSyncEntry(storedSessionId)
       dropTranscriptTailEverywhere(storedSessionId)
     } else if (owner) {
-      dropTranscriptTail(storedSessionId, profileScopeForSessionOwner(owner))
+      const ownerScope = profileScopeForSessionOwner(owner)
+      dropBotSyncEntry(storedSessionId, ownerScope)
+      dropTranscriptTail(storedSessionId, ownerScope)
     }
 
     const cleanupIds = removedIds.filter((id): id is string => Boolean(id && canClearId(id)))
@@ -405,7 +413,12 @@ function idScopedDeletion(profile: string | undefined, listed: ListedSession): S
     runtimeByStoredId,
     statesByRuntimeId
   }: DeletionCleanup): void => {
-    dropTranscriptTailEverywhere(storedSessionId)
+    for (const id of new Set([storedSessionId, ...removedIds])) {
+      if (id) {
+        dropBotSyncEntry(id)
+        dropTranscriptTailEverywhere(id)
+      }
+    }
     // Only after the RPC lands — the optimistic eviction above can roll
     // back, and a rolled-back row must keep its watermark/marker.
     forgetSessionUnread(removedIds, profile)

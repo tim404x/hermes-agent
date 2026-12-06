@@ -71,6 +71,7 @@ from hermes_cli.web_server_lifecycle import (
     _dashboard_forwarded_allow_ips,
     _announce_launch_link,
     _dashboard_keep_alive_s,
+    _dashboard_ws_per_message_deflate,
     _eager_reconcile_own_session_db,
     _maybe_open_browser,
     _port_bind_conflict,
@@ -1167,8 +1168,12 @@ def _build_uvicorn_server(host: str, port: int, *, ssh_isolated: bool = False, e
         ws_ping_interval=ping_interval,
         ws_ping_timeout=ping_timeout,
         # Per-frame zlib on the loop buys nothing for a local client (build_listener_server); a peer
-        # behind a tunnel (SSH-isolated backend, public gate) keeps it.
-        ws_per_message_deflate=ssh_isolated or not _is_loopback or bool(app.state.auth_required),
+        # behind a tunnel (SSH-isolated backend, public gate) keeps it unless explicitly disabled
+        # via dashboard.ws_per_message_deflate: false to save event-loop CPU independently of HTTP gzip/zstd.
+        ws_per_message_deflate=_dashboard_ws_per_message_deflate(
+            _dash_cfg,
+            default=ssh_isolated or not _is_loopback or bool(app.state.auth_required),
+        ),
         ws_max_size=_DESKTOP_ATTACHMENT_WS_MAX_BYTES,
         # Desktop sends a single SIGTERM and escalates to SIGKILL ~5s later;
         # uvicorn's default (None) waits on lingering ASGI tasks forever, so a
