@@ -34,6 +34,93 @@ const CONNECTION_SCOPED_CACHES: Map<string, unknown>[] = [
   rosterSourceErrors
 ]
 
+/** Monotonic per-connection cache eviction generation so in-flight SSH probes
+ *  started before a connection was removed or re-pointed never write stale
+ *  profiles/installId back onto the recycled/updated connection id. */
+const connectionCacheGenerations = new Map<string, number>()
+
+export function connectionCacheGeneration(connectionId: string): number {
+  const id = String(connectionId || '')
+
+  return id ? (connectionCacheGenerations.get(id) ?? 0) : 0
+}
+
+export interface SshProbeTargetIdentity {
+  host?: string
+  id: string
+  keyPath?: string
+  kind: string
+  port?: null | number
+  remoteHermesPath?: string
+  user?: string
+}
+
+/** True when `before` and `after` still name the same SSH target machine. */
+export function sameSshProbeTarget(
+  before: SshProbeTargetIdentity | null | undefined,
+  after: SshProbeTargetIdentity | null | undefined
+): boolean {
+  if (!before || !after) {
+    return false
+  }
+
+  return (
+    before.id === after.id &&
+    before.kind === 'ssh' &&
+    after.kind === 'ssh' &&
+    (before.host ?? '') === (after.host ?? '') &&
+    (before.user ?? '') === (after.user ?? '') &&
+    (before.port ?? null) === (after.port ?? null) &&
+    (before.keyPath ?? '') === (after.keyPath ?? '') &&
+    (before.remoteHermesPath ?? '') === (after.remoteHermesPath ?? '')
+  )
+}
+
+export interface CommitSshProbeInventoryArgs {
+  capturedCacheGeneration: number
+  capturedConnGeneration: number
+  connection: SshProbeTargetIdentity
+  currentCacheGeneration: number
+  currentConnection: SshProbeTargetIdentity | null | undefined
+  installId?: string
+  now?: number
+  profiles: string[]
+}
+
+/** Commit an SSH inventory probe's `profiles` and `installId` ONLY if the
+ *  roster cache generation, per-connection cache generation, and registry
+ *  connection target STILL match what was captured before the probe started.
+ *  Returns true if committed, false if discarded as stale. */
+export function commitSshProbeInventory({
+  capturedCacheGeneration,
+  capturedConnGeneration,
+  connection,
+  currentCacheGeneration,
+  currentConnection,
+  installId,
+  now = Date.now(),
+  profiles
+}: CommitSshProbeInventoryArgs): boolean {
+  if (
+    currentCacheGeneration !== capturedCacheGeneration ||
+    connectionCacheGeneration(connection.id) !== capturedConnGeneration ||
+    !sameSshProbeTarget(connection, currentConnection)
+  ) {
+    return false
+  }
+
+  if (profiles.length > 0) {
+    sshRosterCache.set(connection.id, profiles)
+  }
+
+  connectionInstallIds.set(connection.id, {
+    id: installId,
+    ts: now
+  })
+
+  return true
+}
+
 /**
  * Forget everything cached about a connection id. Call whenever that id stops naming the machine
  * it named — it is removed, or its dial material changes — so the next probe re-learns from the
@@ -45,6 +132,8 @@ export function evictConnectionCaches(connectionId: string): void {
   if (!id) {
     return
   }
+
+  connectionCacheGenerations.set(id, (connectionCacheGenerations.get(id) ?? 0) + 1)
 
   for (const cache of CONNECTION_SCOPED_CACHES) {
     cache.delete(id)

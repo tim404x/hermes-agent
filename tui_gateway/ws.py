@@ -49,11 +49,19 @@ _WS_RPC_DISPATCH_WORKERS = 32
 _ws_rpc_dispatch_pool = concurrent.futures.ThreadPoolExecutor(
     max_workers=_WS_RPC_DISPATCH_WORKERS, thread_name_prefix="ws-rpc-dispatch")
 
+# Dedicated bounded executor for concurrent WS read projections: saturating slow reads can never
+# consume the event loop's default executor or the serial control RPC pool (interrupts, submits).
+_WS_READ_DISPATCH_WORKERS = 8
+_ws_read_dispatch_pool = concurrent.futures.ThreadPoolExecutor(
+    max_workers=_WS_READ_DISPATCH_WORKERS, thread_name_prefix="ws-read-dispatch")
+
 
 async def _dispatch_in_rpc_thread(func: Callable[..., Any], *args: Any) -> Any:
     """``asyncio.to_thread`` on the RPC dispatch pool: the same context copy, never the default executor."""
+    from gateway.read_executor import active_read_executor
+    pool = active_read_executor() or _ws_rpc_dispatch_pool
     run = functools.partial(contextvars.copy_context().run, func, *args)
-    return await asyncio.get_running_loop().run_in_executor(_ws_rpc_dispatch_pool, run)
+    return await asyncio.get_running_loop().run_in_executor(pool, run)
 
 
 def _touch_dashboard_client_marker(path) -> None:
@@ -116,38 +124,52 @@ _WS_LOG_PAYLOAD_PREVIEW = 240
 # handler latency (#108325). A full queue parks the reader — the old serial behaviour.
 _WS_DISPATCH_QUEUE_MAX = 256
 # The rule: a handler that only projects state (commits nothing, changes no runtime or session state)
-# runs beside the serial lane instead of in it. These handlers already run concurrently across
-# sockets (Desktop, Ink and a phone on one owner) and take their own locks off the loop, so two of
-# them on one socket is nothing new. Under load they take seconds (a large stored transcript, a
-# provider's usage API, the command catalog and model list at ~3 s each on a busy gateway), and in
-# the serial lane every frame behind them waited too: an interrupt timed out, and the chat's first
-# ``prompt.submit`` waited behind Desktop's post-create burst (live: acked 8.2 s after Send).
-# A read still leaves the serial queue only when it reaches the head, so it never overtakes a write
-# sent before it, and writes keep arrival order among themselves; only the frames AFTER a read stop
-# waiting for it.
-# ``session.control.read`` is NOT one: the legacy snapshot asks the goal manager whether a loop is
-# blocked, which clears an expired wait by saving the whole goal it loaded, and a client applies the
-# reply as the loop's state. Beside a later ``/loop pause`` it could undo the persisted pause and
-# repaint "active" over the pause push, so it keeps arrival order with the control writes.
-_WS_CONCURRENT_READ_METHODS = frozenset({"session.context_breakdown", "session.transcript", "session.account_usage"})
+# runs beside the serial lane instead of in it, bounded per connection and isolated onto
+# ``_ws_read_dispatch_pool``. Mutating RPCs (including ``session.list(title=...)``, which can commit
+# legacy adoption, and ``session.control.read``, which can save an expired goal wait) stay serialized.
+_WS_CONCURRENT_READ_METHODS = frozenset({
+    "session.context_breakdown", "session.transcript", "session.account_usage",
+    "profiles.list", "session.list",
+})
 # Desktop's post-create burst. These qualify only on the session authority, whose handlers were read
 # as pure projections (gateway/session_ancillary.py, session_config.py, session_discovery.py,
 # session_complete_path.py, session_active_list.py); the legacy handlers are a different
 # implementation and stay in order. A frame naming a session the authority has not restored yet
 # also stays in order: its first dispatch commits that session's compression catch-up
-# (``adopt_before_restore``). ``model.options`` qualifies unless ``refresh`` (re-probes providers and
-# busts their caches); a normal open reads the disk caches, and the pricing/usage prewarm it starts
-# runs in detached threads whichever lane started it.
+# (``adopt_before_restore``). ``model.options`` qualifies on the authority unless ``refresh``; on
+# sockets without an authority it stays serialized except when ``picker_usage`` is True.
 _WS_OWNER_READ_METHODS = frozenset({
     "subagent.list", "process.list", "config.get", "commands.catalog", "complete.path", "session.active_list",
     "model.options",
 })
 # Running reads per socket (each holds at most one worker thread). Waiting ones sit on a semaphore.
-_WS_CONCURRENT_READ_LIMIT = 2
+_WS_CONCURRENT_READ_LIMIT = 4
 # Reads admitted beyond the running ones; one more parks the reader (as the serial lane did). Sized so
-# Desktop's whole post-create burst plus its per-session polls fits: a parked reader would leave the
-# ``prompt.submit`` behind that burst unread, which is the wait this lane exists to remove.
+# Desktop's whole post-create burst plus its per-session polls fits.
 _WS_WAITING_READ_LIMIT = 16
+
+
+def _is_concurrent_read_request(req: Any) -> bool:
+    """True only for strictly read-only projections safe to run off the serial control lane
+    on any socket (authority or not).
+
+    ``session.list`` with ``title`` invokes titled-session resolution which may commit legacy
+    adoption, so it stays serialized. ``model.options`` is excluded from ``_WS_CONCURRENT_READ_METHODS``.
+    """
+    if not isinstance(req, dict):
+        return False
+    method = req.get("method")
+    # Only an explicit on-demand usage read is safe beside the serial lane on any socket.
+    if method == "model.options":
+        params = req.get("params")
+        return isinstance(params, dict) and params.get("picker_usage") is True
+    if method not in _WS_CONCURRENT_READ_METHODS:
+        return False
+    if method == "session.list":
+        params = req.get("params")
+        if isinstance(params, dict) and "title" in params:
+            return False
+    return True
 # The verbs a person reaches for WHILE a turn runs: Stop, and a mid-thinking correction plus its
 # queue edits. They must never wait behind a slow handler on the same socket — a `shell.exec` that
 # runs a real command, a cold `session.resume`, a model-list refresh. Parked, the client's request
@@ -160,7 +182,7 @@ _WS_WAITING_READ_LIMIT = 16
 _WS_CONTROL_METHODS = frozenset({"session.interrupt", "session.redirect", "session.steer",
                                  "prompt.cancel", "prompt.replace_queued", "prompt.steer_queued"})
 # Control frames buffered ahead of the control lane; past it the reader parks on
-# ``control_pending.put`` (bounded by ``_WS_READER_PARK_DEADLINE_S``), keeping strict arrival order
+# ``control_pending.put`` (bounded by the stalled-lane watchdog), keeping arrival order
 # among control verbs without spilling onto the serial lane.
 _WS_CONTROL_QUEUE_MAX = 8
 # How long the control lane may still be answering after the client left, before the authority
@@ -879,10 +901,12 @@ class _WSDispatchLanes:
         self.control_dispatcher = asyncio.create_task(self._dispatch_control_loop())
 
     async def _dispatch_concurrent_read(self, req: Any) -> None:
+        from gateway.read_executor import use_read_executor
         async with self.concurrent_read_slots:
             self.started_reads.add(asyncio.current_task())
             try:
-                await self.dispatch_one(req)
+                with use_read_executor(_ws_read_dispatch_pool):
+                    await self.dispatch_one(req)
             except _SendFailed:
                 # A failed response ends the reader even from the concurrent lane, never by
                 # cancelling the serial lane's in-flight handler.
@@ -916,7 +940,15 @@ class _WSDispatchLanes:
                     self.held_room.release()
                 frames.clear()
             while frames:
-                await self.dispatch_one(frames[0])
+                frame = frames[0]
+                frame_method = frame.get("method") if isinstance(frame, dict) else None
+                if self._concurrent_read(frame, frame_method):
+                    from gateway.read_executor import use_read_executor
+                    async with self.read_admission, self.concurrent_read_slots:
+                        with use_read_executor(_ws_read_dispatch_pool):
+                            await self.dispatch_one(frame)
+                else:
+                    await self.dispatch_one(frame)
                 frames.popleft()
                 self.held_room.release()
         except _SendFailed:
@@ -965,16 +997,11 @@ class _WSDispatchLanes:
         params = req.get("params") if isinstance(req, dict) else None
         return params if isinstance(params, dict) else {}
 
-    @staticmethod
-    def _any_socket_read(method: Any, params: dict) -> bool:
-        """Reads that run beside the lane on every socket, authority or not (main's set)."""
-        return method in _WS_CONCURRENT_READ_METHODS or (method == "model.options" and params.get("picker_usage") is True)
-
-    def _concurrent_read(self, req, method) -> bool:
+    def _concurrent_read(self, req: Any, method: Any) -> bool:
         """May this frame take a read slot? Fixed per frame, so admission is taken and released once."""
-        params = self._params(req)
-        if self._any_socket_read(method, params):
+        if _is_concurrent_read_request(req):
             return True
+        params = self._params(req)
         return (self.authority_connection is not None and method in _WS_OWNER_READ_METHODS
                 and params.get("refresh") is not True)
 
@@ -985,9 +1012,9 @@ class _WSDispatchLanes:
         connection = self.authority_connection
         if connection is not None and connection.awaits_profile_start(req, self.held) is not None:
             return False
-        params = self._params(req)
-        if self._any_socket_read(method, params):
+        if _is_concurrent_read_request(req):
             return True
+        params = self._params(req)
         sid = params.get("session_id")  # an owner read: only admitted with an authority
         if not sid:
             return True
@@ -1054,7 +1081,8 @@ class _WSDispatchLanes:
             return
         if self._concurrent_read(req, method):
             # A read past the waiting cap parks the reader, as the serial lane did; released
-            # when its task ends (a read cancelled before it ran releases it too).
+            # when its task ends (a read cancelled before it ran, or transferred to a held start
+            # lane, releases it too).
             await self.bounded_park(self.read_admission.acquire(), "read_admission.acquire")
         await self.bounded_park(self.pending.put(req), "pending.put")
 

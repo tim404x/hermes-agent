@@ -14,6 +14,7 @@ import {
   type ComposerAttachment,
   freezeComposerTransportPayload,
   isFreshDraftScope,
+  migrateSessionDraft,
   takeSessionDraft
 } from '@/store/composer'
 import { type ComposerDraftRetry, draftRetry } from '@/store/composer-draft-retry'
@@ -29,6 +30,9 @@ import { isReplyPaused, useReplyPaused } from '@/store/paused-replies'
 import { hasBlockingPromptRequest } from '@/store/prompts'
 import type { ReplyTarget } from '@/store/reply-target'
 import { clearReplyTarget, replyTargetFor, setReplyTarget } from '@/store/reply-target'
+import { $sessions, resolveComposerSessionKey } from '@/store/session'
+import { hasSessionOpenConfirmationHold, peekSessionOpenConfirmation } from '@/store/session-open-confirmation'
+import { resolveSessionConfirmationScope, waitForSteerConfirmation } from '@/store/session-open-confirmation-scope'
 import { $setupGuideOnboarding } from '@/store/shell-policy'
 
 import { interruptAttachment } from '../busy-submit-state'
@@ -259,6 +263,20 @@ export function useComposerSubmit({
       }
     }
 
+    // Only attach `onComposerScopeMoved` when a paint-first confirmation hold
+    // is active on `submittedScope` so normal sends keep their exact options
+    // shape (and tests checking strict options equality stay untouched).
+    const scopeMove =
+      submittedScope !== null &&
+      hasSessionOpenConfirmationHold(submittedScope, resolveSessionConfirmationScope(submittedScope, sessionId))
+        ? {
+            onComposerScopeMoved: (nextScope: string) => {
+              restoreScope = nextScope
+              outgoing?.move(nextScope)
+            }
+          }
+        : {}
+
     // A synchronous throw takes the rejection path too: the caller has already cleared the
     // composer, so a send that fails while it is being prepared must not take the words with it.
     void new Promise<boolean>(resolve =>
@@ -268,6 +286,7 @@ export function useComposerSubmit({
           submission_id: submissionId,
           ...(attachments ? { attachments } : {}),
           composerScope: submittedScope,
+          ...scopeMove,
           ...assignment,
           ...(isSlashCommandText(text)
             ? {
@@ -368,17 +387,39 @@ export function useComposerSubmit({
             return
           }
 
+          const holdScope = resolveSessionConfirmationScope(queueKey, sessionId)
+
+          const runExternalBusy = async (send: () => Promise<boolean> | boolean) => {
+            if (queueKey && hasSessionOpenConfirmationHold(queueKey, holdScope)) {
+              const gate = await waitForSteerConfirmation(queueKey, holdScope)
+
+              if (!gate.allowed) {
+                return
+              }
+            }
+
+            try {
+              const accepted = await Promise.resolve(send())
+
+              if (!accepted) {
+                const peek = queueKey ? peekSessionOpenConfirmation(queueKey, holdScope) : null
+
+                if (peek && peek !== 'pending' && (peek.status === 'failed' || peek.status === 'redirected')) {
+                  return
+                }
+
+                enqueue()
+              }
+            } catch {
+              enqueue()
+            }
+          }
+
           // A hidden note never becomes a user turn: it rides session.steer into
           // the model's next tool result, and keeps its kind if it has to queue.
           if (displayKind) {
             if (current.onSteerHidden) {
-              void Promise.resolve(current.onSteerHidden(text))
-                .then(accepted => {
-                  if (!accepted) {
-                    enqueue()
-                  }
-                })
-                .catch(() => enqueue())
+              void runExternalBusy(() => current.onSteerHidden!(text))
             } else {
               enqueue()
             }
@@ -392,13 +433,7 @@ export function useComposerSubmit({
             text.trim() &&
             !SLASH_COMMAND_RE.test(text.trim())
           ) {
-            void Promise.resolve(current.onSteer(text))
-              .then(accepted => {
-                if (!accepted) {
-                  enqueue()
-                }
-              })
-              .catch(() => enqueue())
+            void runExternalBusy(() => current.onSteer!(text))
           } else {
             enqueue()
           }
@@ -867,10 +902,58 @@ export function useComposerSubmit({
       }
     }
 
+    const holdScope = resolveSessionConfirmationScope(submittedScope, sessionId)
+
+    const restoreSteerToComposer = (targetScope: string | null) => {
+      stashAt(targetScope, frozen.displayText, [])
+
+      const currentScope = isFreshDraftScope(draftScopeRef.current) ? null : draftScopeRef.current
+
+      if (currentScope === targetScope || currentScope === submittedScope) {
+        loadIntoComposer(frozen.displayText, [])
+      }
+    }
+
     void Promise.resolve()
-      .then(() => onSteer(frozen.transportText, mode))
-      .then(accepted => {
+      .then(async () => {
+        if (submittedScope && hasSessionOpenConfirmationHold(submittedScope, holdScope)) {
+          const gate = await waitForSteerConfirmation(submittedScope, holdScope)
+
+          if (!gate.allowed) {
+            if (gate.status === 'redirected' && gate.redirectedTo) {
+              migrateSessionDraft(submittedScope, gate.redirectedTo)
+
+              const nextScope = resolveComposerSessionKey(gate.redirectedTo, $sessions.get()) ?? gate.redirectedTo
+
+              restoreSteerToComposer(nextScope)
+            } else {
+              if (gate.reason) {
+                notify({ kind: 'info', message: gate.reason })
+              }
+
+              restoreSteerToComposer(submittedScope)
+            }
+
+            return
+          }
+        }
+
+        const accepted = await onSteer(frozen.transportText, mode)
+
         if (!accepted) {
+          const peek = submittedScope ? peekSessionOpenConfirmation(submittedScope, holdScope) : null
+
+          if (peek && peek !== 'pending' && (peek.status === 'failed' || peek.status === 'redirected')) {
+            const nextScope =
+              peek.status === 'redirected'
+                ? (resolveComposerSessionKey(peek.sessionId, $sessions.get()) ?? peek.sessionId)
+                : submittedScope
+
+            restoreSteerToComposer(nextScope)
+
+            return
+          }
+
           keep()
         }
       })

@@ -350,14 +350,14 @@ describe('a failed lookup fails CLOSED — never "no chat exists"', () => {
   // server-resolved `canonical_session` is probed instead (#139779), and a
   // live "Bot Chat" at that id IS the forever-chat: the click opens it rather
   // than dead-ending on a "try again" toast (#130980).
-  it("opens the roster's live Bot Chat when the title lookup comes back empty", async () => {
+  it("opens the roster's live Bot Chat when the title lookup comes back empty and session.info proves the writable tip", async () => {
     const calls = respondWith(method => {
       if (method === 'session.list') {
         return { sessions: [] }
       }
 
       if (method === 'session.info') {
-        return { title: 'Bot Chat' }
+        return { resolved_id: 'forever-tip', title: 'Bot Chat' }
       }
 
       if (method === 'session.create') {
@@ -378,6 +378,35 @@ describe('a failed lookup fails CLOSED — never "no chat exists"', () => {
     expect(hostMock.openSession).toHaveBeenCalledWith('forever-tip', expect.objectContaining({ profile: 'ops' }))
     expect(calls.some(call => call.method === 'session.create')).toBe(false)
     expect(calls.find(call => call.method === 'session.info')?.params).toEqual({ session_id: 'forever-chat' })
+  })
+
+  it('fails closed without reopening stale cached tip or minting when root-only session.info omits tip proof', async () => {
+    const calls = respondWith(method => {
+      if (method === 'session.list') {
+        return { sessions: [] }
+      }
+
+      if (method === 'session.info') {
+        return { title: 'Bot Chat' }
+      }
+
+      if (method === 'session.create') {
+        throw new Error('must not create: root exists even though tip is unproven')
+      }
+
+      return {}
+    })
+
+    const bot = {
+      canonical_session: { id: 'forever-chat', resolved_id: 'forever-tip', title: 'Bot Chat' },
+      name: 'ops'
+    } as RosterRow
+
+    const { openBotCanonicalChat } = await loadModule()
+
+    await expect(openBotCanonicalChat(bot)).rejects.toThrow(/Could not confirm ops's Bot Chat registry/)
+    expect(hostMock.openSession).not.toHaveBeenCalled()
+    expect(calls.some(call => call.method === 'session.create')).toBe(false)
   })
 
   it('refuses to mint when the roster-id probe itself throws', async () => {
@@ -558,7 +587,7 @@ describe('a legacy short page is not proof the Bot Chat is absent', () => {
       }
 
       if (method === 'session.info') {
-        return { title: 'Bot Chat' }
+        return { resolved_id: 'canon-tip', title: 'Bot Chat' }
       }
 
       return {}

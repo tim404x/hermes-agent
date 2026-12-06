@@ -1,5 +1,6 @@
 import type { SessionInfo } from '@/hermes'
 import { type ChatMessage, toChatMessages } from '@/lib/chat-messages'
+import { markPerfTraceForSession } from '@/lib/perf-trace'
 import { $messages, setMessages } from '@/store/session'
 import type { SessionProfileRoute } from '@/store/session-request-router'
 import { loadTranscriptTail, sameTranscriptScope, type TranscriptTailScope } from '@/store/transcript-tail-cache'
@@ -54,6 +55,7 @@ export function provisionalTranscriptPaint(storedSessionId: string, isCurrent: (
 
       if (messages) {
         setMessages(messages)
+        markPerfTraceForSession(storedSessionId, 'paint')
       }
     },
     /** The click-time REST read, painted the same display-only way when nothing is on screen yet.

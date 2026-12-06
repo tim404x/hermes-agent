@@ -1312,6 +1312,12 @@ function callApiCoalesced<T>(request: HermesApiRequest): Promise<T> {
   const transport = window.hermesDesktop.api
   const method = (resolved.method ?? 'GET').toUpperCase()
 
+  if (resolved.fresh) {
+    const { fresh: _fresh, ...wireRequest } = resolved
+
+    return transport<T>(wireRequest)
+  }
+
   // A transfer poll must not share an unpinned request for the same mutable connection ID.
   if (
     method !== 'GET' ||
