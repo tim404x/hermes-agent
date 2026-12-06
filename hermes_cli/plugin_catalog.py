@@ -435,28 +435,59 @@ def resolved_removed_entries() -> list[RemovedEntry]:
     return load_removed_list() + live_removed_list()
 
 
+_REMOVED_CACHE_LOCK = threading.Lock()
+# (removed_yaml_path, live_cache_path) -> (combined_stat_sig, entries_tuple)
+_CACHED_REMOVED_ENTRIES: dict[tuple[str, str], tuple[tuple, tuple[RemovedEntry, ...]]] = {}
+
+
+def _file_stat_sig(path: Path) -> tuple | None:
+    try:
+        st = path.stat()
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def cached_removed_entries() -> list[RemovedEntry]:
     """In-tree list UNION the last fetched live copy, with NO network round-trip — for the load-time and
-    ``enable`` checks that run in every process and must never block on a dead catalog host."""
-    return load_removed_list() + _cached_live_removals(_live_cache_path())
+    ``enable`` checks that run in every process and must never block on a dead catalog host.
+
+    Stat-cached across BOTH bundled ``removed.yaml`` and live ``plugin-catalog.json`` (including
+    inode + ctime so atomic/mtime-preserving replacements invalidate immediately). Transient
+    failed reads of an existing file are never cached."""
+    removed_path = get_catalog_dir() / "removed.yaml"
+    cache_path = _live_cache_path()
+    key = (str(removed_path), str(cache_path))
+    with _REMOVED_CACHE_LOCK:
+        removed_sig = _file_stat_sig(removed_path)
+        live_sig = _file_stat_sig(cache_path)
+        combined_sig = (removed_sig, live_sig)
+        hit = _CACHED_REMOVED_ENTRIES.get(key)
+        if hit is not None and hit[0] == combined_sig:
+            return list(hit[1])
+        bundled = _read_yaml(removed_path) if removed_sig is not None else {}
+        live = _cached_live_removals(cache_path, live_sig) if live_sig is not None else []
+        entries = _removed_from_list(bundled.get("removed")) if isinstance(bundled, dict) else []
+        entries.extend(live or ())
+        if isinstance(bundled, dict) and live is not None:
+            if len(_CACHED_REMOVED_ENTRIES) >= 16:
+                _CACHED_REMOVED_ENTRIES.clear()
+            _CACHED_REMOVED_ENTRIES[key] = (combined_sig, tuple(entries))
+        return entries
 
 
 _LIVE_REMOVALS: dict[Path, tuple[tuple, list[RemovedEntry]]] = {}
 
 
-def _cached_live_removals(cache: Path) -> list[RemovedEntry]:
-    """The removals of the cached live copy, parsed once per version of the file: a profile's plugin load asks
-    once per installed plugin, and the document holds every catalog entry (megabytes) for a short list."""
-    from utils import file_cache_version
-    try:
-        version = file_cache_version(cache)
-    except OSError:
-        return []
+def _cached_live_removals(cache: Path, version: tuple) -> Optional[list[RemovedEntry]]:
+    """Reuse the live removals when only the bundled list changes; None means retry the read."""
     held = _LIVE_REMOVALS.get(cache)
     if held is None or held[0] != version:
         data = _stale_live_cache(cache)
-        if data is None:  # unreadable now: never remembered, or a recalled plugin would load until the file changes
-            return []
+        if data is None:
+            return None
+        if len(_LIVE_REMOVALS) >= 16:
+            _LIVE_REMOVALS.clear()
         held = _LIVE_REMOVALS[cache] = (version, _removed_from_list(data.get("removed")))
     return list(held[1])
 
