@@ -277,25 +277,43 @@ class AuthorityConnection:
         home. Only a host-scoped grant (the Desktop's shared-primary socket, the dashboard gate)
         reaches a sibling; a profile-bound ticket naming any other profile is a mismatch, exactly
         like a profile nobody here serves. Never a fallback, never a rewritten profile_id."""
-        from hermes_cli.profiles import profile_matches_home
-        if profile_matches_home(profile, Path(self.authority.profile_id)):
+        from hermes_cli.profiles import get_profile_dir
+        from hermes_constants import hermes_home_key
+        try:
+            target = get_profile_dir(profile)
+            target_key = hermes_home_key(target)
+        except (ValueError, TypeError, OSError):
+            target = target_key = None
+        if target_key is not None and target_key == hermes_home_key(self.authority.profile_id):
             return None
         if not self.host_scoped:
             raise AuthorityRefusal('profile_mismatch')
         registry = getattr(getattr(self.authority, 'runner', None), 'session_authorities', None)
-        for sibling in (registry or ()):
-            if sibling is not self.authority and profile_matches_home(profile, Path(sibling.profile_id)):
-                connection = self._siblings.get(sibling.profile_id)
-                # A re-served profile is a new authority under the same id: never keep routing to
-                # the retired one (it refuses every admission for the rest of this socket's life).
-                if connection is None or connection.authority is not sibling:
-                    previous = connection
-                    identity = dict(self._identity, profile_id=sibling.profile_id, instance_id=sibling.instance_id)
-                    connection = AuthorityConnection(sibling, self.transport, identity, operator=self._operator)
-                    self._siblings[sibling.profile_id] = connection
-                    if previous is not None:
-                        _retire_sibling(previous)
-                return connection
+        sibling = None
+        if target is not None and registry is not None:
+            for_home = getattr(registry, 'for_home', None)
+            if callable(for_home):
+                candidate = for_home(target)
+                if candidate is not None and candidate is not self.authority:
+                    sibling = candidate
+            else:
+                sibling = next(
+                    (item for item in registry
+                     if item is not self.authority and hermes_home_key(item.profile_id) == target_key),
+                    None,
+                )
+        if sibling is not None:
+            connection = self._siblings.get(sibling.profile_id)
+            # A re-served profile is a new authority under the same id: never keep routing to
+            # the retired one (it refuses every admission for the rest of this socket's life).
+            if connection is None or connection.authority is not sibling:
+                previous = connection
+                identity = dict(self._identity, profile_id=sibling.profile_id, instance_id=sibling.instance_id)
+                connection = AuthorityConnection(sibling, self.transport, identity, operator=self._operator)
+                self._siblings[sibling.profile_id] = connection
+                if previous is not None:
+                    _retire_sibling(previous)
+            return connection
         if registry is not None and registry.starting(profile) is not None:
             # Hot-serve is still building it: retryable, not the final verdict for an unserved profile.
             # A shared socket holds such a frame until the start ends (``awaits_profile_start``); this
@@ -324,9 +342,18 @@ class AuthorityConnection:
         registry = getattr(getattr(self.authority, 'runner', None), 'session_authorities', None)
         if not (self.host_scoped and isinstance(profile, str) and profile and registry is not None):
             return None
-        from hermes_cli.profiles import profile_matches_home
-        key = next((key for key in held if profile_matches_home(profile, Path(key))), None)
-        return (key, None) if key is not None else registry.starting(profile)
+        if held:
+            from hermes_cli.profiles import get_profile_dir
+            from hermes_constants import hermes_home_key
+            try:
+                target_key = hermes_home_key(get_profile_dir(profile))
+            except (ValueError, TypeError, OSError):
+                target_key = None
+            if target_key is not None:
+                key = next((key for key in held if hermes_home_key(key) == target_key), None)
+                if key is not None:
+                    return (key, None)
+        return registry.starting(profile)
 
     def handlers(self):
         """Method → handler for every verb ``dispatch`` serves outside the group controls; each
@@ -655,7 +682,7 @@ class AuthorityConnection:
             raise AuthorityRefusal('invalid_params', field='hidden', detail='must be a boolean')
         held = None
         try:
-            ref = title and await resolve_settled_title(self.authority, self.actor, title, missing_ok=True)
+            ref = await resolve_settled_title(self.authority, self.actor, title, missing_ok=True) if title else None
         except AuthorityRefusal as exc:
             from gateway.session_bot import unadoptable_bot_chat
             if exc.reason != 'not_found' or (held := unadoptable_bot_chat(self.authority, self.actor, title)) is None:
@@ -705,7 +732,7 @@ class AuthorityConnection:
                 await tracked_write(self.authority, partial(title_new_session, self.authority, ref, title))
             if hidden:
                 await tracked_write(self.authority, partial(store.sessions.set_hidden, ref.session_id, True))
-        return await self.resume(ref, {})
+        return await self._resume(ref, {}, resolved=True)
 
     async def ping(self, ref, params):
         if not self.actor.capabilities:
@@ -765,28 +792,31 @@ class AuthorityConnection:
             # resolve_by_title (#139779); recoverable auto-archives still resolve.
             from gateway.session_local_title import resolve_settled_title
             try:
-                found = await resolve_settled_title(self.authority, self.actor, params['title'], missing_ok=True)
+                resolved = await resolve_settled_title(
+                    self.authority, self.actor, params['title'], missing_ok=True, with_rows=True)
             except AuthorityRefusal as exc:
                 from gateway.session_bot import unadoptable_bot_chat
-                if exc.reason != 'not_found' or unadoptable_bot_chat(self.authority, self.actor, params['title']) is None:
+                if exc.reason != 'not_found' or unadoptable_bot_chat(
+                        self.authority, self.actor, params['title']) is None:
                     raise
-                found = None  # its titled create moves the holder aside and mints the bound Bot Chat
-            if found is None:
+                resolved = None  # its validated titled create handles displacement
+            if resolved is None:
                 return {'sessions': [], 'scope': 'stored'}
+            found, row, root = resolved
+            root = root or row
             store = authority_persistence(self.authority)
-            row = store.sessions.get(found.session_id)
-            root = store.sessions.get(store.sessions.resolve_by_title(params['title']) or found.session_id) or row
             # Count the segment a resume serves: after a /new reset, the receipt's fresh child, not the ended row.
             sid = found.session_id
             if params['title'] == 'Bot Chat':
                 from bots.live_delivery import bot_chat_target
                 head = bot_chat_target(store, sid)
                 session_id, resolved = head.owner, head.tip
-                served = store.sessions.get(head.tip) or row
+                served = row if head.tip == sid else (store.sessions.get(head.tip) or row)
             else:
                 session_id = root.session_id if root else sid
                 resolved = sid
-                served = store.sessions.get(store.lineage.current_segments([sid]).get(sid, sid)) or row
+                segment_id = store.lineage.current_segments([sid]).get(sid, sid)
+                served = row if segment_id == sid else (store.sessions.get(segment_id) or row)
             return {'sessions': [{'session_id': found.session_id,
                                   'id': session_id,
                                   'resolved_id': resolved,
@@ -839,18 +869,22 @@ class AuthorityConnection:
         return await snapshot_info(self.authority, ref, live_reconnect=live_reconnect, resume=True)
 
     async def resume(self, ref, params):
+        return await self._resume(ref, params)
+
+    async def _resume(self, ref, params, *, resolved=False):
         requested = ref.session_id
         replay_from = self.replay_cursors.get(requested)
         reconnect = requested in self.reconnects
         if 'latest' in params:
             # Bare `-c` / `--resume latest`: the most recent session of that surface family the
             # actor may read (workspace first), resolved by the owner like a title.
-            from gateway.session_local_title import resolve_latest_session
-            ref = resolve_latest_session(self.authority, self.actor, params['latest'], params.get('workspace'))
+            from gateway.session_local_title import async_resolve_latest_session
+            ref = await async_resolve_latest_session(
+                self.authority, self.actor, params['latest'], params.get('workspace'))
         elif 'title' in params:
             from gateway.session_local_title import resolve_settled_title
             ref = await resolve_settled_title(self.authority, self.actor, params['title'])
-        else:
+        elif not resolved:
             # The TUI exit hint abbreviates canonical local IDs to ``local-`` plus 16 hex
             # characters. Resolve only that family before authorization so a unique hint reaches
             # the same durable local route as its full ID; ambiguous and missing prefixes retain
