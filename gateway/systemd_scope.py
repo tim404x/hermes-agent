@@ -43,6 +43,13 @@ _SYSTEMD_RUN_NO_EXPAND = True
 _MIN_WORKER_MEMORY_MAX_BYTES = 64 * 1024 * 1024
 _DEFAULT_WORKER_MEMORY_MAX_BYTES = 1024 * 1024 * 1024
 _WORKER_MEMORY_MAX_CAP_BYTES = 4 * 1024 * 1024 * 1024
+# Interactive OS priority isolation (Wave 4A): background Kanban workers, cron jobs,
+# and heavy plugin scanners run inside hermes-batch.slice at low CPU/IO weight and
+# elevated nice so they never starve hermes-gateway.service interactive serving.
+HERMES_BATCH_SLICE = "hermes-batch.slice"
+_DEFAULT_BATCH_NICE = 10
+_DEFAULT_BATCH_CPU_WEIGHT = 30
+_DEFAULT_BATCH_IO_WEIGHT = 30
 
 
 def _worker_memory_max_bytes() -> int:
@@ -99,17 +106,33 @@ def _worker_memory_max_bytes() -> int:
     return min(override_bound, safe_bound) if override_bound else safe_bound
 
 
-def _systemd_scope_argv(binary: str, unit_name: str, *argv: str, memory_max: bool = True) -> list[str]:
+def _systemd_scope_argv(
+    binary: str,
+    unit_name: str,
+    *argv: str,
+    memory_max: bool = True,
+    slice_name: Optional[str] = None,
+    nice: Optional[int] = None,
+    cpu_weight: Optional[int] = None,
+    io_weight: Optional[int] = None,
+) -> list[str]:
     """``systemd-run --user --scope`` argv shared by the probe and real spawns.
     ``--collect`` self-cleans the scope after exit; ``--unit`` names it for systemctl.
     No ``OOMPolicy=``: transient scopes reject it on systemd <253 (#102486).
     ``--expand-environment=no`` keeps the command byte-identical (#132385).
-    ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands)."""
+    ``memory_max=False`` keeps the separate cgroup but no worker cap (foreground commands).
+    ``slice_name`` / ``nice`` / ``cpu_weight`` / ``io_weight`` isolate background batch
+    work (Kanban workers, crons, plugin scanners) from interactive gateway serving."""
     no_expand = ["--expand-environment=no"] if _SYSTEMD_RUN_NO_EXPAND else []
+    slice_args = [f"--slice={slice_name}"] if slice_name else []
+    nice_args = [f"--nice={int(nice)}"] if nice is not None else []
     limit = ["--property", f"MemoryMax={_worker_memory_max_bytes()}"] if memory_max else []
+    cpu_args = ["--property", f"CPUWeight={int(cpu_weight)}"] if cpu_weight is not None else []
+    io_args = ["--property", f"IOWeight={int(io_weight)}"] if io_weight is not None else []
     return [
-        binary, "--user", "--scope", "--quiet", *no_expand, "--unit", unit_name, "--collect",
-        "--property", "MemoryAccounting=yes", *limit,
+        binary, "--user", "--scope", "--quiet", *no_expand, *slice_args, *nice_args,
+        "--unit", unit_name, "--collect",
+        "--property", "MemoryAccounting=yes", *limit, *cpu_args, *io_args,
         "--", *argv,
     ]
 
@@ -251,8 +274,17 @@ def _is_supervised_gateway_process() -> bool:
         return False
 
 
-def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str, *,
-                              prefix: str = "hermes-worker", memory_max: bool = True) -> list[str]:
+def _build_systemd_scope_argv(
+    shell_argv: list[str],
+    unit_suffix: str,
+    *,
+    prefix: str = "hermes-worker",
+    memory_max: bool = True,
+    slice_name: Optional[str] = None,
+    nice: Optional[int] = None,
+    cpu_weight: Optional[int] = None,
+    io_weight: Optional[int] = None,
+) -> list[str]:
     """Wrap *shell_argv* in a ``systemd-run --user --scope`` invocation with its own
     memory accounting, so an OOM in the worker cannot kill the gateway cgroup.
 
@@ -265,7 +297,19 @@ def _build_systemd_scope_argv(shell_argv: list[str], unit_suffix: str, *,
     if binary is None:
         # Caller should have probed availability; never pass None into Popen anyway.
         return shell_argv
-    return _systemd_scope_argv(binary, f"{prefix}-{unit_suffix}", *shell_argv, memory_max=memory_max)
+    return _systemd_scope_argv(
+        binary,
+        f"{prefix}-{unit_suffix}",
+        *shell_argv,
+        memory_max=memory_max,
+        slice_name=slice_name,
+        nice=nice,
+        cpu_weight=cpu_weight,
+        io_weight=io_weight,
+    )
+
+
+_DEFAULT_BUILD_SYSTEMD_SCOPE_ARGV = _build_systemd_scope_argv
 
 
 _scope_degraded_warned = False
@@ -341,7 +385,7 @@ def scoped_spawn_lost_user_bus(spawn_env: dict[str, str]) -> bool:
 
 def restart_safe_gateway_child_argv(
     command: list[str], *, unit_suffix: str, require_restart_safe_scope: bool,
-    outlives_parent: bool = False,
+    outlives_parent: bool = False, batch: bool = True,
 ) -> GatewayChildDispatch:
     """Place a managed-systemd gateway child outside the gateway cgroup.
 
@@ -389,7 +433,17 @@ def restart_safe_gateway_child_argv(
             f"/run/user/{os.getuid()}/bus). On a system-level service install, run "  # windows-footgun: ok — behind the _IS_LINUX return above
             "`sudo loginctl enable-linger <gateway-user>` and restart the gateway."
         )
-    scoped = _build_systemd_scope_argv(command, unit_suffix=unit_suffix)
+    if batch and _build_systemd_scope_argv is _DEFAULT_BUILD_SYSTEMD_SCOPE_ARGV:
+        scoped = _build_systemd_scope_argv(
+            command,
+            unit_suffix=unit_suffix,
+            slice_name=HERMES_BATCH_SLICE,
+            nice=_DEFAULT_BATCH_NICE,
+            cpu_weight=_DEFAULT_BATCH_CPU_WEIGHT,
+            io_weight=_DEFAULT_BATCH_IO_WEIGHT,
+        )
+    else:
+        scoped = _build_systemd_scope_argv(command, unit_suffix=unit_suffix)
     if scoped == command:
         return _degrade("systemd-run disappeared after the availability probe")
     return GatewayChildDispatch("scoped", scoped)
