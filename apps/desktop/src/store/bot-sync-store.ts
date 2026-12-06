@@ -1,12 +1,19 @@
 import { prefetchLatestSessionTail } from '@/api/sessions'
-import { type ChatMessage, toChatMessages, withUniqueToolCallIdsWithinMessage } from '@/lib/chat-messages'
+import {
+  type ChatMessage,
+  stripPendingClarifyProjectionForCache,
+  toChatMessages,
+  withUniqueToolCallIdsWithinMessage
+} from '@/lib/chat-messages'
 import {
   $botRosterCanonicalRows,
   type BotRosterCanonicalEntry,
   botRosterCanonicalFingerprint
 } from '@/store/bot-roster-canonical'
+import { $clarifyRequests } from '@/store/clarify'
 import { normalizeProfileKey } from '@/store/profile'
 import { $activeSessionId } from '@/store/session'
+import type { SessionOwnerRoute } from '@/store/session-request-router'
 import { $sessionStates, $sessionTiles, runtimeSessionOwner } from '@/store/session-states'
 import {
   dropTranscriptTail,
@@ -25,11 +32,11 @@ export type BotSyncMessagesPage = NonNullable<Awaited<ReturnType<typeof prefetch
  * all 6 Hub bots). Hydrates once in the background at Desktop boot with bounded
  * concurrency via side-effect-free `prefetchLatestSessionTail`, serializes reads
  * per owner so a newer watermark never certifies a coalesced older GET, mirrors
- * live `$sessionStates` updates for both main-pane and tiled chats (0 REST calls),
- * and serves synchronous exact-scope O(1) RAM reads to `provisionalTranscriptPaint`
- * so switching between any of the 6 bots paints real messages in 1 frame (<16 ms,
- * 0 network RTTs) while authoritative activation/fetch runs behind the submit-hold
- * safety gate.
+ * live `$sessionStates` updates for both main-pane and tiled chats (0 REST calls,
+ * with clarify projection stripped and weak array dedupe), and serves synchronous
+ * exact-scope O(1) RAM reads to `provisionalTranscriptPaint` so switching between
+ * any of the 6 bots paints real messages in 1 frame (<16 ms, 0 network RTTs) while
+ * authoritative activation/fetch runs behind the submit-hold safety gate.
  */
 
 export const BOT_SYNC_TAIL_MESSAGES = 60
@@ -52,6 +59,8 @@ export interface BotSyncEntry {
 }
 
 interface OwnerTipRecord {
+  connectionId: string
+  profile: string
   registryId: string
   tipId: string
   watermark: string
@@ -164,6 +173,134 @@ function entryStillMatchesTailVersion(entry: BotSyncEntry): boolean {
   return getTranscriptTailWriteVersion(entry.storedSessionId, scope) === entry.tailWriteVersion
 }
 
+function hasBusyRuntimeForSession(connectionId: string, profile: string, storedSessionId: string): boolean {
+  const targetConn = connectionId.trim()
+  const targetProf = normalizeProfileKey(profile)
+  const states = $sessionStates.get()
+
+  for (const [runtimeId, state] of Object.entries(states)) {
+    if (!state?.busy || (state.storedSessionId ?? '').trim() !== storedSessionId) {
+      continue
+    }
+
+    const owner = runtimeSessionOwner(runtimeId)
+    const ownerConn = owner && typeof owner === 'object' ? (owner.connectionId ?? '').trim() : ''
+    const rawProf = owner && typeof owner === 'object' ? (owner.targetProfile ?? owner.profile ?? '').trim() : ''
+
+    if (ownerConn === targetConn && rawProf && normalizeProfileKey(rawProf) === targetProf) {
+      return true
+    }
+  }
+
+  for (const tile of $sessionTiles.get()) {
+    const runtimeId = (tile.runtimeId ?? '').trim()
+    const state = runtimeId ? states[runtimeId] : undefined
+
+    if (!state?.busy || (state.storedSessionId ?? '').trim() !== storedSessionId) {
+      continue
+    }
+
+    const tileConn = (tile.ownerRoute?.connectionId ?? '').trim()
+    const rawProf = (tile.ownerRoute?.targetProfile ?? tile.ownerRoute?.profile ?? '').trim()
+
+    if (tileConn === targetConn && rawProf && normalizeProfileKey(rawProf) === targetProf) {
+      return true
+    }
+  }
+
+  return false
+}
+
+/**
+ * True when `(storedSessionId, scope)` matches a canonical bot currently tracked
+ * by the roster sync store. Lets foreground opens avoid polluting the bounded
+ * 16-entry bot cache with ordinary non-bot sessions.
+ */
+export function isTrackedBotSyncSession(storedSessionId: string, scope?: TranscriptTailScope): boolean {
+  const id = storedSessionId.trim()
+  const norm = normalizeScope(scope)
+
+  if (!id || !norm || !norm.connectionId) {
+    return false
+  }
+
+  const ownerRec = latestTipByOwner.get(ownerKey(norm.connectionId, norm.profile))
+
+  return Boolean(ownerRec && ownerRec.tipId === id)
+}
+
+/** Current monotonic revision for `(storedSessionId, scope)` so callers can
+ *  detect concurrent roster/live updates that landed while a foreground GET ran. */
+export function getBotSyncEntryRevision(storedSessionId: string, scope?: TranscriptTailScope): number {
+  const id = storedSessionId.trim()
+  const norm = normalizeScope(scope)
+
+  if (!id || !norm) {
+    return 0
+  }
+
+  return entryRevisionByScopedKey.get(scopedSessionKey(norm.connectionId, norm.profile, id)) ?? 0
+}
+
+/** All exact owner routes claiming `storedSessionId` in either the live roster
+ *  or hot sync store. Used by deletion twin-safety (`canClearId`) so deleting a
+ *  same-ID session on another owner never sweeps a never-opened bot's tail. */
+export function getBotSyncOwnerRoutesForSession(storedSessionId: string): SessionOwnerRoute[] {
+  const id = storedSessionId.trim()
+
+  if (!id) {
+    return []
+  }
+
+  const routes: SessionOwnerRoute[] = []
+  const seen = new Set<string>()
+  const addRoute = (connectionId: string, profile: string): void => {
+    const conn = connectionId.trim()
+    const prof = normalizeProfileKey(profile)
+
+    if (!conn || !prof) {
+      return
+    }
+
+    const key = ownerKey(conn, prof)
+
+    if (seen.has(key)) {
+      return
+    }
+
+    seen.add(key)
+    routes.push({ connectionId: conn, profile: prof, targetProfile: prof })
+  }
+
+  for (const row of $botRosterCanonicalRows.get()) {
+    const canonicalId = (row.canonicalId ?? '').trim()
+    const resolvedId = (row.resolvedId ?? '').trim()
+
+    if (canonicalId === id || resolvedId === id) {
+      const conn = (row.connectionId ?? '').trim()
+      const prof = (row.targetProfile ?? row.profile ?? '').trim()
+
+      if (conn && prof) {
+        addRoute(conn, prof)
+      }
+    }
+  }
+
+  for (const ownerRec of latestTipByOwner.values()) {
+    if (ownerRec.tipId === id || ownerRec.registryId === id) {
+      addRoute(ownerRec.connectionId, ownerRec.profile)
+    }
+  }
+
+  for (const entry of entriesByScopedId.values()) {
+    if (entry.storedSessionId === id && entry.connectionId) {
+      addRoute(entry.connectionId, entry.profile)
+    }
+  }
+
+  return routes
+}
+
 /**
  * Synchronous exact-scope O(1) RAM lookup for `provisionalTranscriptPaint`.
  * Requires an exact `(connectionId, profile, storedSessionId)` match — never
@@ -236,6 +373,10 @@ export function recordLiveBotSyncMessages(
 /**
  * Drop a session from the hot RAM store AND invalidate any queued or in-flight
  * background prefetch for it so a late response cannot resurrect deleted data.
+ *
+ * Scoped drops (including a profile-only scope `{ profile }` / `'default'`)
+ * target ONLY that exact key; only an explicitly unscoped drop (`scope === undefined`)
+ * sweeps across all connections.
  */
 export function dropBotSyncEntry(storedSessionId: string, scope?: TranscriptTailScope): void {
   const id = storedSessionId.trim()
@@ -244,38 +385,42 @@ export function dropBotSyncEntry(storedSessionId: string, scope?: TranscriptTail
     return
   }
 
-  const norm = normalizeScope(scope)
+  if (scope !== undefined) {
+    const norm = normalizeScope(scope)
 
-  if (norm && norm.connectionId) {
+    if (!norm) {
+      return
+    }
+
     const key = scopedSessionKey(norm.connectionId, norm.profile, id)
-    const oKey = ownerKey(norm.connectionId, norm.profile)
 
     entriesByScopedId.delete(key)
     bumpEntryRevision(key)
     dropGenerationByScopedKey.set(key, (dropGenerationByScopedKey.get(key) ?? 0) + 1)
 
-    const queued = pendingJobByOwner.get(oKey)
+    if (norm.connectionId) {
+      const oKey = ownerKey(norm.connectionId, norm.profile)
+      const queued = pendingJobByOwner.get(oKey)
 
-    if (queued && queued.tipId === id) {
-      pendingJobByOwner.delete(oKey)
-    }
+      if (queued && queued.tipId === id) {
+        pendingJobByOwner.delete(oKey)
+      }
 
-    const ownerRec = latestTipByOwner.get(oKey)
+      const ownerRec = latestTipByOwner.get(oKey)
 
-    if (ownerRec && ownerRec.tipId === id) {
-      latestTipByOwner.delete(oKey)
+      if (ownerRec && ownerRec.tipId === id) {
+        latestTipByOwner.delete(oKey)
+      }
     }
 
     return
   }
 
-  // Unscoped or profile-only drop: invalidate everywhere matching the id (and optional profile).
-  if (!norm) {
-    dropGenerationBySessionId.set(id, (dropGenerationBySessionId.get(id) ?? 0) + 1)
-  }
+  // Explicitly unscoped drop (confirmed deletion with no cross-owner twin): sweep every scope of `id`.
+  dropGenerationBySessionId.set(id, (dropGenerationBySessionId.get(id) ?? 0) + 1)
 
   for (const [key, entry] of entriesByScopedId) {
-    if (entry.storedSessionId === id && (!norm || entry.profile === norm.profile)) {
+    if (entry.storedSessionId === id) {
       entriesByScopedId.delete(key)
       bumpEntryRevision(key)
       dropGenerationByScopedKey.set(key, (dropGenerationByScopedKey.get(key) ?? 0) + 1)
@@ -283,7 +428,7 @@ export function dropBotSyncEntry(storedSessionId: string, scope?: TranscriptTail
   }
 
   for (const [oKey, queued] of pendingJobByOwner) {
-    if (queued.tipId === id && (!norm || queued.profile === norm.profile)) {
+    if (queued.tipId === id) {
       pendingJobByOwner.delete(oKey)
       const scopedKey = scopedSessionKey(queued.connectionId, queued.profile, id)
       dropGenerationByScopedKey.set(scopedKey, (dropGenerationByScopedKey.get(scopedKey) ?? 0) + 1)
@@ -291,19 +436,8 @@ export function dropBotSyncEntry(storedSessionId: string, scope?: TranscriptTail
   }
 
   for (const [oKey, ownerRec] of latestTipByOwner) {
-    if (ownerRec.tipId === id) {
-      let parsedProfile: string | null = null
-
-      try {
-        const parsed = JSON.parse(oKey) as [string, string]
-        parsedProfile = parsed[1] ?? null
-      } catch {
-        parsedProfile = null
-      }
-
-      if (!norm || parsedProfile === norm.profile) {
-        latestTipByOwner.delete(oKey)
-      }
+    if (ownerRec.tipId === id || ownerRec.registryId === id) {
+      latestTipByOwner.delete(oKey)
     }
   }
 }
@@ -354,14 +488,14 @@ export interface StartBotCanonicalSyncOptions {
 
 /**
  * Mount the background 6-bot canonical tail sync lifecycle:
- *  1. Watches `$botRosterCanonicalRows` — hydrates all roster bots once after
- *     boot yield, serializes reads per owner (passing `{ fresh: true }` on
- *     superseding watermarks so `api/client.ts` never coalesces an old GET into
- *     a newer watermark), and evicts old tips on compaction rotation.
- *  2. Watches `$sessionStates` — mirrors live WS message updates for BOTH the
- *     active main-pane session AND tiled sessions straight into hot RAM +
- *     durable tail cache with 0 REST calls, requiring `state.storedSessionId`
- *     to match the tracked canonical tip.
+ *  1. Watches `$botRosterCanonicalRows` — reconciles full owner membership on
+ *     every snapshot (including `[]`), hydrates all roster bots once after boot
+ *     yield, serializes reads per owner (passing `{ fresh: true }` on superseding
+ *     watermarks), checks tail-write version & busy live state before commit, and
+ *     handles authoritative empty pages by evicting stale tails.
+ *  2. Watches `$sessionStates` — mirrors sanitized live WS message updates for
+ *     BOTH the active main-pane session AND tiled sessions straight into hot RAM
+ *     + durable tail cache with 0 REST calls using WeakMap-backed dedupe.
  *
  * Returns a `dispose()` teardown function.
  */
@@ -377,7 +511,9 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
   let bootTimer: ReturnType<typeof setTimeout> | null = null
   let bootSettled = bootDelayMs <= 0
   let activeCount = 0
-  const lastLiveRefByRuntimeId = new Map<string, { busy: boolean; messages: readonly ChatMessage[]; storedId: string }>()
+  // WeakMap keyed on the immutable messages array ref so evicted/closed transcripts
+  // are immediately eligible for GC without retaining full message arrays.
+  const mirroredMessagesMeta = new WeakMap<readonly ChatMessage[], { busy: boolean; storedId: string }>()
 
   const evictRotatedTip = (oKey: string, prevTipId: string, connectionId: string, profile: string): void => {
     dropBotSyncEntry(prevTipId, { connectionId, profile })
@@ -425,16 +561,17 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
       const scopedKey = scopedSessionKey(job.connectionId, job.profile, job.tipId)
       const existing = entriesByScopedId.get(scopedKey)
 
-      if (existing && existing.watermark === job.watermark && existing.messages.length > 0 && entryStillMatchesTailVersion(existing)) {
+      if (existing && existing.watermark === job.watermark && entryStillMatchesTailVersion(existing)) {
         continue
       }
 
       activeCount += 1
       activeOwners.add(oKey)
       const runInstanceGen = instanceGeneration
+      const restScope = { connectionId: job.connectionId, profile: job.profile }
       const startDropSig = currentDropSignature(scopedKey, job.tipId)
       const startRevision = entryRevisionByScopedKey.get(scopedKey) ?? 0
-      const restScope = { connectionId: job.connectionId, profile: job.profile }
+      const startTailVersion = getTranscriptTailWriteVersion(job.tipId, restScope)
 
       void (async () => {
         try {
@@ -449,6 +586,11 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
             return
           }
 
+          // Abort if a peer window mutated/deleted this key or a profile rename happened while GET ran.
+          if (getTranscriptTailWriteVersion(job.tipId, restScope) !== startTailVersion) {
+            return
+          }
+
           // Require BOTH tip and watermark to still match the latest roster state before committing.
           const currentOwner = latestTipByOwner.get(oKey)
 
@@ -456,6 +598,7 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
             return
           }
 
+          // `null` = unsupported/orderless backend (skip without evicting or treating as empty).
           if (!page || (page.session_id && page.session_id !== job.tipId)) {
             return
           }
@@ -465,9 +608,31 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
             return
           }
 
+          // Preserve an actively streaming runtime's live tail rather than replacing it with an older REST snapshot.
+          if (hasBusyRuntimeForSession(job.connectionId, job.profile, job.tipId)) {
+            return
+          }
+
           const chatMessages = trimAndRepairMessages(toChatMessages(page.messages))
 
           if (chatMessages.length === 0) {
+            // Authoritative empty transcript (e.g., rewound last turn): evict stale durable tail
+            // and stamp the empty watermark so unchanged roster polls don't loop-fetch.
+            dropTranscriptTail(job.tipId, restScope)
+            bumpEntryRevision(scopedKey)
+            touchEntry(scopedKey, {
+              connectionId: job.connectionId,
+              fetchedAt: now(),
+              messages: [],
+              profile: job.profile,
+              registryId: job.registryId,
+              source: job.source,
+              storedSessionId: job.tipId,
+              tailWriteVersion: getTranscriptTailWriteVersion(job.tipId, restScope),
+              watermark: job.watermark
+            })
+            failedUntilByOwner.delete(oKey)
+
             return
           }
 
@@ -500,13 +665,13 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
   }
 
   const enqueueFromRoster = (rows: readonly BotRosterCanonicalEntry[]): void => {
-    if (disposed || rows.length === 0) {
+    if (disposed) {
       return
     }
 
     const currentTime = now()
     let seenOwners = 0
-    const processedOwners = new Set<string>()
+    const nextOwners = new Set<string>()
 
     for (const row of rows) {
       if (seenOwners >= maxBots) {
@@ -525,11 +690,11 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
       const prof = normalizeProfileKey(rawProf)
       const oKey = ownerKey(connId, prof)
 
-      if (processedOwners.has(oKey)) {
+      if (nextOwners.has(oKey)) {
         continue
       }
 
-      processedOwners.add(oKey)
+      nextOwners.add(oKey)
       seenOwners += 1
 
       const watermark = botRosterCanonicalFingerprint(row) ?? `id:${connId}:${prof}:${registryId}:${tipId}`
@@ -539,12 +704,12 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
         evictRotatedTip(oKey, prevOwner.tipId, connId, prof)
       }
 
-      latestTipByOwner.set(oKey, { registryId, tipId, watermark })
+      latestTipByOwner.set(oKey, { connectionId: connId, profile: prof, registryId, tipId, watermark })
 
       const scopedKey = scopedSessionKey(connId, prof, tipId)
       const existing = entriesByScopedId.get(scopedKey)
 
-      if (existing && existing.watermark === watermark && existing.messages.length > 0 && entryStillMatchesTailVersion(existing)) {
+      if (existing && existing.watermark === watermark && entryStillMatchesTailVersion(existing)) {
         continue
       }
 
@@ -560,8 +725,6 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
         continue
       }
 
-      // If a read for this owner is currently in flight OR a prior watermark was already synced,
-      // mark `fresh: true` so `api/client.ts` never coalesces this superseding read with an older GET.
       const isSupersedingRead = activeOwners.has(oKey) || Boolean(prevOwner)
 
       pendingJobByOwner.set(oKey, {
@@ -573,6 +736,18 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
         tipId,
         watermark
       })
+    }
+
+    // Reconcile removed/archived bots on every full snapshot (including `[]`) so
+    // withdrawn owners stop mirroring and their queued/in-flight reads abort cleanly.
+    for (const [oKey, prevOwner] of Array.from(latestTipByOwner.entries())) {
+      if (!nextOwners.has(oKey)) {
+        latestTipByOwner.delete(oKey)
+        pendingJobByOwner.delete(oKey)
+        failedUntilByOwner.delete(oKey)
+        const prevScopedKey = scopedSessionKey(prevOwner.connectionId, prevOwner.profile, prevOwner.tipId)
+        dropGenerationByScopedKey.set(prevScopedKey, (dropGenerationByScopedKey.get(prevScopedKey) ?? 0) + 1)
+      }
     }
 
     pumpQueue()
@@ -606,22 +781,33 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
     }
 
     const isBusy = Boolean(state.busy)
-    const prevRef = lastLiveRefByRuntimeId.get(runtimeId)
+    const prevMeta = mirroredMessagesMeta.get(state.messages)
 
-    if (prevRef && prevRef.messages === state.messages && prevRef.busy === isBusy && prevRef.storedId === stateStoredId) {
+    if (prevMeta && prevMeta.busy === isBusy && prevMeta.storedId === stateStoredId) {
       return
     }
 
-    lastLiveRefByRuntimeId.set(runtimeId, { busy: isBusy, messages: state.messages, storedId: stateStoredId })
+    mirroredMessagesMeta.set(state.messages, { busy: isBusy, storedId: stateStoredId })
+
+    // Strip any synthetic pending clarify projection before caching in RAM or durable storage
+    // so an expired clarify prompt can never repaint on a later provisional switch.
+    const cacheableMessages = stripPendingClarifyProjectionForCache(
+      state.messages,
+      $clarifyRequests.get()[runtimeId]?.requestId
+    )
+
+    if (cacheableMessages.length === 0) {
+      return
+    }
 
     const restScope = { connectionId: connId, profile: prof }
 
     // Write durable storage BEFORE recording into RAM so `tailWriteVersion` captures the write.
     if (!isBusy) {
-      saveTranscriptTail(stateStoredId, state.messages, restScope)
+      saveTranscriptTail(stateStoredId, cacheableMessages, restScope)
     }
 
-    recordLiveBotSyncMessages(stateStoredId, restScope, state.messages, {
+    recordLiveBotSyncMessages(stateStoredId, restScope, cacheableMessages, {
       now: now(),
       source: 'ws-live',
       watermark: ownerRecord.watermark
@@ -709,6 +895,5 @@ export function startBotCanonicalSync(opts?: StartBotCanonicalSyncOptions): () =
     }
 
     pendingJobByOwner.clear()
-    lastLiveRefByRuntimeId.clear()
   }
 }

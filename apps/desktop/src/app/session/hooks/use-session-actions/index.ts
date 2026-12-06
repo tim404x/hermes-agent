@@ -36,7 +36,12 @@ import { recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { bindRuntimeToSessionPerfTraces, markPerfTraceForSession } from '@/lib/perf-trace'
 import { latestSessionTodoSnapshot } from '@/lib/todos'
 import { setSessionYolo } from '@/lib/yolo-session'
-import { dropBotSyncEntry, recordLiveBotSyncMessages } from '@/store/bot-sync-store'
+import {
+  dropBotSyncEntry,
+  getBotSyncEntryRevision,
+  isTrackedBotSyncSession,
+  recordLiveBotSyncMessages
+} from '@/store/bot-sync-store'
 import { $clarifyRequests, clearClarifyRequest } from '@/store/clarify'
 import { announceGoneSessionDraft, migrateSessionDraft } from '@/store/composer'
 import { migrateQueuedPrompts } from '@/store/composer-queue'
@@ -2059,9 +2064,11 @@ export function useSessionActions({
                   $clarifyRequests.get()[cachedRuntimeId]?.requestId
               )
               saveTranscriptTail(storedSessionId, cachedActivatedMessages, sessionRestScope)
-              recordLiveBotSyncMessages(storedSessionId, sessionRestScope, cachedActivatedMessages, {
-                source: 'rest-open'
-              })
+              if (isTrackedBotSyncSession(storedSessionId, sessionRestScope)) {
+                recordLiveBotSyncMessages(storedSessionId, sessionRestScope, cachedActivatedMessages, {
+                  source: 'rest-open'
+                })
+              }
 
               return
             }
@@ -2172,6 +2179,7 @@ export function useSessionActions({
         // max(prefetch, resume) instead of their sum. The prefetch paints the
         // transcript as soon as it lands; the RPC binds the runtime id.
         // Watch windows skip the prefetch — lazy resume attaches the live mirror.
+        const botSyncRevAtPrefetchStart = getBotSyncEntryRevision(storedSessionId, sessionRestScope)
         const prefetchPromise =
           watchWindow || options?.authoritativeSnapshot
             ? null
@@ -2228,10 +2236,17 @@ export function useSessionActions({
           (!prefetchedResult.session_id || prefetchedResult.session_id === stored.id)
         ) {
           const prefetchedChatMessages = toChatMessages(prefetchedResult.messages)
-          saveTranscriptTail(storedSessionId, prefetchedChatMessages, sessionRestScope)
-          recordLiveBotSyncMessages(storedSessionId, sessionRestScope, prefetchedChatMessages, {
-            source: 'rest-open'
-          })
+          const botSyncUnchanged = getBotSyncEntryRevision(storedSessionId, sessionRestScope) === botSyncRevAtPrefetchStart
+
+          if (botSyncUnchanged) {
+            saveTranscriptTail(storedSessionId, prefetchedChatMessages, sessionRestScope)
+
+            if (isTrackedBotSyncSession(storedSessionId, sessionRestScope)) {
+              recordLiveBotSyncMessages(storedSessionId, sessionRestScope, prefetchedChatMessages, {
+                source: 'rest-open'
+              })
+            }
+          }
         }
 
         // Paint the persisted transcript as soon as REST returns instead of
@@ -2536,9 +2551,11 @@ export function useSessionActions({
             $clarifyRequests.get()[resumed.session_id]?.requestId
         )
         saveTranscriptTail(storedSessionId, cachedResumedMessages, sessionRestScope)
-        recordLiveBotSyncMessages(storedSessionId, sessionRestScope, cachedResumedMessages, {
-          source: 'rest-open'
-        })
+        if (isTrackedBotSyncSession(storedSessionId, sessionRestScope)) {
+          recordLiveBotSyncMessages(storedSessionId, sessionRestScope, cachedResumedMessages, {
+            source: 'rest-open'
+          })
+        }
       } catch (err) {
         if (!isCurrentResume()) {
           return

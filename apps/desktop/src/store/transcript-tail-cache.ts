@@ -33,6 +33,7 @@ import { withUniqueToolCallIdsWithinMessage } from '@/lib/chat-messages'
 const PREFIX = 'hermes.transcript-tail.v2:'
 const LEGACY_ROOT = 'hermes.transcript-tail.v1'
 const INDEX_KEY = 'hermes.transcript-tail.v2-index'
+const DROP_SIGNAL_KEY = 'hermes.transcript-tail.v2-drop'
 const TAIL_MESSAGES = 40
 const MAX_ENTRY_BYTES = 256 * 1024
 const MAX_ENTRIES = 50
@@ -70,6 +71,43 @@ function bumpAllTailWriteVersions(): void {
   tailWriteVersionBySuffix.clear()
 }
 
+function bumpMatchingSessionIdVersions(id: string): void {
+  const namesId = (entry: string): boolean => {
+    if (entry === id) {
+      return true
+    }
+
+    if (!entry.startsWith('[')) {
+      return false
+    }
+
+    try {
+      const parsed = JSON.parse(entry)
+
+      return Array.isArray(parsed) && parsed[2] === id
+    } catch {
+      return false
+    }
+  }
+
+  for (const suffix of Array.from(tailWriteVersionBySuffix.keys())) {
+    if (namesId(suffix)) {
+      bumpTailWriteVersion(suffix)
+    }
+  }
+
+  // Also bump the bare-id slot in case an entry only existed in a peer's RAM.
+  bumpTailWriteVersion(id)
+}
+
+function broadcastRamOnlyDrop(store: Storage, payload: { id?: string; suffix?: string }): void {
+  try {
+    store.setItem(DROP_SIGNAL_KEY, JSON.stringify({ ...payload, nonce: `${Date.now()}:${tailWriteSeq}` }))
+  } catch {
+    // best effort
+  }
+}
+
 function ensureCrossWindowStorageSync(): void {
   if (storageSyncBound || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
     return
@@ -77,8 +115,26 @@ function ensureCrossWindowStorageSync(): void {
 
   storageSyncBound = true
   window.addEventListener('storage', (event: StorageEvent) => {
-    if (event.key === null || event.key === INDEX_KEY) {
+    // Only invalidate ALL tails on an actual storage clear or index deletion —
+    // ordinary LRU index rewrites for chat A must not disturb chat B's hot tail.
+    if (event.key === null || (event.key === INDEX_KEY && event.newValue === null)) {
       bumpAllTailWriteVersions()
+
+      return
+    }
+
+    if (event.key === DROP_SIGNAL_KEY && event.newValue) {
+      try {
+        const parsed = JSON.parse(event.newValue) as { id?: string; suffix?: string }
+
+        if (typeof parsed.suffix === 'string' && parsed.suffix) {
+          bumpTailWriteVersion(parsed.suffix)
+        } else if (typeof parsed.id === 'string' && parsed.id) {
+          bumpMatchingSessionIdVersions(parsed.id)
+        }
+      } catch {
+        bumpAllTailWriteVersions()
+      }
 
       return
     }
@@ -330,11 +386,17 @@ export function dropTranscriptTail(storedSessionId: string, scope?: TranscriptTa
     const suffix = entrySuffix(id, scope)
     bumpTailWriteVersion(suffix)
 
+    const hadDurable = store.getItem(PREFIX + suffix) !== null
     store.removeItem(PREFIX + suffix)
     writeIndex(
       store,
       readIndex(store).filter(entry => entry !== suffix)
     )
+
+    // Notify peer renderers even when the dropped tail only lived in RAM (no storage key changed).
+    if (!hadDurable) {
+      broadcastRamOnlyDrop(store, { suffix })
+    }
   } catch {
     // best effort
   }
@@ -375,13 +437,11 @@ export function dropTranscriptTailEverywhere(storedSessionId: string): void {
     }
 
     const index = readIndex(store)
-    for (const suffix of Array.from(tailWriteVersionBySuffix.keys())) {
-      if (namesId(suffix)) {
-        bumpTailWriteVersion(suffix)
-      }
-    }
+    bumpMatchingSessionIdVersions(id)
 
-    for (const entry of index.filter(namesId)) {
+    const removedEntries = index.filter(namesId)
+
+    for (const entry of removedEntries) {
       store.removeItem(PREFIX + entry)
     }
 
@@ -389,6 +449,10 @@ export function dropTranscriptTailEverywhere(storedSessionId: string): void {
       store,
       index.filter(entry => !namesId(entry))
     )
+
+    if (removedEntries.length === 0) {
+      broadcastRamOnlyDrop(store, { id })
+    }
   } catch {
     // best effort
   }

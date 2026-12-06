@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { prefetchLatestSessionTail } from '@/api/sessions'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { type BotRosterCanonicalEntry, setBotRosterCanonicalRows } from '@/store/bot-roster-canonical'
 import {
   type BotSyncMessagesPage,
   clearBotSyncStore,
   dropBotSyncEntry,
+  getBotSyncOwnerRoutesForSession,
   getBotSyncStats,
   getHotBotSyncTail,
   recordLiveBotSyncMessages,
@@ -14,8 +16,10 @@ import {
 } from '@/store/bot-sync-store'
 import { $activeSessionId } from '@/store/session'
 import { $sessionTiles, clearAllSessionStates, publishSessionState, recordSessionEventScope } from '@/store/session-states'
+import { clearTranscriptTailPaging, recordTranscriptTail, transcriptTailState } from '@/store/transcript-tail'
 import {
   clearTranscriptTails,
+  dropTranscriptTail,
   loadTranscriptTail,
   migrateTranscriptTailsForProfile,
   saveTranscriptTail
@@ -71,6 +75,7 @@ beforeEach(() => {
   window.localStorage.clear()
   clearBotSyncStore()
   clearTranscriptTails()
+  clearTranscriptTailPaging()
   clearAllSessionStates()
   $activeSessionId.set(null)
   $sessionTiles.set([])
@@ -78,8 +83,10 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   clearBotSyncStore()
   clearTranscriptTails()
+  clearTranscriptTailPaging()
   clearAllSessionStates()
   $activeSessionId.set(null)
   $sessionTiles.set([])
@@ -128,6 +135,13 @@ describe('bot-sync-store (Zero-RTT 6-bot local-first sync)', () => {
       expect(getHotBotSyncTail('canon-kepler', { connectionId: 'conn:other', profile: 'kepler' })).toBeNull()
       expect(getHotBotSyncTail('canon-kepler', { profile: 'kepler' })).toBeNull()
       expect(getHotBotSyncTail('canon-kepler', 'kepler')).toBeNull()
+
+      // Profile-only drop MUST NOT evict a remote twin carrying an explicit connectionId!
+      dropBotSyncEntry('canon-kepler', 'kepler')
+      expect(getHotBotSyncTail('canon-kepler', { connectionId: 'conn:vps', profile: 'kepler' })).toHaveLength(60)
+      expect(getBotSyncOwnerRoutesForSession('canon-kepler')).toEqual([
+        { connectionId: 'conn:vps', profile: 'kepler', targetProfile: 'kepler' }
+      ])
     } finally {
       dispose()
     }
@@ -152,12 +166,10 @@ describe('bot-sync-store (Zero-RTT 6-bot local-first sync)', () => {
     try {
       const scope = { connectionId: 'conn:vps', profile: 'apex' }
 
-      // Watermark v1 starts fetch #1.
       setBotRosterCanonicalRows([makeRosterRow({ canonicalId: 'canon-apex', messageCount: 2, targetProfile: 'apex' })])
       await vi.waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(1))
       expect(seenOpts[0]).toEqual({ passive: true })
 
-      // While fetch #1 is still in flight, watermark advances to v2!
       setBotRosterCanonicalRows([
         makeRosterRow({
           canonicalId: 'canon-apex',
@@ -169,15 +181,11 @@ describe('bot-sync-store (Zero-RTT 6-bot local-first sync)', () => {
       ])
       await flushMicrotasks()
 
-      // Serialized per owner: fetch #2 MUST NOT start until fetch #1 settles!
       expect(fetchPage).toHaveBeenCalledTimes(1)
 
-      // Fetch #1 resolves with stale v1 bytes — MUST NOT commit under v2 watermark!
       first.resolve(makeWirePage('canon-apex', 2, 'stale-v1'))
       await vi.waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(2))
       expect(getHotBotSyncTail('canon-apex', scope)).toBeNull()
-
-      // Fetch #2 MUST pass fresh: true so api/client.ts never coalesces it with fetch #1!
       expect(seenOpts[1]).toEqual({ fresh: true, passive: true })
 
       second.resolve(makeWirePage('canon-apex', 4, 'fresh-v2'))
@@ -187,15 +195,14 @@ describe('bot-sync-store (Zero-RTT 6-bot local-first sync)', () => {
     }
   })
 
-  it('prevents an in-flight prefetch from resurrecting a deleted or gateway-wiped transcript', async () => {
-    const first = deferred<BotSyncMessagesPage>()
-    const second = deferred<BotSyncMessagesPage>()
-    let call = 0
-    const fetchPage = vi.fn(() => {
-      call += 1
-
-      return call === 1 ? first.promise : second.promise
-    })
+  it('prevents an in-flight prefetch from resurrecting locally deleted, peer-deleted, removed-owner, or wiped transcripts', async () => {
+    const d1 = deferred<BotSyncMessagesPage>()
+    const d2 = deferred<BotSyncMessagesPage>()
+    const d3 = deferred<BotSyncMessagesPage>()
+    const d4 = deferred<BotSyncMessagesPage>()
+    const queue = [d1, d2, d3, d4]
+    let idx = 0
+    const fetchPage = vi.fn(() => queue[idx++].promise)
 
     const dispose = startBotCanonicalSync({
       bootDelayMs: 0,
@@ -205,36 +212,55 @@ describe('bot-sync-store (Zero-RTT 6-bot local-first sync)', () => {
     try {
       const scopeA = { connectionId: 'conn:vps', profile: 'atlas' }
       const scopeB = { connectionId: 'conn:vps', profile: 'forge' }
+      const scopeC = { connectionId: 'conn:vps', profile: 'apex' }
+      const scopeD = { connectionId: 'conn:vps', profile: 'delta' }
 
-      // 1. Delete while fetch is in flight -> neither RAM nor localStorage gets repopulated.
+      // 1. Local delete mid-flight.
       setBotRosterCanonicalRows([makeRosterRow({ canonicalId: 'canon-atlas', targetProfile: 'atlas' })])
       await vi.waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(1))
-
       dropBotSyncEntry('canon-atlas', scopeA)
-      first.resolve(makeWirePage('canon-atlas', 3, 'zombie'))
+      d1.resolve(makeWirePage('canon-atlas', 3, 'zombie'))
       await flushMicrotasks()
-
       expect(getHotBotSyncTail('canon-atlas', scopeA)).toBeNull()
       expect(loadTranscriptTail('canon-atlas', scopeA)).toBeNull()
 
-      // 2. Gateway wipe (`clearBotSyncStore`) while fetch is in flight -> neither cache repopulates.
+      // 2. Peer-window deletion via StorageEvent mid-flight -> both caches stay empty!
       setBotRosterCanonicalRows([makeRosterRow({ canonicalId: 'canon-forge', targetProfile: 'forge' })])
       await vi.waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(2))
-
-      clearBotSyncStore()
-      second.resolve(makeWirePage('canon-forge', 3, 'old-gateway'))
+      const forgeKey = `hermes.transcript-tail.v2:${JSON.stringify(['conn:vps', 'forge', 'canon-forge'])}`
+      window.dispatchEvent(new StorageEvent('storage', { key: forgeKey, newValue: null }))
+      d2.resolve(makeWirePage('canon-forge', 3, 'peer-deleted'))
       await flushMicrotasks()
-
       expect(getHotBotSyncTail('canon-forge', scopeB)).toBeNull()
       expect(loadTranscriptTail('canon-forge', scopeB)).toBeNull()
+
+      // 3. Roster removes bot (`[]`) mid-flight -> withdrawn owner cannot commit!
+      setBotRosterCanonicalRows([makeRosterRow({ canonicalId: 'canon-apex', targetProfile: 'apex' })])
+      await vi.waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(3))
+      setBotRosterCanonicalRows([])
+      d3.resolve(makeWirePage('canon-apex', 3, 'withdrawn'))
+      await flushMicrotasks()
+      expect(getHotBotSyncTail('canon-apex', scopeC)).toBeNull()
+      expect(loadTranscriptTail('canon-apex', scopeC)).toBeNull()
+
+      // 4. Gateway wipe (`clearBotSyncStore`) mid-flight.
+      setBotRosterCanonicalRows([makeRosterRow({ canonicalId: 'canon-delta', targetProfile: 'delta' })])
+      await vi.waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(4))
+      clearBotSyncStore()
+      d4.resolve(makeWirePage('canon-delta', 3, 'old-gateway'))
+      await flushMicrotasks()
+      expect(getHotBotSyncTail('canon-delta', scopeD)).toBeNull()
+      expect(loadTranscriptTail('canon-delta', scopeD)).toBeNull()
     } finally {
       dispose()
     }
   })
 
-  it('never lets a slower in-flight REST prefetch overwrite a newer live WS write', async () => {
-    const slowFetch = deferred<BotSyncMessagesPage>()
-    const fetchPage = vi.fn(() => slowFetch.promise)
+  it('preserves busy live tails over slower REST prefetches and evicts stale tails on authoritative empty pages', async () => {
+    const first = deferred<BotSyncMessagesPage>()
+    const second = deferred<BotSyncMessagesPage>()
+    let call = 0
+    const fetchPage = vi.fn(() => (++call === 1 ? first.promise : second.promise))
 
     const dispose = startBotCanonicalSync({
       bootDelayMs: 0,
@@ -244,20 +270,30 @@ describe('bot-sync-store (Zero-RTT 6-bot local-first sync)', () => {
     try {
       const scope = { connectionId: 'conn:vps', profile: 'delta' }
 
-      setBotRosterCanonicalRows([makeRosterRow({ canonicalId: 'canon-delta', targetProfile: 'delta' })])
+      // Seed an actively busy runtime BEFORE the REST prefetch starts.
+      $activeSessionId.set('rt-delta-busy')
+      recordSessionEventScope({ connectionId: 'conn:vps', profile: 'delta', session_id: 'rt-delta-busy' })
+      const streamingMsgs = [{ id: 'stream-1', parts: [{ text: 'in-progress stream', type: 'text' }], role: 'assistant' }] as ChatMessage[]
+      publishSessionState('rt-delta-busy', { busy: true, messages: streamingMsgs, storedSessionId: 'canon-delta' } as never)
+      recordLiveBotSyncMessages('canon-delta', scope, streamingMsgs)
+
+      setBotRosterCanonicalRows([makeRosterRow({ canonicalId: 'canon-delta', messageCount: 1, targetProfile: 'delta' })])
       await vi.waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(1))
 
-      // Live WS reply arrives while REST prefetch is still in flight.
-      const liveMsgs = [{ id: 'live-1', parts: [{ text: 'newest live ws reply', type: 'text' }], role: 'assistant' }] as ChatMessage[]
-      recordLiveBotSyncMessages('canon-delta', scope, liveMsgs)
-
-      // Slow REST prefetch finally settles — revision mismatch MUST prevent clobbering liveMsgs!
-      slowFetch.resolve(makeWirePage('canon-delta', 5, 'older-rest'))
+      // REST resolves with older persisted data while runtime is STILL busy -> live tail MUST win!
+      first.resolve(makeWirePage('canon-delta', 4, 'older-rest'))
       await flushMicrotasks()
+      expect(getHotBotSyncTail('canon-delta', scope)?.[0]?.id).toBe('stream-1')
 
-      const hot = getHotBotSyncTail('canon-delta', scope)
-      expect(hot).toHaveLength(1)
-      expect(hot?.[0]?.id).toBe('live-1')
+      // Runtime settles and turn is rewound to 0 messages -> authoritative empty page evicts BOTH caches!
+      publishSessionState('rt-delta-busy', { busy: false, messages: streamingMsgs, storedSessionId: 'canon-delta' } as never)
+      saveTranscriptTail('canon-delta', streamingMsgs, scope)
+      setBotRosterCanonicalRows([makeRosterRow({ canonicalId: 'canon-delta', messageCount: 0, preview: '', targetProfile: 'delta' })])
+      await vi.waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(2))
+
+      second.resolve(makeWirePage('canon-delta', 0, 'empty'))
+      await vi.waitFor(() => expect(loadTranscriptTail('canon-delta', scope)).toBeNull())
+      expect(getHotBotSyncTail('canon-delta', scope)).toBeNull()
     } finally {
       dispose()
     }
@@ -278,7 +314,7 @@ describe('bot-sync-store (Zero-RTT 6-bot local-first sync)', () => {
         makeRosterRow({ canonicalId: 'canon-delta', targetProfile: 'delta' }),
         makeRosterRow({ canonicalId: 'canon-kepler', targetProfile: 'kepler' })
       ])
-      await vi.waitFor(() => expect(fetchPage).toHaveBeenCalledTimes(2))
+      await vi.waitFor(() => expect(getBotSyncStats().entryCount).toBe(2))
 
       // 1. Main-pane Bot Chat (tiles array is EMPTY — normal roster click path!).
       $activeSessionId.set('rt-delta-main')
@@ -292,15 +328,9 @@ describe('bot-sync-store (Zero-RTT 6-bot local-first sync)', () => {
         }
       ] as unknown as ChatMessage[]
 
-      publishSessionState('rt-delta-main', {
-        busy: true,
-        messages: toolPending,
-        storedSessionId: 'canon-delta'
-      } as never)
-
+      publishSessionState('rt-delta-main', { busy: true, messages: toolPending, storedSessionId: 'canon-delta' } as never)
       expect(getHotBotSyncTail('canon-delta', deltaScope)).toHaveLength(1)
 
-      // Tool result arrives (same length, same id, same busy=true, new array ref with result populated!).
       const toolDone = [
         {
           id: 'a-tool',
@@ -309,11 +339,7 @@ describe('bot-sync-store (Zero-RTT 6-bot local-first sync)', () => {
         }
       ] as unknown as ChatMessage[]
 
-      publishSessionState('rt-delta-main', {
-        busy: true,
-        messages: toolDone,
-        storedSessionId: 'canon-delta'
-      } as never)
+      publishSessionState('rt-delta-main', { busy: true, messages: toolDone, storedSessionId: 'canon-delta' } as never)
 
       const updatedHot = getHotBotSyncTail('canon-delta', deltaScope)
       const toolPart = updatedHot?.[0]?.parts[0] as { result?: string } | undefined
@@ -336,7 +362,6 @@ describe('bot-sync-store (Zero-RTT 6-bot local-first sync)', () => {
         storedSessionId: 'canon-kepler-rotated-tip'
       } as never)
 
-      // Old tip MUST retain its original 2 initial messages, NOT the rotated tip's message!
       const keplerHot = getHotBotSyncTail('canon-kepler', keplerScope)
       expect(keplerHot).toHaveLength(2)
       expect(keplerHot?.[0]?.id).not.toBe('rotated-msg')
@@ -345,45 +370,66 @@ describe('bot-sync-store (Zero-RTT 6-bot local-first sync)', () => {
     }
   })
 
-  it('evicts old rotated tip on compaction and invalidates RAM on peer-window storage events and profile renames', async () => {
-    const fetchPage = vi.fn(async (sessionId: string) => makeWirePage(sessionId, 3, sessionId))
-    const dispose = startBotCanonicalSync({
-      bootDelayMs: 0,
-      fetchPage: fetchPage as never
-    })
+  it('preserves unrelated bot RAM tails on peer LRU index updates, signals RAM-only drops, and keeps orderless prefetch side-effect-free', async () => {
+    const scopeA = { connectionId: 'conn:vps', profile: 'atlas' }
+    const scopeB = { connectionId: 'conn:vps', profile: 'kepler' }
+    const msgA = [{ id: 'a1', parts: [{ text: 'chat A', type: 'text' }], role: 'assistant' }] as ChatMessage[]
+    const msgB = [{ id: 'b1', parts: [{ text: 'chat B RAM-only', type: 'text' }], role: 'assistant' }] as ChatMessage[]
+
+    // Chat B lives ONLY in RAM (not persisted to durable storage).
+    recordLiveBotSyncMessages('sess-b', scopeB, msgB)
+    expect(getHotBotSyncTail('sess-b', scopeB)).toHaveLength(1)
+
+    // Peer window saves chat A and rewrites the LRU index -> chat B's hot tail MUST survive!
+    saveTranscriptTail('sess-a', msgA, scopeA)
+    window.dispatchEvent(new StorageEvent('storage', { key: 'hermes.transcript-tail.v2-index', newValue: '["a"]' }))
+    expect(getHotBotSyncTail('sess-b', scopeB)).toHaveLength(1)
+
+    // Peer window drops RAM-only sess-b (not in index) -> broadcast signal invalidates peer RAM!
+    dropTranscriptTail('sess-b', scopeB)
+    const dropSignal = window.localStorage.getItem('hermes.transcript-tail.v2-drop')
+    expect(dropSignal).not.toBeNull()
+    // Re-seed RAM to simulate peer renderer receiving the storage event.
+    recordLiveBotSyncMessages('sess-b', scopeB, msgB)
+    window.dispatchEvent(new StorageEvent('storage', { key: 'hermes.transcript-tail.v2-drop', newValue: dropSignal }))
+    expect(getHotBotSyncTail('sess-b', scopeB)).toBeNull()
+
+    // Profile rename invalidates old owner RAM entry.
+    const localScope = { connectionId: 'local', profile: 'old-prof' }
+    recordLiveBotSyncMessages('sess-rename', localScope, msgA)
+    migrateTranscriptTailsForProfile('old-prof', 'new-prof')
+    expect(getHotBotSyncTail('sess-rename', localScope)).toBeNull()
+
+    // Production default `prefetchLatestSessionTail` on an orderless backend:
+    // returns null, issues 1 request, caches nothing, and leaves foreground pagination cursor untouched!
+    const route = { connectionId: 'conn:vps', profile: 'default' }
+    recordTranscriptTail(
+      'sess-cursor',
+      {
+        messages: [{ content: 'm', id: 1, role: 'user', timestamp: 1 }],
+        pagination: { has_more: true, limit: 40, next_offset: 40, order: 'latest', total: 120 },
+        session_id: 'sess-cursor'
+      } as never,
+      route,
+      route
+    )
+    const cursorBefore = transcriptTailState('sess-cursor', route)
+
+    const prevDesktop = (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+    const apiSpy = vi.fn(async () => ({
+      messages: Array.from({ length: 100 }, (_, i) => ({ content: `old-${i}`, id: i + 1, role: 'user', timestamp: i })),
+      pagination: { limit: 100, offset: 0, total: 500 },
+      session_id: 'sess-cursor'
+    }))
+    ;(window as unknown as { hermesDesktop?: unknown }).hermesDesktop = { api: apiSpy }
 
     try {
-      const scope = { connectionId: 'conn:vps', profile: 'kepler' }
-
-      setBotRosterCanonicalRows([
-        makeRosterRow({ canonicalId: 'canon-kepler', resolvedId: 'tip-v1', targetProfile: 'kepler' })
-      ])
-      await vi.waitFor(() => expect(getHotBotSyncTail('tip-v1', scope)).toHaveLength(3))
-
-      // Compaction rotates tip-v1 -> tip-v2.
-      setBotRosterCanonicalRows([
-        makeRosterRow({ canonicalId: 'canon-kepler', resolvedId: 'tip-v2', targetProfile: 'kepler' })
-      ])
-      expect(getHotBotSyncTail('tip-v1', scope)).toBeNull()
-      expect(loadTranscriptTail('tip-v1', scope)).toBeNull()
-      await vi.waitFor(() => expect(getHotBotSyncTail('tip-v2', scope)).toHaveLength(3))
-
-      // Peer-window deletion via StorageEvent invalidates RAM immediately!
-      const storageKey = `hermes.transcript-tail.v2:${JSON.stringify(['conn:vps', 'kepler', 'tip-v2'])}`
-      window.dispatchEvent(new StorageEvent('storage', { key: storageKey, newValue: null }))
-      expect(getHotBotSyncTail('tip-v2', scope)).toBeNull()
-
-      // Profile rename invalidates old owner's RAM entry (even RAM-only entries)!
-      const localScope = { connectionId: 'local', profile: 'old-prof' }
-      saveTranscriptTail('sess-rename', [{ id: 'r1', parts: [{ text: 'hi', type: 'text' }], role: 'user' }] as ChatMessage[], localScope)
-      recordLiveBotSyncMessages('sess-rename', localScope, [{ id: 'r1', parts: [{ text: 'hi', type: 'text' }], role: 'user' }] as ChatMessage[])
-      expect(getHotBotSyncTail('sess-rename', localScope)).toHaveLength(1)
-
-      migrateTranscriptTailsForProfile('old-prof', 'new-prof')
-      expect(getHotBotSyncTail('sess-rename', localScope)).toBeNull()
-      expect(getBotSyncStats().trackedOwners).toBeGreaterThanOrEqual(0)
+      const prefetched = await prefetchLatestSessionTail('sess-cursor', route, { passive: true })
+      expect(prefetched).toBeNull()
+      expect(apiSpy).toHaveBeenCalledTimes(1)
+      expect(transcriptTailState('sess-cursor', route)).toEqual(cursorBefore)
     } finally {
-      dispose()
+      ;(window as unknown as { hermesDesktop?: unknown }).hermesDesktop = prevDesktop
     }
   })
 })

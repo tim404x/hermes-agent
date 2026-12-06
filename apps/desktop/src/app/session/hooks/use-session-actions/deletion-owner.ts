@@ -3,7 +3,7 @@ import type { MutableRefObject } from 'react'
 import type { ClientSessionState } from '@/app/types'
 import { purgeInFlightTurnJournals } from '@/lib/inflight-turn-journal'
 import { stampRowsWithOwningConnection } from '@/lib/session-owner-stamp'
-import { dropBotSyncEntry } from '@/store/bot-sync-store'
+import { dropBotSyncEntry, getBotSyncOwnerRoutesForSession } from '@/store/bot-sync-store'
 import { clearQueuedPrompts } from '@/store/composer-queue'
 import { resetSessionBackground } from '@/store/composer-status'
 import { clearSessionGoal } from '@/store/goals'
@@ -202,6 +202,10 @@ function ownerScopedDeletion(
           conflicts(tile.ownerRoute ?? tile.ownerProfile ?? runtimeSessionOwner(tile.runtimeId))
       )
     ) {
+      return false
+    }
+
+    if (getBotSyncOwnerRoutesForSession(id).some(conflicts)) {
       return false
     }
 
@@ -405,8 +409,12 @@ function idScopedDeletion(profile: string | undefined, listed: ListedSession): S
     runtimeByStoredId,
     statesByRuntimeId
   }: DeletionCleanup): void => {
-    dropBotSyncEntry(storedSessionId)
-    dropTranscriptTailEverywhere(storedSessionId)
+    for (const id of new Set([storedSessionId, ...removedIds])) {
+      if (id) {
+        dropBotSyncEntry(id)
+        dropTranscriptTailEverywhere(id)
+      }
+    }
     // Only after the RPC lands — the optimistic eviction above can roll
     // back, and a rolled-back row must keep its watermark/marker.
     forgetSessionUnread(removedIds, profile)
