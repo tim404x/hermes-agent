@@ -1,18 +1,40 @@
 import { describe, expect, it } from 'vitest'
 
-import { emptyPaneLifecycleState, reconcilePaneLifecycle } from './pane-lifecycle'
+import { DEFAULT_HOT_HIDDEN_PANE_CAP, emptyPaneLifecycleState, reconcilePaneLifecycle } from './pane-lifecycle'
 
 const visit = (state: ReturnType<typeof emptyPaneLifecycleState>, activeId: string, paneIds: string[]) =>
   reconcilePaneLifecycle(state, { activeId, paneIds })
 
 describe('per-zone pane lifecycle', () => {
-  it('keeps a small recent hidden set and parks older panes', () => {
+  it('keeps up to 6 recent hidden panes warm by default and parks older panes', () => {
+    expect(DEFAULT_HOT_HIDDEN_PANE_CAP).toBe(6)
+
+    const paneIds = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
     let state = emptyPaneLifecycleState()
 
-    state = visit(state, 'a', ['a', 'b', 'c', 'd'])
-    state = visit(state, 'b', ['a', 'b', 'c', 'd'])
-    state = visit(state, 'c', ['a', 'b', 'c', 'd'])
-    state = visit(state, 'd', ['a', 'b', 'c', 'd'])
+    for (const active of paneIds) {
+      state = visit(state, active, paneIds)
+    }
+
+    expect(state.entries).toMatchObject({
+      a: { lifecycle: 'parked' },
+      b: { lifecycle: 'hot-hidden' },
+      c: { lifecycle: 'hot-hidden' },
+      d: { lifecycle: 'hot-hidden' },
+      e: { lifecycle: 'hot-hidden' },
+      f: { lifecycle: 'hot-hidden' },
+      g: { lifecycle: 'hot-hidden' },
+      h: { lifecycle: 'visible' }
+    })
+  })
+
+  it('respects an explicit smaller hotHiddenCap', () => {
+    let state = emptyPaneLifecycleState()
+    const paneIds = ['a', 'b', 'c', 'd']
+
+    for (const active of paneIds) {
+      state = reconcilePaneLifecycle(state, { activeId: active, hotHiddenCap: 2, paneIds })
+    }
 
     expect(state.entries).toMatchObject({
       a: { lifecycle: 'parked' },
@@ -56,17 +78,18 @@ describe('per-zone pane lifecycle', () => {
   })
 
   it('forgets panes that leave a zone and remounts a parked pane when selected', () => {
-    let state = visit(emptyPaneLifecycleState(), 'a', ['a', 'b', 'c', 'd'])
+    const paneIds = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+    let state = visit(emptyPaneLifecycleState(), 'a', paneIds)
 
-    for (const active of ['b', 'c', 'd']) {
-      state = visit(state, active, ['a', 'b', 'c', 'd'])
+    for (const active of paneIds.slice(1)) {
+      state = visit(state, active, paneIds)
     }
 
     expect(state.entries.a.lifecycle).toBe('parked')
 
-    state = visit(state, 'a', ['a', 'b', 'c'])
+    state = visit(state, 'a', paneIds.slice(0, -1))
 
     expect(state.entries.a.lifecycle).toBe('visible')
-    expect(state.entries.d).toBeUndefined()
+    expect(state.entries.h).toBeUndefined()
   })
 })

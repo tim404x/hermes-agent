@@ -663,7 +663,8 @@ class AuthorityConnection:
         from gateway.session_listing import check_page_params, stored_picker_sessions
         check_page_params(params)
         if params.get('scope') == 'stored':
-            return await asyncio.to_thread(stored_picker_sessions, self.authority, self.actor,
+            from gateway.read_executor import read_to_thread
+            return await read_to_thread(stored_picker_sessions, self.authority, self.actor,
                 limit=limit, include_hidden=params.get('include_hidden', False), workspace=workspace, picker=picker,
                 query=params.get('query'), cursor=params.get('cursor'))
         if 'title' in params:
@@ -704,8 +705,9 @@ class AuthorityConnection:
                              'message_count': row.get('message_count', 0), 'model': row.get('model'),
                              'running': entry.handle.execution_state == 'running'})
         sessions.sort(key=lambda row: row['started_at'] or 0, reverse=True)
+        from gateway.read_executor import read_to_thread
         from gateway.session_picker_fields import live_picker_page
-        return {'sessions': await asyncio.to_thread(live_picker_page, self.authority, sessions, limit, workspace, picker),
+        return {'sessions': await read_to_thread(live_picker_page, self.authority, sessions, limit, workspace, picker),
                 'scope': 'live'}
 
     async def resume(self, ref, params):
@@ -799,7 +801,16 @@ class AuthorityConnection:
                 await asyncio.to_thread(refresh_profile_hooks, policy)
                 if opening is not None:
                     opening.fire(policy, live.route)
-                info = await snapshot_info(self.authority, snapshot.handle.ref)
+                # Separate transcript omission (omit_messages) from inventory omission: track sent
+                # digests per viewer connection so cold opens and late/new viewers ALWAYS receive
+                # baseline system_prompt & skills, full resumes always return full inventory while
+                # recording the baseline, and subsequent warm switches omit unchanged heavy fields.
+                info = await snapshot_info(
+                    self.authority,
+                    snapshot.handle.ref,
+                    viewer_id=self.actor.transport_id,
+                    omit_unchanged=omit,
+                )
         finally:
             if opening is not None:  # not fired (a refusal, a messaging lane, a history mount): nothing waits
                 opening.release()
@@ -1123,7 +1134,9 @@ class AuthorityConnection:
             self._release()
 
     def _release(self):
+        from gateway.session_local_inventory import clear_viewer_inventory_digests
         from gateway.session_local_migration import unbind_native_transport
+        clear_viewer_inventory_digests(self.authority, self.actor.transport_id)
         unbind_native_transport(self.authority, self.actor)
         self.subscriptions.clear()
         self.authority.events.pop(self.actor.transport_id, None)

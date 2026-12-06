@@ -8,15 +8,18 @@ import type { SessionInfo } from '@/types/hermes'
 
 import { $projectTree } from './project-tree'
 import {
+  $connection,
   $cronSessions,
   $lastReadAtBySessionId,
   $messagingSessions,
   $selectedStoredSessionId,
   $sessions,
   $unreadFinishedSessionIds,
+  getSessionOwnerHint,
   sessionMatchesStoredId,
   sessionPinId
 } from './session'
+import { hasSessionOpenConfirmationHold } from './session-open-confirmation'
 import { isBrowserWindow, isSecondaryWindow } from './windows'
 
 /**
@@ -732,5 +735,30 @@ if (!isSecondaryWindow() && !isBrowserWindow()) {
   // synchronously by setSelectedStoredSessionId — this is the persisted half).
   // Unary on purpose: nanostores hands a listener (value, oldValue), and the
   // old selection would otherwise arrive as the profile hint.
-  $selectedStoredSessionId.listen(id => ackStoredSessionId(id))
+  // Skip while a provisional paint-first confirmation hold is armed for this
+  // session's owner scope.
+  $selectedStoredSessionId.listen(id => {
+    if (!id) {
+      return
+    }
+
+    const hint = getSessionOwnerHint(id)
+    const conn = $connection.get()
+
+    const holdScope = hint
+      ? {
+          connectionId: hint.connectionId,
+          profile: hint.profile,
+          targetProfile: hint.targetProfile || hint.profile
+        }
+      : {
+          connectionId: (conn?.connectionId ?? '').trim() || (conn?.mode === 'local' ? 'local' : ''),
+          profile: $activeGatewayProfile.get(),
+          targetProfile: $activeGatewayProfile.get()
+        }
+
+    if (!hasSessionOpenConfirmationHold(id, holdScope)) {
+      ackStoredSessionId(id)
+    }
+  })
 }

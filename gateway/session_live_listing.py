@@ -12,7 +12,6 @@ generation, pending admissions, and the local receipt target's ``ended_at``.
 """
 from __future__ import annotations
 
-import asyncio
 from dataclasses import asdict, dataclass
 
 from gateway.session_contract import SessionHandle, SessionRef
@@ -97,8 +96,9 @@ async def live_entries(authority, actor) -> list[LiveEntry]:
         batch = [sid for sid in snapshot[start:start + LISTING_BATCH] if _readable(authority, actor, sid)]
         if not batch:
             continue
+        from gateway.read_executor import read_to_thread
         shown = {sid: shown_before_read(authority.sessions.get(sid)) for sid in batch}
-        rows, pending = await asyncio.to_thread(_store_facts, authority_persistence(authority), batch)
+        rows, pending = await read_to_thread(_store_facts, authority_persistence(authority), batch)
         if authority.retiring or authority.retired:
             return []  # parked or unserved during the read: nothing here is this profile's to list any more
         for sid in batch:
