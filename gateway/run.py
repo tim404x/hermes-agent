@@ -971,11 +971,11 @@ def _warm_turn_machinery_sync() -> int:
 
     agent_cfg = load_config_readonly().get("agent")
     if not isinstance(agent_cfg, dict) or agent_cfg.get("environment_probe", True):
-        # The resolver owns remote-backend omission, the single worker, its cache and the bounded
-        # wait; calling it here is what the first prompt build would otherwise do on the hot path.
-        from agent.environment_probe import get_environment_probe_line
+        # Warm asynchronously so boot never blocks synchronously on subprocess probes while
+        # still priming the single worker before the first turn's system prompt build.
+        from agent.environment_probe import warm_environment_probe_async
 
-        get_environment_probe_line()
+        warm_environment_probe_async()
     try:
         # Same route/credential/profile rules as the turn itself; primes the process-local catalog
         # caches (codex OAuth, OpenRouter) so AIAgent construction on the first turn is a cache hit.
