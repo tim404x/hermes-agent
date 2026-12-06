@@ -86,7 +86,8 @@ def _frozen_tool_names(registered: set) -> frozenset:
 
 def _publish_tool_snapshot(
     agent, new_defs: list, new_names: set, *, snapshot_generation: int, built_generation: int, selection: tuple,
-    staged_engine_names: set, content_aware: bool, prefix_registered: Optional[set]) -> Optional[set]:
+    staged_engine_names: set, content_aware: bool, prefix_registered: Optional[set],
+    snapshot_cache_generation: Optional[int] = None) -> Optional[set]:
     """Single atomic read-diff-publish under ``_agent_tools_lock`` so ``added`` matches what
     was published and a stale (older-generation) rebuild can't overwrite a newer one. Returns
     the added names, or None when nothing was published (unchanged, or a newer snapshot won)."""
@@ -107,11 +108,14 @@ def _publish_tool_snapshot(
             held = _frozen_tool_names(prefix_registered) if frozen else frozenset()
             new_defs, new_names = _merge_preserving_prefix(current_defs, new_defs, prefix_registered, held)
         new_defs, new_names = _drop_session_tools(agent, new_defs, new_names)
-        # Record the generation (the one read BEFORE the build: a registration that landed during it may
-        # be missing from these definitions) and selection even when unchanged, so an in-flight older
-        # caller can't clobber.
+        # Record the generations read BEFORE the build (a registration that landed during it may
+        # be missing from these definitions, so stamping the post-build generation would hide it).
         agent._tool_snapshot_generation = max(published_gen, snapshot_generation)
         agent._tool_snapshot_selection = selection
+        if snapshot_cache_generation is not None:
+            prev_cache_gen = getattr(agent, "_tool_snapshot_agent_cache_generation", -1)
+            prev_cache_gen = prev_cache_gen if isinstance(prev_cache_gen, int) else -1
+            agent._tool_snapshot_agent_cache_generation = max(prev_cache_gen, snapshot_cache_generation)
         # Same name set: nothing to publish, unless the caller is content_aware
         # (explicit reload, compaction) and the serialized schema bytes moved.
         if new_names == current and not (content_aware and _tool_defs_content_changed(agent, new_defs)):
@@ -154,6 +158,21 @@ def refresh_agent_mcp_tools(
     from tools.registry import registry
     from tools.toolsets import agent_tool_surface, tool_selection_key
     enabled, disabled = _resolve_refresh_toolsets(agent, enabled_override, disabled_override)
+    selection = tool_selection_key(enabled, disabled)
+    _acg_fn = getattr(registry, "agent_cache_generation", None)
+    current_cache_gen = _acg_fn() if callable(_acg_fn) else registry._generation
+    # Zero cache-nuke fast path (Wave 4A): when preserving the prompt-cache prefix for an
+    # active session that already has the deferred tool_search/tool_describe/tool_call bridge,
+    # a lazy MCP activation (which never bumps agent_cache_generation()) leaves top-level
+    # tools[] byte-for-byte frozen while deferred calls immediately resolve live registry schemas.
+    if (
+        preserve_prefix
+        and not content_aware
+        and getattr(agent, "_tool_snapshot_agent_cache_generation", None) == current_cache_gen
+        and getattr(agent, "_tool_snapshot_selection", None) == selection
+        and "tool_call" in (getattr(agent, "valid_tool_names", None) or ())
+    ):
+        return set()
     # Generation captured BEFORE the slow get_tool_definitions call (a slower caller holding an
     # OLDER set must not clobber a newer one); definitions computed OUTSIDE the lock.
     snapshot_generation = registry._generation
@@ -182,7 +201,8 @@ def refresh_agent_mcp_tools(
     added = _publish_tool_snapshot(
         agent, new_defs, new_names, snapshot_generation=snapshot_generation, built_generation=built_generation,
         selection=tool_selection_key(enabled, disabled), staged_engine_names=staged_engine_names,
-        content_aware=content_aware, prefix_registered=prefix_registered)
+        content_aware=content_aware, prefix_registered=prefix_registered,
+        snapshot_cache_generation=current_cache_gen)
     backend_before = getattr(agent, "_delegation_backend", None)
     published_gen = getattr(agent, "_tool_snapshot_generation", -1)
     stale = isinstance(published_gen, int) and snapshot_generation < published_gen  # a newer snapshot won
@@ -253,12 +273,16 @@ def _pinned_snapshot_key(session_id) -> tuple:
 def _record_pinned_snapshot(agent, session_id) -> None:
     """Remember what the pin just written was built against (see ``_PINNED_SNAPSHOTS``)."""
     key = _pinned_snapshot_key(session_id)
-    generation = getattr(agent, "_tool_snapshot_generation", None)
+    raw_generation = getattr(agent, "_tool_snapshot_generation", None)
+    cache_generation = getattr(agent, "_tool_snapshot_agent_cache_generation", None)
+    if not isinstance(cache_generation, int):
+        cache_generation = raw_generation
+    has_tool_call = "tool_call" in (getattr(agent, "valid_tool_names", None) or ())
     selection = getattr(agent, "_tool_snapshot_selection", None)
     with _agent_tools_lock:
         _PINNED_SNAPSHOTS.pop(key, None)
-        if isinstance(generation, int) and isinstance(selection, tuple):
-            _PINNED_SNAPSHOTS[key] = (generation, selection)
+        if isinstance(raw_generation, int) and isinstance(cache_generation, int) and isinstance(selection, tuple):
+            _PINNED_SNAPSHOTS[key] = (cache_generation, raw_generation, selection, has_tool_call)
             while len(_PINNED_SNAPSHOTS) > _PINNED_SNAPSHOTS_MAX:
                 _PINNED_SNAPSHOTS.popitem(last=False)
 
@@ -266,15 +290,30 @@ def _record_pinned_snapshot(agent, session_id) -> None:
 def _pin_restore_held(agent, registered: set) -> tuple[bool, frozenset]:
     """(pinned here, held) for a restore from this session's pin: whether this process wrote the pin (the
     rebuild is the same conversation), and the names it holds back: those the freeze holds when neither the
-    registry nor the agent's toolset selection has moved since."""
+    registry nor the agent's toolset selection has moved since.
+
+    Only sessions with the deferred ``tool_call`` bridge use the lazy-insensitive
+    ``agent_cache_generation()``; sessions with tool search off use raw ``_generation`` so
+    newly discovered lazy MCP tools are not filtered out on restore."""
     from tools.registry import registry
     session_id = getattr(agent, "session_id", None)
     if not session_id:
         return False, frozenset()
     with _agent_tools_lock:
         pinned_against = _PINNED_SNAPSHOTS.get(_pinned_snapshot_key(session_id))
-    if pinned_against != (registry._generation, getattr(agent, "_tool_snapshot_selection", None)):
-        return pinned_against is not None, frozenset()
+    if pinned_against is None:
+        return False, frozenset()
+    pin_cache_gen, pin_raw_gen, pin_selection, pin_has_tool_call = pinned_against
+    cur_selection = getattr(agent, "_tool_snapshot_selection", None)
+    if pin_has_tool_call:
+        _acg_fn = getattr(registry, "agent_cache_generation", None)
+        current_gen = _acg_fn() if callable(_acg_fn) else registry._generation
+        expected_gen = pin_cache_gen
+    else:
+        current_gen = registry._generation
+        expected_gen = pin_raw_gen
+    if (current_gen, cur_selection) != (expected_gen, pin_selection):
+        return True, frozenset()
     return True, _frozen_tool_names(registered)
 
 
