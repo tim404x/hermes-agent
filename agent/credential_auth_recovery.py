@@ -75,7 +75,7 @@ def _refresh_after_401(agent: Any, retry: Any, status_code: Optional[int]) -> Au
             return AuthRefresh(True, (("status", f"🔐 {label} auth refreshed after {status_code}. Retrying request..."),))
     if agent.api_mode == "chat_completions" and agent.provider == "vertex" and not retry.vertex_auth_retry_attempted:
         retry.vertex_auth_retry_attempted = True
-        if agent._try_refresh_vertex_client_credentials():
+        if agent._try_refresh_vertex_client_credentials(force_refresh=True):
             return AuthRefresh(True, (("status", "🔐 Vertex AI token refreshed after 401. Retrying request..."),))
     if (agent.api_mode in ("chat_completions", "anthropic_messages") and agent.provider == "nous"
             and not retry.nous_auth_retry_attempted):

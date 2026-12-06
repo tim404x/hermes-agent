@@ -156,7 +156,15 @@ class SessionEvents:
                 return result
         raise Overtaken(f'{reads} reads overtaken by durable frames')
 
-    def publish(self, session_id, payload, *, event_type="message.complete", execution=None):
+    def publish(
+        self,
+        session_id,
+        payload,
+        *,
+        event_type="message.complete",
+        execution=None,
+        accepted_transports: list | None = None,
+    ):
         # ``execution`` stamps this frame alone; the shared stamp is read without the lock elsewhere.
         with self.lock:
             self.watermark()
@@ -185,7 +193,10 @@ class SessionEvents:
                 return {'jsonrpc': '2.0', 'method': 'event', 'params': {
                     'type': 'session.replay_gap', 'session_id': session_id,
                     'payload': {'replay_epoch': self.epoch, 'latest_seq': self.sequence}}}
-            delivered = self.fanout.write(frame, overflow=overflow)
+            if accepted_transports is not None:
+                delivered = self.fanout.write(frame, overflow=overflow, accepted=accepted_transports)
+            else:
+                delivered = self.fanout.write(frame, overflow=overflow)
             for observer in tuple(self.observers):
                 try:
                     observer(frame)

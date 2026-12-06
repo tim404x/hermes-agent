@@ -415,7 +415,8 @@ async def prepare_launch_profile_scope() -> Optional[tuple]:
     generation = scope_generation()
     prepared = prepared_for(home, "launch")
     if prepared is None:
-        prepared = await asyncio.to_thread(_prepare_launch_profile_runtime_scope, home)
+        from gateway.read_executor import read_to_thread
+        prepared = await read_to_thread(_prepare_launch_profile_runtime_scope, home)
     return home, prepared, generation
 
 

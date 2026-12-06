@@ -23,6 +23,7 @@ import {
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { sessionListFingerprint, sessionMessagesSignature } from '@/lib/session-signatures'
 import { latestSessionTodos, latestSessionTodoSnapshot } from '@/lib/todos'
+import { $botRosterCanonicalRows, findBotRosterCanonicalFingerprint } from '@/store/bot-roster-canonical'
 import { pendingSessionReplay } from '@/store/gateway'
 import { sharedPrimaryRoute } from '@/store/gateway-shared-route'
 import {
@@ -235,16 +236,22 @@ function tileTranscriptSignatureKey(tile: TileTranscriptTarget): string {
   return `tile:${route ? `${route.connectionId}:${route.targetProfile ?? route.profile}:` : ''}${tile.storedSessionId}`
 }
 
-/** Sidebar-row fingerprint key for the pre-fetch gate (#95767). */
-function tileRowFingerprintKey(storedSessionId: string): string {
-  return `tile-meta:${storedSessionId}`
+/** Owner-scoped row fingerprint key for the pre-fetch gate (#95767).
+ *  Scoped strictly by `(connectionId, targetProfile, storedId)` so two tiles
+ *  with the same stored id on different connections never collide. */
+function tileRowFingerprintKey(tile: TileTranscriptTarget): string {
+  const route = tile.ownerRoute
+  const conn = (route?.connectionId ?? '').trim()
+  const profile = normalizeProfileKey(route?.targetProfile ?? route?.profile)
+
+  return `tile-meta:${route ? `${conn}:${profile}:` : ''}${tile.storedSessionId}`
 }
 
 /** The session row backing a tile, if it is listed in the sidebar slices.
- *  Hidden bot chats have no row — they keep fetching every tick. Listed
- *  slices only, never ownerLookupSessionRows(): its owner-only stubs include
- *  parked hidden rows no list page refreshes, so their fingerprint would
- *  freeze the tile. */
+ *  Listed slices only, never ownerLookupSessionRows(): its owner-only stubs
+ *  include parked hidden rows no list page refreshes, so their fingerprint
+ *  would freeze the tile. Hidden Bot Chat tiles get their live fingerprint
+ *  from the polled bot roster's `canonical_session` mirror instead. */
 function tileListRow(storedSessionId: string) {
   return (
     $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId)) ??
@@ -276,7 +283,7 @@ function pruneClosedTileSignatures(
   // The pre-fetch row fingerprints (#95767) live in the same map under
   // `tile-meta:` keys — they track open tiles the same way, so a closed tile
   // prunes both and the map never grows one entry per ever-opened tile.
-  const openFingerprintKeys = new Set(tiles.map(tile => tileRowFingerprintKey(tile.storedSessionId)))
+  const openFingerprintKeys = new Set(tiles.map(tileRowFingerprintKey))
 
   for (const signatureKey of signatureRef.current.keys()) {
     if (!openSignatureKeys.has(signatureKey) && !openFingerprintKeys.has(signatureKey)) {
@@ -334,6 +341,7 @@ function isTileStillPresent(
 }
 
 export async function reconcileTileTranscripts({
+  bypassRosterFingerprintGate = false,
   preserveOtherSignatures = false,
   requestSequenceRef,
   signatureRef,
@@ -341,6 +349,9 @@ export async function reconcileTileTranscripts({
   updateSessionState,
   tiles: tilesOverride
 }: {
+  /** Authoritative `sessions.changed` events must never be suppressed by a
+   *  cached 5s-polled bot roster fingerprint whose poll hasn't landed yet. */
+  bypassRosterFingerprintGate?: boolean
   preserveOtherSignatures?: boolean
   requestSequenceRef: MutableRefObject<number>
   signatureRef: MutableRefObject<Map<string, string>>
@@ -389,19 +400,26 @@ export async function reconcileTileTranscripts({
 
     const signatureKey = tileTranscriptSignatureKey(tile)
 
-    // Pre-fetch gate (#95767): when the session's sidebar row is listed and its
-    // message_count / last_active / preview fingerprint is unchanged, the
-    // 120-row transcript fetch is skipped entirely — a no-change tick costs
-    // nothing. Tiles with no row (hidden bot chats) or explicitly named in a
-    // scoped change notice (`preserveOtherSignatures`) bypass the gate so a
-    // concurrent delta row patch cannot mask a known transcript update.
+    // Pre-fetch gate (#95767): when the session's sidebar row (or, for hidden
+    // Bot Chat tiles on non-authoritative ticks, the live polled bot roster's
+    // `canonical_session` row) has an unchanged owner-scoped fingerprint, skip
+    // the 120-row transcript fetch. Authoritative `sessions.changed` refreshes
+    // (`bypassRosterFingerprintGate: true`) NEVER let a cached roster poll
+    // suppress a hidden tile refresh, and tiles explicitly named in a scoped
+    // change notice (`preserveOtherSignatures`) bypass the gate so a concurrent
+    // delta row patch cannot mask a known transcript update.
     const listRow = tileListRow(storedSessionId)
-    const rowFingerprintKey = tileRowFingerprintKey(storedSessionId)
+    const rosterFingerprint = listRow ? null : findBotRosterCanonicalFingerprint(tile)
+    const rowFingerprint = listRow ? sessionListFingerprint(listRow) : rosterFingerprint
+    const rowFingerprintKey = tileRowFingerprintKey(tile)
+    const allowPreFetchSkip = !preserveOtherSignatures && (Boolean(listRow) || !bypassRosterFingerprintGate)
 
-    if (!preserveOtherSignatures && listRow) {
-      if (signatureRef.current.get(rowFingerprintKey) === sessionListFingerprint(listRow)) {
-        continue
-      }
+    if (
+      allowPreFetchSkip &&
+      rowFingerprint !== null &&
+      signatureRef.current.get(rowFingerprintKey) === rowFingerprint
+    ) {
+      continue
     }
 
     const requestSuperseded = beginTileTranscriptRequest(signatureKey, requestSequenceRef, tileRequestSequencesRef)
@@ -473,8 +491,8 @@ export async function reconcileTileTranscripts({
 
           // Transcript already in sync — arm the pre-fetch gate so the next
           // no-change tick skips the fetch entirely (#95767).
-          if (listRow) {
-            signatureRef.current.set(rowFingerprintKey, sessionListFingerprint(listRow))
+          if (rowFingerprint !== null) {
+            signatureRef.current.set(rowFingerprintKey, rowFingerprint)
           }
 
           continue
@@ -497,8 +515,8 @@ export async function reconcileTileTranscripts({
         // Remember the row fingerprint that produced this transcript, so the
         // next tick's pre-fetch gate can skip the fetch while the row is
         // unchanged (#95767).
-        if (listRow) {
-          signatureRef.current.set(rowFingerprintKey, sessionListFingerprint(listRow))
+        if (rowFingerprint !== null) {
+          signatureRef.current.set(rowFingerprintKey, rowFingerprint)
         }
 
         let graftedMessages: ChatMessage[] | undefined
@@ -1539,6 +1557,7 @@ export function useBackgroundSync({
     isTypingBurstActive,
     reconcileTiles: tiles => {
       void reconcileTileTranscripts({
+        bypassRosterFingerprintGate: true,
         ...(tiles ? { preserveOtherSignatures: true, tiles } : {}),
         requestSequenceRef: tileRequestSequenceRef,
         signatureRef: tileSignatureRef,
@@ -1552,6 +1571,45 @@ export function useBackgroundSync({
     requestActiveTranscriptRefresh,
     resolveActiveSession: resolveActiveTranscriptSession
   })
+
+  // Reconcile open hidden Bot Chat tiles as soon as the polled bot roster
+  // publishes a new owner-scoped `canonical_session` fingerprint — even when
+  // no `sessions.changed` tick fired on this connection (e.g. remote bot host).
+  useEffect(() => {
+    if (gatewayState !== 'open') {
+      return
+    }
+
+    return $botRosterCanonicalRows.listen(() => {
+      const tiles = $sessionTiles.get()
+
+      const hasChangedHiddenTile = tiles.some(tile => {
+        if (!tile.runtimeId || tileRuntimeOwnsLiveState(tile.runtimeId) || $activeSessionId.get() === tile.runtimeId) {
+          return false
+        }
+
+        if (tileListRow(tile.storedSessionId)) {
+          return false
+        }
+
+        const fingerprint = findBotRosterCanonicalFingerprint(tile)
+
+        if (fingerprint === null) {
+          return false
+        }
+
+        return tileSignatureRef.current.get(tileRowFingerprintKey(tile)) !== fingerprint
+      })
+
+      if (hasChangedHiddenTile) {
+        void reconcileTileTranscripts({
+          requestSequenceRef: tileRequestSequenceRef,
+          signatureRef: tileSignatureRef,
+          updateSessionState
+        })
+      }
+    })
+  }, [gatewayState, updateSessionState])
 
   // Keyboard warmth for the deferral above: capture phase on window. Any
   // keydown in this renderer (composer, modal, settings) counts — conservative

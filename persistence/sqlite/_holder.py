@@ -233,6 +233,116 @@ def _apply_token_delta(holder: "StoreHolder", session_id: str, kwargs: dict[str,
     _token_delta_applier(holder, session_id, kwargs)
 
 
+class _MaintenanceState:
+    """Shared synchronization state for a StoreHolder's background maintenance worker.
+
+    Lives outside StoreHolder ownership so the worker never holds or dereferences a strong
+    reference to ``StoreHolder`` while holding ``cond``; dropping the last reference outside
+    ``cond`` lets ``__del__ -> close()`` complete full WAL settlement without deadlocking.
+    """
+
+    __slots__ = (
+        "busy",
+        "cond",
+        "holder_ref",
+        "idle_seconds",
+        "pending_checkpoint",
+        "pending_fts",
+        "stop",
+        "thread",
+    )
+
+    def __init__(self, holder: "StoreHolder") -> None:
+        self.cond = threading.Condition(threading.Lock())
+        self.stop = False
+        self.busy = False
+        self.pending_checkpoint = False
+        self.pending_fts = False
+        self.thread: Optional[threading.Thread] = None
+        self.holder_ref: weakref.ref[StoreHolder] = weakref.ref(holder)
+        self.idle_seconds: float = float(holder._MAINTENANCE_IDLE_SECONDS)
+
+
+def _maintenance_worker_loop(state: _MaintenanceState) -> None:
+    """Single-flight background worker for periodic PASSIVE WAL checkpoints and FTS merges.
+
+    Module-level function taking a decoupled :class:`_MaintenanceState` so the thread never keeps
+    an abandoned StoreHolder alive past GC (#88033) and never dereferences or drops a strong
+    ``StoreHolder`` reference while holding ``state.cond``. Retires after
+    ``_MAINTENANCE_IDLE_SECONDS`` of idle time.
+    """
+    idle_deadline: Optional[float] = None
+    while True:
+        run_checkpoint = False
+        run_fts_merge = False
+        poll_check = False
+        with state.cond:
+            if state.stop:
+                state.thread = None
+                state.pending_checkpoint = False
+                state.pending_fts = False
+                state.cond.notify_all()
+                return
+            if state.pending_checkpoint or state.pending_fts:
+                run_checkpoint = state.pending_checkpoint
+                run_fts_merge = state.pending_fts
+                state.pending_checkpoint = False
+                state.pending_fts = False
+                state.busy = True
+                idle_deadline = None
+            else:
+                if idle_deadline is None:
+                    idle_deadline = time.monotonic() + state.idle_seconds
+                remaining = idle_deadline - time.monotonic()
+                if remaining <= 0:
+                    state.thread = None
+                    state.cond.notify_all()
+                    return
+                state.cond.wait(min(remaining, 1.0))
+                if not (state.stop or state.pending_checkpoint or state.pending_fts):
+                    poll_check = True
+
+        if poll_check:
+            # Dereference and release STRICTLY outside state.cond so a concurrent last-ref drop
+            # invokes __del__ -> close() without holding state.cond.
+            holder = state.holder_ref()
+            if holder is None:
+                with state.cond:
+                    state.thread = None
+                    state.pending_checkpoint = False
+                    state.pending_fts = False
+                    state.cond.notify_all()
+                return
+            del holder
+            continue
+
+        if not (run_checkpoint or run_fts_merge):
+            continue
+
+        holder = state.holder_ref()
+        if holder is None:
+            with state.cond:
+                state.busy = False
+                state.thread = None
+                state.pending_checkpoint = False
+                state.pending_fts = False
+                state.cond.notify_all()
+            return
+
+        try:
+            if run_checkpoint and not state.stop:
+                holder._try_wal_checkpoint()
+            if run_fts_merge and not state.stop:
+                _try_incremental_merge_fts(holder)
+        finally:
+            with state.cond:
+                state.busy = False
+                state.cond.notify_all()
+            # Release the strong reference STRICTLY outside state.cond so __del__ -> close()
+            # runs cleanly on this thread without deadlocking or skipping WAL settlement.
+            del holder
+
+
 class ReadHolder(Protocol):
     """Read-only holder surface shared by ``StoreHolder`` and single-connection receipt views."""
 
@@ -276,6 +386,8 @@ class StoreHolder:
     _FTS_MERGE_EVERY_N_WRITES, _FTS_MERGE_MAX_PAGES_PER_INDEX, _FTS_MERGE_COMMANDS_PER_PASS = 1000, 500, 4
     # Accounting workers retire when idle so a bound-method target can't keep an abandoned holder alive.
     _TOKEN_WRITER_IDLE_SECONDS = 30.0
+    # Background periodic maintenance (WAL checkpoint + FTS merge) retires when idle.
+    _MAINTENANCE_IDLE_SECONDS = 30.0
     # Set by the backend on the holder that replaces one the shutdown sweep closed under a live handle.
     _reopen_notice = False
     # Set by the registry's ``close_all`` (gateway shutdown) on every holder it closes.
@@ -387,6 +499,13 @@ class StoreHolder:
         self._token_writer_thread: Optional[threading.Thread] = None
         self._token_writer_stop = self._token_writer_busy = False
         self._token_atexit_hook: Optional[Callable[[], None]] = None
+        # Async periodic maintenance (PASSIVE WAL checkpoint + bounded FTS merge); single-flight,
+        # coalesced, and decoupled via _MaintenanceState so foreground commits never wait on
+        # checkpoint/FTS I/O and finalizers never deadlock on state.cond.
+        self._maintenance_state = _MaintenanceState(self)
+        self._maintenance_conn_lock = threading.Lock()
+        self._writers_waiting_lock = threading.Lock()
+        self._writers_waiting = 0
         # Opened via persistence.sqlite._registry.acquire(): close() releases a refcount instead.
         # Set True when this instance is opened via persistence.sqlite._registry.acquire(). Makes close() a no-op so the
         # registry (not individual callers) controls the connection lifecycle (#90837).
@@ -965,6 +1084,7 @@ class StoreHolder:
             ) from exc
         if self._wal_active:  # a reopened writer is a live generation holder like the first open
             self._wal_lock_guard = _lockguard.hold(self.db_path)
+        self._reset_maintenance_state_after_reopen()
         return conn
 
     def _execute_write(  # health: allow CC -- lock retry, rollback and repair share one deadline
@@ -1001,27 +1121,39 @@ class StoreHolder:
             # later writes (#105567). Inside the lock the probe only ever sees the
             # stable post-close state (identity cleared → adopt / reopen path).
             fn_started = False
+            waiting_decremented = False
             try:
-                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
-                    self._raise_if_db_replaced()
-                    conn = self._conn if self._conn is not None else self._reopen_after_close_locked(context="write")
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        fn_started = True
-                        result = fn(conn)
-                        conn.commit()
-                    except BaseException:
+                with self._writers_waiting_lock:
+                    self._writers_waiting += 1
+                try:
+                    with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
+                        with self._writers_waiting_lock:
+                            self._writers_waiting -= 1
+                        waiting_decremented = True
+                        self._raise_if_db_replaced()
+                        conn = self._conn if self._conn is not None else self._reopen_after_close_locked(context="write")
+                        conn.execute("BEGIN IMMEDIATE")
                         try:
-                            conn.rollback()
-                        except Exception:  # health: allow BLE001 S110 -- a failed rollback must not hide the error re-raised
-                            pass
-                        raise
-                # Success — periodic best-effort checkpoint + FTS merge.
-                self._write_count += 1
-                if self._write_count % self._CHECKPOINT_EVERY_N_WRITES == 0:
-                    self._try_wal_checkpoint()
-                if self._write_count % self._FTS_MERGE_EVERY_N_WRITES == 0:
-                    _try_incremental_merge_fts(self)
+                            fn_started = True
+                            result = fn(conn)
+                            conn.commit()
+                            self._write_count += 1
+                            write_count = self._write_count
+                        except BaseException:
+                            try:
+                                conn.rollback()
+                            except Exception:  # health: allow BLE001 S110 -- a failed rollback must not hide the error re-raised
+                                pass
+                            raise
+                finally:
+                    if not waiting_decremented:
+                        with self._writers_waiting_lock:
+                            self._writers_waiting -= 1
+                # Success — schedule periodic best-effort checkpoint + FTS merge off the writer thread.
+                want_checkpoint = write_count % self._CHECKPOINT_EVERY_N_WRITES == 0
+                want_fts_merge = write_count % self._FTS_MERGE_EVERY_N_WRITES == 0
+                if want_checkpoint or want_fts_merge:
+                    self._schedule_maintenance(checkpoint=want_checkpoint, fts_merge=want_fts_merge)
                 return result
             except WriterMutexTimeout:
                 # No transaction began; preserve local contention attribution and never replay it.
@@ -1449,26 +1581,222 @@ class StoreHolder:
             return "a deleted WAL generation (split-brain)"
         return None
 
+    @property
+    def _maintenance_thread(self) -> Optional[threading.Thread]:
+        return self._maintenance_state.thread
+
+    @property
+    def _maintenance_stop(self) -> bool:
+        return self._maintenance_state.stop
+
+    def _maintenance_unsafe_reason_locked(self) -> Optional[str]:
+        """Live safety probe before background maintenance (checkpoint or FTS merge).
+
+        Caller MUST hold ``self._lock``. Unlike cached ``_quarantine_reason()``, also checks
+        process-wide ``storage_state`` corruption and live on-disk file replacement / WAL
+        generation loss so a queued maintenance pass never checkpoints or mutates FTS on a
+        lost WAL generation, replaced DB file, or externally reported corrupt DB.
+        """
+        if self._conn is None:
+            return "closed connection"
+        reason = self._quarantine_reason()
+        if reason is not None:
+            return reason
+        if storage_state(self.db_path) == STORAGE_CORRUPT:
+            self._disable_close_time_checkpoint()
+            return f"external structural corruption ({storage_corrupt_reason(self.db_path)})"
+        if self._db_file_was_replaced():
+            self._db_replaced = True
+            self._disable_close_time_checkpoint()
+            return "a replaced state.db file"
+        if self._wal_generation_was_lost():
+            self._db_wal_generation_lost = True
+            self._disable_close_time_checkpoint()
+            return "a deleted WAL generation (split-brain)"
+        return None
+
+    def _open_checkpoint_conn(self) -> sqlite3.Connection:
+        """Open a separately tracked connection for non-blocking PASSIVE WAL checkpointing.
+
+        Disables SQLite's implicit close-time checkpoint when supported (Python 3.12+) so
+        closing this helper connection never runs an unintended checkpoint.
+        """
+        conn = _connect_tracked_db(
+            str(self.db_path),
+            check_same_thread=False,
+            timeout=1.0,
+            isolation_level=None,
+        )
+        try:
+            flag = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
+            setconfig = getattr(conn, "setconfig", None)
+            if flag is not None and setconfig is not None:
+                setconfig(flag, True)
+        except Exception:
+            self._close_connection_quietly(conn)
+            raise
+        return conn
+
     def _try_wal_checkpoint(self) -> None:
         """Best-effort PASSIVE WAL checkpoint; never raises. PASSIVE never blocks writers;
         TRUNCATE corrupted B-trees on 65K+ page databases under exclusive-lock I/O pressure.
 
+        For live on-disk WAL databases with a real ``sqlite3.Connection``, executes
+        ``PRAGMA wal_checkpoint(PASSIVE)`` on a separately tracked, generation-fenced
+        connection WITHOUT holding ``self._lock`` during checkpoint I/O so foreground writers
+        commit immediately. Falls back to ``self._conn`` under ``self._lock`` for ``:memory:``,
+        non-WAL, or mock/wrapped connections.
+
         Previous TRUNCATE strategy caused B-tree corruption on large databases (65K+ pages) due to the
         exclusive-lock I/O pressure from checkpointing thousands of frames at once (issue #45383).
         """
-        if self._quarantine_reason() is not None:
+        if self._quarantine_reason() is not None or storage_state(self.db_path) == STORAGE_CORRUPT:
             return
         try:
             with self._lock:
-                if self._conn is None:
-                    return  # closed underneath the timer: nothing to checkpoint, nothing to re-guard
+                if self._maintenance_unsafe_reason_locked() is not None:
+                    return  # closed, quarantined, replaced, or lost WAL generation
+                conn = self._conn
+                if conn is None:
+                    return
                 if self._wal_lock_guard:
                     _lockguard.hold(self.db_path, self._wal_lock_guard)  # a -shm minted after open
-                result = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                if result and result[1] > 0:
-                    logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
+                use_separate_conn = (
+                    not self.read_only
+                    and self._wal_active
+                    and str(self.db_path) != ":memory:"
+                    and isinstance(conn, sqlite3.Connection)
+                )
+                if not use_separate_conn:
+                    result = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                    if result and result[1] > 0:
+                        logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
+                    return
+            # Dedicated checkpoint connection outside self._lock so foreground writers never
+            # wait on checkpoint I/O while keeping live generation/quarantine fencing intact.
+            with self._maintenance_conn_lock:
+                with self._lock:
+                    if self._maintenance_unsafe_reason_locked() is not None:
+                        return
+                    if self._wal_lock_guard:
+                        _lockguard.hold(self.db_path, self._wal_lock_guard)
+                    expected_conn = self._conn
+                ckpt_conn = self._open_checkpoint_conn()
+                try:
+                    with self._lock:
+                        if self._conn is not expected_conn or self._maintenance_unsafe_reason_locked() is not None:
+                            return
+                        if self._wal_lock_guard:
+                            _lockguard.hold(self.db_path, self._wal_lock_guard)
+                    result = ckpt_conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                    if result and result[1] > 0:
+                        logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
+                finally:
+                    self._close_connection_quietly(ckpt_conn)
+                    with self._lock:
+                        if (
+                            self._conn is expected_conn
+                            and self._wal_lock_guard
+                            and self._quarantine_reason() is None
+                        ):
+                            _lockguard.hold(self.db_path, self._wal_lock_guard)
         except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
             logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
+
+    def _schedule_maintenance(self, *, checkpoint: bool = False, fts_merge: bool = False) -> None:
+        """Coalesce periodic WAL checkpoint / FTS merge onto a single-flight background thread.
+
+        Never blocks the foreground writer; never pins an abandoned holder alive (weakref target).
+        No-op once close() stopped maintenance or the handle is quarantined.
+        """
+        if not (checkpoint or fts_merge):
+            return
+        if self._quarantine_reason() is not None or storage_state(self.db_path) == STORAGE_CORRUPT:
+            return
+        state = self._maintenance_state
+        with state.cond:
+            if state.stop:
+                return
+            if checkpoint:
+                state.pending_checkpoint = True
+            if fts_merge and self._fts_enabled:
+                state.pending_fts = True
+            if not (state.pending_checkpoint or state.pending_fts):
+                return
+            thread = state.thread
+            if thread is None or not thread.is_alive():
+                state.idle_seconds = float(self._MAINTENANCE_IDLE_SECONDS)
+                thread = threading.Thread(  # health: allow HX012 -- daemon maintenance worker; close() stops/joins it
+                    target=_maintenance_worker_loop,
+                    args=(state,),
+                    name="session-db-maintenance",
+                    daemon=True,
+                )
+                state.thread = thread
+                try:
+                    thread.start()
+                except RuntimeError:
+                    state.thread = None
+                    state.pending_checkpoint = False
+                    state.pending_fts = False
+                    return
+            state.cond.notify_all()
+
+    def _requeue_fts_merge_on_yield(self, state: _MaintenanceState) -> None:
+        """Defer remaining background FTS merge commands when a foreground writer is waiting."""
+        with state.cond:
+            if state.stop:
+                return
+            state.pending_fts = True
+            state.cond.wait(0.01)
+
+    def _reset_maintenance_state_after_reopen(self) -> None:
+        """Replace the stopped maintenance state so reopened holders resume periodic maintenance."""
+        old = self._maintenance_state
+        with old.cond:
+            old.stop = True
+            old.pending_checkpoint = False
+            old.pending_fts = False
+            old.cond.notify_all()
+        self._maintenance_state = _MaintenanceState(self)
+
+    def flush_maintenance(self, timeout: float = 5.0) -> bool:
+        """Wait until scheduled periodic checkpoint / FTS merge passes complete. Never raises."""
+        state = self._maintenance_state
+        with state.cond:
+            deadline = time.monotonic() + timeout
+            while state.busy or state.pending_checkpoint or state.pending_fts:
+                thread = state.thread
+                if (thread is None or not thread.is_alive()) and not state.busy:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                state.cond.wait(remaining)
+            return True
+
+    def _stop_maintenance_worker(self, join_timeout: float = 10.0) -> None:
+        """Stop the periodic maintenance thread and wait for any in-flight pass. Never raises."""
+        state = self._maintenance_state
+        with state.cond:
+            state.stop = True
+            # Unstarted periodic passes are superseded by close()'s own PASSIVE checkpoint.
+            state.pending_checkpoint = False
+            state.pending_fts = False
+            state.cond.notify_all()
+            thread = state.thread
+        if thread is not None and thread.is_alive():
+            if thread is threading.current_thread():
+                # Invoked via __del__ -> close() on the maintenance worker itself after releasing
+                # its local holder ref outside state.cond: never self-join so close() finishes
+                # full WAL settlement and connection cleanup.
+                return
+            thread.join(timeout=join_timeout)
+            if thread.is_alive():
+                logger.warning(
+                    "async maintenance worker for %s did not stop within %.0fs",
+                    self.db_path, join_timeout,
+                )
 
     def __enter__(self) -> "StoreHolder":
         """``with StoreHolder(path) as holder:`` closes on exit; owners must release deterministically.
@@ -1505,6 +1833,7 @@ class StoreHolder:
             release(self)
             return
         self._stop_token_writer()
+        self._stop_maintenance_worker()
         hook, self._token_atexit_hook = self._token_atexit_hook, None
         if hook is not None:
             atexit.unregister(hook)
@@ -1514,7 +1843,7 @@ class StoreHolder:
         self._read_budget.notify_slot_returned()
         while self._evict_one_idle_read_conn():
             pass
-        with self._lock:
+        with self._maintenance_conn_lock, self._lock:
             if self._conn:
                 generation_lost = not self.read_only and (
                     self._db_wal_generation_lost
@@ -1523,8 +1852,9 @@ class StoreHolder:
                 # Loss is settled here, not at exit: the unlinked WAL inode dies with this process's
                 # last descriptor (the capture raises and the handle stays open when it fails).
                 retire_without_close = generation_lost and self._settle_lost_generation_locked()
-                quarantine_reason = None if generation_lost else self._quarantine_reason()
+                quarantine_reason = None if generation_lost else self._maintenance_unsafe_reason_locked()
                 if quarantine_reason is not None:
+                    self._disable_close_time_checkpoint()
                     logger.warning(
                         "Skipping the close-time WAL checkpoint for %s: this "
                         "handle observed %s. Take a snapshot of state.db, -wal and -shm "

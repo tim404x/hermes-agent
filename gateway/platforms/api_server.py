@@ -243,7 +243,7 @@ _REQUEST_OPTION_MISSING = object()
 _REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
 _RUNTIME_AGENT_OVERRIDE_KEYS = (
     "api_key", "base_url", "provider", "api_mode", "command", "args", "credential_pool",
-    "capabilities", "request_overrides")
+    "capabilities", "request_overrides", "owns_credentials")
 
 
 def _clean_request_string(value: Any) -> Optional[str]:
@@ -266,6 +266,12 @@ def _apply_runtime_agent_overrides(
         value = overrides.get(key)
         if value is None:
             continue
+        if key == "owns_credentials":
+            if value:
+                runtime_kwargs[key] = True
+            else:
+                runtime_kwargs.pop(key, None)
+            continue
         runtime_kwargs[key] = list(value) if key == "args" and isinstance(value, (list, tuple)) else value
     return runtime_kwargs
 
@@ -279,13 +285,16 @@ def _resolve_request_runtime_agent_kwargs(provider: str, target_model: Optional[
     except Exception as exc:
         raise RuntimeError(format_runtime_provider_error(exc)) from exc
 
-    return {
+    resolved = {
         **{k: runtime.get(k) for k in ("api_key", "base_url", "provider", "api_mode", "command")},
         "args": list(runtime.get("args") or []),
         "credential_pool": runtime.get("credential_pool"),
         # The selected provider's own: a selected turn no longer inherits the default's.
         "capabilities": dict(runtime.get("capabilities") or {}),
         "request_overrides": dict(runtime.get("request_overrides") or {})}
+    if runtime.get("owns_credentials"):
+        resolved["owns_credentials"] = True
+    return resolved
 
 
 TOOLSETS_HEADER, TOOLSETS_APPLIED_HEADER = "X-Hermes-Toolsets", "X-Hermes-Toolsets-Applied"
@@ -2195,10 +2204,15 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 runtime_kwargs["provider"] = effective_provider
             model = effective_model
             # Per-route explicit transport secrets/base URLs win after provider resolution.
-            for key in ("api_key", "base_url"):
-                value = _clean_request_string(route_cfg.get(key))
-                if value:
-                    runtime_kwargs[key] = value
+            route_api_key = _clean_request_string(route_cfg.get("api_key"))
+            if route_api_key:
+                runtime_kwargs["api_key"] = route_api_key
+                runtime_kwargs["owns_credentials"] = True
+            route_base_url = _clean_request_string(route_cfg.get("base_url"))
+            if route_base_url:
+                runtime_kwargs["base_url"] = route_base_url
+            if route_cfg.get("owns_credentials"):
+                runtime_kwargs["owns_credentials"] = True
             if route:
                 logger.debug(
                     "api_server request selection applied: model=%s provider=%s route_provider=%s request_provider=%s",
@@ -2302,7 +2316,16 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             agent_kwargs.update(NARROWED_AGENT_ISOLATION_KWARGS)
         if request_service_tier is not _REQUEST_OPTION_MISSING:
             agent_kwargs["service_tier"] = request_service_tier
+        owns_credentials = bool(agent_kwargs.pop("owns_credentials", False))
+        if owns_credentials:
+            from agent.interrupt_compat import _accepts_keyword
+            if _accepts_keyword(AIAgent, "owns_credentials"):
+                agent_kwargs["owns_credentials"] = True
         agent = AIAgent(**agent_kwargs)
+        if owns_credentials:
+            agent._owns_credentials = True
+            if hasattr(agent, "_vertex_managed_oauth"):
+                agent._vertex_managed_oauth = False
         attach_primary_auth_failure(agent, failure_for_route(_primary_auth_failure, resolved_route, runtime_kwargs))
         route_source = (
             "session_model_lock" if confirmed_runtime_lock

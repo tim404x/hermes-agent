@@ -148,13 +148,14 @@ def _managed_oauth_env_host(provider: str, base_url_env_var: Optional[str] = Non
 
 
 def _session_override_uses_managed_oauth(override: Optional[dict]) -> bool:
-    """Only official OAuth routes (Anthropic and OAuth providers/plugins on their managed host)
-    borrow the profile's current OAuth credential.
+    """Only official Anthropic and Vertex hosts and registered OAuth providers/plugins on their
+    managed endpoints borrow the profile's current OAuth credential.
 
     A direct alias can retain the provider label but owns its endpoint/key. Never refresh a
     custom host's credential from the official provider's store (or the reverse).
     """
     from agent.anthropic_credentials import is_native_anthropic_host
+    from agent.vertex_adapter import is_vertex_base_url
 
     if not override or override.get("owns_credentials"):
         return False
@@ -166,6 +167,8 @@ def _session_override_uses_managed_oauth(override: Optional[dict]) -> bool:
         # A refresh revokes the previous OAuth access token. Not gated on the recorded key's shape:
         # a turn that ran on the pool's Console-key backup must still return to the subscription.
         return is_native_anthropic_host(base_url)
+    if provider == "vertex":
+        return is_vertex_base_url(base_url)
     pconfig = _oauth_registry_row(provider)
     if pconfig is None or pconfig.auth_type not in _MANAGED_OAUTH_AUTH_TYPES:
         return False
@@ -216,6 +219,10 @@ def _resolve_session_override_runtime(override: dict, *, managed_oauth: bool) ->
                 or (runtime.get("base_url") or "").rstrip("/") != override["base_url"].rstrip("/")
                 or not runtime.get("api_key")):
             raise RuntimeError("Managed OAuth resolution no longer matches the session route")
+        if override["provider"] == "vertex" and isinstance(runtime.get("api_key"), str):
+            from agent.credential_source import VERTEX_OAUTH, get_credential_source, tag_credential_str
+            if get_credential_source(runtime["api_key"]) != VERTEX_OAUTH:
+                runtime["api_key"] = tag_credential_str(runtime["api_key"], VERTEX_OAUTH)
         # _apply_session_model_override reads this dict again: replacing only the returned
         # runtime would re-overlay the switch-time key and its obsolete pool.
         override.update(api_key=runtime["api_key"], credential_pool=runtime.get("credential_pool"))
@@ -239,6 +246,8 @@ def _session_override_snapshot(override: dict) -> dict:
         "max_tokens", "credential_pool", "request_overrides", "capabilities",
     )}
     runtime["capabilities"] = dict(runtime["capabilities"] or {})
+    if override.get("owns_credentials"):
+        runtime["owns_credentials"] = True
     return runtime
 
 
@@ -409,6 +418,8 @@ class GatewayTurnPrepareMixin:
         }
         runtime["args"] = list(runtime["args"] or [])
         runtime["capabilities"] = dict(runtime["capabilities"] or {})
+        if runtime_kwargs.get("owns_credentials"):
+            runtime["owns_credentials"] = True
         base_request_overrides = dict(runtime_kwargs.get("request_overrides") or {})
         route = {
             "model": model,

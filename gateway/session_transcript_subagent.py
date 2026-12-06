@@ -8,8 +8,6 @@ the two under the parent's authority: a running child is the one the parent's ro
 on its row (``agent/subagents/sessions.py``), and only when its ancestry reaches this conversation
 through delegate-child or compression-continuation hops. Anything else is ``available: false``.
 """
-import asyncio
-
 from persistence.core.errors import AuthorityRefusal
 
 from gateway.session_busy_controls import authorize
@@ -27,8 +25,9 @@ async def subagent_transcript(connection, ref, params, binding, held, limit, inl
     if ref.session_id not in authority.sessions:
         raise AuthorityRefusal('not_found')
     authorize(connection, ref, params, 'session:read')
-    return await asyncio.to_thread(_read, authority, authority.sessions[ref.session_id], ref, binding, held,
-                                   limit, inline_images)
+    from gateway.read_executor import read_to_thread
+    return await read_to_thread(_read, authority, authority.sessions[ref.session_id], ref, binding, held,
+                                limit, inline_images)
 
 
 def _child(authority, live, ref, subagent_id):
