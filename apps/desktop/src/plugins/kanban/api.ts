@@ -417,8 +417,8 @@ function withBoard(path: string, params: Record<string, string> = {}): string {
 /** Prefix matching every board query on one connection (all slugs, both
  *  archived views) — the mutation-settled invalidation target. */
 export const boardKeyPrefix = (scope: string) => ['kanban', 'board', scope] as const
-export const boardKey = (scope: string, slug: string, archived: boolean) =>
-  [...boardKeyPrefix(scope), slug, archived] as const
+export const boardKey = (scope: string, slug: string, archived: boolean, doneLimit = 50) =>
+  [...boardKeyPrefix(scope), slug, archived, doneLimit] as const
 export const taskKey = (scope: string, slug: string, id: string) => ['kanban', 'task', scope, slug, id] as const
 export const logKey = (scope: string, slug: string, id: string) => ['kanban', 'log', scope, slug, id] as const
 export const boardsKey = (scope: string) => ['kanban', 'boards', scope] as const
@@ -428,8 +428,15 @@ export const orchestrationKey = (scope: string) => ['kanban', 'orchestration', s
 
 // ── reads ─────────────────────────────────────────────────────────────────────
 
-export const fetchBoard = (archived: boolean) =>
-  call<KanbanBoard>(withBoard('/board', archived ? { include_archived: 'true' } : {}))
+export const fetchBoard = (archived: boolean, doneLimit = 50) => {
+  const params: Record<string, string> = { done_limit: String(doneLimit) }
+
+  if (archived) {
+    params.include_archived = 'true'
+  }
+
+  return call<KanbanBoard>(withBoard('/board', params))
+}
 
 export const fetchTask = async (id: string) => {
   const downloadAttachment = captureGatewayFileDownload()
