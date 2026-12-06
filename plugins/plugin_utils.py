@@ -91,10 +91,11 @@ def build_batch_worker_command(
         )
     except Exception:
         # Minimal safe fallback if local backend is unavailable in stripped environments.
+        # Never forward TMPDIR (which may point at the launching profile's private scratch dir).
         env = {
             k: v
             for k, v in os.environ.items()
-            if k in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"}
+            if k in {"PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"}
         }
         env["HERMES_HOME"] = str(resolved_home)
 

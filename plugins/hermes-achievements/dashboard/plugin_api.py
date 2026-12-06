@@ -866,9 +866,13 @@ _OUT_OF_PROCESS_STALL_TIMEOUT_SEC = 600
 
 
 @contextmanager
-def _interprocess_scan_lock(target_home: Path):
+def _interprocess_scan_lock(target_home: Path, *, create_dir: bool = True):
     """Per-home file lock serializing in-process and out-of-process scans/resets."""
-    lock_path = target_home / "plugin-data" / "hermes-achievements" / SCAN_LOCK_FILE
+    lock_dir = target_home / "plugin-data" / "hermes-achievements"
+    if not create_dir and not lock_dir.exists():
+        yield
+        return
+    lock_path = lock_dir / SCAN_LOCK_FILE
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         import fcntl
@@ -884,6 +888,35 @@ def _interprocess_scan_lock(target_home: Path):
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
+
+
+def _proc_cpu_ticks(pid: int) -> Optional[int]:
+    """Read Linux ``/proc/<pid>/stat`` user+system CPU ticks so active scans aren't falsely stalled."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            return None
+        fields = raw[rparen + 2 :].split()
+        # fields[11] = utime, fields[12] = stime (1-based fields 14 & 15 in proc(5))
+        if len(fields) > 12:
+            return int(fields[11]) + int(fields[12])
+    except Exception:
+        return None
+    return None
+
+
+def _snapshot_reports_failure(payload: Any) -> Optional[str]:
+    """Return an error string if a computed snapshot represents a scan failure."""
+    if not isinstance(payload, dict):
+        return "invalid snapshot payload"
+    err = payload.get("error")
+    meta = payload.get("scan_meta") or {}
+    if isinstance(meta, dict) and meta.get("mode") == "failed":
+        return str(err or "scan_meta.mode=failed")
+    if err:
+        return str(err)
+    return None
 
 
 def _run_scan_and_update_cache(
@@ -905,6 +938,7 @@ def _run_scan_and_update_cache(
         scan_status = st["scan_status"]
         with st["scan_lock"], _interprocess_scan_lock(target_home):
             started = int(time.time())
+            prev_cache = (st["snapshot_cache"], st["snapshot_cache_at"])
             scan_status.update(state="running", started_at=started, last_error=None)
 
             def _publish_partial(partial_sessions, scanned_so_far, total):
@@ -923,6 +957,9 @@ def _run_scan_and_update_cache(
 
             try:
                 computed = _json_safe(compute_all(progress_callback=_publish_partial if publish_partial_snapshots else None))
+                failure_reason = _snapshot_reports_failure(computed)
+                if failure_reason is not None:
+                    raise RuntimeError(f"achievements scan failed: {failure_reason}")
                 _set_cache(computed, int(computed.get("generated_at") or int(time.time())), home=target_home)
                 _write_json(SNAPSHOT_FILE, st["snapshot_cache"])
                 if write_progress_file:
@@ -933,6 +970,8 @@ def _run_scan_and_update_cache(
                 scan_status["state"] = "idle"
                 succeeded = True
             except Exception as exc:
+                if prev_cache[0] is not None:
+                    _set_cache(prev_cache[0], prev_cache[1], home=target_home)
                 scan_status.update(state="failed", last_error=str(exc))
             finally:
                 finished = int(time.time())
@@ -989,11 +1028,12 @@ def _run_scan_out_of_process(home: Optional[Path] = None) -> None:
         with st["scan_lock"]:
             started = int(time.time())
             started_ns = time.time_ns()
+            prev_cache = (st["snapshot_cache"], st["snapshot_cache_at"])
             scan_status.update(state="running", started_at=started, last_error=None)
-            snapshot_path = _data_file(SNAPSHOT_FILE)
-            progress_path = _data_file(PROGRESS_FILE)
-            prev_snapshot_mtime_ns = snapshot_path.stat().st_mtime_ns if snapshot_path.exists() else 0
             try:
+                snapshot_path = _data_file(SNAPSHOT_FILE)
+                progress_path = _data_file(PROGRESS_FILE)
+                prev_snapshot_mtime_ns = snapshot_path.stat().st_mtime_ns if snapshot_path.exists() else 0
                 argv, env, _scoped = _build_out_of_process_scan_argv(target_home)
                 proc = subprocess.Popen(
                     argv,
@@ -1004,6 +1044,7 @@ def _run_scan_out_of_process(home: Optional[Path] = None) -> None:
                 )
                 last_progress_at = time.monotonic()
                 last_progress_mtime_ns = progress_path.stat().st_mtime_ns if progress_path.exists() else 0
+                last_cpu_ticks = _proc_cpu_ticks(getattr(proc, "pid", 0) or 0)
                 while proc.poll() is None:
                     # Stream live partial progress written atomically by the batch worker.
                     try:
@@ -1017,6 +1058,12 @@ def _run_scan_out_of_process(home: Optional[Path] = None) -> None:
                                     _set_cache(partial, 0, home=target_home)
                     except OSError:
                         pass
+                    # Count active CPU progress as liveness so cold scans before the first
+                    # 250-session checkpoint are never killed while actively crunching.
+                    cur_ticks = _proc_cpu_ticks(getattr(proc, "pid", 0) or 0)
+                    if cur_ticks is not None and (last_cpu_ticks is None or cur_ticks > last_cpu_ticks):
+                        last_cpu_ticks = cur_ticks
+                        last_progress_at = time.monotonic()
                     if time.monotonic() - last_progress_at > _OUT_OF_PROCESS_STALL_TIMEOUT_SEC:
                         proc.kill()
                         proc.communicate()
@@ -1039,9 +1086,15 @@ def _run_scan_out_of_process(home: Optional[Path] = None) -> None:
                     cur_snapshot_mtime_ns <= prev_snapshot_mtime_ns and cur_snapshot_mtime_ns < started_ns
                 ):
                     raise RuntimeError("achievements scan worker exited 0 without publishing a fresh snapshot")
+                failure_reason = _snapshot_reports_failure(persisted)
+                if failure_reason is not None:
+                    raise RuntimeError(f"achievements scan worker published failed snapshot: {failure_reason}")
                 _set_cache(persisted, int(persisted.get("generated_at") or int(time.time())), home=target_home)
                 scan_status["state"] = "idle"
             except Exception as exc:
+                # Restore previous good cache if partial progress overwrote it before failure.
+                if prev_cache[0] is not None:
+                    _set_cache(prev_cache[0], prev_cache[1], home=target_home)
                 scan_status.update(state="failed", last_error=str(exc))
             finally:
                 finished = int(time.time())
@@ -1142,20 +1195,31 @@ async def rescan():
     return {"ok": True, **(await asyncio.to_thread(evaluate_all, True))}
 
 
+def _reset_state_sync(target_home: Path) -> None:
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    tok = set_hermes_home_override(str(target_home))
+    try:
+        st = _home_state(target_home)
+        with st["scan_lock"], _interprocess_scan_lock(target_home, create_dir=False):
+            save_state({"unlocks": {}})
+            st["snapshot_cache"] = None
+            st["snapshot_cache_at"] = 0
+            st["scan_status"].update(state="idle", started_at=None, finished_at=None, last_error=None, last_duration_ms=None)
+            for name in (SNAPSHOT_FILE, PROGRESS_FILE, CHECKPOINT_FILE):
+                try:
+                    _data_file(name).unlink(missing_ok=True)
+                except Exception:
+                    pass
+    finally:
+        reset_hermes_home_override(tok)
+
+
 @router.post("/reset-state")
 async def reset_state():
+    # Offload blocking scan/file lock acquisition so /reset-state never stalls the event loop.
     target_home = get_hermes_home().resolve()
-    st = _home_state(target_home)
-    with st["scan_lock"], _interprocess_scan_lock(target_home):
-        save_state({"unlocks": {}})
-        st["snapshot_cache"] = None
-        st["snapshot_cache_at"] = 0
-        st["scan_status"].update(state="idle", started_at=None, finished_at=None, last_error=None, last_duration_ms=None)
-        for name in (SNAPSHOT_FILE, PROGRESS_FILE, CHECKPOINT_FILE):
-            try:
-                _data_file(name).unlink(missing_ok=True)
-            except Exception:
-                pass
+    await asyncio.to_thread(_reset_state_sync, target_home)
     return {"ok": True}
 
 

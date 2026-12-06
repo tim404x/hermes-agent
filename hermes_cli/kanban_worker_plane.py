@@ -408,14 +408,12 @@ def launch_isolated_worker_service(
         _DEFAULT_BATCH_CPU_WEIGHT,
         _DEFAULT_BATCH_IO_WEIGHT,
         _DEFAULT_BATCH_NICE,
-        _effective_systemd_nice,
     )
-    eff_nice = _effective_systemd_nice(_DEFAULT_BATCH_NICE)
-    nice_args = [f"--nice={eff_nice}"] if eff_nice is not None else []
+    # Unlike transient --scope units, a systemd --user service is started by systemd --user
+    # at nice 0 regardless of the caller's process niceness, so always stamp Nice= on the unit.
     argv = [
         run_bin, "--user", "--quiet",
         f"--slice={HERMES_BATCH_SLICE}",
-        *nice_args,
         "--unit", unit_name,
         "--service-type=exec",
         "--collect",
@@ -427,6 +425,7 @@ def launch_isolated_worker_service(
         "--property", "TimeoutStopSec=15",
         "--property", "MemoryAccounting=yes",
         "--property", f"MemoryMax={_worker_memory_max_bytes()}",
+        "--property", f"Nice={_DEFAULT_BATCH_NICE}",
         "--property", f"CPUWeight={_DEFAULT_BATCH_CPU_WEIGHT}",
         "--property", f"IOWeight={_DEFAULT_BATCH_IO_WEIGHT}",
         *ro_bind_args,

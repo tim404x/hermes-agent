@@ -102,9 +102,12 @@ def test_gateway_agent_cache_signature_survives_lazy_mcp_connect(monkeypatch):
 
 
 def test_refresh_agent_mcp_tools_freezes_top_level_prefix_on_lazy_connect():
+    from model_tools import get_tool_definitions
     from tools.registry import registry
     from tools.toolsets import tool_selection_key
 
+    # Mirror real AIAgent.__init__: builtin tools are discovered before the agent snapshots its generation.
+    get_tool_definitions(quiet_mode=True)
     initial_tools = [
         {"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {}}},
         {"type": "function", "function": {"name": "tool_search", "description": "Search", "parameters": {}}},

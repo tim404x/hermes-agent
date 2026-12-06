@@ -160,3 +160,30 @@ def test_achievements_run_scan_out_of_process_marks_failure_on_stale_snapshot(mo
     st = api._home_state(tmp_path)
     assert st["scan_status"]["state"] == "failed"
     assert "without publishing a fresh snapshot" in (st["scan_status"]["last_error"] or "")
+
+
+def test_achievements_real_child_propagates_db_failure_and_preserves_cache(monkeypatch, tmp_path):
+    """Spawn a real Python child running plugin_api.py --scan-home against a corrupt DB;
+    verify child exits non-zero, parent marks state=failed, and previous good cache stays intact."""
+    import subprocess
+
+    api = _load_achievements_api()
+    # Create an unreadable directory where state.db should be -> triggers real DB open failure
+    (tmp_path / "state.db").mkdir()
+    data_dir = tmp_path / "plugin-data" / "hermes-achievements"
+    data_dir.mkdir(parents=True)
+    prior_snap = {"achievements": [], "generated_at": 1796000000, "scan_meta": {"mode": "complete"}}
+    api._set_cache(prior_snap, 1796000000, home=tmp_path)
+
+    # Run real child process (without systemd-run wrapper) directly via _run_scan_out_of_process
+    from plugins.plugin_utils import build_batch_worker_command
+
+    cmd = [sys.executable, str(Path(api.__file__).resolve()), "--scan-home", str(tmp_path)]
+    _, env, _ = build_batch_worker_command(cmd, target_home=tmp_path, unit_suffix="real-fail", extra_env={"HERMES_ACHIEVEMENTS_IN_PROCESS": "1"})
+    monkeypatch.setattr(api, "_build_out_of_process_scan_argv", lambda home: (cmd, env, False))
+
+    api._run_scan_out_of_process(home=tmp_path)
+    st = api._home_state(tmp_path)
+    assert st["scan_status"]["state"] == "failed"
+    assert st["snapshot_cache"]["generated_at"] == 1796000000
+    assert subprocess is not None

@@ -394,13 +394,14 @@ def test_mid_turn_user_steer_overrides_continuation_and_enforces_high_stakes():
     )
 
 
-def test_gemini_3_pro_wire_floor_prevents_silent_low_downgrade():
-    # Gemini 3 Pro maps medium -> wire low, which violates the medium floor!
+def test_gemini_3_pro_and_opencode_zen_wire_floor_prevents_silent_low_downgrade():
+    # Gemini 3 Pro maps medium -> wire low, violating the medium floor on Hop 0
+    # AND after a read when only min_effort="low" (missing the 2nd opt-in readonly_hop_effort="low").
     agent_g3 = SimpleNamespace(
         provider="vertex",
         model="google/gemini-3.1-pro-preview",
         reasoning_config={"enabled": True, "effort": "high"},
-        _adaptive_effort_config={"enabled": True, "min_effort": "medium", "readonly_hop_effort": "medium"},
+        _adaptive_effort_config={"enabled": True, "min_effort": "low", "readonly_hop_effort": "medium"},
         _adaptive_warm_levels=set(),
         _adaptive_hop_reasoning_override=None,
         _ephemeral_reasoning_off=False,
@@ -415,14 +416,110 @@ def test_gemini_3_pro_wire_floor_prevents_silent_low_downgrade():
         )
         is None
     )
+    ro_msgs = [{"role": "user", "content": "Check config.yaml"}] + _tool_round([("read_file", {"path": "config.yaml"})], ['{"content": "ok"}'])
+    assert (
+        resolve_adaptive_hop_effort(
+            agent_g3,
+            messages=ro_msgs,
+            current_turn_user_idx=0,
+            original_user_message="Check config.yaml",
+        )
+        is None
+    )
+    # OpenCode Zen x-preview-f-free maps medium -> low: must NOT step down on Hop 0!
+    agent_zen = SimpleNamespace(
+        provider="opencode-zen",
+        model="x-preview-f-free",
+        reasoning_config={"enabled": True, "effort": "high"},
+        _adaptive_effort_config={"enabled": True},
+        _adaptive_warm_levels=set(),
+        _adaptive_hop_reasoning_override=None,
+        _ephemeral_reasoning_off=False,
+        _reasoning_effort_rejected=False,
+    )
+    assert (
+        resolve_adaptive_hop_effort(
+            agent_zen,
+            messages=[{"role": "user", "content": "what's the status?"}],
+            current_turn_user_idx=0,
+            original_user_message="what's the status?",
+        )
+        is None
+    )
+
+
+def test_causal_outage_and_rename_prompts_keep_high_and_route_reset_clears_rejected():
+    from agent.route_verdicts import reset_route_verdicts
+
+    agent = _make_agent(effort="high", adaptive_cfg={"enabled": True, "min_effort": "low", "readonly_hop_effort": "low"})
+    # Causal / postmortem prompt stays HIGH on Hop 0
+    assert (
+        resolve_adaptive_hop_effort(
+            agent,
+            messages=[{"role": "user", "content": "What caused the outage and how can we prevent a recurrence?"}],
+            current_turn_user_idx=0,
+            original_user_message="What caused the outage and how can we prevent a recurrence?",
+        )
+        is None
+    )
+    # Rename edit prompt stays HIGH after a read
+    rename_msgs = [{"role": "user", "content": "Rename foo to bar in module.py"}] + _tool_round(
+        [("read_file", {"path": "module.py"})], ['{"content": "def foo(): pass"}']
+    )
+    assert (
+        resolve_adaptive_hop_effort(
+            agent,
+            messages=rename_msgs,
+            current_turn_user_idx=0,
+            original_user_message="Rename foo to bar in module.py",
+        )
+        is None
+    )
+    # Route reset clears _rejected_adaptive_efforts so a new model can still use adaptive effort
+    agent._rejected_adaptive_efforts = {"medium"}
+    assert (
+        resolve_adaptive_hop_effort(
+            agent,
+            messages=[{"role": "user", "content": "what's the status?"}],
+            current_turn_user_idx=0,
+            original_user_message="what's the status?",
+        )
+        is None
+    )
+    reset_route_verdicts(agent)
+    rc = resolve_adaptive_hop_effort(
+        agent,
+        messages=[{"role": "user", "content": "what's the status?"}],
+        current_turn_user_idx=0,
+        original_user_message="what's the status?",
+    )
+    assert rc is not None and rc["effort"] == "medium"
 
 
 def test_real_config_loader_reads_adaptive_effort_from_profile_yaml(monkeypatch, tmp_path):
+    # Absent adaptive_effort setting defaults to disabled (opt-in)
+    (tmp_path / "config.yaml").write_text("agent:\n  reasoning_effort: high\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    agent_off = SimpleNamespace(
+        provider="vertex",
+        model="google/gemini-4-neon",
+        reasoning_config={"enabled": True, "effort": "high"},
+        _adaptive_warm_levels=set(),
+    )
+    assert (
+        resolve_adaptive_hop_effort(
+            agent_off,
+            messages=[{"role": "user", "content": "what's the status?"}],
+            current_turn_user_idx=0,
+            original_user_message="what's the status?",
+        )
+        is None
+    )
+    # Explicit enabled: true activates adaptive effort
     (tmp_path / "config.yaml").write_text(
         "agent:\n  adaptive_effort:\n    enabled: true\n    min_effort: medium\n    readonly_hop_effort: medium\n    max_complex_read_hops: 3\n",
         encoding="utf-8",
     )
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     agent = SimpleNamespace(
         provider="vertex",
         model="google/gemini-4-neon",
@@ -445,9 +542,10 @@ def test_readonly_tool_classifier(monkeypatch):
     assert is_read_only_mechanical_tool("search_files")
     # kanban_heartbeat mutates claim state -> NOT read-only
     assert not is_read_only_mechanical_tool("kanban_heartbeat")
-    # todo_list is read-only ONLY when todos is absent/empty
+    # todo_list is read-only ONLY when todos is absent/None (todos=[] clears a populated list!)
     assert is_read_only_mechanical_tool("todo_list", "{}")
-    assert is_read_only_mechanical_tool("todo_list", {"todos": []})
+    assert is_read_only_mechanical_tool("todo_list", {"todos": None})
+    assert not is_read_only_mechanical_tool("todo_list", {"todos": []})
     assert not is_read_only_mechanical_tool("todo_list", '{"todos": [{"id": "1", "content": "x", "status": "pending"}]}')
     assert not is_read_only_mechanical_tool("todo_list", None)
     # MCP tools consult trusted readOnlyHint policy (fail closed by default)

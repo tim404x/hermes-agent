@@ -78,8 +78,10 @@ _HIGH_STAKES_RE = re.compile(
 _WRITE_OR_SYNTHESIS_RE = re.compile(
     r"\b(?:"
     r"implement|build|create|write|edit|patch|fix|refactor|debug|design|architect|"
+    r"rename|move|update|modify|change|replace|revert|"
     r"plan|spec|review|audit|benchmark|optimize|compare|contrast|analyze|analyse|"
-    r"diagnose|investigate|synthesize|summarize\s+all|draft|rewrite|migrate|upgrade|pr\s*#?\d+"
+    r"diagnose|investigate|synthesize|summarize\s+all|draft|rewrite|migrate|upgrade|"
+    r"prevent|cause|caused|outage|incident|why|explain|recurrence|pr\s*#?\d+"
     r")\b",
     re.IGNORECASE,
 )
@@ -207,12 +209,12 @@ def is_read_only_mechanical_tool(tool_name: str, raw_args: Any = None) -> bool:
     if name in READ_ONLY_MECHANICAL_TOOLS:
         return True
     if name == "todo_list":
-        # todo_list mutates state whenever a non-empty `todos` payload is passed.
+        # todo_list mutates state whenever `todos` is passed (including `todos: []`, which clears
+        # the list and increments its revision). Only reading with todos absent/None is read-only.
         parsed = _parse_json_mapping(raw_args)
         if parsed is None:
             return False  # fail closed if args unreadable
-        todos = parsed.get("todos")
-        return todos is None or (isinstance(todos, list) and len(todos) == 0)
+        return "todos" not in parsed or parsed.get("todos") is None
     if name.startswith("mcp__"):
         return _mcp_tool_is_trusted_read_only(name)
     return False
@@ -308,14 +310,16 @@ def _flatten_user_text(user_message: Any) -> str:
 def _is_trivial_hop0_prompt(text: str) -> bool:
     """Positively recognize short, safe greetings/acks/simple factual status lookups.
 
-    Unknown short imperatives (e.g. "Transfer $5,000 to Alice") fail to match and
-    default to full configured reasoning effort.
+    Unknown short imperatives (e.g. "Transfer $5,000 to Alice") and compound / causal
+    questions fail to match and default to full configured reasoning effort.
     """
     if not text or len(text) > 140:
         return False
     if "```" in text or "\n\n" in text:
         return False
     if _HIGH_STAKES_RE.search(text) or _WRITE_OR_SYNTHESIS_RE.search(text):
+        return False
+    if re.search(r"\b(?:and|how\s+(?:can|do|should|to))\b", text, re.IGNORECASE):
         return False
     stripped = text.strip()
     return bool(_TRIVIAL_GREETING_RE.match(stripped) or _TRIVIAL_LOOKUP_RE.match(stripped))
@@ -390,26 +394,72 @@ def inspect_turn_hop_context(
     )
 
 
+def _extract_wire_effort_strings(payload: Any) -> list[str]:
+    """Collect translated wire effort level strings from provider kwargs / extra_body dicts."""
+    found: list[str] = []
+    if not isinstance(payload, Mapping):
+        return found
+    for key in ("reasoning_effort", "thinkingLevel", "effort"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            found.append(val.strip().lower())
+    for nested_key in ("reasoning", "thinkingConfig", "thinking_config", "extra_body"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, Mapping):
+            found.extend(_extract_wire_effort_strings(nested))
+    return found
+
+
 def _effective_wire_effort_meets_floor(agent: Any, target_effort: str, required_floor: str) -> bool:
     """Ensure provider wire translation does not silently downgrade *target_effort* below *required_floor*.
 
-    For example, Gemini 3 Pro maps ``medium`` to wire-level ``low`` in
-    ``agent/gemini_model_family.py``. When *required_floor* is ``"medium"``,
-    that translation violates the floor and adaptive step-down must be skipped.
+    Checks both Gemini/Vertex ``thinkingLevel`` translation (e.g., Gemini 3 Pro maps
+    ``medium`` -> wire ``low``) and registered provider profiles (e.g., OpenCode Zen
+    ``x-preview-f-free`` maps ``medium`` -> ``low``).
     """
+    floor_rank = _effort_rank(required_floor)
+    if _effort_rank(target_effort) < floor_rank:
+        return False
     provider = str(getattr(agent, "provider", "") or "").strip().lower()
     model = str(getattr(agent, "model", "") or "").strip().lower()
+    rc = {"enabled": True, "effort": target_effort}
     if provider in {"vertex", "gemini", "google"} or "gemini" in model:
         try:
             from agent.gemini_model_family import build_gemini_thinking_config
 
-            tc = build_gemini_thinking_config(model, {"enabled": True, "effort": target_effort})
+            tc = build_gemini_thinking_config(model, rc)
             wire_level = tc.get("thinkingLevel") if isinstance(tc, Mapping) else None
             if isinstance(wire_level, str) and wire_level:
-                return _effort_rank(wire_level) >= _effort_rank(required_floor)
+                if _effort_rank(wire_level) < floor_rank:
+                    return False
         except Exception:
             return False
-    return _effort_rank(target_effort) >= _effort_rank(required_floor)
+    # Check provider profile wire translation (e.g. opencode-zen ox_alpha / x-preview-f-free).
+    if provider:
+        try:
+            from providers import get_provider_profile
+
+            profile = get_provider_profile(provider)
+            if profile is not None and hasattr(profile, "build_api_kwargs_extras"):
+                top_extra, body_extra = profile.build_api_kwargs_extras(
+                    reasoning_config=rc, model=model
+                )
+                for wire_lvl in _extract_wire_effort_strings(top_extra) + _extract_wire_effort_strings(body_extra):
+                    if _effort_rank(wire_lvl) >= 0 and _effort_rank(wire_lvl) < floor_rank:
+                        return False
+        except Exception:
+            pass
+    # Also guard ox_alpha / x-preview-f-free even when provider name is an alias or unset.
+    try:
+        from agent.reasoning_effort import ox_alpha_reasoning_extras
+
+        top_ox, body_ox = ox_alpha_reasoning_extras(rc, model)
+        for wire_lvl in _extract_wire_effort_strings(top_ox) + _extract_wire_effort_strings(body_ox):
+            if _effort_rank(wire_lvl) >= 0 and _effort_rank(wire_lvl) < floor_rank:
+                return False
+    except Exception:
+        pass
+    return True
 
 
 def _read_adaptive_effort_config(agent: Any) -> dict[str, Any]:
@@ -536,7 +586,9 @@ def resolve_adaptive_hop_effort(
         if max_hops == 0 or hop.completed_tool_rounds > max_hops:
             return None
         target_effort = readonly_effort
-        required_floor = min_effort
+        # Enforce the documented two-key opt-in for "low": wire floor stays "medium" unless
+        # BOTH min_effort == "low" AND readonly_hop_effort == "low".
+        required_floor = "low" if (min_effort == "low" and readonly_effort == "low") else "medium"
 
     if not target_effort:
         return None
