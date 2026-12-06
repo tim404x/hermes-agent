@@ -9,6 +9,7 @@ import { resetLinearIssuePreviews } from '@/lib/linear-issue-links'
 import { invalidateProfileScopedQueries } from '@/lib/query-client'
 import { resetArchiveUndoHistory } from '@/store/archive-undo'
 import { clearArtifactRegistry } from '@/store/artifacts'
+import { clearBotSyncStore } from '@/store/bot-sync-store'
 import { invalidateCronJobsRequests, setCronJobs } from '@/store/cron'
 import { resetDeadSessionPrune } from '@/store/dead-session-prune'
 import { bumpPrimaryGatewayGeneration } from '@/store/gateway-primary-route'
@@ -321,6 +322,7 @@ export function wipeSessionListsForGatewaySwitch(): void {
   // persisted cache and the in-memory paging entries — the latter are keyed by
   // owner, so a survivor from the old backend would sit beside the new one and
   // fail the unique-match lookup that shows "Show earlier".
+  clearBotSyncStore()
   clearTranscriptTails()
   clearLatestSessionMessagesPrefetch()
   clearTranscriptTailPaging()
