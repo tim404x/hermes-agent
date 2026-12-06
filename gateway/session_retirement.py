@@ -58,6 +58,8 @@ def retire_idle(authority, session_id, live, target):
     authority.retired_routes[session_id] = live.route
     if live.source.platform == Platform.LOCAL:
         authority.retired_local.add(session_id)
+        from gateway.session_local_recovery import clear_absent_completion_receipt
+        clear_absent_completion_receipt(authority, session_id)
     return True
 
 

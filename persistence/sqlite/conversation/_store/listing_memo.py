@@ -64,7 +64,11 @@ _DISABLE_ENV = "HERMES_LISTING_MEMO"
 # (store file, kind, call key) -> (signature, answer, weight, kept at monotonic seconds)
 _memo: OrderedDict[tuple, tuple[tuple, Any, int, float]] = OrderedDict()
 _weight = [0]
+_epoch = [0]
 _lock = threading.Lock()
+# (epoch, store file, kind, call key, signature) -> Event set when the active miss leader finishes computing
+_inflight: dict[tuple, threading.Event] = {}
+_FLIGHT_WAIT_TIMEOUT_S = 15.0
 _store_paths: OrderedDict[str, tuple[tuple[int, int], str]] = OrderedDict()
 _store_paths_lock = threading.Lock()
 
@@ -246,34 +250,59 @@ def memoized(holder, kind: str, key: tuple, compute: Callable[[], T],
         return keep(answer) if keep is not None else answer
     slot = (store, kind, key)
     family = _family(signature)
-    now = time.monotonic()
-    with _lock:
-        hit = _memo.get(slot)
-        if hit is not None and _fresh(hit, signature, now):
-            _memo.move_to_end(slot)
-            _count(store, family, "hit")
-            return hit[1]
-        _count(store, family, "miss")
-    answer = compute()
-    if keep is not None:
-        answer = keep(answer)
-    weight = (weigh(answer) if weigh is not None else 1) + 1
-    if weight > _MAX_ROWS:
-        return answer
-    with _lock:
-        # A moved store obsoletes every answer kept under its older signatures of the same kind: a revision-keyed
-        # answer and a stat-keyed one are kept side by side (a quiet revision outlives every stat move).
-        for k in [k for k, kept in _memo.items()
-                  if k[0] == store and kept[0] != signature and _family(kept[0]) == family] + [slot]:
-            dropped = _memo.pop(k, None)
-            if dropped is not None:
+    leader_event: Optional[threading.Event] = None
+    flight_epoch = 0
+    flight_key: tuple = ()
+    while True:
+        now = time.monotonic()
+        with _lock:
+            hit = _memo.get(slot)
+            if hit is not None and _fresh(hit, signature, now):
+                _memo.move_to_end(slot)
+                _count(store, family, "hit")
+                return hit[1]
+            flight_epoch = _epoch[0]
+            flight_key = (flight_epoch, store, kind, key, signature)
+            existing = _inflight.get(flight_key)
+            if existing is None:
+                _count(store, family, "miss")
+                leader_event = threading.Event()
+                _inflight[flight_key] = leader_event
+                break
+        # Another thread is already computing this exact (epoch, store, kind, key, signature): wait and share.
+        if not existing.wait(_FLIGHT_WAIT_TIMEOUT_S):
+            # Timed out waiting on a slow leader: compute directly rather than starving this caller.
+            break
+    try:
+        answer = compute()
+        if keep is not None:
+            answer = keep(answer)
+        weight = (weigh(answer) if weigh is not None else 1) + 1
+        if weight > _MAX_ROWS:
+            return answer
+        published_at = time.monotonic()
+        with _lock:
+            if _epoch[0] != flight_epoch:
+                return answer  # clear() ran while this flight was in progress: do not republish stale data
+            # A moved store obsoletes every answer kept under its older signatures of the same kind: a revision-keyed
+            # answer and a stat-keyed one are kept side by side (a quiet revision outlives every stat move).
+            for k in [k for k, kept in _memo.items()
+                      if k[0] == store and kept[0] != signature and _family(kept[0]) == family] + [slot]:
+                dropped = _memo.pop(k, None)
+                if dropped is not None:
+                    _weight[0] -= dropped[2]
+            _memo[slot] = (signature, answer, weight, published_at)
+            _weight[0] += weight
+            while len(_memo) > _MAX_ENTRIES or _weight[0] > _MAX_ROWS:
+                _k, dropped = _memo.popitem(last=False)
                 _weight[0] -= dropped[2]
-        _memo[slot] = (signature, answer, weight, now)
-        _weight[0] += weight
-        while len(_memo) > _MAX_ENTRIES or _weight[0] > _MAX_ROWS:
-            _k, dropped = _memo.popitem(last=False)
-            _weight[0] -= dropped[2]
-    return answer
+        return answer
+    finally:
+        if leader_event is not None:
+            with _lock:
+                if _inflight.get(flight_key) is leader_event:
+                    del _inflight[flight_key]
+            leader_event.set()
 
 
 def frozen_key(*parts: Any) -> tuple:
@@ -359,8 +388,10 @@ def shared_entries(entries: tuple) -> tuple:
 def clear() -> None:
     """Drop every kept answer (tests; a caller that knows better)."""
     with _lock:
+        _epoch[0] += 1
         _memo.clear()
         _weight[0] = 0
         _counts.clear()
+        _inflight.clear()
     with _store_paths_lock:
         _store_paths.clear()
