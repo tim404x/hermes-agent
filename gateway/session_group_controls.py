@@ -71,30 +71,36 @@ async def dispatch_group_control(connection, method, params):
         raise AuthorityRefusal('profile_mismatch')
     if method not in _FIELDS or not isinstance(params, dict) or set(params) - (_FIELDS[method] | {'profile'}):
         raise AuthorityRefusal('invalid_params')
-    from persistence_assembly import profile_scope
+    from gateway.session_authorities import snapshot_local_bot_entries
     home = Path(authority.profile_id)
-    if _store(authority).scope != await asyncio.to_thread(profile_scope, home=home):
-        raise AuthorityRefusal('profile_mismatch')
-    from hermes_cli.profiles import profile_matches_home
     profile = params.get('profile')
     if profile is not None and not isinstance(profile, str):
         raise AuthorityRefusal('invalid_params')
-    if profile and not profile_matches_home(profile, home):
-        raise AuthorityRefusal('profile_mismatch')
     supplied = {key: value for key, value in params.items() if key != 'profile'}
-    siblings = _roster_siblings(connection, supplied) if method == 'profiles.list' else ()
+    has_registry = getattr(getattr(authority, 'runner', None), 'session_authorities', None) is not None
+    bot_entries = snapshot_local_bot_entries(authority.runner) if (method == 'profiles.list' and has_registry) else ()
+    host_scoped = connection.host_scoped
 
     def invoke():
         from gateway.run import _profile_runtime_scope
+        from hermes_cli.profiles import profile_matches_home
         from persistence.gateway.hosted_rooms import HostedRoomError
+        from persistence_assembly import profile_scope
         from gateway import session_group_peers as peers
+        if _store(authority).scope != profile_scope(home=home):
+            raise AuthorityRefusal('profile_mismatch')
+        if profile and not profile_matches_home(profile, home):
+            raise AuthorityRefusal('profile_mismatch')
+        siblings = _roster_siblings_from_snapshot(
+            authority, actor, host_scoped, supplied, bot_entries,
+        ) if (method == 'profiles.list' and bot_entries) else ()
         with _profile_runtime_scope(home):
             if method == 'profiles.list':
                 return _profiles(authority, actor, home, supplied, siblings)
             try:
                 if method in peers.TARGET_METHODS:
                     return peers.dispatch_target(authority, method, supplied)
-                return _group(authority, actor, method, supplied, host_scope=connection.host_scoped)
+                return _group(authority, actor, method, supplied, host_scope=host_scoped)
             except AuthorityRefusal:
                 raise
             except HostedRoomError as exc:
@@ -379,6 +385,16 @@ def _execution_control(service, method, params):
 _DEGRADED = weakref.WeakSet()
 
 
+def _roster_siblings_from_snapshot(authority, actor, host_scoped, params, bot_entries):
+    """Build ``[(bot, reader)]`` off-loop from an owner-loop ``snapshot_local_bot_entries`` snapshot."""
+    from gateway.session_authorities import build_local_bots
+    from gateway.session_contract import SessionActor
+    readable = host_scoped and params.get('include_sessions', True) is True
+    return [(bot, SessionActor(actor.subject, bot.authority.profile_id, actor.capabilities, actor.transport_id)
+             if readable and bot.problem is None else None)
+            for bot in build_local_bots(bot_entries) if bot.authority is not authority]
+
+
 def _roster_siblings(connection, params):
     """The other local bots this process serves (``session_authorities.local_bots``, the set group
     seating uses too), as ``[(bot, reader)]``, snapshotted on the owner loop, where serve and
@@ -388,15 +404,14 @@ def _roster_siblings(connection, params):
     by its own name (no ``problem``) is the one a click on its row opens. It carries this socket's
     subject and capabilities, which is what the routed connection would carry; none is built, so
     no poll (routed or not) adds connections."""
-    from gateway.session_authorities import local_bots
-    from gateway.session_contract import SessionActor
-    authority, actor = connection.authority, connection.actor
+    from gateway.session_authorities import snapshot_local_bot_entries
+    authority = connection.authority
     if getattr(getattr(authority, 'runner', None), 'session_authorities', None) is None:
         return []
-    readable = connection.host_scoped and params.get('include_sessions', True) is True
-    return [(bot, SessionActor(actor.subject, bot.authority.profile_id, actor.capabilities, actor.transport_id)
-             if readable and bot.problem is None else None)
-            for bot in local_bots(authority.runner) if bot.authority is not authority]
+    return _roster_siblings_from_snapshot(
+        authority, connection.actor, connection.host_scoped, params,
+        snapshot_local_bot_entries(authority.runner),
+    )
 
 
 def _bot_sessions(authority, actor):

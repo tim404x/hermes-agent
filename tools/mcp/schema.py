@@ -24,6 +24,10 @@ _store = get_runtime_store()
 
 _CACHE_FILENAME = "mcp_schema_cache.json"
 _cache_lock = threading.Lock()
+# In-memory stat-keyed memo of mcp_schema_cache.json so a batch of N lazy servers parses
+# the multi-MB JSON file once instead of N times. Guarded by _cache_lock.
+# Tuple: (path_str, st_mtime_ns, st_size, st_ino, st_ctime_ns, parsed_dict)
+_schema_cache_memo: Optional[tuple[str, int, int, int, int, dict[str, Any]]] = None
 _VIEW_POLICY_KEYS = frozenset({
     "tools",
     "trust",
@@ -416,36 +420,234 @@ def config_fingerprint(config: dict) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def auth_fingerprint(server_name: str, config: dict) -> Optional[str]:
+    """Hash of resolved credential/auth identity for *server_name* (never raw secrets).
+
+    Captures interpolated HTTP headers (including ``identity_header`` and live ``server_json``
+    bearer if configured), interpolated URL, stdio ``env``, ``client_cert``/``client_key``,
+    ``auth``/``oauth`` config, and (for OAuth servers) the per-profile OAuth token/client
+    credential stamp and file digests. Used to bind ``cache_scope == "private"`` schema cache
+    entries so switching accounts at the same URL immediately invalidates the prior account's
+    schema. Returns ``None`` when credentials cannot be resolved (fail closed for private cache).
+    """
+    if not isinstance(config, dict):
+        return None
+    try:
+        from tools.mcp.errors import _apply_identity_header
+        from tools.mcp.transport import LiveEndpointUnavailable, _interpolate_env_vars, _live_endpoint
+
+        auth_type = str(config.get("auth") or "").lower().strip()
+        raw_url = config.get("url")
+        url = _interpolate_env_vars(raw_url) if raw_url is not None else None
+        if getattr(url, "missed", False):
+            return None
+
+        raw_headers = config.get("headers") or {}
+        headers = _interpolate_env_vars(raw_headers) if isinstance(raw_headers, dict) else {}
+        if any(getattr(v, "missed", False) for v in headers.values()):
+            return None
+        headers = dict(headers)
+        if "url" in config:
+            try:
+                live = _live_endpoint(server_name)
+            except LiveEndpointUnavailable:
+                return None
+            if live is not None:
+                url, live_headers = live
+                headers.update(live_headers)
+            headers = _apply_identity_header(server_name, config, headers)
+        normalized_headers = {str(k).lower(): str(v) for k, v in headers.items()}
+
+        raw_env = config.get("env") or {}
+        interp_env = _interpolate_env_vars(raw_env) if isinstance(raw_env, dict) else {}
+        normalized_env = {
+            str(k): str(v)
+            for k, v in interp_env.items()
+            if not getattr(v, "unset_ref", False)
+        }
+        stdio_env_digest: Optional[str] = None
+        if config.get("command"):
+            try:
+                from tools.mcp.transport import _build_safe_env  # health: allow PLC0415
+                safe_env = _build_safe_env(normalized_env)
+                stdio_env_digest = hashlib.sha256(
+                    json.dumps(sorted((str(k), str(v)) for k, v in safe_env.items()), separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+            except Exception:
+                stdio_env_digest = None
+
+        raw_oauth = config.get("oauth")
+        oauth_cfg = _interpolate_env_vars(raw_oauth) if isinstance(raw_oauth, dict) else None
+        client_cert = _interpolate_env_vars(config.get("client_cert"))
+        client_key = _interpolate_env_vars(config.get("client_key"))
+
+        def _file_sha256(path_val: Any) -> Optional[str]:
+            if not isinstance(path_val, str) or not path_val.strip():
+                return None
+            try:
+                return hashlib.sha256(Path(path_val).expanduser().read_bytes()).hexdigest()
+            except OSError:
+                return None
+
+        client_cert_hash = _file_sha256(client_cert)
+        client_key_hash = _file_sha256(client_key)
+
+        oauth_stamp: Any = None
+        oauth_file_hashes: Any = None
+        if auth_type == "oauth":
+            from hermes_constants import get_hermes_home  # health: allow PLC0415 -- avoid early constants import
+            from tools.mcp.auth.storage import HermesTokenStorage
+
+            storage = HermesTokenStorage(server_name, hermes_home=get_hermes_home())
+            oauth_stamp = storage.credential_stamp()
+            file_hashes: list[Optional[str]] = []
+            for p in (storage._tokens_path(), storage._client_info_path()):
+                try:
+                    file_hashes.append(hashlib.sha256(p.read_bytes()).hexdigest())
+                except OSError:
+                    file_hashes.append(None)
+            oauth_file_hashes = tuple(file_hashes)
+
+        payload = {
+            "url": str(url) if url is not None else None,
+            "headers": normalized_headers,
+            "env": normalized_env,
+            "stdio_env_digest": stdio_env_digest,
+            "auth": auth_type,
+            "oauth": oauth_cfg,
+            "client_cert": client_cert,
+            "client_cert_hash": client_cert_hash,
+            "client_key": client_key,
+            "client_key_hash": client_key_hash,
+            "oauth_stamp": oauth_stamp,
+            "oauth_file_hashes": oauth_file_hashes,
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    except Exception:
+        logger.debug("MCP server '%s': failed to compute auth_fingerprint", server_name, exc_info=True)
+        return None
+
+
+def _is_private_cache_entry(entry: dict) -> bool:
+    return str(entry.get("cache_scope") or "").strip().lower() == "private"
+
+
+def _private_auth_matches(entry: dict, expected_auth: Optional[str]) -> bool:
+    """Private (per-account) cache entries require a matching resolved ``auth_fingerprint``."""
+    if not _is_private_cache_entry(entry):
+        return True
+    stored_auth = entry.get("auth_fingerprint")
+    return (
+        isinstance(stored_auth, str)
+        and bool(stored_auth)
+        and isinstance(expected_auth, str)
+        and bool(expected_auth)
+        and stored_auth == expected_auth
+    )
+
+
+def _invalidate_schema_cache_memo() -> None:
+    """Clear the in-memory parsed cache of ``mcp_schema_cache.json`` (caller may or may not hold ``_cache_lock``)."""
+    global _schema_cache_memo
+    _schema_cache_memo = None
+
+
 def _load_all() -> dict[str, Any]:
+    """Read and parse ``mcp_schema_cache.json``, reusing an in-memory stat-keyed copy when unchanged.
+    Callers that mutate the returned dict must copy it first; callers should hold ``_cache_lock``."""
+    global _schema_cache_memo
     path = _cache_path()
-    if not path.exists():
+    try:
+        st = path.stat()
+    except OSError:
+        _schema_cache_memo = None
         return {}
+    path_key = str(path)
+    memo = _schema_cache_memo
+    if (
+        memo is not None
+        and memo[0] == path_key
+        and memo[1] == st.st_mtime_ns
+        and memo[2] == st.st_size
+        and memo[3] == st.st_ino
+        and memo[4] == st.st_ctime_ns
+    ):
+        return memo[5]
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-        return data if isinstance(data, dict) else {}
+        parsed = data if isinstance(data, dict) else {}
     except Exception:
         logger.debug("Could not read MCP schema cache %s", path, exc_info=True)
         return {}
+    _schema_cache_memo = (path_key, st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns, parsed)
+    return parsed
 
 
 def _save_all(data: dict[str, Any]) -> None:
+    global _schema_cache_memo
     from utils import atomic_json_write  # health: allow PLC0415 -- lightweight file helper
+    _schema_cache_memo = None
     atomic_json_write(_cache_path(), data, mode=0o600)
 
 
-def get_cached_entry(server_name: str, fingerprint: str) -> Optional[dict]:
+def _is_entry_expired(entry: dict, *, now: Optional[float] = None) -> bool:
+    ttl_ms = entry.get("ttl_ms")
+    written_at = entry.get("written_at")
+    if not (isinstance(ttl_ms, (int, float)) and isinstance(written_at, (int, float))):
+        return False
+    current = time.time() if now is None else now
+    return (current - written_at) * 1000.0 >= float(ttl_ms)
+
+
+def get_cached_entry(
+    server_name: str,
+    fingerprint: str,
+    *,
+    auth_fingerprint: Optional[str] = None,
+) -> Optional[dict]:
     with _cache_lock:
         entry = _load_all().get(server_name)
     if not isinstance(entry, dict) or entry.get("fingerprint") != fingerprint:
         return None
-    ttl_ms = entry.get("ttl_ms")
-    written_at = entry.get("written_at")
-    expired = (
-        isinstance(ttl_ms, (int, float))
-        and isinstance(written_at, (int, float))
-        and (time.time() - written_at) * 1000.0 >= float(ttl_ms)
-    )
-    return None if expired else entry
+    if not _private_auth_matches(entry, auth_fingerprint):
+        return None
+    return None if _is_entry_expired(entry) else entry
+
+
+def get_cached_entries(
+    fingerprints: dict[str, str],
+    *,
+    auth_fingerprints: Optional[dict[str, Optional[str]]] = None,
+    include_expired: bool = False,
+) -> dict[str, tuple[dict, bool]]:
+    """Batch lookup for ``{server_name: fingerprint}`` in a single cache load.
+
+    Returns ``{server_name: (entry, is_expired)}`` for every server whose cached entry is a
+    dict matching its ``fingerprint`` (and matching its ``auth_fingerprint`` when
+    ``cache_scope == "private"``). When ``include_expired=False`` (strict), expired entries
+    are omitted; when ``include_expired=True``, expired / ``ttl_ms=0`` entries are still returned
+    with ``is_expired=True`` so lazy cold-start can register cached tools without blocking,
+    unless ``cache_scope == "private"`` lacks a matching ``auth_fingerprint``.
+    """
+    if not fingerprints:
+        return {}
+    with _cache_lock:
+        all_entries = _load_all()
+    now = time.time()
+    matched: dict[str, tuple[dict, bool]] = {}
+    for server_name, fingerprint in fingerprints.items():
+        entry = all_entries.get(server_name)
+        if not isinstance(entry, dict) or entry.get("fingerprint") != fingerprint:
+            continue
+        expected_auth = auth_fingerprints.get(server_name) if auth_fingerprints is not None else None
+        if not _private_auth_matches(entry, expected_auth):
+            continue
+        expired = _is_entry_expired(entry, now=now)
+        if expired and not include_expired:
+            continue
+        matched[server_name] = (entry, expired)
+    return matched
 
 
 def write_cache_entry(
@@ -456,6 +658,7 @@ def write_cache_entry(
     utility_tools: Optional[list[dict]] = None,
     ttl_ms: Optional[float] = None,
     cache_scope: Optional[str] = None,
+    auth_fingerprint: Optional[str] = None,
 ) -> None:
     entry: dict[str, Any] = {"fingerprint": fingerprint, "tools": tools, "utility_tools": utility_tools or []}
     if isinstance(ttl_ms, (int, float)):
@@ -463,8 +666,10 @@ def write_cache_entry(
         entry["written_at"] = time.time()
     if cache_scope:
         entry["cache_scope"] = cache_scope
+    if auth_fingerprint:
+        entry["auth_fingerprint"] = auth_fingerprint
     with _cache_lock:
-        data = _load_all()
+        data = dict(_load_all())
         if "written_at" not in entry and data.get(server_name) == entry:
             return
         data[server_name] = entry

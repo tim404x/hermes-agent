@@ -283,24 +283,22 @@ def adopts_client_history(authority, actor, row):
     return True
 
 
-def adopt_legacy_session(authority, actor, row):
+def _check_legacy_adopter(authority, actor):
     if actor.profile_id != authority.profile_id:
         raise AuthorityRefusal('profile_mismatch')
     if (getattr(authority, '_native_legacy_transports', {}).get(actor.transport_id) != actor
             or not {'session:read', 'session:create'} <= actor.capabilities):
         raise AuthorityRefusal('not_found')
+    authority._require_admission_open()
+
+
+def prepare_legacy_adoption(authority, actor, row):
+    """Off-loop preparation for legacy adoption: validate row and build frozen policy without mutating authority."""
     from session_rules.legacy_local import legacy_creation_source, validate_legacy_row
+    from gateway.run import _load_gateway_config, _resolve_gateway_model
+    from gateway.session_policy import build_policy
     store, rule = authority_persistence(authority), owner_rule()
     validate_legacy_row(store.sessions.store_owner(), legacy_row(row), subject=actor.subject, rule=rule)
-    authority._require_admission_open()
-    from gateway.run import _load_gateway_config, _resolve_gateway_model
-    from gateway.session_local import commit_local_session
-    from gateway.session_policy import build_policy, bind_launch_key
-    from gateway.session_local_recovery import restore_local_session
-    from hermes_cli.active_sessions import active_session_liveness_guard, ActiveSessionRegistryError
-
-    request_id = 'legacy:' + row.session_id
-    sid = row.session_id
     params, api_mode = legacy_launch_params(row)
     params['source'] = legacy_creation_source(legacy_row(row), rule)
     private = {}
@@ -361,21 +359,59 @@ def adopt_legacy_session(authority, actor, row):
                                detail='the profile names no model and the saved session has none')
     if policy.model != named:
         policy = replace(policy, model=named)
-    policy = bind_launch_key(authority, sid, policy, None, config_secrets=private)
+    return policy, private, rule
+
+
+def _build_legacy_receipt(authority, actor, row, policy, private):
     from gateway.session_local_recovery import local_source
+    from gateway.session_policy import bind_launch_key
+    sid = row.session_id
+    policy = bind_launch_key(authority, sid, policy, None, config_secrets=private)
     source = local_source(authority, sid, actor.subject)
     route = authority.runner.session_store._generate_session_key(source)
     now = datetime.fromtimestamp(row.started_at)
     entry = SessionEntry(route, sid, now, now, origin=source, platform=Platform.LOCAL)
-    receipt = {'profile_id': authority.profile_id, 'principal_id': actor.subject, 'request_id': request_id,
-               'session_id': sid, 'route': route, 'entry': entry.to_dict(), 'policy': asdict(policy),
-               'legacy_session_id': sid, 'lineage': [sid]}
+    return {'profile_id': authority.profile_id, 'principal_id': actor.subject, 'request_id': 'legacy:' + sid,
+            'session_id': sid, 'route': route, 'entry': entry.to_dict(), 'policy': asdict(policy),
+            'legacy_session_id': sid, 'lineage': [sid]}
+
+
+def _commit_legacy_receipt(store, *, epoch, sid, receipt, rule):
+    from gateway.session_local import commit_local_session
+    from hermes_cli.active_sessions import active_session_liveness_guard, ActiveSessionRegistryError
     try:
         # Same lock order as old Bot Chat: mailbox (if any), liveness, SQLite.
         with active_session_liveness_guard(sid, registry_home=store.scope.profile_dir) as active:
             if active:
                 raise AuthorityRefusal('runtime_coordination_required')
-            commit_local_session(store, epoch=authority.epoch, receipt=receipt, owner=rule)
+            commit_local_session(store, epoch=epoch, receipt=receipt, owner=rule)
     except ActiveSessionRegistryError as exc:
         raise AuthorityRefusal('runtime_coordination_required') from exc
-    return restore_local_session(authority, sid)
+
+
+def adopt_legacy_session(authority, actor, row):
+    _check_legacy_adopter(authority, actor)
+    from gateway.session_local_recovery import restore_local_session
+    policy, private, rule = prepare_legacy_adoption(authority, actor, row)
+    receipt = _build_legacy_receipt(authority, actor, row, policy, private)
+    _commit_legacy_receipt(authority_persistence(authority), epoch=authority.epoch, sid=row.session_id,
+                           receipt=receipt, rule=rule)
+    return restore_local_session(authority, row.session_id)
+
+
+async def async_adopt_legacy_session(authority, actor, row):
+    """Commit legacy adoption off-loop while keeping authorization and launch-key binding on the owner loop."""
+    import asyncio
+    from functools import partial
+    from gateway.session_authorities import require_serving
+    from gateway.session_runtime_workers import tracked_write
+    require_serving(authority)
+    _check_legacy_adopter(authority, actor)
+    policy, private, rule = await asyncio.to_thread(prepare_legacy_adoption, authority, actor, row)
+    require_serving(authority)
+    _check_legacy_adopter(authority, actor)
+    receipt = _build_legacy_receipt(authority, actor, row, policy, private)
+    await tracked_write(authority, partial(
+        _commit_legacy_receipt, authority_persistence(authority), epoch=authority.epoch,
+        sid=row.session_id, receipt=receipt, rule=rule))
+    return row.session_id
