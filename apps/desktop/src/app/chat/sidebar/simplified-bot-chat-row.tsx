@@ -76,7 +76,13 @@ function matchesExactRosterOwner(base: RosterRow, row: RosterRow, key: string): 
   }
 
   const isLocalBase = expectedConnectionId === 'local' && base.connectionKind === 'local'
-  if (isLocalBase && !row.remoteSource && (!rowConnectionId || rowConnectionId === 'local')) {
+  if (
+    isLocalBase &&
+    !row.remoteSource &&
+    row.route?.mode !== 'remote' &&
+    (!row.connectionKind || row.connectionKind === 'local') &&
+    ((!rowConnectionId && !row.sourceScoped) || rowConnectionId === 'local')
+  ) {
     if (routeConnectionId && routeConnectionId !== 'local') {
       return false
     }
