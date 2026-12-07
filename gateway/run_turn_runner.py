@@ -458,8 +458,6 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 delivered = bool(delta_sinks)
                 if text is not None:
                     delivered = self._publish_execution("message.delta", {"text": text}) or delivered
-                    if text:
-                        segment_has_deltas = True
                 elif local_viewer_route and segment_has_deltas:
                     # The segment boundary (main's ``_stream_delta(None)`` closes the reply box
                     # before tool lines); messaging routes only close their native stream.
@@ -495,8 +493,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                         pass
 
             def stream_delta_cb(text: Optional[str]) -> None:
+                nonlocal segment_has_deltas
                 if not ctx._run_still_current():
                     return
+                # Count incoming text before filtering: a held marker still has a segment to close.
+                if text:
+                    segment_has_deltas = True
                 if hold is None or not silence_ok[0] or _finite_viewer_turn():
                     # A finite viewer prints only the terminal reply, so it never paints a marker to hold.
                     # A turn that may not end silent (a person's question) streams its words as they come.
