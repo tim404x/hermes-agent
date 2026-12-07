@@ -754,6 +754,213 @@ describe('paint-first in-place bot switch fast-path', () => {
       { allowUnlisted: true }
     )
   })
+
+  it('never rehydrates canonical_session or route from a mismatched SSH-aliased targetProfile in $lastRoster', async () => {
+    const focusSpy = vi.fn().mockReturnValue('aliased-wrong-tip')
+    const markReadSpy = vi.fn()
+    host.focusOpenWorkspaceSession = focusSpy as never
+    host.markSessionReadConfirmed = markReadSpy as never
+    host.requestProfile = vi.fn(async () => ({
+      sessions: [{ id: 'actual-root', resolved_id: 'actual-tip', title: 'Bot Chat' }]
+    })) as never
+
+    $lastRoster.set([
+      {
+        canonical_session: { id: 'aliased-wrong-root', resolved_id: 'aliased-wrong-tip' },
+        connectionId: 'remote',
+        connectionKind: 'ssh',
+        last_session: { id: 'aliased-wrong-last', last_active: 99 },
+        name: 'alpha',
+        route: {
+          connectionId: 'remote',
+          mode: 'remote',
+          profile: 'alpha',
+          targetProfile: 'different-backend-profile'
+        },
+        sourceScoped: true,
+        targetProfile: 'different-backend-profile'
+      }
+    ])
+
+    const inputBotFromSidebar: RosterRow = {
+      connectionId: 'remote',
+      connectionKind: 'ssh',
+      connectionLabel: 'Remote',
+      name: 'alpha',
+      sourceScoped: true,
+      targetProfile: 'actual-alpha'
+    }
+
+    await openRosterBot(inputBotFromSidebar, { intent: 'in-place', label: 'Alpha' })
+
+    expect(focusSpy).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.arrayContaining(['aliased-wrong-tip'])
+    )
+    expect(markReadSpy).not.toHaveBeenCalledWith('aliased-wrong-tip', expect.anything())
+    expect(markReadSpy).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ profile: 'different-backend-profile' })
+    )
+  })
+
+  it('never rehydrates canonical_session from a remote row with unproven targetProfile or an unscoped SSH inputBot', async () => {
+    const focusSpy = vi.fn().mockReturnValue('unproven-tip')
+    const markReadSpy = vi.fn()
+    host.focusOpenWorkspaceSession = focusSpy as never
+    host.markSessionReadConfirmed = markReadSpy as never
+    host.requestProfile = vi.fn(async () => ({
+      sessions: [{ id: 'actual-root', resolved_id: 'actual-tip', title: 'Bot Chat' }]
+    })) as never
+
+    // Case 1: remote roster row omits targetProfile and route.targetProfile -> unproven owner.
+    $lastRoster.set([
+      {
+        canonical_session: { id: 'unproven-root', resolved_id: 'unproven-tip' },
+        connectionId: 'remote',
+        name: 'alpha',
+        sourceScoped: true
+      }
+    ])
+
+    await openRosterBot(
+      {
+        connectionId: 'remote',
+        connectionKind: 'ssh',
+        connectionLabel: 'Remote',
+        name: 'alpha',
+        sourceScoped: true,
+        targetProfile: 'actual-alpha'
+      },
+      { intent: 'in-place', label: 'Alpha' }
+    )
+
+    expect(focusSpy).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.arrayContaining(['unproven-tip'])
+    )
+    expect(markReadSpy).not.toHaveBeenCalledWith('unproven-tip', expect.anything())
+
+    // Case 2: non-local inputBot with missing connectionId (SimplifiedBotChatRow agent.connectionId=null)
+    // must NOT fall into local hydration and inherit an unscoped roster row.
+    focusSpy.mockClear()
+    markReadSpy.mockClear()
+    focusSpy.mockReturnValue('unscoped-tip')
+
+    $lastRoster.set([
+      {
+        canonical_session: { id: 'unscoped-root', resolved_id: 'unscoped-tip' },
+        name: 'alpha',
+        targetProfile: 'actual-alpha'
+      }
+    ])
+
+    await openRosterBot(
+      {
+        connectionId: undefined,
+        connectionKind: 'ssh',
+        connectionLabel: 'Remote',
+        name: 'alpha',
+        sourceScoped: false,
+        targetProfile: 'actual-alpha'
+      },
+      { intent: 'in-place', label: 'Alpha' }
+    )
+
+    expect(focusSpy).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.arrayContaining(['unscoped-tip'])
+    )
+    expect(markReadSpy).not.toHaveBeenCalledWith('unscoped-tip', expect.anything())
+
+    // Case 3: an owner_removed roster row (sourceScoped: true with no connectionId)
+    // must NOT be treated as a local match when opening a local bot.
+    focusSpy.mockClear()
+    markReadSpy.mockClear()
+    focusSpy.mockReturnValue('ownerless-tip')
+
+    $lastRoster.set([
+      {
+        canonical_session: { id: 'ownerless-root', resolved_id: 'ownerless-tip' },
+        name: 'home',
+        sourceScoped: true,
+        targetProfile: 'home'
+      }
+    ])
+
+    await openRosterBot(
+      {
+        connectionId: 'local',
+        connectionKind: 'local',
+        name: 'home',
+        sourceScoped: true,
+        targetProfile: 'home'
+      },
+      { intent: 'in-place', label: 'Home' }
+    )
+
+    expect(focusSpy).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.arrayContaining(['ownerless-tip'])
+    )
+    expect(markReadSpy).not.toHaveBeenCalledWith('ownerless-tip', expect.anything())
+  })
+
+  it('hydrates canonical_session when an exact-owner remote row matches both connectionId and targetProfile', async () => {
+    const focusSpy = vi.fn().mockReturnValue('exact-alpha-tip')
+    const markReadSpy = vi.fn()
+    host.focusOpenWorkspaceSession = focusSpy as never
+    host.markSessionReadConfirmed = markReadSpy as never
+    host.requestProfile = vi.fn(async () => ({
+      sessions: [{ id: 'exact-alpha-root', resolved_id: 'exact-alpha-tip', title: 'Bot Chat' }]
+    })) as never
+
+    $lastRoster.set([
+      {
+        canonical_session: { id: 'wrong-alpha-root', resolved_id: 'wrong-alpha-tip' },
+        connectionId: 'remote',
+        connectionKind: 'ssh',
+        name: 'alpha',
+        sourceScoped: true,
+        targetProfile: 'other-backend-profile'
+      },
+      {
+        canonical_session: { id: 'exact-alpha-root', resolved_id: 'exact-alpha-tip' },
+        connectionId: 'remote',
+        connectionKind: 'ssh',
+        name: 'alpha',
+        sourceScoped: true,
+        targetProfile: 'actual-alpha'
+      }
+    ])
+
+    const ok = await openRosterBot(
+      {
+        connectionId: 'remote',
+        connectionKind: 'ssh',
+        connectionLabel: 'Remote',
+        name: 'alpha',
+        sourceScoped: true,
+        targetProfile: 'actual-alpha'
+      },
+      { intent: 'in-place', label: 'Alpha' }
+    )
+
+    expect(ok).toBe(true)
+    expect(focusSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.arrayContaining(['exact-alpha-tip'])
+    )
+    expect(markReadSpy).toHaveBeenCalledWith('exact-alpha-tip', {
+      connectionId: 'remote',
+      profile: 'actual-alpha'
+    })
+  })
 })
 
 describe('5s roster poll deduplication', () => {
