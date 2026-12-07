@@ -406,3 +406,154 @@ def test_auto_never_joins_on_a_surface_that_is_not_a_chat(platform_key):
 
     assert gateway_delegation_inline(_interim(False), platform_key, interim_enabled=False) is False
     assert gateway_delegation_inline({"delegation": {"gateway_mode": "inline"}}, platform_key, interim_enabled=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart_between", [False, True], ids=["live-config-reload", "after-restart"])
+async def test_explicit_background_mode_overrides_stale_inline_pin_on_existing_session(
+    monkeypatch, dispatches, restart_between,
+):
+    """Existing Telegram session pinned inline under ``auto`` + ``interim: false`` switches to background
+    on the very next turn once ``delegation.gateway_mode: background`` is set, both live and after a restart,
+    and refreshes the persisted ``tools[]`` pin without resetting the session."""
+    import json
+
+    import gateway.run as gateway_run
+    from agent.subagents import background as async_delegation
+    from gateway.run import _SESSION_DB_UNPINNED
+
+    home = Path(os.environ["HERMES_HOME"])
+    platform = Platform.TELEGRAM
+    chat = _Chat(platform)
+    source = SessionSource(platform=platform, chat_id="c1", chat_type="dm", user_id="u1")
+    session_key = f"agent:main:{platform.value}:dm:c1"
+    respond, aux = _model(Text(f"Audit finished: {FINDING}"))
+
+    def write_cfg(extra: dict) -> None:
+        merged = {
+            "tools": {"tool_search": {"enabled": "off"}},
+            "platform_toolsets": {platform.value: ["delegation", "todo"]},
+            **extra,
+            "display": {"tool_progress": "off", **extra.get("display", {})},
+        }
+        write_hermes_home(home, srv.base_url, extra_config=OFFLINE_CONFIG + NO_BACKGROUND_REVIEW + yaml.safe_dump(merged))
+
+    with FakeLLMServer(respond, aux=aux) as srv:
+        write_cfg(_interim(False))  # auto + interim off -> pins inline delegate_task
+        monkeypatch.setattr(gateway_run, "_hermes_home", home)
+        monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {
+            "api_key": "sk-fake-e2e", "base_url": srv.base_url, "provider": "custom", "api_mode": "chat_completions"})
+        runner = _make_runner(chat)
+        runner.config.streaming = StreamingConfig(enabled=False)
+        runner._session_db_pinned = _SESSION_DB_UNPINNED
+        runner.session_store.persistence = db = storage_handle(home)
+        seed_session(db, "s1", platform.value)
+        runner._agent_cache, runner._agent_cache_lock = {}, threading.Lock()
+        history: list[dict] = []
+
+        async def handler(ev):
+            result = await runner._run_agent(message=ev.text, context_prompt="", history=list(history), source=source,
+                                             session_id="s1", session_key=session_key)
+            history.extend([{"role": "user", "content": ev.text},
+                            {"role": "assistant", "content": result["final_response"]}])
+            return None if result.get("already_sent") else result["final_response"]
+
+        chat.set_message_handler(handler)
+
+        # Turn 1: auto + interim=False -> runs inline and writes an inline tools[] pin.
+        ev1 = MessageEvent(text="How is billing doing? (1)", source=source, message_type=MessageType.TEXT)
+        await asyncio.wait_for(chat._process_message_background(ev1, session_key), timeout=60)
+        assert chat.sent[-1] == ANSWER and dispatches == []
+        pin1 = json.loads((session_row(db, "s1") or {})["tool_names"])
+        dt1 = next(t["function"] for t in pin1["tools"] if t["function"]["name"] == "delegate_task")
+        assert END_TURN not in dt1["description"]
+
+        # Operator sets explicit delegation.gateway_mode: background (keeping interim=False).
+        write_cfg({**_interim(False), "delegation": {"gateway_mode": "background"}})
+        if restart_between:
+            runner._agent_cache.clear()
+
+        # Turn 2 on the SAME session: must switch to background and refresh the stale pin.
+        ev2 = MessageEvent(text="How is billing doing? (2)", source=source, message_type=MessageType.TEXT)
+        await asyncio.wait_for(chat._process_message_background(ev2, session_key), timeout=60)
+        await asyncio.to_thread(wait_until, lambda: async_delegation.active_count() == 0, 30, 0.02, "async units")
+        pin2 = json.loads((session_row(db, "s1") or {})["tool_names"])
+
+    dt2 = next(t["function"] for t in pin2["tools"] if t["function"]["name"] == "delegate_task")
+    assert END_TURN in dt2["description"]
+    assert {"action", "subagent_id", "message"} <= set(dt2["parameters"]["properties"])
+    assert chat.sent[-1] == PAUSE
+    assert len(dispatches) == 1
+
+
+def test_oneshot_cached_agent_not_evicted_by_explicit_inline(monkeypatch):
+    """A cached one-shot agent is not evicted on reuse when ``delegation.gateway_mode: inline`` is set."""
+    from types import SimpleNamespace
+    from agent.agent_init import _load_tools
+    from gateway.run_turn_runner import TurnRunner
+    from gateway.turn_context import TurnContext
+    from tests.gateway.test_agent_cache import _make_runner
+
+    runner = _make_runner()
+    runner._session_db_pinned = None
+    monkeypatch.setattr(runner, "_refresh_fallback_model", lambda: None)
+    ctx = TurnContext(
+        source=SessionSource(platform=Platform.LOCAL, chat_id="c1"),
+        session_id="s1", session_key="local:c1", enabled_toolsets=["delegation"],
+    )
+    ctx.user_config = {"delegation": {"gateway_mode": "inline"}}
+    ctx.interim_assistant_messages_enabled = True
+    turn = TurnRunner(runner, ctx)
+    monkeypatch.setattr(turn, "_release_evicted_agent", lambda a: None)
+
+    def build(*args):
+        agent = SimpleNamespace(platform="cli", quiet_mode=True, enabled_toolsets=["delegation"], _oneshot_session=True)
+        _load_tools(agent, agent.enabled_toolsets, None)
+        return agent
+
+    # Warm tool discovery once before comparing cache signatures so registry._generation is stable.
+    build()
+    monkeypatch.setattr(turn, "_build_fresh_agent", build)
+    resolve = lambda: turn._resolve_turn_agent({"model": "m", "runtime": {}}, "cli", "", 5, None, {})
+    a1, _ = resolve()
+    a2, reused = resolve()
+    assert reused and a1 is a2
+
+
+def test_explicit_inline_cached_agent_with_deferred_background_pin_is_reused(monkeypatch):
+    """When an agent built with explicit ``inline`` intentionally kept a carried background ``delegate_task``
+    (e.g. ``tool_search.defer``), cache reuse must not evict it on every turn."""
+    from types import SimpleNamespace
+    from agent.agent_init import _load_tools
+    from agent.subagents.config import agent_joins_delegation
+    from gateway.run_turn_runner import TurnRunner
+    from gateway.turn_context import TurnContext
+    from tests.gateway.test_agent_cache import _make_runner
+
+    runner = _make_runner()
+    runner._session_db_pinned = None
+    monkeypatch.setattr(runner, "_refresh_fallback_model", lambda: None)
+    ctx = TurnContext(
+        source=SessionSource(platform=Platform.TELEGRAM, chat_id="c1"),
+        session_id="s1", session_key="telegram:c1", enabled_toolsets=["delegation"],
+    )
+    ctx.user_config = {"delegation": {"gateway_mode": "inline"}}
+    ctx.interim_assistant_messages_enabled = True
+    turn = TurnRunner(runner, ctx)
+    monkeypatch.setattr(turn, "_release_evicted_agent", lambda a: None)
+
+    bg = SimpleNamespace(platform="telegram", quiet_mode=True, enabled_toolsets=["delegation"])
+    _load_tools(bg, bg.enabled_toolsets, None)
+
+    def build(*args):
+        agent = SimpleNamespace(platform="telegram", quiet_mode=True, enabled_toolsets=["delegation"])
+        agent_joins_delegation(agent)  # captures _delegation_inline_explicit = True from scope
+        agent.tools = list(bg.tools)  # carried background delegate_task after deferred restore
+        return agent
+
+    monkeypatch.setattr(turn, "_build_fresh_agent", build)
+    resolve = lambda: turn._resolve_turn_agent({"model": "m", "runtime": {}}, "telegram", "", 5, None, {})
+    a1, _ = resolve()
+    a2, reused2 = resolve()
+    a3, reused3 = resolve()
+    assert reused2 and reused3 and a1 is a2 is a3

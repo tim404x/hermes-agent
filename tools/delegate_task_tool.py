@@ -85,7 +85,7 @@ _DESCRIPTION_TAIL = (
     "- Children inherit the parent model unless pinned via delegation.provider / delegation.model in config.yaml."
 )
 
-def _build_dynamic_schema_overrides() -> dict:
+def _build_dynamic_schema_overrides(backend_override: str | None = None) -> dict:
     """Per-call schema overrides (ToolEntry.dynamic_schema_overrides): every
     get_definitions() pass rewrites the descriptions to the user's actual limits."""
     from agent.subagents.config import _get_independent_completions
@@ -106,7 +106,10 @@ def _build_dynamic_schema_overrides() -> dict:
     # The active delegation provider's per-task parameters and guidance (delegation.backend; none for the
     # built-in default). Built from config with the rest of the definition, never per turn.
     from agent.subagents.routes import schema_extension
-    extra_params, addendum = schema_extension(delegate_tool_config._load_config())
+    cfg = delegate_tool_config._load_config()
+    if backend_override:
+        cfg = {**cfg, "backend": backend_override}
+    extra_params, addendum = schema_extension(cfg)
     if extra_params:
         tasks = overrides_params["properties"]["tasks"]
         tasks["items"] = {**tasks["items"], "properties": {**tasks["items"]["properties"], **extra_params}}
@@ -235,6 +238,14 @@ def oneshot_delegate_function(function: dict) -> dict:
     return {**function, "description": description, "parameters": {**params, "properties": properties}}
 
 
+def delegate_tool_is_inline(tool: Any) -> bool:
+    """Whether a tool definition dict is the joined (inline) ``delegate_task`` variant."""
+    function = tool.get("function") if isinstance(tool, dict) else None
+    return isinstance(function, dict) and function.get("name") == "delegate_task" and (
+        _ONESHOT_DESCRIPTION_DELIVERY in (function.get("description") or "")
+    )
+
+
 def session_joins_delegation(agent: Any) -> bool:
     """Whether *agent*'s top-level delegations join in the call because the ``delegate_task`` the model sees is the
     joined variant (a gateway session with ``delegation.gateway_mode`` inline). Dispatch follows the schema bytes,
@@ -245,15 +256,14 @@ def session_joins_delegation(agent: Any) -> bool:
     for tool in getattr(agent, "tools", None) or ():
         function = tool.get("function") if isinstance(tool, dict) else None
         if isinstance(function, dict) and function.get("name") == "delegate_task":
-            return _ONESHOT_DESCRIPTION_DELIVERY in (function.get("description") or "")
+            return delegate_tool_is_inline(tool)
     return False
 
 
 def adopt_session_delegation_mode(agent: Any) -> None:
     """Re-freeze *agent*'s inline decision (``agent_joins_delegation``) from the ``delegate_task`` it carries once a
-    fresh agent has restored its session's tools[] pin, so the pin is authoritative: a later rebuild from fresh
-    definitions (compaction boundary, ``/reload mcp``, Bot Chat refresh) derives the session's variant, not the one
-    the current config would build."""
+    fresh agent has restored its session's tools[] pin, so later rebuilds from fresh definitions (compaction boundary,
+    ``/reload mcp``, Bot Chat refresh) derive the variant ``agent.tools`` carries."""
     tools = getattr(agent, "tools", None) or ()
     if any(isinstance(tool, dict) and (tool.get("function") or {}).get("name") == "delegate_task" for tool in tools):
         agent._delegation_inline = session_joins_delegation(agent)
