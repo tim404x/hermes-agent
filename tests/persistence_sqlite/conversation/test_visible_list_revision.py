@@ -106,6 +106,18 @@ def test_an_index_of_that_name_on_another_expression_keeps_the_memoized_pass(sto
         assert not local._receipts_indexed(conn)
 
 
+def test_receipt_index_match_ignores_surrounding_ddl_newlines(store, scope_a):
+    with _db(scope_a) as conn:
+        conn.execute("DROP INDEX idx_state_meta_local_lineage")
+        conn.execute(f"\n{local.LOCAL_LINEAGE_INDEX_SQL}\n")
+        conn.commit()
+        assert local._receipts_indexed(conn)
+        conn.execute("DROP INDEX idx_state_meta_local_lineage")
+        conn.execute(local.LOCAL_LINEAGE_INDEX_SQL)
+        conn.commit()
+        assert local._receipts_indexed(conn)
+
+
 def test_a_writable_reopen_leaves_the_settled_triggers_alone(store, scope_a, backend):
     # A DROP/CREATE on every open would take the write lock each time and move the schema cookie (every kept
     # answer would miss after any process opened the store).
