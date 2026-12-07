@@ -11,6 +11,7 @@
  *  - a POST whose socket is reset AFTER the server processed it is NOT
  *    retried: the server-side hit counter stays at 1 and the error surfaces.
  */
+import { EventEmitter } from 'node:events'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import zlib from 'node:zlib'
@@ -661,6 +662,122 @@ describe('WAN gzip negotiation and transparent response decompression', () => {
 
       // Stacked encoding succeeds cleanly!
       await expect(fetchViaReader('/200-stacked')).resolves.toEqual({ ok: true })
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('preserves Retry-After on plain, gzipped, wire-overflow, decoded-overflow, and corrupt-gzip >=400 responses', async () => {
+    const server = http.createServer((req, res) => {
+      if (req.url === '/429-plain') {
+        res.writeHead(429, 'Too Many Requests', { 'Content-Type': 'application/json', 'Retry-After': '17' })
+        res.end(JSON.stringify({ error: 'slow_down' }))
+
+        return
+      }
+
+      if (req.url === '/429-gzip') {
+        res.writeHead(429, 'Too Many Requests', {
+          'Content-Encoding': 'gzip',
+          'Content-Type': 'application/json',
+          'Retry-After': 'Thu, 24 Sep 2026 00:00:45 GMT'
+        })
+        res.end(zlib.gzipSync(Buffer.from(JSON.stringify({ error: 'slow_down' }), 'utf8')))
+
+        return
+      }
+
+      if (req.url === '/429-no-header') {
+        res.writeHead(429, 'Too Many Requests', { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'slow_down' }))
+
+        return
+      }
+
+      if (req.url === '/429-corrupt-gzip') {
+        res.writeHead(429, 'Too Many Requests', {
+          'Content-Encoding': 'gzip',
+          'Content-Type': 'application/json',
+          'Retry-After': '31'
+        })
+        res.end(Buffer.from('not-valid-gzip'))
+
+        return
+      }
+
+      if (req.url === '/429-decoded-over') {
+        res.writeHead(429, 'Too Many Requests', {
+          'Content-Encoding': 'gzip',
+          'Content-Type': 'application/json',
+          'Retry-After': '53'
+        })
+        res.end(zlib.gzipSync(Buffer.alloc(16 * 1024, 0x61)))
+
+        return
+      }
+
+      res.writeHead(429, 'Too Many Requests', { 'Content-Type': 'application/json', 'Retry-After': '42' })
+      res.end(Buffer.alloc(4096, 0x78))
+    })
+
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+
+    const fetchViaReader = (path: string, opts?: { maxDecodedBytes?: number; maxWireBytes?: number }) =>
+      new Promise<unknown>((resolve, reject) => {
+        const url = `http://127.0.0.1:${port}${path}`
+        const req = http.request(url, { headers: withDefaultAcceptEncoding({}), method: 'GET' }, res => {
+          readHttpJsonResponse(res, url, opts).then(resolve, reject)
+        })
+        req.on('error', reject)
+        req.end()
+      })
+
+    try {
+      const plain = (await fetchViaReader('/429-plain').catch((e: unknown) => e)) as Error & { retryAfter?: string }
+      expect(readStatusCode(plain)).toBe(429)
+      expect(plain.retryAfter).toBe('17')
+
+      const gzipped = (await fetchViaReader('/429-gzip').catch((e: unknown) => e)) as Error & { retryAfter?: string }
+      expect(readStatusCode(gzipped)).toBe(429)
+      expect(gzipped.retryAfter).toBe('Thu, 24 Sep 2026 00:00:45 GMT')
+
+      const noHeader = (await fetchViaReader('/429-no-header').catch((e: unknown) => e)) as Error & {
+        retryAfter?: string
+      }
+      expect(readStatusCode(noHeader)).toBe(429)
+      expect(noHeader.retryAfter).toBeUndefined()
+
+      const corrupt = (await fetchViaReader('/429-corrupt-gzip').catch((e: unknown) => e)) as Error & {
+        retryAfter?: string
+      }
+      expect(readStatusCode(corrupt)).toBe(429)
+      expect(corrupt.retryAfter).toBe('31')
+
+      const decodedOver = (await fetchViaReader('/429-decoded-over', { maxDecodedBytes: 4096 }).catch(
+        (e: unknown) => e
+      )) as Error & { retryAfter?: string }
+      expect(readStatusCode(decodedOver)).toBe(429)
+      expect(decodedOver.retryAfter).toBe('53')
+
+      const overflow = (await fetchViaReader('/429-wire-over', { maxWireBytes: 1024 }).catch(
+        (e: unknown) => e
+      )) as Error & { retryAfter?: string }
+      expect(readStatusCode(overflow)).toBe(429)
+      expect(overflow.retryAfter).toBe('42')
+
+      // Stream error after >=400 headers (e.g. abrupt socket drop mid-body) still preserves status + Retry-After.
+      const fakeStream = new EventEmitter() as http.IncomingMessage
+      fakeStream.statusCode = 429
+      fakeStream.statusMessage = 'Too Many Requests'
+      fakeStream.headers = { 'retry-after': '29' }
+      const streamErrPromise = readHttpJsonResponse(fakeStream, 'http://127.0.0.1/429-stream-error').catch(
+        (e: unknown) => e
+      )
+      fakeStream.emit('error', Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }))
+      const streamErr = (await streamErrPromise) as Error & { retryAfter?: string }
+      expect(readStatusCode(streamErr)).toBe(429)
+      expect(streamErr.retryAfter).toBe('29')
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
     }

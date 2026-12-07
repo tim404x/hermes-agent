@@ -49,7 +49,7 @@ import {
   resolveBotConnectionRoute,
   setBotsWorkspaceOwner
 } from './routing'
-import { botCanonicalSessionId, hydrateRosterBot } from './row-helpers'
+import { botCanonicalSessionId } from './row-helpers'
 import { bumpBotOpenGeneration, getBotOpenGeneration, getPluginCtx } from './shared'
 import type { RosterRow } from './types'
 
@@ -770,11 +770,115 @@ function logBotOpenFailure(
   console.error(`[hermes-bots] bot open failed ${JSON.stringify(details)}`)
 }
 
+function matchesExactRosterOwnerForOpen(base: RosterRow, row: RosterRow): boolean {
+  const baseConnectionId = (base.connectionId ?? '').trim()
+  const baseRouteConnectionId = (base.route?.connectionId ?? '').trim()
+
+  if (baseConnectionId && baseRouteConnectionId && baseConnectionId !== baseRouteConnectionId) {
+    return false
+  }
+
+  const baseTargetProfile = (base.targetProfile ?? '').trim()
+  const baseRouteTargetProfile = (base.route?.targetProfile ?? '').trim()
+
+  if (baseTargetProfile && baseRouteTargetProfile && baseTargetProfile !== baseRouteTargetProfile) {
+    return false
+  }
+
+  const expectedConnectionId = baseRouteConnectionId || baseConnectionId
+  const rowConnectionId = (row.connectionId ?? '').trim()
+  const routeConnectionId = (row.route?.connectionId ?? '').trim()
+
+  if (rowConnectionId && routeConnectionId && rowConnectionId !== routeConnectionId) {
+    return false
+  }
+
+  const expectedTargetProfile = baseRouteTargetProfile || baseTargetProfile || (base.name ?? '').trim()
+
+  if (!expectedTargetProfile) {
+    return false
+  }
+
+  const rowTargetProfile = (row.targetProfile ?? '').trim()
+  const routeTargetProfile = (row.route?.targetProfile ?? '').trim()
+
+  if (rowTargetProfile && routeTargetProfile && rowTargetProfile !== routeTargetProfile) {
+    return false
+  }
+
+  const isLocalBase =
+    !base.remoteSource &&
+    base.route?.mode !== 'remote' &&
+    (!base.connectionKind || base.connectionKind === 'local') &&
+    ((!expectedConnectionId && !base.sourceScoped) || expectedConnectionId === 'local')
+
+  if (
+    isLocalBase &&
+    !row.remoteSource &&
+    row.route?.mode !== 'remote' &&
+    (!row.connectionKind || row.connectionKind === 'local') &&
+    ((!rowConnectionId && !row.sourceScoped) || rowConnectionId === 'local')
+  ) {
+    if (routeConnectionId && routeConnectionId !== 'local') {
+      return false
+    }
+
+    const localTargetProfile = routeTargetProfile || rowTargetProfile || (row.name ?? '').trim()
+
+    return Boolean(localTargetProfile) && localTargetProfile === expectedTargetProfile
+  }
+
+  if (!expectedConnectionId || botRosterKey(row) !== botRosterKey(base)) {
+    return false
+  }
+
+  if (rowConnectionId !== expectedConnectionId) {
+    return false
+  }
+
+  if (routeConnectionId && routeConnectionId !== expectedConnectionId) {
+    return false
+  }
+
+  const provenTargetProfile = routeTargetProfile || rowTargetProfile
+
+  return Boolean(provenTargetProfile) && provenTargetProfile === expectedTargetProfile
+}
+
+function hydrateRosterBotForOpen(inputBot: RosterRow, roster: readonly RosterRow[]): RosterRow {
+  if (inputBot.canonical_session) {
+    return inputBot
+  }
+
+  const matched = roster.find(row => matchesExactRosterOwnerForOpen(inputBot, row))
+
+  if (!matched) {
+    return inputBot
+  }
+
+  const hydrated: RosterRow & { active_session?: unknown } = {
+    ...inputBot,
+    ...(matched.canonical_session !== undefined ? { canonical_session: matched.canonical_session } : {}),
+    ...(matched.description !== undefined && inputBot.description === undefined
+      ? { description: matched.description }
+      : {}),
+    ...(matched.last_session !== undefined && inputBot.last_session === undefined
+      ? { last_session: matched.last_session }
+      : {})
+  }
+
+  if ('active_session' in matched && (matched as { active_session?: unknown }).active_session !== undefined) {
+    hydrated.active_session = (matched as { active_session?: unknown }).active_session
+  }
+
+  return hydrated
+}
+
 export async function openRosterBot(
   inputBot: RosterRow,
   { intent = 'in-place', label }: OpenRosterBotOptions = {}
 ): Promise<boolean> {
-  const bot = inputBot.canonical_session ? inputBot : hydrateRosterBot(inputBot, $lastRoster.get())
+  const bot = hydrateRosterBotForOpen(inputBot, $lastRoster.get())
   const generation = bumpBotOpenGeneration()
   const correlationId = createBotOpenCorrelationId(generation)
   const startedAt = monotonicNowMs()

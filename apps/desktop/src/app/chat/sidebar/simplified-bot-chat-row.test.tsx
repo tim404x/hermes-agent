@@ -306,4 +306,33 @@ it('omits canonical_session when exact targetProfile or connectionId ownership c
 
   const passedUnscoped = vi.mocked(openRosterBot).mock.calls[0]?.[0]
   expect(passedUnscoped?.canonical_session).toBeUndefined()
+
+  vi.clearAllMocks()
+  $lastRoster.set([
+    {
+      name: 'home',
+      sourceScoped: true,
+      targetProfile: 'home',
+      canonical_session: { id: 'ownerless-root', resolved_id: 'ownerless-tip' }
+    }
+  ])
+
+  cleanup()
+  render(
+    <SimplifiedBotChatRow
+      agent={{
+        id: 'local-home',
+        profile: 'home',
+        label: 'Home',
+        gateway: 'This device',
+        connectionId: 'local',
+        connectionKind: 'local',
+        targetProfile: 'home'
+      }}
+    />
+  )
+  fireEvent.click(screen.getByRole('button', { name: 'Home' }))
+
+  const passedLocal = vi.mocked(openRosterBot).mock.calls[0]?.[0]
+  expect(passedLocal?.canonical_session).toBeUndefined()
 })
