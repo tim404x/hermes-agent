@@ -490,6 +490,23 @@ async function decodeHttpResponseBody(
  * and ALWAYS preserves HTTP status codes on 4xx/5xx responses even when body
  * decompression fails (e.g. a proxy returning HTTP 500 with corrupt gzip).
  */
+function httpStatusErrorWithRetryAfter(
+  statusCode: number | undefined,
+  body: string,
+  statusMessage?: string,
+  retryAfter?: string | string[]
+): Error {
+  const error = httpStatusError(statusCode, body, statusMessage)
+  const rawRetryAfter = Array.isArray(retryAfter) ? retryAfter[0] : retryAfter
+
+  // Rate-limit answers (portal §5 429) say when to come back.
+  if (rawRetryAfter) {
+    ;(error as Error & { retryAfter?: string }).retryAfter = String(rawRetryAfter)
+  }
+
+  return error
+}
+
 function readHttpJsonResponse(
   res: http.IncomingMessage,
   url: string,
@@ -521,7 +538,18 @@ function readHttpJsonResponse(
       resolve(value)
     }
 
-    res.on('error', rejectOnce)
+    res.on('error', (err: Error) => {
+      const status = res.statusCode || 0
+
+      if (status >= 400) {
+        const detail = err instanceof Error ? err.message : String(err)
+        rejectOnce(httpStatusErrorWithRetryAfter(status, detail, res.statusMessage, res.headers['retry-after']))
+
+        return
+      }
+
+      rejectOnce(err)
+    })
 
     res.on('data', (chunk: Buffer | string) => {
       if (settled) {
@@ -542,7 +570,7 @@ function readHttpJsonResponse(
         }
 
         if (status >= 400) {
-          rejectOnce(httpStatusError(status, msg, res.statusMessage))
+          rejectOnce(httpStatusErrorWithRetryAfter(status, msg, res.statusMessage, res.headers['retry-after']))
         } else {
           rejectOnce(new Error(msg))
         }
@@ -561,14 +589,9 @@ function readHttpJsonResponse(
       decodeHttpResponseBody(chunks, res.headers['content-encoding'], { maxDecodedBytes, maxWireBytes })
         .then(text => {
           if ((res.statusCode || 500) >= 400) {
-            const error = httpStatusError(res.statusCode, text, res.statusMessage)
-
-            // Rate-limit answers (portal §5 429) say when to come back.
-            if (res.headers['retry-after']) {
-              ;(error as Error & { retryAfter?: string }).retryAfter = String(res.headers['retry-after'])
-            }
-
-            rejectOnce(error)
+            rejectOnce(
+              httpStatusErrorWithRetryAfter(res.statusCode, text, res.statusMessage, res.headers['retry-after'])
+            )
 
             return
           }
@@ -612,7 +635,7 @@ function readHttpJsonResponse(
 
           if (status >= 400) {
             const detail = err instanceof Error ? err.message : String(err)
-            rejectOnce(httpStatusError(status, detail, res.statusMessage))
+            rejectOnce(httpStatusErrorWithRetryAfter(status, detail, res.statusMessage, res.headers['retry-after']))
 
             return
           }
