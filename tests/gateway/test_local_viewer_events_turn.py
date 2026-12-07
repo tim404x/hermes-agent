@@ -744,6 +744,22 @@ def test_a_keycap_sign_off_split_across_chunks_never_publishes_the_marker():
     assert published == [('message.delta', {'text': None})]
 
 
+def test_a_held_marker_closes_once_without_affecting_the_next_answer():
+    published = []
+    turn = _turn(Platform.LOCAL, published, display_kind=WAKE)
+    _consumer, delta, interim, _want = turn._setup_stream_consumer('cli')
+    delta(None)  # no segment yet
+    delta('NO_REPLY')
+    delta(None)
+    delta(None)  # already closed
+    delta('Build passed.')
+    interim('Build passed.', already_streamed=True)
+    delta(None)  # the real commentary already sealed its segment
+    assert published == [('message.delta', {'text': None}),
+                         ('message.delta', {'text': 'Build passed.'}),
+                         ('message.interim', {'text': 'Build passed.', 'already_streamed': True})]
+
+
 def test_a_number_that_never_became_a_keycap_is_released():
     published = []
     delta_cb = _delta_cb(_turn(Platform.LOCAL, published, display_kind=WAKE))
