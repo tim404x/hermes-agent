@@ -227,7 +227,11 @@ def _receipts_indexed(conn):
     ``_MULTI_SEGMENT_RECEIPTS_SQL``: the store keeps the memoized receipt pass then."""
     row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
                        (LOCAL_LINEAGE_INDEX,)).fetchone()
-    return row is not None and row[0] == LOCAL_LINEAGE_INDEX_SQL.replace('IF NOT EXISTS ', '', 1)
+    return (
+        row is not None
+        and isinstance(row[0], str)
+        and row[0].strip() == LOCAL_LINEAGE_INDEX_SQL.replace('IF NOT EXISTS ', '', 1).strip()
+    )
 
 
 def _cached_local_lineage_index(db, conn):
