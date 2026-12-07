@@ -244,7 +244,7 @@ describe('warm bot switch parallelization, revision guard, parked hidden row saf
     act(() => {
       hook.result.current.cache.updateSessionState(
         RUNTIME_A,
-        state => ({ ...state, messages: [], storedSessionId: STORED_A }),
+        state => ({ ...state, messages: [], owner: OWNER_A, storedSessionId: STORED_A }),
         STORED_A
       )
     })
@@ -332,6 +332,7 @@ describe('warm bot switch parallelization, revision guard, parked hidden row saf
         state => ({
           ...state,
           messages: toChatMessages(HISTORY_A),
+          owner: OWNER_A,
           storedSessionId: STORED_A,
           transcriptProvenance: provenance
         }),
@@ -479,6 +480,7 @@ describe('warm bot switch parallelization, revision guard, parked hidden row saf
         state => ({
           ...state,
           messages: toChatMessages(HISTORY_A),
+          owner: OWNER_A,
           storedSessionId: STORED_A,
           transcriptProvenance: provenance
         }),
@@ -1496,6 +1498,7 @@ describe('warm bot switch parallelization, revision guard, parked hidden row saf
         state => ({
           ...state,
           messages: toChatMessages(HISTORY_A_WITH_NEW_TURN),
+          owner: OWNER_A,
           storedSessionId: STORED_A,
           transcriptProvenance: provenance
         }),
