@@ -1036,7 +1036,7 @@ def _page_opener(store, sid: str, page: list, read, *, next_cursor: Optional[Tra
                                 include_lineage=read.include_lineage)
     else:
         return None
-    rows = [row.as_wire_row() for row in store.messages.read_transcript(sid, before)]
+    rows = [row.as_wire_row() for row in store.messages.read_transcript_page(sid, before).rows]
     return next((row for row in reversed(rows) if row.get("role") == "user"), None)
 
 

@@ -523,9 +523,18 @@ class SQLiteMessageRepository:
     # ── reads ──
 
     def read_transcript(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> tuple[TranscriptRow, ...]:
-        return self.read_transcript_page(session_id, request).rows
+        return self._read_transcript_page(session_id, request, with_pagination=False).rows
 
     def read_transcript_page(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> TranscriptPage:
+        return self._read_transcript_page(session_id, request, with_pagination=True)
+
+    def _read_transcript_page(
+        self,
+        session_id: SessionId,
+        request: TranscriptRead,
+        *,
+        with_pagination: bool,
+    ) -> TranscriptPage:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             rows, has_more, next_cursor = get_messages_page(
@@ -540,6 +549,7 @@ class SQLiteMessageRepository:
                 include_ancestors=request.include_lineage,
                 tool_preview_chars=request.tool_preview_chars,
                 extra_whole_tool_names=request.extra_whole_tool_names,
+                with_pagination=with_pagination,
             )
         return TranscriptPage(
             rows=tuple(_transcript_row(row) for row in rows),
