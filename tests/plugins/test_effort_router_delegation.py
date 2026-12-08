@@ -128,17 +128,16 @@ RUN_READ_ONLY = ["Run `git log -5 --oneline` in /tmp/run-1119/checkout", "Run `d
 # Commands that change state, chain, or read secrets are not.
 RUN_NOT_READ_ONLY = ["Run `git push origin main`", "Run `ls /tmp/x; rm -rf /tmp/x`", "Run `cat secrets.yaml`",
                      "Run `find /tmp/run-1119 -delete`", "Run `sed -i s/a/b/ /tmp/run-1119/a.txt`"]
-# Deep work runs at xhigh whoever asked less: reviews, audits, QA, fact-checks, plans, debugging, synthesis.
-DEEP = [
+# Routine deep work floors at high (keeping explicit high, preserving explicit xhigh); critical architecture,
+# security, money, wire transfer, loss/model direction, final verdict, P0, or post-mortem deep work floors at xhigh.
+ROUTINE_DEEP = [
     ("Write an independent adversarial review of the Series A deck outline", "review"),
-    ("Audit the money figures in /tmp/run-1119/plan.md", "review"),
     ("Verify the round-1 fixes actually hold and find new problems", "review"),
     ("E2E functional QA of the desktop flows on the candidate build", "review"),
     ("Re-score these sales leads from the latest evidence", "review"),
     ("Evaluate whether the cache layer is safe under concurrent writers", "review"),
     ("Plan the migration of the sessions table to the new store", "planning"),
     ("Draft a rollout plan for the phone line", "planning"),
-    ("Design the architecture for the payout watcher", "planning"),
     ("Debug the flaky launch-wave test", "debugging"),
     ("Find the root cause of the 429s on wide launches", "debugging"),
     ("Investigate why the nightly update fails on the Mac", "debugging"),
@@ -146,6 +145,16 @@ DEEP = [
     ("Research and write a cited comparison of LiveKit and Pipecat", "synthesis"),
     ("Recommend which GPU cloud to use for the VLA runs", "synthesis"),
     ("Revisar o contrato e apontar os riscos", "review"),
+]
+CRITICAL_DEEP = [
+    ("Audit the money figures in /tmp/run-1119/plan.md", "review"),
+    ("Design the architecture for the payout watcher", "planning"),
+    ("Security review of the webhook HMAC verifier", "review"),
+    ("Investigate the P0 gateway crash root cause", "debugging"),
+    ("Write a post-mortem for the billing outage", "debugging"),
+    ("Evaluate the loss direction for the 3D hand head", "review"),
+    ("Deliver the final verdict on the model direction", "synthesis"),
+    ("Audit the wire-transfer approval flow", "review"),
 ]
 # Not deep: a plain read of a review, a word used as a description, or a topic named late in a long brief.
 NOT_DEEP = [
@@ -263,12 +272,24 @@ def test_every_level_gets_the_effort_param_the_guidance_and_the_heuristic(home, 
     assert out["effort_mix"] == {"medium": 1, "high": 1, "low": 1}
 
 
-@pytest.mark.parametrize("goal,kind", DEEP)
-def test_reviews_plans_debugging_and_synthesis_run_at_xhigh_whoever_asked_less(home, goal, kind):
+@pytest.mark.parametrize("goal,kind", ROUTINE_DEEP)
+def test_routine_reviews_plans_debugging_and_synthesis_floor_at_high_and_preserve_xhigh(home, goal, kind):
     home({"backend": "effort-router", "reasoning_effort": "high"})
-    assert _routes([{"goal": goal}]) == [("xhigh", f"effort xhigh (deep: default high, {kind})")]
+    assert _routes([{"goal": goal}]) == [("high", "effort high (default)")]
+    assert _routes([{"goal": goal, "effort": "high"}]) == [("high", "effort high")]
+    assert _routes([{"goal": goal, "effort": "xhigh"}]) == [("xhigh", "effort xhigh")]
+    for asked in ("low", "medium"):
+        assert _routes([{"goal": goal, "effort": asked}]) == [
+            ("high", f"effort high (review/deep: asked {asked}, {kind})")]
+
+
+@pytest.mark.parametrize("goal,kind", CRITICAL_DEEP)
+def test_critical_deep_work_runs_at_xhigh_whoever_asked_less(home, goal, kind):
+    home({"backend": "effort-router", "reasoning_effort": "high"})
+    assert _routes([{"goal": goal}]) == [("xhigh", f"effort xhigh (critical: default high, {kind})")]
     for asked in ("low", "medium", "high"):
-        assert _routes([{"goal": goal, "effort": asked}]) == [("xhigh", f"effort xhigh (deep: asked {asked}, {kind})")]
+        assert _routes([{"goal": goal, "effort": asked}]) == [
+            ("xhigh", f"effort xhigh (critical: asked {asked}, {kind})")]
 
 
 @pytest.mark.parametrize("goal", NOT_DEEP)
@@ -332,21 +353,26 @@ def test_an_option_routes_its_own_model_with_the_same_effort_tiers(home):
     config, provider = _load_config(), get_active_provider(_load_config())
     review = "Write an independent adversarial review of the Series A deck outline"
     route = provider.route_task({"goal": review, "option": "astra", "inherited_effort": "high"}, config)
-    assert (route["provider"], route["model"], route["reasoning_effort"]) == ("openai-api", "gpt-6.2-astra", "xhigh")
+    assert (route["provider"], route["model"], route["reasoning_effort"]) == ("openai-api", "gpt-6.2-astra", "high")
     assert "request_overrides" not in route and "base_url" not in route  # the default model's knobs stay behind
-    assert route["label"] == "astra · effort xhigh (deep: default high, review)"
+    assert route["label"] == "astra · effort high (default)"
+    # Critical architecture/security/money reviews still floor at xhigh.
+    crit = provider.route_task({"goal": "Security review of the webhook auth", "option": "astra",
+                                "inherited_effort": "high"}, config)
+    assert (crit["provider"], crit["model"], crit["reasoning_effort"]) == ("openai-api", "gpt-6.2-astra", "xhigh")
+    assert crit["label"] == "astra · effort xhigh (critical: default high, review)"
     # The option's own default level stands for neutral work, under the same tiers.
     neutral = provider.route_task({"goal": "Think through the onboarding options", "option": "gemini"}, config)
     assert (neutral["model"], neutral["reasoning_effort"], neutral["fallback_providers"]) == (
         "google/gemini-4-neon", "medium", [])
     # No option: the default route, untouched.
     plain = provider.route_task({"goal": review}, config)
-    assert (plain["provider"], plain["model"], plain["reasoning_effort"]) == ("anthropic", "claude-opus-5-5", "xhigh")
+    assert (plain["provider"], plain["model"], plain["reasoning_effort"]) == ("anthropic", "claude-opus-5-5", "high")
 
 
 def test_an_adversarial_review_fans_one_brief_out_to_three_models_through_delegate_task(home, recorded):
     """The multi-model recipe end to end through core: one brief, three options, each child built on its own
-    model and endpoint with no fallback, every reviewer at xhigh, and each result names the model it ran on."""
+    model and endpoint with no fallback, routine reviewers floored at high, and each result names its model."""
     home({"backend": "effort-router", "reasoning_effort": "high",
           "backends": {"effort-router": {"options": OPTIONS[:2]}}})
     from agent.subagents.spawn import delegate_task
@@ -357,11 +383,11 @@ def test_an_adversarial_review_fans_one_brief_out_to_three_models_through_delega
     assert [r["status"] for r in out["results"]] == ["completed"] * 3
     # The plain task inherits the parent's model (no pin); the options pin theirs.
     assert [(b["model"], b["override_base_url"], b["override_reasoning_effort"]) for b in recorded] == [
-        (None, None, "xhigh"), ("gpt-6.2-astra", "https://api.openai.com/v1", "xhigh"),
-        ("google/gemini-4-neon", "https://vertex.example/v1", "xhigh")]
+        (None, None, "high"), ("gpt-6.2-astra", "https://api.openai.com/v1", "high"),
+        ("google/gemini-4-neon", "https://vertex.example/v1", "high")]
     assert [b["routing_cfg"].get("fallback_providers") for b in recorded[1:]] == [[], []]
     assert [r["route"]["label"] for r in out["results"]] == [
-        "effort xhigh (deep: default high, review)", "gpt · effort xhigh (deep: default high, review)",
-        "gemini · effort xhigh (deep: default medium, review)"]  # its own medium default, raised like any other
+        "effort high (default)", "gpt · effort high (default)",
+        "gemini · effort high (review/deep: default medium, review)"]  # its own medium default, raised to high
     assert [r["route"]["model"] for r in out["results"]][1:] == ["gpt-6.2-astra", "google/gemini-4-neon"]
-    assert out["effort_mix"] == {"xhigh": 3}
+    assert out["effort_mix"] == {"high": 3}
