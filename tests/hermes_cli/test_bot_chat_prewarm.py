@@ -18,7 +18,7 @@ def _turns(segment, count):
         {"role": "user", "content": f"ask {segment}.{n}"}, {"role": "assistant", "content": f"reply {segment}.{n}"})]
 
 
-def _bot_chat(home, prefix, *, segments, turns):
+def _bot_chat(home, prefix, *, segments, turns, title="Bot Chat"):
     """A Bot Chat as it lives on Tim's install: a compression lineage (the page projection only serves those)."""
     from persistence.sqlite._holder import StoreHolder
     from persistence.sqlite.conversation._store.compression import publish_compression_child
@@ -47,7 +47,7 @@ def _bot_chat(home, prefix, *, segments, turns):
         db.close()
     tip = f"{prefix}{segments - 1}"
     with open_persistence(profile_scope(home=home)) as store:
-        store.sessions.set_title(tip, "Bot Chat")
+        store.sessions.set_title(tip, title)
     return tip
 
 
@@ -88,6 +88,63 @@ def test_prewarm_builds_each_bot_chat_page_and_the_switch_reuses_it(tmp_path, mo
     assert neo_page["messages"][-1]["content"] == "reply 2.39"
     assert apex_page["messages"][-1]["content"] == "reply 1.9"
     assert len(built) == 2  # both pages came from the projections the prewarm built
+
+
+def test_cold_rest_latest_page_uses_tail_fast_path_while_prewarmed_bot_chat_reuses_projection(tmp_path, monkeypatch):
+    from hermes_cli.web_routers.sessions import manage_router, prewarm_bot_chat_page
+    from persistence.sqlite.conversation._store import lineage_page, transcript_paging
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    default_home = tmp_path / ".hermes"
+    default_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HERMES_HOME", str(default_home))
+
+    neo = _bot_chat(default_home, "neo", segments=3, turns=40)
+    cold = _bot_chat(default_home, "cold", segments=4, turns=60, title="Long Cold Chat")
+
+    built = []
+    publish = lineage_page._publish
+    monkeypatch.setattr(lineage_page, "_publish", lambda key, projection: built.append(key) or publish(key, projection))
+
+    tail_calls = []
+    real_tail = transcript_paging.read_lineage_tail_page
+
+    def spy_tail(holder, session_ids, **kwargs):
+        tail_calls.append(tuple(session_ids))
+        return real_tail(holder, session_ids, **kwargs)
+
+    monkeypatch.setattr(transcript_paging, "read_lineage_tail_page", spy_tail)
+
+    app = FastAPI()
+    app.include_router(manage_router)
+
+    # Cold non-Bot-Chat latest page (odd limit -> starts on an assistant row so _page_opener also runs)
+    # stays on the cold suffix fast path without building the whole-lineage projection.
+    with TestClient(app) as client:
+        cold_resp = client.get(f"/api/sessions/{cold}/messages?limit=15&order=latest&include_compacted=true")
+        assert cold_resp.status_code == 200
+        cold_page = cold_resp.json()
+    assert len(cold_page["messages"]) == 15
+    assert cold_page["messages"][0]["role"] == "assistant"
+    assert cold_page["messages"][-1]["content"] == "reply 3.59"
+    assert cold_page["pagination"]["has_more"] is True
+    assert built == []
+    assert len([ids for ids in tail_calls if ids[-1] == cold]) >= 2  # main page + _page_opener lookback
+
+    # Prewarm populates the Bot Chat projection, and the subsequent REST switch reuses it without tail probing.
+    tail_calls.clear()
+    assert prewarm_bot_chat_page("default") is True
+    assert len(built) == 1
+    assert tail_calls == []
+
+    with TestClient(app) as client:
+        neo_resp = client.get(f"/api/sessions/{neo}/messages?limit=120&order=latest&include_compacted=true")
+        assert neo_resp.status_code == 200
+        neo_page = neo_resp.json()
+    assert len(neo_page["messages"]) == 120
+    assert neo_page["messages"][-1]["content"] == "reply 2.39"
+    assert len(built) == 1
+    assert tail_calls == []
 
 
 @pytest.mark.asyncio
