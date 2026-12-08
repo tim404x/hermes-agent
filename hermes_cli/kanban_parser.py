@@ -340,11 +340,10 @@ _SPECS = [
     _cmd("schedule", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),
-        _arg("--until", metavar="ISO8601",
-             help="Wake deadline (ISO8601, e.g. 2026-10-14T09:30+03:00); the dispatcher "
+        _arg("--until", metavar="ISO8601|epoch",
+             help="Wake deadline (ISO8601, e.g. 2026-10-14T09:30+03:00, or epoch second); the dispatcher "
                   "auto-promotes the task when it passes. No offset = the configured Hermes timezone."),
         _bulk_ids("schedule"),
-        _arg("--until", metavar="ISO|epoch", help="Resume at this ISO8601 time (with Z or offset) or epoch second"),
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),

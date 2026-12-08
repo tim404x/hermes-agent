@@ -1097,7 +1097,7 @@ _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]]
     "platforms.changed": (2.0, _platforms_sig, dict),
     "projects.changed": (2.0, _projects_sig, dict, _projects_changed_payload),
     "pairing.changed": (2.0, _pairing_sig, dict),
-    "skills.changed": (8.0, _skills_sig, dict, _skills_changed_payload),
+    "skills.changed": (5.0, _skills_sig, dict, _skills_changed_payload),
     # 1s so a queued DM envelope reaches the Desktop's push-triggered drain fast.
     "bot_relay.outbox.pending": (1.0, _bot_relay_outbox_sig, dict),
     # An open room view re-reads its log delta + status on this; its slow poll is only the backstop.
@@ -1126,7 +1126,7 @@ def _sessions_changed_floor(before, after) -> float:
     or a fallback signature, which is structural; tuples also accepted)."""
     if isinstance(before, dict) and isinstance(after, dict):
         if before.keys() != after.keys():
-            return _CHANGE_BROADCAST_FLOOR_S["sessions.changed"]
+            return _CHANGE_BROADCAST_FLOOR_S.get("sessions.changed", 0.0)
         b_sigs = tuple(before[k].sig for k in sorted(before))
         a_sigs = tuple(after[k].sig for k in sorted(after))
     else:
@@ -1136,7 +1136,7 @@ def _sessions_changed_floor(before, after) -> float:
         return tuple(store[index] if isinstance(store, tuple) and len(store) == 4 else store
                      for store in signature)
     if len(b_sigs) != len(a_sigs) or part(b_sigs, 1) != part(a_sigs, 1):
-        return _CHANGE_BROADCAST_FLOOR_S["sessions.changed"]
+        return _CHANGE_BROADCAST_FLOOR_S.get("sessions.changed", 0.0)
     if part(b_sigs, 2) != part(a_sigs, 2):
         return _SESSIONS_COUNTERS_FLOOR_S
     return _SESSIONS_RUNNING_COUNTERS_FLOOR_S
