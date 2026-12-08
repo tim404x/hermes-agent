@@ -626,6 +626,18 @@ def _release_flight(key: tuple, flight: Optional[threading.Event]) -> None:
     flight.set()
 
 
+def can_probe_cold_display_tail(holder: StoreHolder, session_ids: list[str]) -> bool:
+    """Leave a warm/in-flight projection to its verifier and a legacy store to its full reader."""
+    store = _store_identity(holder)
+    if store is None:
+        return False
+    key = (store, tuple(session_ids))
+    with _lock:
+        if key in _projections or key in _inflight:
+            return False
+    return holder._read_retrying_ioerr(lambda conn: _stampable(holder, conn))
+
+
 def lineage_display_page_with_cursor(
     holder: StoreHolder,
     sql: str,
