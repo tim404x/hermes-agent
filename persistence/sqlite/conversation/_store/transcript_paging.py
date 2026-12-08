@@ -84,7 +84,18 @@ def _read_lineage_page(
     has_more = False
     next_cursor: Optional[TranscriptCursor] = None
     preview_applied = False
-    if display and limit is not None:
+    tail_page = None
+    if latest and limit is not None:
+        from persistence.sqlite.conversation._store.lineage_page import can_probe_cold_display_tail
+        # Cursor-page clients can consume a proven suffix directly. Ordinary display reads
+        # keep the existing shared projection, including its bounded single-flight rebuild.
+        if not display or (with_pagination and can_probe_cold_display_tail(holder, session_ids)):
+            # On a cold open, do not build the whole projection if the suffix proves the page.
+            tail_page = read_lineage_tail_page(
+                holder, session_ids, display=display, active_clause=active_clause,
+                limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
+            )
+    if tail_page is None and display and limit is not None:
         # A page of a long lineage: the kept projection, fetching preview columns directly in one shot.
         from persistence.sqlite.conversation._store.lineage_page import lineage_display_page_with_cursor
         cached = lineage_display_page_with_cursor(
@@ -103,10 +114,6 @@ def _read_lineage_page(
                     lineage_root=SessionId(session_ids[0]),
                 )
     if selected is None:
-        tail_page = read_lineage_tail_page(
-            holder, session_ids, display=display, active_clause=active_clause,
-            limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
-        )
         if tail_page is not None:
             selected, first_ids, sort_positions = tail_page
             has_more = True
