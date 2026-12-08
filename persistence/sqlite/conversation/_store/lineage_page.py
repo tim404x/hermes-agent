@@ -30,7 +30,9 @@ Process-wide on purpose: the REST transcript routes open a fresh read-only handl
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
+import logging
 import os
 import threading
 from array import array
@@ -41,6 +43,7 @@ from typing import Any, NamedTuple, Optional
 
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store import messages as _messages
+from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE
 from persistence.sqlite.conversation._store.identity import _uid_list
 from persistence.sqlite.conversation._store.list_revision import _internal_core, visible_list_revision
 from persistence.sqlite.conversation._store.tool_preview import (
@@ -58,6 +61,9 @@ _MAX_VERIFY_ROWS = 4000
 # Process-wide bound on concurrent full lineage rebuilds (prevents GIL storms across tabs/bots).
 _MAX_CONCURRENT_REBUILDS = 2
 _REBUILD_WAIT_TIMEOUT_S = 20.0
+_MAX_BG_WARM_QUEUE = 16
+_MAX_COLD_TAIL_HITS = 256
+_log = logging.getLogger(__name__)
 
 # Every messages column the display projection reads (except ``id``, which is always hashed first):
 # _dedupe_display_generations (_display_dedupe_key, _stable_tool_key, _is_model_only_row,
@@ -96,12 +102,20 @@ class _Projection(NamedTuple):
     first_ids: array              # durable first row id per shown row, aligned with order
     sort_positions: array         # lineage sort position per shown row, aligned with order
     visible_rev: Optional[tuple[int, int]] = None  # visible_list_revision when every lineage segment is non-internal
+    pinned: bool = False          # Bot Chat projections stay protected from routine LRU eviction
 
 
 # (store file identity, lineage ids) -> _Projection
 _projections: OrderedDict[tuple, _Projection] = OrderedDict()
 # (store file identity, lineage ids) -> Event set when the active full-rebuild flight finishes
 _inflight: dict[tuple, threading.Event] = {}
+# Flights owned by opportunistic background warms (must not force cold tail readers to block)
+_bg_flights: set[threading.Event] = set()
+# Keys currently queued/running in the bounded background warm executor
+_bg_warm_pending: set[tuple] = set()
+_bg_warm_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+# Recently observed cold-tail or evicted lineage keys: a repeat top-page open triggers background warm
+_cold_tail_hits: OrderedDict[tuple, None] = OrderedDict()
 _lock = threading.RLock()
 _rebuild_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_REBUILDS)
 
@@ -124,6 +138,7 @@ class _RebuildInput(NamedTuple):
     rows: list[Any]
     visible_rev: Optional[tuple[int, int]] = None
     publishable: bool = True
+    pinned: bool = False
 
 
 class _WaitFlight(NamedTuple):
@@ -180,6 +195,21 @@ def _lineage_visible_rev(conn, ids: tuple[str, ...]) -> Optional[tuple[int, int]
         ids,
     ).fetchone()[0]
     return rev if present == len(ids) else None
+
+
+def _is_bot_chat_lineage_conn(holder: StoreHolder, conn, ids: tuple[str, ...]) -> bool:
+    """True when any segment in *ids* holds the canonical Bot Chat title."""
+    if not ids or "title" not in cached_table_columns(conn, "sessions", holder=holder):
+        return False
+    row = conn.execute(
+        f"SELECT 1 FROM sessions WHERE id IN ({_marks(ids)}) AND title = ? LIMIT 1",
+        (*ids, CANONICAL_BOT_CHAT_TITLE),
+    ).fetchone()
+    return row is not None
+
+
+def _is_bot_chat_lineage(holder: StoreHolder, ids: tuple[str, ...]) -> bool:
+    return bool(holder._read_retrying_ioerr(lambda conn: _is_bot_chat_lineage_conn(holder, conn, ids)))
 
 
 def _marks(values) -> str:
@@ -427,7 +457,7 @@ def _extended(holder: StoreHolder, conn, kept: _Projection, stamp: tuple, ids: t
             return None
         return _Projection(
             stamp, kept.order, kept.timestamps, kept.uids, kept.tip, revisions, kept.digest_cols, kept.digest,
-            kept.first_ids, kept.sort_positions,
+            kept.first_ids, kept.sort_positions, pinned=kept.pinned,
         )
     if not _appended_within_limit(conn, old, stamp, ids):
         return None
@@ -477,15 +507,69 @@ def _extended(holder: StoreHolder, conn, kept: _Projection, stamp: tuple, ids: t
     sort_arr.extend(new_sort_positions.get(row["id"], row["id"]) for row in added)
     return _Projection(
         stamp, order, timestamps, uids, kept.tip, revisions, kept.digest_cols, digest, first_arr, sort_arr,
+        pinned=kept.pinned,
     )
 
 
+def _remember_cold_hit_locked(key: tuple) -> None:
+    _cold_tail_hits[key] = None
+    _cold_tail_hits.move_to_end(key)
+    while len(_cold_tail_hits) > _MAX_COLD_TAIL_HITS:
+        _cold_tail_hits.popitem(last=False)
+
+
+def _is_ancestor_lineage(older: tuple[str, ...], newer: tuple[str, ...]) -> bool:
+    """True when *newer* is a strict forward rotation of *older* (including 100-segment sliding windows)."""
+    if not older or len(newer) < 2 or older == newer:
+        return False
+    old_tip = older[-1]
+    try:
+        idx = newer.index(old_tip, 0, len(newer) - 1)
+    except ValueError:
+        return False
+    overlap = idx + 1
+    return overlap <= len(older) and older[len(older) - overlap:] == newer[:overlap]
+
+
+def _has_warm_prefix_locked(store: tuple, ids: tuple[str, ...]) -> bool:
+    """True when an earlier rotation of *ids* (same store) is currently cached."""
+    if len(ids) <= 1:
+        return False
+    for old_store, old_ids in _projections:
+        if old_store == store and _is_ancestor_lineage(old_ids, ids):
+            return True
+    return False
+
+
 def _publish(key: tuple, projection: _Projection) -> None:
+    store, ids = key
     with _lock:
+        # Fence stale out-of-order publishes: never re-insert an older rotation once a newer one is cached.
+        if any(
+            existing_key != key and existing_key[0] == store and _is_ancestor_lineage(ids, existing_key[1])
+            for existing_key in _projections
+        ):
+            return
+        # Drop any superseded earlier rotation of this lineage so rotations never leak LRU/pinned slots.
+        if len(ids) > 1:
+            superseded = [
+                old_key for old_key in _projections
+                if old_key != key
+                and old_key[0] == store
+                and _is_ancestor_lineage(old_key[1], ids)
+            ]
+            for old_key in superseded:
+                _projections.pop(old_key, None)
+        _cold_tail_hits.pop(key, None)
         _projections[key] = projection
         _projections.move_to_end(key)
         while len(_projections) > _MAX_LINEAGES:
-            _projections.popitem(last=False)
+            # Prefer evicting the oldest non-pinned entry so Bot Chat projections survive transient opens.
+            evict_key = next((k for k, v in _projections.items() if not v.pinned), None)
+            if evict_key is None:
+                evict_key = next(iter(_projections))
+            _projections.pop(evict_key, None)
+            _remember_cold_hit_locked(evict_key)
 
 
 def _publish_for_flight(key: tuple, projection: _Projection, flight: threading.Event) -> bool:
@@ -495,6 +579,7 @@ def _publish_for_flight(key: tuple, projection: _Projection, flight: threading.E
             return False
         _publish(key, projection)
         del _inflight[key]
+        _bg_flights.discard(flight)
         return True
 
 
@@ -573,6 +658,10 @@ def _try_fast_page(
             kept = grown = kept._replace(visible_rev=refreshed_vis)
     if kept is None:
         return initial_kept, None, None, False, None
+    # Refresh Bot Chat pin state whenever the fast visible_rev path was bypassed (rename/archive/grow/no triggers).
+    refreshed_pinned = _is_bot_chat_lineage_conn(holder, conn, ids)
+    if refreshed_pinned != kept.pinned:
+        kept = grown = kept._replace(pinned=refreshed_pinned)
     sel, has_more, oldest_meta = _slice_indices(
         kept.order, kept.first_ids, kept.sort_positions,
         limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
@@ -589,7 +678,11 @@ def _try_fast_page(
 
 
 def _ensure_flight(
-    key: tuple, initial_kept: Optional[_Projection], own_flight: Optional[threading.Event]
+    key: tuple,
+    initial_kept: Optional[_Projection],
+    own_flight: Optional[threading.Event],
+    *,
+    background: bool = False,
 ) -> tuple[Optional[threading.Event], Any]:
     """Keep *own_flight* if still registered, else claim a new flight or return a retry/wait action."""
     with _lock:
@@ -603,16 +696,21 @@ def _ensure_flight(
             return None, _WaitFlight(existing)
         flight = threading.Event()
         _inflight[key] = flight
+        if background:
+            _bg_flights.add(flight)
         return flight, None
 
 
-def _takeover_flight(key: tuple, timed_out: threading.Event) -> Optional[threading.Event]:
+def _takeover_flight(key: tuple, timed_out: threading.Event, *, background: bool = False) -> Optional[threading.Event]:
     """Replace *timed_out* with a new flight owned by this thread and wake displaced waiters."""
     with _lock:
         if _inflight.get(key) is not timed_out:
             return None
+        _bg_flights.discard(timed_out)
         replacement = threading.Event()
         _inflight[key] = replacement
+        if background:
+            _bg_flights.add(replacement)
     timed_out.set()
     return replacement
 
@@ -623,19 +721,120 @@ def _release_flight(key: tuple, flight: Optional[threading.Event]) -> None:
     with _lock:
         if _inflight.get(key) is flight:
             del _inflight[key]
+        _bg_flights.discard(flight)
     flight.set()
 
 
 def can_probe_cold_display_tail(holder: StoreHolder, session_ids: list[str]) -> bool:
-    """Leave a warm/in-flight projection to its verifier and a legacy store to its full reader."""
+    """Leave a warm or foreground-rebuilding projection to its verifier and a legacy store to its full reader.
+
+    An opportunistic background warm flight never forces live tail reads (including ``_page_opener`` within
+    the same HTTP request) to wait on ``_rebuild_slots``.
+    """
     store = _store_identity(holder)
     if store is None:
         return False
     key = (store, tuple(session_ids))
     with _lock:
-        if key in _projections or key in _inflight:
+        if key in _projections:
+            return False
+        flight = _inflight.get(key)
+        if flight is not None and flight not in _bg_flights:
             return False
     return holder._read_retrying_ioerr(lambda conn: _stampable(holder, conn))
+
+
+def _run_background_warm(
+    key: tuple,
+    db_path: Any,
+    sql: str,
+    session_ids: tuple[str, ...],
+    *,
+    require_bot_chat: bool,
+) -> None:
+    """Classify (when needed) and build/publish *key*'s display projection off the request thread."""
+    try:
+        with _lock:
+            if key in _projections or key in _inflight:
+                return
+        try:
+            stat = os.stat(db_path)
+        except OSError:
+            return
+        if (str(db_path), stat.st_dev, stat.st_ino) != key[0]:
+            return
+        with StoreHolder(db_path, read_only=True) as bg_holder:
+            if require_bot_chat and not _is_bot_chat_lineage(bg_holder, session_ids):
+                return
+            lineage_display_page_with_cursor(
+                bg_holder,
+                sql,
+                list(session_ids),
+                limit=1,
+                offset=0,
+                latest=True,
+                _background=True,
+            )
+    except Exception:  # health: allow BLE001 -- background warm is opportunistic; request already succeeded
+        _log.debug("background lineage projection warm failed for %s", session_ids[-1], exc_info=True)
+    finally:
+        with _lock:
+            _bg_warm_pending.discard(key)
+
+
+def schedule_background_lineage_warm(
+    holder: StoreHolder,
+    sql: str,
+    session_ids: list[str],
+    *,
+    is_top_page: bool = True,
+) -> bool:
+    """Schedule a bounded background single-flight projection warm after a cold display-tail hit.
+
+    Performs zero SQLite I/O on the request thread: Bot Chat classification runs on the bounded worker
+    with its own read-only holder. Rotations of already-warm lineages and repeat top-page opens warm
+    unconditionally; first-time cold opens warm only if the worker confirms the lineage is a Bot Chat.
+    """
+    global _bg_warm_executor
+    store = _store_identity(holder)
+    db_path = getattr(holder, "db_path", None)
+    if store is None or db_path is None or len(session_ids) <= 1:
+        return False
+    ids = tuple(session_ids)
+    key = (store, ids)
+    with _lock:
+        if key in _projections or key in _inflight or key in _bg_warm_pending:
+            return False
+        if len(_bg_warm_pending) >= _MAX_BG_WARM_QUEUE:
+            return False
+        rotated_from_warm = _has_warm_prefix_locked(store, ids)
+        seen_before = key in _cold_tail_hits
+        force_warm = rotated_from_warm or (is_top_page and seen_before)
+        if not force_warm:
+            if not is_top_page and seen_before:
+                # An earlier top-page open in the same request already queued the Bot Chat classification.
+                return False
+            if is_top_page:
+                _remember_cold_hit_locked(key)
+        if _bg_warm_executor is None:
+            _bg_warm_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_MAX_CONCURRENT_REBUILDS,
+                thread_name_prefix="lineage-warm",
+            )
+        _bg_warm_pending.add(key)
+        try:
+            _bg_warm_executor.submit(
+                _run_background_warm,
+                key,
+                db_path,
+                sql,
+                ids,
+                require_bot_chat=not force_warm,
+            )
+        except RuntimeError:
+            _bg_warm_pending.discard(key)
+            return False
+        return True
 
 
 def lineage_display_page_with_cursor(
@@ -649,6 +848,7 @@ def lineage_display_page_with_cursor(
     before_cursor: Optional[Any] = None,
     tool_preview_chars: Optional[int] = None,
     extra_whole_tool_names: frozenset[str] = frozenset(),
+    _background: bool = False,
 ) -> Optional[tuple[list[Any], bool, Optional[tuple[int, int]]]]:
     """One page of the lineage's deduped display rows with ``(rows, has_more, oldest_meta)``
     where *oldest_meta* is ``(sort_position, durable_first_id)`` of ``rows[0]`` (or None when empty).
@@ -718,7 +918,7 @@ def lineage_display_page_with_cursor(
                 )
             if began:
                 # Register our flight BEFORE waiting for a rebuild slot so same-key callers queue on us.
-                own_flight, wait_action = _ensure_flight(key, initial_kept, own_flight)
+                own_flight, wait_action = _ensure_flight(key, initial_kept, own_flight, background=_background)
                 if own_flight is None:
                     return wait_action
                 if not has_slot:
@@ -732,8 +932,9 @@ def lineage_display_page_with_cursor(
             digest_cols = _digest_columns(holder, conn)
             digest = _tip_digest(conn, ids[-1], stamp[_TOP], digest_cols)
             vis_rev = _lineage_visible_rev(conn, ids) if publishable else None
+            pinned = _is_bot_chat_lineage_conn(holder, conn, ids) if publishable else False
             rows = _messages._with_removed_identities(holder, conn.execute(sql, ids).fetchall(), list(ids), conn)
-            return _RebuildInput(initial_kept, stamp, revisions, digest_cols, digest, rows, vis_rev, publishable)
+            return _RebuildInput(initial_kept, stamp, revisions, digest_cols, digest, rows, vis_rev, publishable, pinned)
         finally:
             if began and conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -760,7 +961,7 @@ def lineage_display_page_with_cursor(
                     projection = _Projection(
                         result.stamp, order, *_identities(result.rows),
                         ids[-1], result.revisions, result.digest_cols, result.digest,
-                        first_arr, sort_arr, result.visible_rev,
+                        first_arr, sort_arr, result.visible_rev, result.pinned,
                     )
                     if own_flight is not None:
                         _publish_for_flight(key, projection, own_flight)
@@ -788,7 +989,7 @@ def lineage_display_page_with_cursor(
                     has_slot = False
                     _rebuild_slots.release()
                 if not result.event.wait(_REBUILD_WAIT_TIMEOUT_S):
-                    own_flight = _takeover_flight(key, result.event)
+                    own_flight = _takeover_flight(key, result.event, background=_background)
             elif result is _NEED_SLOT:
                 has_slot = _rebuild_slots.acquire()
     finally:
