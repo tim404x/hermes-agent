@@ -4,9 +4,11 @@ Same route as ``default`` (the ``delegation`` section), plus a per-task ``effort
 ``delegation.backends.effort-router.options`` lists models, a per-task ``option`` (another model for that
 subagent). The parent picks the effort per task. Strict tiers keep a cheap level away from work that matters:
 
-- **Deep floor (xhigh).** A goal that is a review, audit, red-team, QA or fact-check, a plan or design, a debugging
-  or root-cause hunt, or a synthesis/comparison/recommendation runs at ``xhigh`` (en/pt/fr/es), whoever asked
-  less. A goal that is one plain read (``Read the review notes in /tmp/x``) is not deep work.
+- **Deep floor (high / critical xhigh).** A goal that is a review, audit, red-team, QA or fact-check, a plan or
+  design, a debugging or root-cause hunt, or a synthesis/comparison/recommendation never runs below ``high``
+  (en/pt/fr/es); it floors to ``xhigh`` only when the goal names critical architecture, security, money, wire
+  transfer, loss/model direction, final verdict, P0, or post-mortem work (or when the parent explicitly asks for
+  ``xhigh``). A goal that is one plain read (``Read the review notes in /tmp/x``) is not deep work.
 - **Floor (high).** Work whose goal or context touches money, legal, sends, access grants or permission changes,
   code changes, destructive operations or research synthesis, or names any write/action verb (en/pt/fr/es), never
   runs below ``high``, hyphenated compounds included (``wire-transfer``, ``re-send``); so does a goal that hands
@@ -319,11 +321,21 @@ def _cheapest(goal: str) -> str:
     return "low" if is_deterministic(goal) else "medium" if is_mechanical(goal) else FLOOR
 
 
+_CRITICAL_XHIGH = _words(
+    r"architecture", r"security", r"final verdict", r"p0", r"post ?mortem\w*",
+    r"loss direction", r"model direction", r"wire transfer", r"money",
+)
+
+
 def _floor(goal: str, context: str) -> tuple[Optional[str], Optional[str]]:
-    """``(level, why)`` the task may not run below: xhigh for deep work, high for sensitive or write work."""
+    """``(level, why)`` the task may not run below: xhigh ONLY for critical architecture/security/money/P0
+    verdicts (or explicit xhigh); high for reviews/plans/debugging/synthesis/sensitive/write work."""
     deep = deep_reason(goal)
     if deep:
-        return DEEP, f"deep: {deep}"
+        crit_text = _DASHES.sub(" ", _URL_OR_PATH.sub(" ", _fold(goal))).replace("-", " ")[:_DEEP_HEAD]
+        if _CRITICAL_XHIGH.search(crit_text):
+            return DEEP, f"critical: {deep}"
+        return FLOOR, f"review/deep: {deep}"
     reason = floor_reason(goal, context)
     return (FLOOR, f"floor: {reason}") if reason else (None, None)
 
@@ -414,17 +426,20 @@ class EffortRouterProvider(DelegationProvider):
 
     @property
     def summary(self) -> str:
-        return ("Default route with strict per-task effort tiers (xhigh for reviews, plans, debugging and synthesis; "
-                "high floor; low only for deterministic reads), plus optional per-task model options.")
+        return ("Default route with strict per-task effort tiers (high for routine reviews, plans, debugging and "
+                "synthesis; xhigh for critical architecture/security/money/P0 verdicts or explicit xhigh; high floor; "
+                "low only for deterministic reads), plus optional per-task model options.")
 
     def task_parameters(self, config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         default = str((config or {}).get("reasoning_effort") or "the parent's level")
         params = {"effort": {"type": "string", "enum": list(LEVELS), "description": (
             f"Reasoning effort for this subagent. low ONLY for a deterministic step (read a known file, fetch a "
             f"known URL, run a fixed read-only command, extract fields); medium only for one bounded read-only "
-            f"step with an objective answer. Omitted = {default} (medium for a deterministic step). Reviews, "
-            f"audits, QA, plans, debugging and synthesis run at xhigh; money, legal, sends, code changes, deletes "
-            f"and any write never below high. A cheaper pick is raised.")}}
+            f"step with an objective answer. Omitted = {default} (medium for a deterministic step). Routine reviews, "
+            f"audits, QA, plans, debugging and synthesis floor at high (xhigh only for critical architecture, "
+            f"security, money, wire transfer, loss/model direction, final verdict, P0 or post-mortem work, or when "
+            f"explicitly requested); money, legal, sends, code changes, deletes and any write never below high. A "
+            f"cheaper pick is raised.")}}
         options = configured_options(self.settings(config))
         if options:
             lines = ["Which configured model runs this subagent. Omit for the default subagent model. Same effort "
@@ -434,9 +449,10 @@ class EffortRouterProvider(DelegationProvider):
 
     def description(self, config: Mapping[str, Any]) -> str:
         text = ("Effort tiering: give each task an `effort`. low only for deterministic reads, medium only for one "
-                "bounded read-only step, else the default; reviews, plans, debugging and synthesis run xhigh; money, "
-                "legal, sends, code changes, deletes and any write never below high. Your own subagents follow the "
-                "same rule.")
+                "bounded read-only step, else the default; routine reviews, plans, debugging and synthesis floor at "
+                "high (xhigh only for critical architecture/security/money/P0/post-mortem/loss-direction/final-verdict "
+                "or explicit xhigh); money, legal, sends, code changes, deletes and any write never below high. Your "
+                "own subagents follow the same rule.")
         if configured_options(self.settings(config)):
             text += (" `option` runs a subagent on another model; for an adversarial or multi-model review give "
                      "each option the same brief, blind to the others, then cross-examine where they disagree.")
