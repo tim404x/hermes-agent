@@ -1280,11 +1280,34 @@ def _publish_host_rendezvous(host: str, port: int) -> None:
     hr.cleanup_on_exit(role)
 
 
-def _start_bot_chat_prewarm(delay_s: float = 20.0) -> None:
+class _PrewarmHandle:
+    """Cancellable handle around a scheduled Bot Chat prewarm timer that tracks actual dispatch."""
+
+    def __init__(self, timer: asyncio.TimerHandle, dispatched: list[bool]) -> None:
+        self._timer = timer
+        self._dispatched = dispatched
+
+    @property
+    def dispatched(self) -> bool:
+        return self._dispatched[0]
+
+    def cancelled(self) -> bool:
+        return self._timer.cancelled()
+
+    def cancel(self) -> bool:
+        """Cancel the timer; returns True iff cancelled before the executor submission ran."""
+        if self._dispatched[0]:
+            return False
+        self._timer.cancel()
+        return True
+
+
+def _start_bot_chat_prewarm(delay_s: float = 20.0) -> _PrewarmHandle:
     """Build every served profile's Bot Chat page off the request path, one profile at a time, after the Desktop's
     reconnect burst (``web_routers.sessions.prewarm_bot_chat_page``). Scheduled on the serving loop, so it only
     runs while this process serves: a stub server (tests) ends its loop first and the timer dies with it."""
     loop = asyncio.get_running_loop()
+    dispatched = [False]
 
     def run() -> None:
         from hermes_cli.isolated_scope import scope_to_launch_profile
@@ -1302,7 +1325,12 @@ def _start_bot_chat_prewarm(delay_s: float = 20.0) -> None:
             outcomes.append(f"{name} {outcome} {(time.monotonic() - started) * 1000:.0f} ms")
         _log.info("Bot Chat prewarm: %s", "; ".join(outcomes) or "no profiles")
 
-    loop.call_later(delay_s, loop.run_in_executor, None, run)
+    def _dispatch() -> None:
+        dispatched[0] = True
+        loop.run_in_executor(None, run)
+
+    timer = loop.call_later(delay_s, _dispatch)
+    return _PrewarmHandle(timer, dispatched)
 
 
 def _on_server_started(

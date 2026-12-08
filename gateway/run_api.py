@@ -22,6 +22,7 @@ import os
 import socket
 import sys
 import types
+import weakref
 from typing import Any
 
 from gateway.windows_proactor_accept import install_proactor_accept_guard
@@ -76,6 +77,8 @@ class GatewayDashboardMount:
         self._replaced_session_token = None
         self._undo_own_sign_in = None
         self._web_import_error: str | None = None
+        self._prewarm_handle = None
+        self._prewarm_loop_ref = None
 
     @property
     def loaded(self) -> bool:
@@ -146,10 +149,21 @@ class GatewayDashboardMount:
         self.web._configure_auth_gate(host, False, None, None)
 
     def _unbind_state(self) -> None:
+        handle, self._prewarm_handle = self._prewarm_handle, None
+        loop_ref, self._prewarm_loop_ref = self._prewarm_loop_ref, None
+        cancelled_before_fire = False
+        if handle is not None and hasattr(handle, "cancel"):
+            if hasattr(handle, "dispatched"):
+                cancelled_before_fire = bool(handle.cancel())
+            else:
+                handle.cancel()
         undo_own_sign_in, self._undo_own_sign_in = self._undo_own_sign_in, None
         if undo_own_sign_in is not None:  # a listener mounted next signs in with the configured client
             undo_own_sign_in()
         if self.web is not None:
+            if (cancelled_before_fire
+                    and getattr(self.web.app.state, "_bot_chat_prewarm_loop_ref", None) is loop_ref):
+                self.web.app.state._bot_chat_prewarm_loop_ref = None
             self.web.app.state.gateway_runner = None
             self.web.app.state.session_authority = None
             self.web.app.state.withhold_session_token = False
@@ -216,7 +230,29 @@ class GatewayDashboardMount:
                 self.web = None
                 raise
             self.web, self._lifespan = web, lifespan
+            self._schedule_bot_chat_prewarm(web)
             return web
+
+    def _schedule_bot_chat_prewarm(self, web) -> None:
+        """Warm every served profile's Bot Chat projection once per serving loop in gateway-hosted mode."""
+        start_prewarm = getattr(web, "_start_bot_chat_prewarm", None)
+        if not callable(start_prewarm):
+            return
+        loop = asyncio.get_running_loop()
+        prev_ref = getattr(web.app.state, "_bot_chat_prewarm_loop_ref", None)
+        if prev_ref is not None and prev_ref() is loop:
+            return
+        loop_ref = weakref.ref(loop)
+        web.app.state._bot_chat_prewarm_loop_ref = loop_ref
+        self._prewarm_loop_ref = loop_ref
+        try:
+            self._prewarm_handle = start_prewarm()
+        except Exception:
+            if getattr(web.app.state, "_bot_chat_prewarm_loop_ref", None) is loop_ref:
+                web.app.state._bot_chat_prewarm_loop_ref = None
+            self._prewarm_loop_ref = None
+            self._prewarm_handle = None
+            logger.debug("Bot Chat page prewarm schedule failed", exc_info=True)
 
     async def close(self) -> None:
         self._closed = True
