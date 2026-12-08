@@ -252,6 +252,55 @@ except ImportError:  # pragma: no cover - starlette is a required install path
     _WebSocketDisconnect = Exception  # type: ignore[assignment]
 
 
+class _WriteTrace:
+    """Per-batch monotonic stage timestamps for attributing slow synchronous WS writes."""
+
+    __slots__ = (
+        "active_send_start_at",
+        "drain_started_at",
+        "enqueued_at",
+        "lock_acquired_at",
+        "lock_wait_start_at",
+        "popped_at",
+        "queue_depth",
+        "serialize_ms",
+        "socket_send_s",
+    )
+
+    def __init__(self, *, enqueued_at: float, serialize_ms: float, queue_depth: int,
+                 drain_started_at: float | None = None) -> None:
+        self.enqueued_at = enqueued_at
+        self.serialize_ms = serialize_ms
+        self.queue_depth = queue_depth
+        self.drain_started_at = drain_started_at
+        self.popped_at: float | None = None
+        self.lock_wait_start_at: float | None = None
+        self.lock_acquired_at: float | None = None
+        self.active_send_start_at: float | None = None
+        self.socket_send_s: float = 0.0
+
+    def snapshot(self, now: float) -> tuple[str, float, float, float, float]:
+        """Return ``(stage, loop_schedule_ms, queue_wait_ms, send_lock_ms, socket_send_ms)``."""
+        drain_at = self.drain_started_at
+        if drain_at is None:
+            return ("loop_schedule", max(0.0, (now - self.enqueued_at) * 1000.0), 0.0, 0.0, 0.0)
+        loop_schedule_ms = max(0.0, (drain_at - self.enqueued_at) * 1000.0)
+        popped_at = self.popped_at
+        if popped_at is None:
+            return ("queue_wait", loop_schedule_ms, max(0.0, (now - drain_at) * 1000.0), 0.0, 0.0)
+        queue_wait_ms = max(0.0, (popped_at - drain_at) * 1000.0)
+        lock_start = self.lock_wait_start_at or popped_at
+        lock_acq = self.lock_acquired_at
+        if lock_acq is None:
+            return ("send_lock", loop_schedule_ms, queue_wait_ms, max(0.0, (now - lock_start) * 1000.0), 0.0)
+        send_lock_ms = max(0.0, (lock_acq - lock_start) * 1000.0)
+        active_send = self.active_send_start_at
+        in_flight = (now - active_send) if active_send is not None else 0.0
+        socket_send_ms = max(0.0, (self.socket_send_s + in_flight) * 1000.0)
+        stage = "socket_send" if active_send is not None else "post_send"
+        return (stage, loop_schedule_ms, queue_wait_ms, send_lock_ms, socket_send_ms)
+
+
 class WSTransport:
     """Per-connection WS transport. ``write`` is safe from any thread *other than* the loop thread owning the
     socket (pool workers marshal onto the loop and block on the future); from the loop thread itself it would
@@ -295,9 +344,16 @@ class WSTransport:
         # and unrelated frames never cross-reset another session's latch.
         self._first_token_flushed: dict[tuple[str | None, str], None] = {}
         self._outbound: collections.deque[
-            tuple[list[str], Callable[[], bool] | None, int, concurrent.futures.Future | asyncio.Future | None]
+            tuple[
+                list[str],
+                Callable[[], bool] | None,
+                int,
+                concurrent.futures.Future | asyncio.Future | None,
+                _WriteTrace | None,
+            ]
         ] = collections.deque()
         self._drain_scheduled = False
+        self._drain_active_loop_ts: float | None = None
         self._drain_task: asyncio.Task | None = None
         # Socket writes serialize through _safe_send_many's lock (also inspected by tests).
         self._send_lock = asyncio.Lock()
@@ -345,7 +401,7 @@ class WSTransport:
     def _fail_outbound_locked(self) -> None:
         """Resolve all queued waiters as False when closing or on loop teardown. Caller holds ``_token_lock``."""
         while self._outbound:
-            _lines, _is_current, _prefix, waiter = self._outbound.popleft()
+            _lines, _is_current, _prefix, waiter, _trace = self._outbound.popleft()
             self._resolve_waiter(waiter, False)
 
     def _enqueue_batch_locked(
@@ -356,6 +412,7 @@ class WSTransport:
         is_current: Callable[[], bool] | None = None,
         unguarded_prefix: int = 0,
         waiter: concurrent.futures.Future | asyncio.Future | None = None,
+        trace: _WriteTrace | None = None,
     ) -> bool:
         """Append one indivisible batch to the single FIFO send queue and schedule the loop drainer.
         Caller MUST hold ``self._token_lock``."""
@@ -365,9 +422,14 @@ class WSTransport:
         if not lines:
             self._resolve_waiter(waiter, True)
             return True
-        self._outbound.append((lines, is_current, unguarded_prefix, waiter))
+        if trace is not None:
+            trace.queue_depth = len(self._outbound) + (1 if self._drain_active_loop_ts is not None else 0)
+            if self._drain_active_loop_ts is not None:
+                trace.drain_started_at = trace.enqueued_at
+        self._outbound.append((lines, is_current, unguarded_prefix, waiter, trace))
         if not self._drain_scheduled:
             self._drain_scheduled = True
+            self._drain_active_loop_ts = None
             try:
                 if on_loop:
                     self._loop.call_soon(self._start_drain)
@@ -375,22 +437,31 @@ class WSTransport:
                     self._loop.call_soon_threadsafe(self._start_drain)
             except RuntimeError:
                 self._drain_scheduled = False
+                self._drain_active_loop_ts = None
                 self._closed = True
                 self._fail_outbound_locked()
                 return False
         return True
 
     def _start_drain(self) -> None:  # loop thread
-        if self._closed:
-            with self._token_lock:
+        with self._token_lock:
+            if self._closed:
                 self._drain_scheduled = False
+                self._drain_active_loop_ts = None
                 self._fail_outbound_locked()
-            return
+                return
         if self._drain_task is None or self._drain_task.done():
             self._drain_task = self._loop.create_task(self._drain_outbound())
 
     async def _drain_outbound(self) -> None:  # loop thread
         in_flight_waiter = None
+        first_step_ts = time.monotonic()
+        with self._token_lock:
+            if not self._closed:
+                self._drain_active_loop_ts = first_step_ts
+                for _lines, _is_current, _prefix, _waiter, trace in self._outbound:
+                    if trace is not None and trace.drain_started_at is None:
+                        trace.drain_started_at = first_step_ts
         try:
             while True:
                 with self._token_lock:
@@ -401,10 +472,16 @@ class WSTransport:
                         if self._closed:
                             self._fail_outbound_locked()
                         self._drain_scheduled = False
+                        self._drain_active_loop_ts = None
                         self._drain_task = None
                         return
-                    lines, is_current, unguarded_prefix, in_flight_waiter = self._outbound.popleft()
-                await self._safe_send_many(lines, is_current=is_current, unguarded_prefix=unguarded_prefix)
+                    lines, is_current, unguarded_prefix, in_flight_waiter, trace = self._outbound.popleft()
+                    if trace is not None:
+                        now = time.monotonic()
+                        if trace.drain_started_at is None:
+                            trace.drain_started_at = now
+                        trace.popped_at = now
+                await self._safe_send_many(lines, is_current=is_current, unguarded_prefix=unguarded_prefix, trace=trace)
                 ok = not self._closed
                 self._resolve_waiter(in_flight_waiter, ok)
                 in_flight_waiter = None
@@ -412,6 +489,7 @@ class WSTransport:
                     with self._token_lock:
                         self._fail_outbound_locked()
                         self._drain_scheduled = False
+                        self._drain_active_loop_ts = None
                         self._drain_task = None
                     return
         finally:
@@ -421,21 +499,26 @@ class WSTransport:
                 if self._closed:
                     self._fail_outbound_locked()
                     self._drain_scheduled = False
+                    self._drain_active_loop_ts = None
                     self._drain_task = None
                 elif not self._outbound:
                     self._drain_scheduled = False
+                    self._drain_active_loop_ts = None
                     self._drain_task = None
                 else:
                     # Cancelled mid-drain while still open: fail closed so no waiter hangs.
                     self._closed = True
                     self._fail_outbound_locked()
                     self._drain_scheduled = False
+                    self._drain_active_loop_ts = None
                     self._drain_task = None
 
     def write(self, obj: dict) -> bool:
         if self._closed:
             return False
+        t_ser_start = time.monotonic()
         line = serialize_frame(obj, self._peer, _log)
+        serialize_ms = max(0.0, (time.monotonic() - t_ser_start) * 1000.0)
         on_loop = self._on_loop()
         latch_key = _streaming_latch_key(obj)
         if latch_key is not None:
@@ -481,15 +564,31 @@ class WSTransport:
                 return self._enqueue_batch_locked(batch, on_loop=True)
             self._token_flush_armed = False
             fut: concurrent.futures.Future = concurrent.futures.Future()
-            if not self._enqueue_batch_locked(batch, on_loop=False, waiter=fut):
+            trace = _WriteTrace(enqueued_at=time.monotonic(), serialize_ms=serialize_ms, queue_depth=0)
+            if not self._enqueue_batch_locked(batch, on_loop=False, waiter=fut, trace=trace):
                 return False
         try:
             return bool(fut.result(timeout=_WS_WRITE_TIMEOUT_S)) and not self._closed
         except concurrent.futures.TimeoutError:  # builtin TimeoutError on 3.11+
-            # The loop is stalled (GIL-heavy turn, delegation), NOT the socket dead: the send is already
-            # queued in _outbound and flushes once the loop breathes. Latching _closed here permanently
-            # silenced live windows after one slow write; _safe_send_many latches on a real error.
-            _log.warning("ws write slow (loop stalled >%ss) peer=%s — frame left in flight", _WS_WRITE_TIMEOUT_S, self._peer)
+            # The frame is still queued/in-flight: attribute whether time went to loop scheduling,
+            # per-peer FIFO queue wait, _send_lock contention, or socket send_text backpressure.
+            stage, loop_schedule_ms, queue_wait_ms, send_lock_ms, socket_send_ms = trace.snapshot(time.monotonic())
+            frame_bytes = sum(len(_sanitize_ws_text(item).encode("utf-8")) for item in batch)
+            _log.warning(
+                "ws write slow (loop stalled >%ss) peer=%s — frame left in flight "
+                "stage=%s serialize_ms=%.1f loop_schedule_ms=%.1f queue_wait_ms=%.1f "
+                "send_lock_ms=%.1f socket_send_ms=%.1f queue_depth=%d frame_bytes=%d",
+                _WS_WRITE_TIMEOUT_S,
+                self._peer,
+                stage,
+                trace.serialize_ms,
+                loop_schedule_ms,
+                queue_wait_ms,
+                send_lock_ms,
+                socket_send_ms,
+                trace.queue_depth,
+                frame_bytes,
+            )
             return not self._closed
         except Exception as exc:
             self._closed = True
@@ -582,9 +681,13 @@ class WSTransport:
         return bool(await waiter) and not self._closed
 
     async def _safe_send_many(self, lines: list[str], *, is_current: Callable[[], bool] | None = None,
-                              unguarded_prefix: int = 0) -> None:
+                              unguarded_prefix: int = 0, trace: _WriteTrace | None = None) -> None:
         """Send one indivisible batch of pre-serialized frames in wire order."""
+        if trace is not None:
+            trace.lock_wait_start_at = time.monotonic()
         async with self._send_lock:
+            if trace is not None:
+                trace.lock_acquired_at = time.monotonic()
             if self._closed:
                 return
             for index, line in enumerate(lines):
@@ -593,6 +696,9 @@ class WSTransport:
                 if is_current is not None and index >= unguarded_prefix and not is_current():
                     return
                 payload = _sanitize_ws_text(line)
+                send_start = time.monotonic() if trace is not None else 0.0
+                if trace is not None:
+                    trace.active_send_start_at = send_start
                 try:
                     await asyncio.wait_for(self._ws.send_text(payload), timeout=_WS_SEND_DEADLINE_S)
                 except TimeoutError:
@@ -614,6 +720,10 @@ class WSTransport:
                     self._closed = True
                     _log.warning("ws send failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
                     return
+                finally:
+                    if trace is not None and trace.active_send_start_at is not None:
+                        trace.socket_send_s += max(0.0, time.monotonic() - trace.active_send_start_at)
+                        trace.active_send_start_at = None
 
     def close(self) -> None:  # loop thread (handle_ws finally), so the TimerHandle is safe
         self._closed = True
