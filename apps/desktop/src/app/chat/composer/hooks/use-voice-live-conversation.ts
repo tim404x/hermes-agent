@@ -217,9 +217,11 @@ export function useVoiceLiveConversation({
   // The scope's session owner (a Bot's own connection + profile) picks the
   // GPT-Live backend and voice; a ref keeps the long-lived start closures
   // reading the current value.
-  const { connectionId: ownerConnectionId, profile: ownerProfile } = useComposerScope()
+  const { connectionId: ownerConnectionId, ownerUnresolved, profile: ownerProfile } = useComposerScope()
   const ownerRef = useRef({ connectionId: ownerConnectionId, profile: ownerProfile })
   ownerRef.current = { connectionId: ownerConnectionId, profile: ownerProfile }
+  const ownerUnresolvedRef = useRef(Boolean(ownerUnresolved))
+  ownerUnresolvedRef.current = Boolean(ownerUnresolved)
   // Bumped by every start/end so an in-flight start() that lost the race
   // (StrictMode double-effect, quick toggle) closes its session instead of
   // leaving a second billed one running.
@@ -477,6 +479,12 @@ export function useVoiceLiveConversation({
 
   const start = useCallback(async () => {
     if (sessionRef.current || startingRef.current) {
+      return
+    }
+
+    // Never dial a GPT-Live session (which POSTs chat history + SDP) when the
+    // enclosing surface explicitly declined to pick an owner due to ambiguity.
+    if (ownerUnresolvedRef.current) {
       return
     }
 

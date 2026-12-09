@@ -78,7 +78,9 @@ let inflight: { key: string; promise: Promise<null | VoiceClientConfig> } | null
 // `owner` is the speaking session's (connection, profile) — a Bot chat runs
 // on its own profile, on its own gateway; missing halves → the active scope.
 function scopeKey(owner?: OwnerScope): string {
-  return `${owner?.connectionId || getApiRequestConnection() || 'local'}::${owner?.profile || getApiRequestProfile() || 'default'}`
+  const conn = owner?.connectionId === null ? '' : owner?.connectionId || getApiRequestConnection() || 'local'
+
+  return `${conn}::${owner?.profile || getApiRequestProfile() || 'default'}`
 }
 
 /** Drop cached credentials (used by tests; scope changes rotate the key). */

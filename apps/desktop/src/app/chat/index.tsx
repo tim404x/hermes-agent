@@ -361,6 +361,26 @@ export function ChatRuntimeBoundary({
     () => (resolvedTailProfile ? { connectionId: tailConnection, profile: resolvedTailProfile } : undefined),
     [resolvedTailProfile, tailConnection]
   )
+  // Scope transcript-tail reads strictly to the resolved owner. When
+  // `parentScope.ownerUnresolved` is true, refuse tail lookups/backfill rather
+  // than falling through to an unscoped single-entry lookup across gateways.
+  // When `parentScope.ownerUnresolved` is false and no explicit `tailProfile`
+  // is published (e.g. bare-keyed single-profile sessions), keep `undefined`
+  // so bare tail keys continue to match.
+  const tailReadScope = parentScope.ownerUnresolved ? undefined : tailProfile
+  const tailOwnerIdentity = JSON.stringify([
+    tailConnection ?? '',
+    resolvedTailProfile ?? '',
+    connectionId,
+    activeProfile ?? '',
+    Boolean(parentScope.ownerUnresolved)
+  ])
+  const ownerUnresolvedRef = useRef(Boolean(parentScope.ownerUnresolved))
+  ownerUnresolvedRef.current = Boolean(parentScope.ownerUnresolved)
+  const suppressMessagesRef = useRef(suppressMessages)
+  suppressMessagesRef.current = suppressMessages
+  const tailOwnerIdentityRef = useRef(tailOwnerIdentity)
+  tailOwnerIdentityRef.current = tailOwnerIdentity
 
   const history = useHistoryWindow({
     scopeKey: JSON.stringify([
@@ -431,16 +451,19 @@ export function ChatRuntimeBoundary({
   // Subscribed (not read imperatively) so the "Show earlier" affordance
   // appears/retires as tail hydrations and backfill pages record their state.
   const transcriptTailStates = useStore($transcriptTailBySessionId)
-  const tailState = storedId && transcriptTailStates ? transcriptTailState(storedId, tailProfile) : undefined
+  const tailState =
+    !parentScope.ownerUnresolved && storedId && transcriptTailStates
+      ? transcriptTailState(storedId, tailReadScope)
+      : undefined
   const restBackfillAvailable = Boolean(tailState?.possiblyTruncated)
   // Release the store's paged-through history (persisted rows older than the
   // window) instead of retaining it for the window's lifetime (#77311). A
   // static history page is not the live store, and neither is a suppressed
-  // transcript, so both opt out.
+  // transcript or an unresolved owner, so all three opt out.
   useTranscriptRetention({
     anchorId: windowed ? (windowedMessages[0]?.id ?? null) : null,
-    enabled: !suppressMessages && !history.page,
-    profile: tailProfile,
+    enabled: !parentScope.ownerUnresolved && !suppressMessages && !history.page,
+    profile: tailReadScope,
     runtimeId,
     storedSessionId: storedId
   })
@@ -448,6 +471,12 @@ export function ChatRuntimeBoundary({
 
   const expandWindow = useCallback(
     async (beforePrepend?: () => void) => {
+      // Never backfill or prepend older rows when the enclosing surface
+      // declined to pick an owner due to cross-owner ambiguity.
+      if (ownerUnresolvedRef.current) {
+        return false
+      }
+
       // A historical page is not the live tail: its older neighbours come from
       // the prompt range the rail already draws, never from store backfill.
       if (history.page) {
@@ -467,23 +496,32 @@ export function ChatRuntimeBoundary({
       // runtime that receives older pages. Growing the window then publishes
       // nothing, and the list would wait for that commit forever, ignoring
       // every later click. Report no growth; the next click retries.
-      if (!runtimeId || !storedId || !transcriptBackfillAvailable(storedId, tailProfile)) {
+      if (!runtimeId || !storedId || !transcriptBackfillAvailable(storedId, tailReadScope)) {
         return false
       }
+
+      const expectedOwnerIdentity = tailOwnerIdentityRef.current
+      const isCurrentOwner = () =>
+        !ownerUnresolvedRef.current &&
+        !suppressMessagesRef.current &&
+        view.$storedId.get() === storedId &&
+        view.$runtimeId.get() === runtimeId &&
+        tailOwnerIdentityRef.current === expectedOwnerIdentity
 
       // Network latency is not scroll intent. Capture at arrival, immediately
       // before the store prepend, and only grow a window that has a page to show.
       let grew = false
       await backfillOlderTranscriptPage({
         storedSessionId: storedId,
-        profile: tailProfile,
+        profile: tailReadScope,
         skipOwnerPin: Boolean(tailProfile),
-        // Stale-response guard: a session switch remounts/re-keys this view;
-        // checking the live atoms (not captured props) discards a page that
-        // resolves after the user moved on — same pattern as isCurrentResume.
-        isCurrent: () => view.$storedId.get() === storedId && view.$runtimeId.get() === runtimeId,
+        isCurrent: isCurrentOwner,
         heldMessages: () => view.$messages.get(),
         applyOlderPage: olderPage => {
+          if (!isCurrentOwner()) {
+            return false
+          }
+
           const current = view.$messages.get()
 
           if (mergeOlderTranscriptPage(current, olderPage) === current) {
@@ -505,7 +543,7 @@ export function ChatRuntimeBoundary({
       // Do not leave the list waiting for a commit that will never arrive.
       return grew
     },
-    [runtimeId, storedId, tailProfile, view, history.page, history.revealOlder]
+    [runtimeId, storedId, tailProfile, tailReadScope, view, history.page, history.revealOlder]
   )
 
   // An open history page carries its own reach: its first prompt is the anchor,

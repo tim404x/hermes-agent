@@ -1,0 +1,892 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
+import { atom } from 'nanostores'
+import type { ComponentProps, ReactNode } from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import {
+  hermesApi,
+  ownerScoped,
+  setApiRequestConnection,
+  setApiRequestLocalMode,
+  setApiRequestProfile,
+  setSessionOwnerResolver
+} from '@/api/client'
+import { speakText } from '@/api/system'
+import { useVoiceLiveConversation } from '@/app/chat/composer/hooks/use-voice-live-conversation'
+import {
+  type ComposerScope,
+  ComposerScopeProvider,
+  MAIN_COMPOSER_SCOPE
+} from '@/app/chat/composer/scope'
+import {
+  listTileSessionRow,
+  resolveTileActionOwner,
+  useSessionTileActions
+} from '@/app/chat/session-tile-actions'
+import { PRIMARY_SESSION_VIEW, type SessionView, SessionViewProvider } from '@/app/chat/session-view'
+import { _resetTranscriptBackfillForTests } from '@/app/chat/transcript-backfill'
+import {
+  profileScopeForTranscriptSession,
+  reconcileActiveTranscript,
+  resolveActiveTranscriptSession,
+  resolveActiveTranscriptSessionState
+} from '@/app/contrib/hooks/use-background-sync'
+import { useTranscriptWindow } from '@/components/assistant-ui/thread/transcript-window'
+import { toolEntryDisclosureId } from '@/components/assistant-ui/tool/fallback-model/targets'
+import { toChatMessages } from '@/lib/chat-messages'
+import { createClientSessionState } from '@/lib/chat-runtime'
+import { clearVoiceClientConfigCache, fetchVoiceClientConfig } from '@/lib/voice-client-direct'
+import { type VoiceLiveHandlers, VoiceLiveSession } from '@/lib/voice-live'
+import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
+import { $activeGatewayProfile, $activeProfile, $profiles } from '@/store/profile'
+import {
+  $activeSessionId,
+  $cronSessions,
+  $messages,
+  $messagingSessions,
+  $selectedStoredSessionId,
+  $sessions,
+  $unlistedSessionOwnerRows,
+  _resetSessionOwnerHintsForTests,
+  setConnection
+} from '@/store/session'
+import {
+  $sessionStates,
+  $sessionTiles,
+  clearAllSessionStates,
+  setSessionTileDelegate
+} from '@/store/session-states'
+import { clearToolOutputExpansions } from '@/store/tool-output-expansion'
+import { $toolDisclosureStates, setToolDisclosureOpen } from '@/store/tool-view'
+import { clearTranscriptTailPaging, recordTranscriptTail } from '@/store/transcript-tail'
+import { makeSessionInfo } from '@/test/session-info'
+
+import { ChatRuntimeBoundary } from '.'
+
+const gatewayMocks = vi.hoisted(() => ({
+  requestGatewayForAgent: vi.fn((..._args: unknown[]): Promise<unknown> => Promise.resolve({ ok: true })),
+  requestGatewayForProfile: vi.fn((..._args: unknown[]): Promise<unknown> => Promise.resolve({ ok: true })),
+  retainGatewayForSessionTurn: vi.fn((..._args: unknown[]) => () => undefined)
+}))
+
+const clipboardMocks = vi.hoisted(() => ({
+  writeClipboardText: vi.fn(async (_text: string) => undefined)
+}))
+
+vi.mock('@/store/gateway', async importOriginal => {
+  const actual = await importOriginal<Record<string, unknown>>()
+
+  return {
+    ...actual,
+    requestGatewayForAgent: (...args: unknown[]) => gatewayMocks.requestGatewayForAgent(...args),
+    requestGatewayForProfile: (...args: unknown[]) => gatewayMocks.requestGatewayForProfile(...args),
+    retainGatewayForSessionTurn: (...args: unknown[]) => gatewayMocks.retainGatewayForSessionTurn(...args)
+  }
+})
+
+vi.mock('@/lib/clipboard', () => ({
+  writeClipboardText: (text: string) => clipboardMocks.writeClipboardText(text)
+}))
+
+vi.mock('@assistant-ui/react', async importOriginal => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useAuiState: (select: (state: unknown) => unknown) =>
+    select({ message: { id: 'msg-owner-risk', status: { type: 'complete' } }, thread: { isRunning: false } })
+}))
+
+const { ToolFallback } = await import('@/components/assistant-ui/tool/fallback')
+
+function installSyntheticApi(
+  impl: (request: Record<string, unknown>) => Promise<unknown> = async () => ({
+    ok: true,
+    session: { id: 'synth-voice-1' },
+    transport: { sdp: 'v=0\r\nanswer', type: 'answer' }
+  })
+) {
+  const api = vi.fn(impl)
+  Object.defineProperty(window, 'hermesDesktop', { configurable: true, value: { api } })
+
+  return api
+}
+
+function installSyntheticWebRTC(onBeforeOffer?: () => void) {
+  const channel = { addEventListener: () => undefined, readyState: 'open' as const, send: () => undefined }
+
+  const PeerConnection = class {
+    addEventListener = () => undefined
+    connectionState = 'new'
+    createDataChannel = () => channel
+    createOffer = async () => {
+      onBeforeOffer?.()
+
+      return {}
+    }
+    iceGatheringState = 'complete'
+    localDescription = { sdp: 'v=0\r\noffer' }
+    setLocalDescription = async () => undefined
+    setRemoteDescription = async () => undefined
+  }
+
+  Object.defineProperty(globalThis, 'RTCPeerConnection', { configurable: true, value: PeerConnection })
+  Object.defineProperty(window.navigator, 'mediaDevices', {
+    configurable: true,
+    value: { getUserMedia: async () => ({ getAudioTracks: () => [] }) }
+  })
+}
+
+const silentVoiceHandlers: VoiceLiveHandlers = {
+  onClosed: () => undefined,
+  onDelegation: () => undefined,
+  onError: () => undefined
+}
+
+function makeTruncatedToolPart(rowId = 42): ComponentProps<typeof ToolFallback> {
+  const hydrated = toChatMessages([
+    {
+      content: '',
+      id: 10,
+      role: 'assistant',
+      timestamp: 1000,
+      tool_calls: [
+        {
+          function: { arguments: JSON.stringify({ command: 'cat secret.log' }), name: 'terminal' },
+          id: 'call-owner-risk',
+          type: 'function'
+        }
+      ]
+    },
+    {
+      content: JSON.stringify({ exit_code: 0, output: 'P'.repeat(2048) }),
+      content_bytes: 9000,
+      content_chars: 9000,
+      content_truncated: true,
+      id: rowId,
+      role: 'tool',
+      timestamp: 1001,
+      tool_call_id: 'call-owner-risk',
+      tool_name: 'terminal'
+    } as never
+  ])
+
+  return hydrated[0]!.parts[0] as unknown as ComponentProps<typeof ToolFallback>
+}
+
+describe('Desktop ownership risks — defensive regressions (synthetic local owners)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    _resetSessionOwnerHintsForTests({ storage: true })
+    _resetTranscriptBackfillForTests()
+    clearAllSessionStates()
+    clearTranscriptTailPaging()
+    clearToolOutputExpansions()
+    clearVoiceClientConfigCache()
+    setSessionOwnerResolver(null)
+    setApiRequestConnection(null)
+    setApiRequestProfile(null)
+    setApiRequestLocalMode(false)
+    $sessionTiles.set([])
+    $sessions.set([])
+    $cronSessions.set([])
+    $messagingSessions.set([])
+    $unlistedSessionOwnerRows.set([])
+    $toolDisclosureStates.set({})
+    $activeSessionId.set(null)
+    $selectedStoredSessionId.set(null)
+    $messages.set([])
+    $primaryGatewayRoute.set({ connectionId: null, mode: null })
+    $activeGatewayProfile.set('default')
+    $activeProfile.set('default')
+    $profiles.set([])
+    setConnection(null)
+  })
+
+  afterEach(() => {
+    cleanup()
+    clearAllSessionStates()
+    clearTranscriptTailPaging()
+    clearToolOutputExpansions()
+    clearVoiceClientConfigCache()
+    setSessionOwnerResolver(null)
+    setApiRequestConnection(null)
+    setApiRequestProfile(null)
+    setApiRequestLocalMode(false)
+    $sessionTiles.set([])
+    $sessions.set([])
+    $toolDisclosureStates.set({})
+    setConnection(null)
+    Reflect.deleteProperty(window, 'hermesDesktop')
+    Reflect.deleteProperty(globalThis, 'RTCPeerConnection')
+    Reflect.deleteProperty(window.navigator, 'mediaDevices')
+  })
+
+  describe('Risk 1: Voice routing preserves legacy primary connectionId: null and refuses unresolved owners', () => {
+    it('does not substitute foreground registry connectionId on Voice Live POST, speakText, or voice-config', async () => {
+      installSyntheticWebRTC()
+      const api = installSyntheticApi(async req => {
+        if (req.path === '/api/audio/voice-config') {
+          return {
+            ok: true,
+            stt: { mode: 'relay' },
+            tts: { mode: 'relay' }
+          }
+        }
+
+        if (req.path === '/api/audio/speak') {
+          return { audio_base64: '', mime_type: 'audio/mpeg', ok: true }
+        }
+
+        return { ok: true, session: { id: 's-legacy' }, transport: { sdp: 'v=0\r\nans', type: 'answer' } }
+      })
+
+      setApiRequestConnection('gw-foreground')
+      setApiRequestProfile('foreground-prof')
+
+      const legacyOwner = { connectionId: null, profile: 'legacy-primary-prof' }
+
+      // ownerScoped explicitly clears ambient connectionId rather than omitting the key
+      const scoped = ownerScoped(legacyOwner)
+      expect('connectionId' in scoped).toBe(true)
+      expect(scoped.connectionId).toBeUndefined()
+      expect(scoped.profile).toBe('legacy-primary-prof')
+
+      // Voice Live session POST (carrying chat history + SDP) stays untagged primary
+      const live = new VoiceLiveSession(silentVoiceHandlers, legacyOwner)
+      await live.start([{ content: [{ text: 'private legacy history', type: 'input_text' }], role: 'user', type: 'message' }])
+
+      const liveReq = api.mock.calls[0]![0] as Record<string, unknown>
+      expect(liveReq.path).toBe('/api/audio/voice-live/session')
+      expect(liveReq.profile).toBe('legacy-primary-prof')
+      expect('connectionId' in liveReq).toBe(false)
+
+      // speakText stays untagged primary
+      await speakText('hello legacy', legacyOwner)
+      const speakReq = api.mock.calls[1]![0] as Record<string, unknown>
+      expect(speakReq.path).toBe('/api/audio/speak')
+      expect(speakReq.profile).toBe('legacy-primary-prof')
+      expect('connectionId' in speakReq).toBe(false)
+
+      // voice-config stays untagged primary AND does not collide with foreground cache key
+      await fetchVoiceClientConfig({ connectionId: 'gw-foreground', profile: 'legacy-primary-prof' })
+      await fetchVoiceClientConfig(legacyOwner)
+      expect(api).toHaveBeenCalledTimes(4)
+      expect((api.mock.calls[2]![0] as Record<string, unknown>).connectionId).toBe('gw-foreground')
+      expect('connectionId' in (api.mock.calls[3]![0] as Record<string, unknown>)).toBe(false)
+    })
+
+    it('pins Voice Live start scope before async WebRTC setup so mid-start gateway switches cannot redirect it', async () => {
+      installSyntheticWebRTC(() => {
+        setApiRequestConnection('gw-switched-mid-setup')
+        setApiRequestProfile('other-prof')
+      })
+      const api = installSyntheticApi()
+
+      setApiRequestConnection('gw-initial')
+      setApiRequestProfile('initial-prof')
+
+      const live = new VoiceLiveSession(silentVoiceHandlers, null)
+      await live.start([])
+
+      const req = api.mock.calls[0]![0] as Record<string, unknown>
+      expect(req.connectionId).toBe('gw-initial')
+      expect(req.profile).toBe('initial-prof')
+    })
+
+    it('refuses to start Voice Live when ComposerScope marks ownerUnresolved', async () => {
+      installSyntheticWebRTC()
+      const api = installSyntheticApi()
+      setApiRequestConnection('gw-foreground')
+      setApiRequestProfile('foreground-prof')
+
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <ComposerScopeProvider
+          value={{ ...MAIN_COMPOSER_SCOPE, ownerUnresolved: true, target: 'tile:ambiguous' }}
+        >
+          {children}
+        </ComposerScopeProvider>
+      )
+
+      const { result } = renderHook(
+        () =>
+          useVoiceLiveConversation({
+            busy: false,
+            consumePendingResponse: vi.fn(),
+            enabled: true,
+            onSubmit: vi.fn(),
+            pendingResponse: () => null,
+            seedHistory: () => [{ content: [{ text: 'sensitive', type: 'input_text' }], role: 'user', type: 'message' }]
+          }),
+        { wrapper }
+      )
+
+      await act(async () => {
+        await result.current.start()
+      })
+
+      expect(api).not.toHaveBeenCalled()
+      expect(result.current.status).toBe('idle')
+    })
+
+    it('strips cleared connectionId directly in hermesApi without letting connectionScoped override', async () => {
+      const api = installSyntheticApi(async () => ({ ok: true }))
+      setApiRequestConnection('gw-foreground')
+
+      await hermesApi({ connectionId: undefined, path: '/api/audio/speak' })
+      expect('connectionId' in (api.mock.calls[0]![0] as Record<string, unknown>)).toBe(false)
+    })
+  })
+
+  describe('Risk 2: Tile Send/Stop/uploads follow displayed owner and refuse colliding or ambiguous overrides', () => {
+    it('routes tile Send, Stop, and attachment upload to the bound runtime owner despite a colliding foreign list row', async () => {
+      const storedId = 'shared-tile-sess'
+      const runtimeId = 'rt-tile-bound'
+      const tileRequestGateway = vi.fn(async () => ({ ok: true })) as unknown as Parameters<
+        typeof useSessionTileActions
+      >[0]['requestGateway']
+
+      // No persisted tile.ownerRoute on $sessionTiles (e.g. branch child tile)
+      $sessionTiles.set([{ runtimeId, storedSessionId: storedId }])
+      $sessionStates.set({
+        [runtimeId]: {
+          ...createClientSessionState(storedId),
+          owner: { connectionId: 'gw-tile-owner', profile: 'tile-agent' },
+          storedSessionId: storedId
+        }
+      })
+      // Colliding global session row from another gateway
+      $sessions.set([makeSessionInfo({ connection_id: 'gw-foreign', id: storedId, profile: 'foreign-agent' })])
+      setSessionTileDelegate({
+        archiveSession: vi.fn(async () => undefined),
+        branchSession: vi.fn(async () => undefined),
+        branchSessionAtMessage: vi.fn(async () => true),
+        deleteSession: vi.fn(async () => undefined),
+        executeSlash: vi.fn(async () => undefined),
+        interruptSession: vi.fn(async () => undefined),
+        resumeTile: vi.fn(async () => runtimeId),
+        submitToSession: vi.fn(async () => ({ runtimeSessionId: runtimeId, storedSessionId: storedId })),
+        updateSession: vi.fn((_id, updater) => updater($sessionStates.get()[runtimeId]!))
+      })
+
+      gatewayMocks.requestGatewayForAgent.mockResolvedValue({ ok: true, status: 'queued' })
+
+      const scope: ComposerScope = {
+        ...MAIN_COMPOSER_SCOPE,
+        connectionId: 'gw-tile-owner',
+        profile: 'tile-agent',
+        target: `tile:${storedId}`
+      }
+
+      const { result } = renderHook(() =>
+        useSessionTileActions({
+          requestGateway: tileRequestGateway,
+          runtimeId,
+          scope,
+          storedSessionId: storedId
+        })
+      )
+
+      await act(async () => {
+        await result.current.cancelRun()
+      })
+
+      await act(async () => {
+        await result.current.steerPrompt('adjust plan', 'steer')
+      })
+
+      // Also exercise Send + attachment upload on the same tile: both must target gw-tile-owner, never gw-foreign
+      Object.defineProperty(window, 'hermesDesktop', {
+        configurable: true,
+        value: { readFileDataUrl: vi.fn(async () => 'data:image/png;base64,AAAA') }
+      })
+      gatewayMocks.requestGatewayForAgent.mockImplementation(
+        async (_conn: unknown, _profile: unknown, method: unknown) => {
+          if (method === 'image.attach_bytes' || method === 'image.attach') {
+            return { attached: true, path: '/staged/photo.png' }
+          }
+
+          if (method === 'prompt.submit') {
+            return { admission_id: 'adm-1', status: 'started' }
+          }
+
+          return { ok: true, status: 'queued' }
+        }
+      )
+
+      await act(async () => {
+        await result.current.submitText('send with image', {
+          attachments: [
+            {
+              id: 'att-1',
+              kind: 'image',
+              label: 'photo.png',
+              mime: 'image/png',
+              path: '/tmp/photo.png'
+            }
+          ]
+        })
+      })
+
+      expect(gatewayMocks.requestGatewayForAgent).toHaveBeenCalled()
+      const calledMethods = gatewayMocks.requestGatewayForAgent.mock.calls.map((c: unknown[]) => c[2])
+      expect(calledMethods).toContain('session.interrupt')
+      expect(calledMethods).toContain('session.steer')
+      expect(calledMethods.some((m: unknown) => m === 'image.attach' || m === 'image.attach_bytes')).toBe(true)
+      expect(calledMethods).toContain('prompt.submit')
+      for (const call of gatewayMocks.requestGatewayForAgent.mock.calls) {
+        expect(call[0]).toBe('gw-tile-owner')
+        expect(call[1]).toBe('tile-agent')
+      }
+      expect(gatewayMocks.requestGatewayForAgent).not.toHaveBeenCalledWith(
+        'gw-foreign',
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+        expect.anything()
+      )
+    })
+
+    it('keeps a connectionless legacy primary tile on requestTileGateway instead of adopting a colliding foreign row', async () => {
+      const storedId = 'shared-legacy-tile'
+      const runtimeId = 'rt-legacy-tile'
+      const tileRequestGateway = vi.fn(async () => ({ ok: true, status: 'queued' })) as unknown as Parameters<
+        typeof useSessionTileActions
+      >[0]['requestGateway']
+
+      $sessionTiles.set([{ runtimeId, storedSessionId: storedId }])
+      $sessionStates.set({
+        [runtimeId]: {
+          ...createClientSessionState(storedId),
+          owner: 'legacy-prof',
+          storedSessionId: storedId
+        }
+      })
+      $sessions.set([makeSessionInfo({ connection_id: 'gw-foreign', id: storedId, profile: 'foreign-agent' })])
+      setSessionTileDelegate({
+        archiveSession: vi.fn(async () => undefined),
+        branchSession: vi.fn(async () => undefined),
+        branchSessionAtMessage: vi.fn(async () => true),
+        deleteSession: vi.fn(async () => undefined),
+        executeSlash: vi.fn(async () => undefined),
+        interruptSession: vi.fn(async () => undefined),
+        resumeTile: vi.fn(async () => runtimeId),
+        submitToSession: vi.fn(async () => ({ runtimeSessionId: runtimeId, storedSessionId: storedId })),
+        updateSession: vi.fn((_id, updater) => updater($sessionStates.get()[runtimeId]!))
+      })
+
+      const scope: ComposerScope = {
+        ...MAIN_COMPOSER_SCOPE,
+        connectionId: null,
+        profile: 'legacy-prof',
+        target: `tile:${storedId}`
+      }
+
+      expect(resolveTileActionOwner(storedId, runtimeId, scope)).toEqual({ status: 'delegate' })
+
+      const { result } = renderHook(() =>
+        useSessionTileActions({
+          requestGateway: tileRequestGateway,
+          runtimeId,
+          scope,
+          storedSessionId: storedId
+        })
+      )
+
+      await act(async () => {
+        await result.current.cancelRun()
+      })
+
+      expect(gatewayMocks.requestGatewayForAgent).not.toHaveBeenCalled()
+      expect(tileRequestGateway).toHaveBeenCalledWith(
+        'session.interrupt',
+        expect.objectContaining({ session_id: runtimeId })
+      )
+    })
+
+    it('refuses tile commands, uploads, and optimistic row seeding when owner is unresolved or colliding', async () => {
+      const storedId = 'ambiguous-tile-sess'
+      const runtimeId = 'rt-ambiguous'
+      const tileRequestGateway = vi.fn(async () => ({ ok: true })) as unknown as Parameters<
+        typeof useSessionTileActions
+      >[0]['requestGateway']
+
+      $sessions.set([
+        makeSessionInfo({ connection_id: 'gw-a', id: storedId, profile: 'agent-a' }),
+        makeSessionInfo({ connection_id: 'gw-b', id: storedId, profile: 'agent-b' })
+      ])
+      $sessionStates.set({
+        [runtimeId]: createClientSessionState(storedId)
+      })
+      setSessionTileDelegate({
+        archiveSession: vi.fn(async () => undefined),
+        branchSession: vi.fn(async () => undefined),
+        branchSessionAtMessage: vi.fn(async () => true),
+        deleteSession: vi.fn(async () => undefined),
+        executeSlash: vi.fn(async () => undefined),
+        interruptSession: vi.fn(async () => undefined),
+        resumeTile: vi.fn(async () => runtimeId),
+        submitToSession: vi.fn(async () => ({ runtimeSessionId: runtimeId, storedSessionId: storedId })),
+        updateSession: vi.fn((_id, updater) => updater($sessionStates.get()[runtimeId]!))
+      })
+
+      // Explicit ownerUnresolved refuses
+      expect(
+        resolveTileActionOwner(storedId, runtimeId, { ownerUnresolved: true })
+      ).toEqual({ status: 'refused' })
+
+      // Colliding list rows with no tile/runtime/scope owner also refuse
+      expect(resolveTileActionOwner(storedId, runtimeId, MAIN_COMPOSER_SCOPE)).toEqual({ status: 'refused' })
+
+      // listTileSessionRow refuses to seed an optimistic row when unresolved
+      expect(
+        listTileSessionRow({
+          ownerUnresolved: true,
+          preview: 'should not list',
+          runtimeId,
+          sessions: [],
+          storedSessionId: 'fresh-unresolved'
+        })
+      ).toBe(false)
+
+      const { result } = renderHook(() =>
+        useSessionTileActions({
+          requestGateway: tileRequestGateway,
+          runtimeId,
+          scope: { ...MAIN_COMPOSER_SCOPE, ownerUnresolved: true, target: `tile:${storedId}` },
+          storedSessionId: storedId
+        })
+      )
+
+      await act(async () => {
+        await result.current.cancelRun()
+      })
+
+      await expect(
+        act(async () => {
+          await result.current.steerPrompt('blocked steer', 'steer')
+        })
+      ).rejects.toThrow(/ambiguous/i)
+
+      expect(gatewayMocks.requestGatewayForAgent).not.toHaveBeenCalled()
+      expect(gatewayMocks.requestGatewayForProfile).not.toHaveBeenCalled()
+      expect(tileRequestGateway).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('Risk 3: History ("Show earlier"), background sync, and tool previews block cross-owner reads', () => {
+    it('disables and refuses Show earlier backfill when ComposerScope marks ownerUnresolved despite a foreign tail entry', async () => {
+      const api = installSyntheticApi(async () => ({
+        messages: [{ content: 'foreign older row', id: 1, role: 'user', timestamp: 1 }],
+        pagination: { limit: 120, offset: 120, order: 'latest', returned: 1 },
+        session_id: 'shared-hist-sess'
+      }))
+
+      setConnection({ connectionId: 'local', mode: 'local' } as never)
+      $activeGatewayProfile.set('alpha')
+      $activeProfile.set('alpha')
+
+      // Foreign gateway recorded a truncated tail entry for the same stored session id
+      recordTranscriptTail(
+        'shared-hist-sess',
+        {
+          messages: Array.from({ length: 120 }, (_, i) => ({
+            content: `msg-${i}`,
+            id: i + 100,
+            role: 'user' as const,
+            timestamp: i + 100
+          })),
+          pagination: { limit: 120, offset: 0, order: 'latest', returned: 120 }
+        },
+        { connectionId: 'gw-foreign', profile: 'foreign' },
+        { connectionId: 'gw-foreign', profile: 'foreign' }
+      )
+
+      let capturedExpand: ((beforePrepend?: () => void) => void | Promise<boolean>) | undefined
+      let capturedOlderAvailable: boolean | undefined
+
+      function HistoryProbe() {
+        const win = useTranscriptWindow()
+        capturedExpand = win.expandWindow
+        capturedOlderAvailable = win.olderAvailable
+
+        return <div data-older={String(win.olderAvailable)} data-testid="hist-probe" />
+      }
+
+      const view: SessionView = {
+        ...PRIMARY_SESSION_VIEW,
+        $messages: atom([{ id: 'm1', parts: [], role: 'user' }] as never),
+        $runtimeId: atom<string | null>('rt-unresolved'),
+        $storedId: atom<string | null>('shared-hist-sess')
+      }
+
+      render(
+        <ComposerScopeProvider value={{ ...MAIN_COMPOSER_SCOPE, ownerUnresolved: true, target: 'tile:shared-hist-sess' }}>
+          <SessionViewProvider value={view}>
+            <ChatRuntimeBoundary
+              busy={false}
+              onCancel={vi.fn()}
+              onEdit={vi.fn()}
+              onReload={vi.fn()}
+              onThreadMessagesChange={vi.fn()}
+              suppressMessages={false}
+            >
+              <HistoryProbe />
+            </ChatRuntimeBoundary>
+          </SessionViewProvider>
+        </ComposerScopeProvider>
+      )
+
+      expect(capturedOlderAvailable).toBe(false)
+      let grew: void | boolean | undefined
+      await act(async () => {
+        grew = await capturedExpand?.()
+      })
+      expect(grew).toBe(false)
+      expect(api).not.toHaveBeenCalled()
+    })
+
+    it('discards an in-flight Show earlier backfill page if owner turns unresolved before response lands', async () => {
+      const deferred = Promise.withResolvers<unknown>()
+      const api = installSyntheticApi(() => deferred.promise)
+      const updateSession = vi.fn()
+      setSessionTileDelegate({
+        archiveSession: vi.fn(async () => undefined),
+        branchSession: vi.fn(async () => undefined),
+        branchSessionAtMessage: vi.fn(async () => true),
+        deleteSession: vi.fn(async () => undefined),
+        executeSlash: vi.fn(async () => undefined),
+        interruptSession: vi.fn(async () => undefined),
+        resumeTile: vi.fn(async () => 'rt-race'),
+        submitToSession: vi.fn(async () => ({ runtimeSessionId: 'rt-race', storedSessionId: 'shared-race' })),
+        updateSession
+      })
+
+      setConnection({ connectionId: 'local', mode: 'local' } as never)
+      $activeGatewayProfile.set('alpha')
+      $activeProfile.set('alpha')
+      recordTranscriptTail(
+        'shared-race',
+        {
+          messages: Array.from({ length: 120 }, (_, i) => ({
+            content: `m-${i}`,
+            id: i + 100,
+            role: 'user' as const,
+            timestamp: i + 100
+          })),
+          pagination: { limit: 120, offset: 0, order: 'latest', returned: 120 }
+        },
+        { connectionId: 'local', profile: 'alpha' },
+        { connectionId: 'local', profile: 'alpha' }
+      )
+
+      let capturedExpand: ((beforePrepend?: () => void) => void | Promise<boolean>) | undefined
+
+      function HistoryProbe() {
+        const win = useTranscriptWindow()
+        capturedExpand = win.expandWindow
+
+        return <div />
+      }
+
+      const view: SessionView = {
+        ...PRIMARY_SESSION_VIEW,
+        $messages: atom([{ id: 'm100', parts: [], role: 'user', rowId: 100 }] as never),
+        $runtimeId: atom<string | null>('rt-race'),
+        $storedId: atom<string | null>('shared-race')
+      }
+
+      const renderTree = (scope: ComposerScope) => (
+        <ComposerScopeProvider value={scope}>
+          <SessionViewProvider value={view}>
+            <ChatRuntimeBoundary
+              busy={false}
+              onCancel={vi.fn()}
+              onEdit={vi.fn()}
+              onReload={vi.fn()}
+              onThreadMessagesChange={vi.fn()}
+              suppressMessages={false}
+            >
+              <HistoryProbe />
+            </ChatRuntimeBoundary>
+          </SessionViewProvider>
+        </ComposerScopeProvider>
+      )
+
+      const { rerender } = render(
+        renderTree({ ...MAIN_COMPOSER_SCOPE, connectionId: 'local', profile: 'alpha', target: 'tile:shared-race' })
+      )
+
+      let expandPromise!: void | Promise<boolean>
+      act(() => {
+        expandPromise = capturedExpand!()
+      })
+
+      await waitFor(() => expect(api).toHaveBeenCalledTimes(1))
+
+      // Owner becomes unresolved while older-page fetch is in flight
+      rerender(renderTree({ ...MAIN_COMPOSER_SCOPE, ownerUnresolved: true, target: 'tile:shared-race' }))
+
+      deferred.resolve({
+        messages: [{ content: 'older-row', id: 1, role: 'user', timestamp: 1 }],
+        pagination: { limit: 120, offset: 120, order: 'latest', returned: 1 },
+        session_id: 'shared-race'
+      })
+
+      const grew = await Promise.resolve(expandPromise)
+      expect(grew).toBe(false)
+      expect(updateSession).not.toHaveBeenCalled()
+    })
+
+    it('resolves background sync to bound runtime owner ahead of colliding list rows and refuses ambiguous collisions', async () => {
+      const storedId = 'shared-bg-sess'
+      const runtimeId = 'rt-bg'
+
+      // 1. Bound runtime owner beats colliding foreign list row at index 0
+      $sessions.set([
+        makeSessionInfo({ connection_id: 'gw-foreign', id: storedId, profile: 'foreign' }),
+        makeSessionInfo({ connection_id: 'gw-local', id: storedId, profile: 'local-agent' })
+      ])
+      $sessionStates.set({
+        [runtimeId]: {
+          ...createClientSessionState(storedId),
+          owner: { connectionId: 'gw-local', profile: 'local-agent' },
+          storedSessionId: storedId
+        }
+      })
+
+      const bound = resolveActiveTranscriptSessionState(storedId, runtimeId)
+      expect(bound).toEqual({
+        session: {
+          ownerRoute: { connectionId: 'gw-local', profile: 'local-agent' },
+          profile: 'local-agent'
+        },
+        status: 'resolved'
+      })
+      expect(profileScopeForTranscriptSession(bound.status === 'resolved' ? bound.session : undefined)).toEqual({
+        connectionId: 'gw-local',
+        profile: 'local-agent'
+      })
+
+      // 2. Without bound runtime owner or tile route, same-connection colliding profiles refuse (ambiguous)
+      $sessionStates.set({ [runtimeId]: createClientSessionState(storedId) })
+      setConnection({ connectionId: 'local', mode: 'local' } as never)
+      $sessions.set([
+        makeSessionInfo({ connection_id: 'local', id: storedId, profile: 'alpha' }),
+        makeSessionInfo({ connection_id: 'local', id: storedId, profile: 'beta' })
+      ])
+
+      expect(resolveActiveTranscriptSessionState(storedId, runtimeId)).toEqual({ status: 'ambiguous' })
+      expect(resolveActiveTranscriptSession(storedId, runtimeId)).toBeUndefined()
+
+      // 3. reconcileActiveTranscript performs 0 API calls when owner is ambiguous
+      const api = installSyntheticApi(async () => ({ messages: [], session_id: storedId }))
+      const updateSessionState = vi.fn()
+      await reconcileActiveTranscript({
+        activeSessionIdRef: { current: runtimeId },
+        busyRef: { current: false },
+        requestSequenceRef: { current: 0 },
+        resolveSession: resolveActiveTranscriptSession,
+        selectedStoredSessionIdRef: { current: storedId },
+        signatureRef: { current: new Map() },
+        updateSessionState
+      })
+      expect(api).not.toHaveBeenCalled()
+      expect(updateSessionState).not.toHaveBeenCalled()
+
+      // 4. Mid-flight owner change discards stale background sync response
+      const deferred = Promise.withResolvers<unknown>()
+      const raceApi = installSyntheticApi(() => deferred.promise)
+      let currentOwner: { ownerRoute: { connectionId: string; profile: string }; profile: string } | undefined = {
+        ownerRoute: { connectionId: 'gw-a', profile: 'agent-a' },
+        profile: 'agent-a'
+      }
+
+      const racePromise = reconcileActiveTranscript({
+        activeSessionIdRef: { current: runtimeId },
+        busyRef: { current: false },
+        requestSequenceRef: { current: 0 },
+        resolveSession: () => currentOwner,
+        selectedStoredSessionIdRef: { current: storedId },
+        signatureRef: { current: new Map() },
+        updateSessionState
+      })
+
+      await waitFor(() => expect(raceApi).toHaveBeenCalledTimes(1))
+      currentOwner = {
+        ownerRoute: { connectionId: 'gw-b', profile: 'agent-b' },
+        profile: 'agent-b'
+      }
+      deferred.resolve({
+        messages: [{ content: 'from-owner-a', id: 5, role: 'assistant', timestamp: 5 }],
+        session_id: storedId
+      })
+      await racePromise
+      expect(updateSessionState).not.toHaveBeenCalled()
+    })
+
+    it('refuses tool output Show all and Copy when owner is unresolved or colliding, and pins legacy primary reads', async () => {
+      const api = installSyntheticApi(async () => ({
+        message: {
+          content: JSON.stringify({ exit_code: 0, output: 'LEGACY_PRIMARY_FULL_OUTPUT' }),
+          id: 42,
+          role: 'tool',
+          timestamp: 1001,
+          tool_call_id: 'call-owner-risk',
+          tool_name: 'terminal'
+        },
+        profile: 'legacy-prof',
+        session_id: 'shared-tool-sess'
+      }))
+
+      setApiRequestConnection('gw-foreground')
+      setApiRequestProfile('foreground-prof')
+      setSessionOwnerResolver(() => ({ connectionId: 'gw-foreign', profile: 'foreign' }))
+      $selectedStoredSessionId.set('shared-tool-sess')
+
+      // Foreign tail state exists for the same stored session id
+      recordTranscriptTail(
+        'shared-tool-sess',
+        {
+          messages: [{ content: 'x', id: 1, role: 'user', timestamp: 1 }],
+          pagination: { limit: 120, offset: 0, order: 'latest', returned: 1 }
+        },
+        { connectionId: 'gw-foreign', profile: 'foreign' },
+        { connectionId: 'gw-foreign', profile: 'foreign' }
+      )
+
+      const props = makeTruncatedToolPart(42)
+      setToolDisclosureOpen(toolEntryDisclosureId('msg-owner-risk', props), true)
+
+      // 1. ownerUnresolved refuses both Show all and Copy
+      const { unmount } = render(
+        <ComposerScopeProvider value={{ ...MAIN_COMPOSER_SCOPE, ownerUnresolved: true, target: 'tile:ambig' }}>
+          <ToolFallback {...props} />
+        </ComposerScopeProvider>
+      )
+
+      expect(screen.queryByRole('button', { name: /show all/i })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: /copy output/i }))
+      expect(await screen.findByRole('button', { name: /copy failed/i })).toBeTruthy()
+      expect(api).not.toHaveBeenCalled()
+      expect(clipboardMocks.writeClipboardText).not.toHaveBeenCalled()
+      unmount()
+
+      // 2. Explicit legacy primary ComposerScope (connectionId: null) reads from untagged primary (never gw-foreground or gw-foreign)
+      render(
+        <ComposerScopeProvider
+          value={{ ...MAIN_COMPOSER_SCOPE, connectionId: null, profile: 'legacy-prof', target: 'tile:legacy' }}
+        >
+          <ToolFallback {...props} />
+        </ComposerScopeProvider>
+      )
+
+      fireEvent.click(await screen.findByRole('button', { name: /show all/i }))
+      await waitFor(() => expect(screen.getByText(/LEGACY_PRIMARY_FULL_OUTPUT/)).toBeTruthy())
+
+      expect(api).toHaveBeenCalledTimes(1)
+      const toolReq = api.mock.calls[0]![0] as Record<string, unknown>
+      expect(toolReq.path).toBe('/api/sessions/shared-tool-sess/messages/42?profile=legacy-prof')
+      expect('connectionId' in toolReq).toBe(false)
+    })
+  })
+})

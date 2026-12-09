@@ -25,6 +25,7 @@ import { sessionListFingerprint, sessionMessagesSignature } from '@/lib/session-
 import { latestSessionTodos, latestSessionTodoSnapshot } from '@/lib/todos'
 import { $botRosterCanonicalRows, findBotRosterCanonicalFingerprint } from '@/store/bot-roster-canonical'
 import { pendingSessionReplay } from '@/store/gateway'
+import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { sharedPrimaryRoute } from '@/store/gateway-shared-route'
 import {
   $changeEventsAvailable,
@@ -54,12 +55,13 @@ import {
   $selectedStoredSessionId,
   $sessions,
   getSessionOwnerHint,
+  getSessionOwnerHints,
   ownerLookupSessionRows,
   sessionMatchesStoredId,
   setCurrentCwd
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
-import type { SessionOwnerRoute } from '@/store/session-request-router'
+import { type SessionOwnerRoute, sessionOwnerRouteFromRow } from '@/store/session-request-router'
 import {
   $sessionStates,
   $sessionTiles,
@@ -87,9 +89,15 @@ import { useLiveWorkRoster } from './use-live-work-roster'
 import { useScopedSessionsChangeSync } from './use-scoped-sessions-change-sync'
 
 interface ActiveTranscriptSession {
+  connectionId?: null | string
   ownerRoute?: SessionOwnerRoute
   profile?: string | null
 }
+
+export type ActiveTranscriptSessionResolution =
+  | { session: ActiveTranscriptSession; status: 'resolved' }
+  | { status: 'ambiguous' }
+  | { status: 'none' }
 
 /** Profile/connection scope used to read an active transcript from storage. */
 export function profileScopeForTranscriptSession(stored: ActiveTranscriptSession | undefined): ProfileScope {
@@ -104,44 +112,189 @@ export function profileScopeForTranscriptSession(stored: ActiveTranscriptSession
     }
   }
 
+  if (stored.connectionId === null) {
+    return {
+      connectionId: null,
+      profile: stored.profile ?? undefined
+    }
+  }
+
   return stored.profile
 }
 
 /** Dedupe key for one active transcript's last published page signature. */
 function transcriptSignatureKey(stored: ActiveTranscriptSession, storedSessionId: string): string {
-  return stored.ownerRoute
-    ? JSON.stringify([
-        stored.ownerRoute.connectionId,
-        stored.ownerRoute.profile,
-        stored.ownerRoute.targetProfile ?? '',
-        stored.ownerRoute.mode ?? '',
-        storedSessionId
-      ])
-    : `${stored.profile ?? 'default'}:${storedSessionId}`
+  if (stored.ownerRoute) {
+    return JSON.stringify([
+      stored.ownerRoute.connectionId,
+      stored.ownerRoute.profile,
+      stored.ownerRoute.targetProfile ?? '',
+      stored.ownerRoute.mode ?? '',
+      storedSessionId
+    ])
+  }
+
+  if (stored.connectionId === null) {
+    return JSON.stringify(['__legacy_primary__', stored.profile ?? 'default', storedSessionId])
+  }
+
+  return `${stored.profile ?? 'default'}:${storedSessionId}`
 }
 
-/** Only a runtime-matched explicit tile owner overrides visible rows; unique hints are the last fallback. */
-export function resolveActiveTranscriptSession(
+/**
+ * Resolve the authoritative transcript owner for `(storedSessionId, runtimeSessionId)`
+ * without arbitrarily picking the first colliding list row across gateways or
+ * profiles. Returns `'ambiguous'` when multiple owners collide and no explicit
+ * tile route, bound runtime owner, or unique scoped hint disambiguates them.
+ */
+export function resolveActiveTranscriptSessionState(
   storedSessionId: string,
   runtimeSessionId: string
-): ActiveTranscriptSession | undefined {
+): ActiveTranscriptSessionResolution {
   const verifiedOwner = $sessionTiles
     .get()
     .find(tile => tile.storedSessionId === storedSessionId && tile.runtimeId === runtimeSessionId)?.ownerRoute
 
   if (verifiedOwner) {
-    return { ownerRoute: verifiedOwner, profile: verifiedOwner.profile }
+    return { session: { ownerRoute: verifiedOwner, profile: verifiedOwner.profile }, status: 'resolved' }
   }
 
-  const visible = ownerLookupSessionRows().find(session => sessionMatchesStoredId(session, storedSessionId))
+  const connection = $connection.get()
+  const primaryRoute = $primaryGatewayRoute.get()
+  const activeConnectionId = connection?.connectionId?.trim() || (connection?.mode === 'local' ? 'local' : '')
+  const primaryConnectionId =
+    primaryRoute?.connectionId?.trim() ||
+    (primaryRoute?.mode === 'local' ? 'local' : '') ||
+    (!primaryRoute?.connectionId && !primaryRoute?.mode && connection?.mode === 'local' ? 'local' : '')
 
-  if (visible) {
-    return { profile: visible.profile }
+  // Bound runtime owner from `$sessionStates[runtimeSessionId]`: prefer the
+  // runtime's own owner ahead of global list rows so colliding rows from
+  // another gateway or profile never hijack background sync or tool reads.
+  const runtimeState = runtimeSessionId ? $sessionStates.get()[runtimeSessionId] : undefined
+
+  if (runtimeState && runtimeState.storedSessionId === storedSessionId && runtimeState.owner) {
+    if (typeof runtimeState.owner === 'object' && runtimeState.owner.connectionId.trim()) {
+      return { session: { ownerRoute: runtimeState.owner, profile: runtimeState.owner.profile }, status: 'resolved' }
+    }
+
+    if (typeof runtimeState.owner === 'string' && runtimeState.owner.trim()) {
+      const boundProfile = runtimeState.owner.trim()
+
+      if (primaryConnectionId) {
+        return {
+          session: {
+            ownerRoute: { connectionId: primaryConnectionId, profile: boundProfile },
+            profile: boundProfile
+          },
+          status: 'resolved'
+        }
+      }
+
+      return { session: { connectionId: null, profile: boundProfile }, status: 'resolved' }
+    }
+  }
+
+  const allMatches = ownerLookupSessionRows().filter(session => sessionMatchesStoredId(session, storedSessionId))
+  const exactMatches = allMatches.filter(session => session.id === storedSessionId)
+  const preferredRows = exactMatches.length > 0 ? exactMatches : allMatches
+
+  if (preferredRows.length > 0) {
+    const primaryConnKey = primaryConnectionId || '__connectionless_primary__'
+    const distinctConns = new Set(preferredRows.map(row => row.connection_id?.trim() || primaryConnKey))
+
+    let scopedRows = preferredRows
+
+    if (distinctConns.size > 1) {
+      if (!connection) {
+        return { status: 'ambiguous' }
+      }
+
+      scopedRows = preferredRows.filter(row => {
+        const rowConn = row.connection_id?.trim()
+
+        if (activeConnectionId) {
+          return rowConn
+            ? rowConn === activeConnectionId
+            : Boolean(primaryConnectionId && primaryConnectionId === activeConnectionId)
+        }
+
+        return !rowConn
+      })
+    }
+
+    if (scopedRows.length > 0) {
+      const distinctProfiles = new Set(scopedRows.map(row => row.profile?.trim() || 'default'))
+
+      if (distinctProfiles.size > 1) {
+        const rowConns = new Set(scopedRows.map(row => row.connection_id?.trim() || primaryConnKey))
+
+        if (rowConns.size === 1) {
+          const onlyConn = [...rowConns][0]!
+
+          if (onlyConn !== '__connectionless_primary__') {
+            const connHints = getSessionOwnerHints(storedSessionId).filter(h => h.connectionId.trim() === onlyConn)
+
+            if (connHints.length === 1) {
+              return { session: { ownerRoute: connHints[0]!, profile: connHints[0]!.profile }, status: 'resolved' }
+            }
+          }
+        }
+
+        return { status: 'ambiguous' }
+      }
+
+      const matched = scopedRows[0]!
+      const rowRoute = sessionOwnerRouteFromRow(matched)
+
+      if (rowRoute) {
+        return { session: { ownerRoute: rowRoute, profile: rowRoute.profile }, status: 'resolved' }
+      }
+
+      if (connection && !activeConnectionId) {
+        return { session: { connectionId: null, profile: matched.profile }, status: 'resolved' }
+      }
+
+      return { session: { profile: matched.profile }, status: 'resolved' }
+    }
+  }
+
+  if (connection) {
+    if (!activeConnectionId) {
+      return { status: 'none' }
+    }
+
+    const connHints = getSessionOwnerHints(storedSessionId).filter(h => h.connectionId.trim() === activeConnectionId)
+
+    if (connHints.length === 1) {
+      return { session: { ownerRoute: connHints[0]!, profile: connHints[0]!.profile }, status: 'resolved' }
+    }
+
+    if (connHints.length > 1) {
+      return { status: 'ambiguous' }
+    }
+
+    return { status: 'none' }
+  }
+
+  const allHints = getSessionOwnerHints(storedSessionId)
+
+  if (allHints.length > 1) {
+    return { status: 'ambiguous' }
   }
 
   const ownerRoute = getSessionOwnerHint(storedSessionId)
 
-  return ownerRoute ? { ownerRoute, profile: ownerRoute.profile } : undefined
+  return ownerRoute ? { session: { ownerRoute, profile: ownerRoute.profile }, status: 'resolved' } : { status: 'none' }
+}
+
+/** Only a runtime-matched explicit tile owner or bound runtime owner overrides visible rows; colliding rows refuse rather than guessing. */
+export function resolveActiveTranscriptSession(
+  storedSessionId: string,
+  runtimeSessionId: string
+): ActiveTranscriptSession | undefined {
+  const resolved = resolveActiveTranscriptSessionState(storedSessionId, runtimeSessionId)
+
+  return resolved.status === 'resolved' ? resolved.session : undefined
 }
 
 export interface ActiveTranscriptRefreshDeps {
@@ -746,9 +899,12 @@ export async function reconcileActiveTranscript({
   }
 
   const profileScope: ProfileScope = profileScopeForTranscriptSession(stored)
+  const signatureKey = transcriptSignatureKey(stored, storedSessionId)
+  const skipOwnerPin = Boolean(stored.ownerRoute || stored.connectionId === null)
   const tailRefresh = createTranscriptTailRefresh()
   try {
     const latest = await getLatestSessionMessages(storedSessionId, profileScope, {
+      ...(skipOwnerPin ? { skipOwnerPin: true } : {}),
       tailCapture: tailRefresh.sink
     })
     const replayAtReturn = pendingSessionReplay(runtimeSessionId)
@@ -757,23 +913,32 @@ export async function reconcileActiveTranscript({
       return
     }
 
-    // Re-checked after every await: reads the fresh store each time.
-    const stale = () =>
-      requestId !== requestSequenceRef.current ||
-      busyRef.current ||
-      tileRuntimeOwnsLiveState(runtimeSessionId) ||
-      transcriptChangedDuringRead(messagesAtRequest, $sessionStates.get()[runtimeSessionId]?.messages) ||
-      selectedStoredSessionIdRef.current !== storedSessionId ||
-      activeSessionIdRef.current !== runtimeSessionId ||
-      hostsOtherSession()
+    // Re-checked after every await: reads the fresh store each time, including
+    // confirming the resolved owner has not changed or turned ambiguous while
+    // the read was in flight.
+    const stale = () => {
+      if (
+        requestId !== requestSequenceRef.current ||
+        busyRef.current ||
+        tileRuntimeOwnsLiveState(runtimeSessionId) ||
+        transcriptChangedDuringRead(messagesAtRequest, $sessionStates.get()[runtimeSessionId]?.messages) ||
+        selectedStoredSessionIdRef.current !== storedSessionId ||
+        activeSessionIdRef.current !== runtimeSessionId ||
+        hostsOtherSession()
+      ) {
+        return true
+      }
+
+      const liveOwner = resolveSession(storedSessionId, runtimeSessionId)
+
+      return !liveOwner || transcriptSignatureKey(liveOwner, storedSessionId) !== signatureKey
+    }
 
     const current = $sessionStates.get()[runtimeSessionId]
 
     if (stale()) {
       return
     }
-
-    const signatureKey = transcriptSignatureKey(stored, storedSessionId)
 
     // Same rule as the warm-activation guard (use-session-actions/index.ts):
     // publishing the page would blank the thread and trip the routed loading
@@ -796,7 +961,7 @@ export async function reconcileActiveTranscript({
     const messages = await extendRefreshPageToOverlap(
       toChatMessages(latest.messages),
       current?.messages ?? [],
-      olderPageReader(storedSessionId, profileScope, latest)
+      olderPageReader(storedSessionId, profileScope, latest, skipOwnerPin ? { skipOwnerPin: true } : undefined)
     )
 
     if (stale()) {

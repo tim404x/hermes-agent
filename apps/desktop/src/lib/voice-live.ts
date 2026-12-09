@@ -1,4 +1,4 @@
-import { capabilityScoped, type OwnerScope, ownerScoped, type ProfileScope, profileScoped } from '@/api/client'
+import { capabilityScoped, connectionScoped, type OwnerScope, ownerScoped, type ProfileScope, profileScoped } from '@/api/client'
 import { hermesApi } from '@/hermes'
 
 /**
@@ -511,6 +511,15 @@ export class VoiceLiveSession implements VoiceLiveTransport {
       throw new DOMException('Microphone capture is unavailable here', 'NotSupportedError')
     }
 
+    // Snapshot the routing scope at start() entry so a mid-setup gateway or
+    // profile switch during getUserMedia/ICE gathering cannot redirect the
+    // session POST (carrying chat history + SDP) to another backend.
+    const requestScope = ownerScoped(this.owner ?? undefined)
+    const pinnedScope =
+      'connectionId' in requestScope
+        ? requestScope
+        : { connectionId: connectionScoped().connectionId, ...requestScope }
+
     const connection = new RTCPeerConnection()
     this.peer = connection
 
@@ -574,7 +583,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
       session?: { id: string }
       transport?: { sdp: string; type: string }
     }>({
-      ...ownerScoped(this.owner ?? undefined),
+      ...pinnedScope,
       body: { engine: 'gpt-live', history, sdp },
       method: 'POST',
       path: '/api/audio/voice-live/session',

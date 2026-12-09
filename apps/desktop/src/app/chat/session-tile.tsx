@@ -537,9 +537,14 @@ function TileChat({
   ])
 
   const requestTileGateway = useCallback(
-    <T,>(method: string, params?: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<T> =>
-      requestForSessionProfile<T>(ownerRoute ?? knownStringProfile, requestGateway, method, params, timeoutMs, signal),
-    [knownStringProfile, ownerRoute, requestGateway]
+    <T,>(method: string, params?: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<T> => {
+      if (ownerAmbiguous) {
+        return Promise.reject(new Error('Session owner is ambiguous; refusing to route tile command.'))
+      }
+
+      return requestForSessionProfile<T>(ownerRoute ?? knownStringProfile, requestGateway, method, params, timeoutMs, signal)
+    },
+    [knownStringProfile, ownerAmbiguous, ownerRoute, requestGateway]
   )
 
   const { selectModel } = useModelControls({
