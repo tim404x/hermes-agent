@@ -65,6 +65,7 @@ function ScopeProbe() {
       data-profile={scope.profile ?? ''}
       data-profileonly={String(Boolean(scope.profileOnly))}
       data-testid="scope"
+      data-unresolved={String(Boolean(scope.ownerUnresolved))}
     />
   )
 }
@@ -1806,11 +1807,13 @@ describe('ChatRuntimeBoundary session owner scope', () => {
 
     expect(screen.getByTestId('scope').dataset.connection).toBe('')
     expect(screen.getByTestId('scope').dataset.profile).toBe('')
+    expect(screen.getByTestId('scope').dataset.unresolved).toBe('true')
 
     act(() => setSessionOwnerHint('dup-local', { connectionId: 'local', profile: 'gamma' }))
 
     expect(screen.getByTestId('scope').dataset.connection).toBe('local')
     expect(screen.getByTestId('scope').dataset.profile).toBe('gamma')
+    expect(screen.getByTestId('scope').dataset.unresolved).toBe('false')
   })
 
   it('keeps a legacy profile-only owner atomic without mixing an unrelated displayOwner connectionId', () => {

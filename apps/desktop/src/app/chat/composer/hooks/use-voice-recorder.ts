@@ -39,12 +39,20 @@ interface Dictation {
   opening?: Promise<void>
   stopping?: Promise<void>
   owner: ResolvedOwner
+  scopeOwner: { connectionId?: null | string; profile?: null | string }
   warmup: Promise<void>
   /** Live STT session (stt.streaming): resolves to null when the host has no live wire. */
   live?: () => Promise<DictationStreamSession | null>
   /** False once audio captured before the live session opened overflowed its buffer: the live
    *  text misses those words, so the recorded clip is transcribed instead. */
   liveComplete?: () => boolean
+}
+
+function sameDictationOwner(
+  a: { connectionId?: null | string; profile?: null | string },
+  b: { connectionId?: null | string; profile?: null | string }
+): boolean {
+  return a.connectionId === b.connectionId && a.profile === b.profile
 }
 
 export function useVoiceRecorder({
@@ -62,8 +70,11 @@ export function useVoiceRecorder({
   // main composer leaves it unset and the ambient scope fills it at mic-open.
   const scope = useComposerScope()
   const { connectionId: ownerConnectionId, profile: ownerProfile } = owner ?? scope
+  const ownerUnresolved = owner ? false : scope.ownerUnresolved
   const ownerRef = useRef({ connectionId: ownerConnectionId, profile: ownerProfile })
   ownerRef.current = { connectionId: ownerConnectionId, profile: ownerProfile }
+  const ownerUnresolvedRef = useRef(Boolean(ownerUnresolved))
+  ownerUnresolvedRef.current = Boolean(ownerUnresolved)
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>('idle')
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [partial, setPartial] = useState('')
@@ -116,6 +127,10 @@ export function useVoiceRecorder({
     []
   )
 
+  function confirmDictationOwner(scopeOwner: Dictation['scopeOwner']): boolean {
+    return !ownerUnresolvedRef.current && sameDictationOwner(ownerRef.current, scopeOwner)
+  }
+
   const stop = (andSend = false, quiet = false): Promise<void> => {
     const dictation = dictationRef.current
 
@@ -130,7 +145,8 @@ export function useVoiceRecorder({
 
   // `quiet`: a take turned off for another reason (a call starting) says nothing about silence.
   const stopTake = async (dictation: Dictation, andSend: boolean, quiet: boolean) => {
-    const live = () => dictationRef.current === dictation
+    const live = () =>
+      dictationRef.current === dictation && confirmDictationOwner(dictation.scopeOwner)
 
     if (dictation.opening) {
       await dictation.opening.catch(() => undefined) // start reports the failure and retires the take
@@ -234,6 +250,10 @@ export function useVoiceRecorder({
   }
 
   const start = async () => {
+    if (ownerUnresolvedRef.current) {
+      return
+    }
+
     if (!onTranscribeAudio) {
       notify({ kind: 'warning', title: voiceCopy.unavailable, message: voiceCopy.transcriptionUnavailable })
 
@@ -244,10 +264,22 @@ export function useVoiceRecorder({
       return
     }
 
-    const owner = resolveOwnerNow(ownerRef.current)
+    const startScopeOwner = {
+      connectionId: ownerRef.current.connectionId,
+      profile: ownerRef.current.profile
+    }
+    const owner = resolveOwnerNow(startScopeOwner)
+    const ownerConfirmed = () => confirmDictationOwner(startScopeOwner)
+
     let dictation: Dictation
-    const stream = liveStream(owner, () => dictationRef.current === dictation)
-    dictation = { live: stream.session, liveComplete: stream.complete, owner, warmup: Promise.resolve() }
+    const stream = liveStream(owner, ownerConfirmed, () => dictationRef.current === dictation)
+    dictation = {
+      live: stream.session,
+      liveComplete: stream.complete,
+      owner,
+      scopeOwner: startScopeOwner,
+      warmup: Promise.resolve()
+    }
     dictationRef.current = dictation
     onDictationChange?.(true)
 
@@ -274,7 +306,11 @@ export function useVoiceRecorder({
       await dictation.opening
       dictation.opening = undefined
 
-      if (dictationRef.current !== dictation) {
+      if (dictationRef.current !== dictation || !ownerConfirmed()) {
+        handle.cancel()
+        finish(dictation)
+        setVoiceStatus('idle')
+
         return
       }
 
@@ -319,7 +355,8 @@ export function useVoiceRecorder({
   // Live dictation plumbing for one take: chunks captured before the socket opens are buffered
   // (bounded) and flushed, so the first words reach the provider too. `session()` is null when the
   // host has no live wire, or when the meter never reported a rate (no PCM tap this take).
-  const liveStream = (owner: ResolvedOwner, isActive: () => boolean) => {
+  const liveStream = (owner: ResolvedOwner, ownerConfirmed: () => boolean, isCurrent: () => boolean) => {
+    const isActive = () => ownerConfirmed() && isCurrent()
     let session: DictationStreamSession | null = null
     let settled = false
     let overflowed = false
@@ -333,6 +370,10 @@ export function useVoiceRecorder({
     }
 
     const open = (sampleRate: number) => {
+      if (!ownerConfirmed()) {
+        return
+      }
+
       opening = (async () => {
         // The same per-agent gate as every transcription: audio streams to the provider only when
         // this agent's speech-to-text is on now. Closed, the clip's own transcription refuses.
@@ -340,12 +381,26 @@ export function useVoiceRecorder({
           fetchVoiceClientConfigFor(owner).catch(() => null),
           readOwnerSttGate(owner)
         ])
+
+        if (!isActive()) {
+          return null
+        }
+
         // No live wire: the host's re-transcribe preview still shows the words (the clip stays the text).
         const stt = gate === 'on' ? config?.stt : undefined
         const opened =
           stt?.streaming || stt?.preview
             ? await openDictationStream(owner, sampleRate, onPartial, 'dictation', !stt.streaming)
             : null
+
+        if (!isActive()) {
+          opened?.cancel()
+          buffered = []
+          settled = true
+
+          return null
+        }
+
         for (const chunk of opened ? buffered : []) {
           opened!.pushAudio(chunk)
         }
@@ -385,6 +440,24 @@ export function useVoiceRecorder({
       finish(dictation)
     }
   }
+
+  // Cancel an active dictation immediately if ownership becomes uncertain or changes.
+  const cancelRef = useRef(cancel)
+  cancelRef.current = cancel
+  useEffect(() => {
+    const dictation = dictationRef.current
+
+    if (!dictation) {
+      return
+    }
+
+    if (
+      ownerUnresolved ||
+      !sameDictationOwner({ connectionId: ownerConnectionId, profile: ownerProfile }, dictation.scopeOwner)
+    ) {
+      cancelRef.current()
+    }
+  }, [ownerConnectionId, ownerProfile, ownerUnresolved])
 
   // Dictation is one on/off switch: on streams the words in, off leaves the transcript in the draft.
   const dictate = () => {
