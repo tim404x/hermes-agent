@@ -22,7 +22,8 @@ const TTL = 60_000
 /** One lookup may advance a partially loaded index by this many pages. */
 const MAX_INDEX_PAGES_PER_LOOKUP = 3
 
-export const timelineIndexKey = (id: string, scope: ProfileScope) => JSON.stringify([id, scope])
+export const timelineIndexKey = (id: string, scope: ProfileScope, skipOwnerPin = false) =>
+  skipOwnerPin ? JSON.stringify([id, scope, 'no-pin']) : JSON.stringify([id, scope])
 export const cachedTimelineIndex = (key: string) => cache.get(key)
 
 /**
@@ -32,8 +33,13 @@ export const cachedTimelineIndex = (key: string) => cache.get(key)
  * newest, a jump anchor), and a complete index that does not reach it pages
  * forward from its own cursor instead of answering from the cache.
  */
-export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?: number): Promise<TimelineIndex> {
-  const key = timelineIndexKey(id, scope)
+export function fetchTimelineIndex(
+  id: string,
+  scope: ProfileScope,
+  beyondRowId?: number,
+  skipOwnerPin = false
+): Promise<TimelineIndex> {
+  const key = timelineIndexKey(id, scope, skipOwnerPin)
   const cached = cache.get(key)
   const previous = cached?.complete && cached.expires <= Date.now() ? undefined : cached
 
@@ -51,12 +57,14 @@ export function fetchTimelineIndex(id: string, scope: ProfileScope, beyondRowId?
     return inflight
   }
 
+  const clearAmbientConnection = skipOwnerPin && typeof scope === 'object' && scope !== null && !scope.connectionId
   const route = {
     ...capabilityScoped(scope),
     ...(typeof scope === 'object' && scope?.connectionId === 'local' ? { connectionId: 'local' } : {}),
+    ...(clearAmbientConnection ? { connectionId: undefined } : {}),
     // Owner connection pin (#125372) — a timeline jump for a session owned by
     // another registry connection must read THAT host, not the ambient one.
-    ...sessionReadOwnerPin(id, scope)
+    ...(skipOwnerPin ? {} : sessionReadOwnerPin(id, scope))
   }
 
   const query = new URLSearchParams({ limit: '500' })
@@ -147,13 +155,18 @@ export interface WindowMarks {
  * prompt), and the next mark is taken in the index's order, not by comparing
  * ids, which compaction leaves out of display order.
  */
-export async function windowMarks(id: string, scope: ProfileScope, rowIds: readonly number[]): Promise<WindowMarks> {
+export async function windowMarks(
+  id: string,
+  scope: ProfileScope,
+  rowIds: readonly number[],
+  skipOwnerPin = false
+): Promise<WindowMarks> {
   const held = new Set(rowIds)
   let marks: WindowMarks = { last: null, next: null, complete: false }
   let known = -1
 
   for (let page = 0; page < MAX_INDEX_PAGES_PER_LOOKUP && held.size > 0; page++) {
-    const index = await fetchTimelineIndex(id, scope, Math.max(...held) + 1)
+    const index = await fetchTimelineIndex(id, scope, Math.max(...held) + 1, skipOwnerPin)
     const at = index.entries.findLastIndex(entry => entry.rowId !== undefined && held.has(entry.rowId))
 
     marks = {
@@ -184,7 +197,8 @@ export async function windowMarks(id: string, scope: ProfileScope, rowIds: reado
 export async function previousPromptRowId(
   id: string,
   scope: ProfileScope,
-  rowId: number | undefined
+  rowId: number | undefined,
+  skipOwnerPin = false
 ): Promise<number | null> {
   if (rowId === undefined || !Number.isSafeInteger(rowId) || rowId <= 0) {
     return null
@@ -194,7 +208,7 @@ export async function previousPromptRowId(
   let known = -1
 
   for (let page = 0; page < MAX_INDEX_PAGES_PER_LOOKUP; page++) {
-    const index = await fetchTimelineIndex(id, scope, rowId)
+    const index = await fetchTimelineIndex(id, scope, rowId, skipOwnerPin)
 
     previous = promptBefore(index.entries, rowId)
 
