@@ -496,10 +496,17 @@ class TestMachineryReasoningAndSteerFixes:
         loop_agent._turn_user_intervened = True
         loop_agent._turn_steer_delivered = False
         assert loop_agent.steer("Steer A")
+        # Include an older prior-turn tool result to prove tail-only delivery never inserts mid-history.
         non_tool_tail = [
+            {"role": "user", "content": "prior turn"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "old", "type": "function", "function": {"name": "t", "arguments": "{}"}}]},
+            {"role": "tool", "content": "prior ok", "tool_call_id": "old"},
+            {"role": "assistant", "content": "prior done"},
             {"role": "user", "content": "[notice]", "display_kind": "internal_notification"},
         ]
+        prior_snapshot = list(non_tool_tail)
         assert _deliver_pending_steer_at_tool_tail(loop_agent, non_tool_tail) is False
+        assert non_tool_tail == prior_snapshot
         assert loop_agent._turn_steer_delivered is False
         assert loop_agent._notice_work is not None
         assert loop_agent._pending_steer == "Steer A"
