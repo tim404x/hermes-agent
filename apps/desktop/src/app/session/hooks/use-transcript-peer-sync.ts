@@ -3,7 +3,7 @@ import { type MutableRefObject, useEffect } from 'react'
 import {
   hydrateStoredSessionTranscript,
   profileScopeForTranscriptSession,
-  resolveActiveTranscriptSession
+  resolveActiveTranscriptSessionState
 } from '@/app/contrib/hooks/use-background-sync'
 import type { ClientSessionState } from '@/app/types'
 import { sessionWindowKey } from '@/lib/browser-window'
@@ -13,17 +13,24 @@ import { $sessionTiles, runtimeSessionOwner } from '@/store/session-states'
 import { onTranscriptChanged, type TranscriptChangedPayload } from '@/store/transcript-sync'
 import { secondaryWindowOwnerRoute } from '@/store/windows'
 
+type PeerSyncScopeResolution =
+  | { status: 'ambiguous' }
+  | { scope: ReturnType<typeof profileScopeForTranscriptSession>; status: 'ready' }
+
 function resolvePeerSyncScope(
   storedSessionId: string,
   runtimeId: string,
   fallbackProfile?: null | string
-): ReturnType<typeof profileScopeForTranscriptSession> {
+): PeerSyncScopeResolution {
   const verifiedTileOwner = $sessionTiles
     .get()
     .find(tile => tile.storedSessionId === storedSessionId && tile.runtimeId === runtimeId)?.ownerRoute
 
   if (verifiedTileOwner) {
-    return profileScopeForTranscriptSession({ ownerRoute: verifiedTileOwner, profile: verifiedTileOwner.profile })
+    return {
+      scope: profileScopeForTranscriptSession({ ownerRoute: verifiedTileOwner, profile: verifiedTileOwner.profile }),
+      status: 'ready'
+    }
   }
 
   // Prefer the socket-proven runtime owner over any stored-ID hint so an
@@ -32,7 +39,7 @@ function resolvePeerSyncScope(
   const runtimeOwner = runtimeSessionOwner(runtimeId)
 
   if (runtimeOwner && typeof runtimeOwner === 'object') {
-    return runtimeOwner
+    return { scope: runtimeOwner, status: 'ready' }
   }
 
   const matchingRows = ownerLookupSessionRows().filter(session => sessionMatchesStoredId(session, storedSessionId))
@@ -41,26 +48,35 @@ function resolvePeerSyncScope(
 
   if (uniqueConnectionId) {
     return {
-      connectionId: uniqueConnectionId,
-      profile:
-        uniqueRow?.profile ??
-        fallbackProfile ??
-        (typeof runtimeOwner === 'string' ? runtimeOwner : undefined) ??
-        'default'
+      scope: {
+        connectionId: uniqueConnectionId,
+        profile:
+          uniqueRow?.profile ??
+          fallbackProfile ??
+          (typeof runtimeOwner === 'string' ? runtimeOwner : undefined) ??
+          'default'
+      },
+      status: 'ready'
     }
   }
 
-  const resolved = resolveActiveTranscriptSession(storedSessionId, runtimeId)
+  const resolved = resolveActiveTranscriptSessionState(storedSessionId, runtimeId)
 
-  if (resolved?.ownerRoute) {
-    return profileScopeForTranscriptSession(resolved)
+  if (resolved.status === 'ambiguous') {
+    return { status: 'ambiguous' }
   }
 
-  return (
-    fallbackProfile ??
-    profileScopeForTranscriptSession(resolved) ??
-    (typeof runtimeOwner === 'string' ? runtimeOwner : undefined)
-  )
+  if (resolved.status === 'resolved' && resolved.session.ownerRoute) {
+    return { scope: profileScopeForTranscriptSession(resolved.session), status: 'ready' }
+  }
+
+  return {
+    scope:
+      fallbackProfile ??
+      (resolved.status === 'resolved' ? profileScopeForTranscriptSession(resolved.session) : undefined) ??
+      (typeof runtimeOwner === 'string' ? runtimeOwner : undefined),
+    status: 'ready'
+  }
 }
 
 function payloadMatchesViewScope(
@@ -135,13 +151,19 @@ export function useTranscriptPeerSync({
         const runtimeId = activeSessionIdRef.current
 
         if (!cancelled && selected === storedSessionId && runtimeId && !busyRef.current) {
-          const storedProfile = resolvePeerSyncScope(storedSessionId, runtimeId)
+          const resolved = resolvePeerSyncScope(storedSessionId, runtimeId)
 
-          if (payloadMatchesViewScope(payload, storedSessionId, storedProfile)) {
+          if (resolved.status === 'ready' && payloadMatchesViewScope(payload, storedSessionId, resolved.scope)) {
             await hydrateStoredSessionTranscript({
               attempts: 1,
+              isOwnerStillConfirmed: () => {
+                const live = resolvePeerSyncScope(storedSessionId, runtimeId)
+
+                return live.status === 'ready' && payloadMatchesViewScope(payload, storedSessionId, live.scope)
+              },
               runtimeSessionId: runtimeId,
-              storedProfile,
+              skipOwnerPin: true,
+              storedProfile: resolved.scope,
               storedSessionId,
               updateSessionState
             })
@@ -157,21 +179,47 @@ export function useTranscriptPeerSync({
             continue
           }
 
-          const storedProfile = tile.ownerRoute
-            ? profileScopeForTranscriptSession({
-                ownerRoute: tile.ownerRoute,
-                profile: tile.ownerProfile ?? tile.ownerRoute.profile
-              })
-            : resolvePeerSyncScope(storedSessionId, tile.runtimeId, tile.ownerProfile)
+          const tileRuntimeId = tile.runtimeId
+          const resolved: PeerSyncScopeResolution = tile.ownerRoute
+            ? {
+                scope: profileScopeForTranscriptSession({
+                  ownerRoute: tile.ownerRoute,
+                  profile: tile.ownerProfile ?? tile.ownerRoute.profile
+                }),
+                status: 'ready'
+              }
+            : resolvePeerSyncScope(storedSessionId, tileRuntimeId, tile.ownerProfile)
 
-          if (!payloadMatchesViewScope(payload, storedSessionId, storedProfile)) {
+          if (resolved.status !== 'ready' || !payloadMatchesViewScope(payload, storedSessionId, resolved.scope)) {
             continue
           }
 
           await hydrateStoredSessionTranscript({
             attempts: 1,
-            runtimeSessionId: tile.runtimeId,
-            storedProfile,
+            isOwnerStillConfirmed: () => {
+              const liveTile = $sessionTiles
+                .get()
+                .find(candidate => candidate.storedSessionId === storedSessionId && candidate.runtimeId === tileRuntimeId)
+
+              if (!liveTile) {
+                return false
+              }
+
+              const live: PeerSyncScopeResolution = liveTile.ownerRoute
+                ? {
+                    scope: profileScopeForTranscriptSession({
+                      ownerRoute: liveTile.ownerRoute,
+                      profile: liveTile.ownerProfile ?? liveTile.ownerRoute.profile
+                    }),
+                    status: 'ready'
+                  }
+                : resolvePeerSyncScope(storedSessionId, tileRuntimeId, liveTile.ownerProfile)
+
+              return live.status === 'ready' && payloadMatchesViewScope(payload, storedSessionId, live.scope)
+            },
+            runtimeSessionId: tileRuntimeId,
+            skipOwnerPin: true,
+            storedProfile: resolved.scope,
             storedSessionId,
             updateSessionState
           })
