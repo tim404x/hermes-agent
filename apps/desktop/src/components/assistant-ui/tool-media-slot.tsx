@@ -155,7 +155,7 @@ const ToolMediaLeaf: FC<{
   sessionId: null | string
 }> = ({ contribution, fallback, path, producer, sessionId }) => {
   const render = (contribution.data as ToolMediaRendererContribution).render
-  const owner = useMediaOwner()
+  const { owner, ownerUnresolved } = useMediaOwner()
 
   const file = useMemo<ToolMediaFile>(
     () => ({
@@ -165,12 +165,19 @@ const ToolMediaLeaf: FC<{
       path,
       // Read from the backend that owns this chat, like the built-in image:
       // a split-view tile can belong to another connection than the foreground.
-      resolveUrl: () =>
-        ['audio', 'video'].includes(mediaKind(path))
+      // Defer while the chat owner is unresolved/ambiguous so we never fetch
+      // from an unrelated ambient gateway or profile.
+      resolveUrl: () => {
+        if (ownerUnresolved) {
+          return Promise.resolve('')
+        }
+
+        return ['audio', 'video'].includes(mediaKind(path))
           ? resolveMediaPlaybackSrc(path, owner, sessionId ?? undefined)
           : resolveMediaDisplaySrc(path, owner, sessionId ?? undefined)
+      }
     }),
-    [owner, path, sessionId]
+    [owner, ownerUnresolved, path, sessionId]
   )
 
   const args = useMemo(
@@ -216,11 +223,15 @@ function claimsTool(claims: readonly Contribution[], toolName: string): boolean 
 function useMediaOwner() {
   const connection = useStore($connection)
   const scope = useComposerScope()
-  const connectionId = scope.connectionId || connection?.connectionId
+  const ownerUnresolved = Boolean(scope.ownerUnresolved)
+  const connectionId = scope.connectionId === null ? null : scope.connectionId || connection?.connectionId
   const profile = scope.profile ?? connection?.profile
 
-  return useMemo(
-    () => (scope.connectionId || scope.profile ? { connectionId, profile } : undefined),
-    [scope.connectionId, scope.profile, connectionId, profile]
+  const owner = useMemo(
+    () =>
+      !ownerUnresolved && (scope.connectionId !== undefined || scope.profile) ? { connectionId, profile } : undefined,
+    [ownerUnresolved, scope.connectionId, scope.profile, connectionId, profile]
   )
+
+  return { owner, ownerUnresolved }
 }
