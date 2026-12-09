@@ -2,6 +2,7 @@ import { atom, type WritableAtom } from 'nanostores'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type { OwnerScope } from '@/api/client'
+import { type ResolvedOwner, resolveOwnerNow } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { sanitizeTextForSpeech } from '@/lib/speech-text'
 import {
@@ -180,10 +181,21 @@ export function liveEndedMessage(
   return usageSeconds != null ? `${text} (${Math.round(usageSeconds)}s)` : text
 }
 
-
 /** A stop phrase with nothing after it (or nothing at all). */
 const isBareStop = (prompt: string) => !prompt || isVoiceStopCommand(prompt)
 
+interface LiveOwnerSnapshot {
+  connectionId?: null | string
+  profile?: null | string
+}
+
+function sameOwnerScope(a: LiveOwnerSnapshot, b: LiveOwnerSnapshot): boolean {
+  return a.connectionId === b.connectionId && a.profile === b.profile
+}
+
+function sameResolvedOwner(a: ResolvedOwner, b: ResolvedOwner): boolean {
+  return a.connectionId === b.connectionId && a.profile === b.profile
+}
 /**
  * Live voice conversation engine (GPT-Live, Grok Voice or Gemini Live, from
  * `LIVE_ENGINES`) — same public shape as `useVoiceConversation` so the
@@ -247,10 +259,14 @@ export function useVoiceLiveConversation({
   // GPT-Live backend and voice; a ref keeps the long-lived start closures
   // reading the current value.
   const { connectionId: ownerConnectionId, ownerUnresolved, profile: ownerProfile } = useComposerScope()
-  const ownerRef = useRef({ connectionId: ownerConnectionId, profile: ownerProfile })
+  const ownerRef = useRef<LiveOwnerSnapshot>({ connectionId: ownerConnectionId, profile: ownerProfile })
   ownerRef.current = { connectionId: ownerConnectionId, profile: ownerProfile }
   const ownerUnresolvedRef = useRef(Boolean(ownerUnresolved))
   ownerUnresolvedRef.current = Boolean(ownerUnresolved)
+  // The confirmed chat owner snapshot that started the current in-flight or
+  // active Voice Live session. If ownership turns uncertain or switches away
+  // before or during startup, the session aborts before dispatching history.
+  const activeOwnerRef = useRef<{ resolved: ResolvedOwner; scope: LiveOwnerSnapshot } | null>(null)
   // Bumped by every start/end so an in-flight start() that lost the race
   // (StrictMode double-effect, quick toggle) closes its session instead of
   // leaving a second billed one running.
@@ -650,6 +666,7 @@ export function useVoiceLiveConversation({
     startEpochRef.current += 1
     cancelEpochRef.current += 1
     startingRef.current = false
+    activeOwnerRef.current = null
 
     if (utteranceTimerRef.current) {
       window.clearTimeout(utteranceTimerRef.current)
@@ -683,8 +700,25 @@ export function useVoiceLiveConversation({
       return
     }
 
+    // Snapshot the confirmed chat owner before ANY async startup step
+    // (`beforeMicOpen`, `getUserMedia`, WebRTC offer/ICE gathering). Do not
+    // send history or open a session unless this exact owner remains confirmed.
+    const startScopeOwner: LiveOwnerSnapshot = {
+      connectionId: ownerRef.current.connectionId,
+      profile: ownerRef.current.profile
+    }
+    const startResolvedOwner = resolveOwnerNow(startScopeOwner)
+
     startingRef.current = true
     const epoch = ++startEpochRef.current
+    activeOwnerRef.current = { resolved: startResolvedOwner, scope: startScopeOwner }
+
+    const isOriginalOwnerConfirmed = () =>
+      enabledRef.current &&
+      startEpochRef.current === epoch &&
+      !ownerUnresolvedRef.current &&
+      sameOwnerScope(ownerRef.current, startScopeOwner) &&
+      sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
 
     try {
       await latest.current.beforeMicOpen?.()
@@ -692,8 +726,12 @@ export function useVoiceLiveConversation({
       // A wake-pause failure must not block an explicit start.
     }
 
-    if (!enabledRef.current || startEpochRef.current !== epoch) {
+    if (!isOriginalOwnerConfirmed()) {
       startingRef.current = false
+
+      if (startEpochRef.current === epoch) {
+        activeOwnerRef.current = null
+      }
 
       return
     }
@@ -728,7 +766,14 @@ export function useVoiceLiveConversation({
         .then(() => (stillOwns(session, undefined, epoch) ? steer(prompt) : undefined))
         .then(
           accepted => {
-            if (delegationGenRef.current === generation && accepted === false && stillOwns(session, undefined, epoch)) {
+            if (
+              delegationGenRef.current === generation &&
+              accepted === false &&
+              stillOwns(session, undefined, epoch) &&
+              !ownerUnresolvedRef.current &&
+              sameOwnerScope(ownerRef.current, startScopeOwner) &&
+              sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
+            ) {
               submit()
             }
           },
@@ -807,7 +852,11 @@ export function useVoiceLiveConversation({
 
           if (accepted) {
             corrections.asideJoined(latest.current.turnProgress?.()?.stepsDone)
-          } else {
+          } else if (
+            !ownerUnresolvedRef.current &&
+            sameOwnerScope(ownerRef.current, startScopeOwner) &&
+            sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
+          ) {
             submit()
           }
         })
@@ -1015,6 +1064,7 @@ export function useVoiceLiveConversation({
         }
 
         sessionRef.current = null
+        activeOwnerRef.current = null
         spokenLines.flush()
         micFeed.reset()
         queuedRef.current = []
@@ -1037,6 +1087,16 @@ export function useVoiceLiveConversation({
       },
       onDelegation: async (delegationId, context, options) => {
         if (sessionRef.current !== session) {
+          return
+        }
+
+        if (
+          ownerUnresolvedRef.current ||
+          !sameOwnerScope(ownerRef.current, startScopeOwner) ||
+          !sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
+        ) {
+          void end()
+
           return
         }
 
@@ -1063,6 +1123,17 @@ export function useVoiceLiveConversation({
         // The aside judgement may have awaited: a call that ended meanwhile takes nothing more.
         if (ignored || !stillOwns(session, undefined, epoch)) {
           voiceHandled(heard, options?.action)
+
+          return
+        }
+
+        if (
+          sessionRef.current !== session ||
+          ownerUnresolvedRef.current ||
+          !sameOwnerScope(ownerRef.current, startScopeOwner) ||
+          !sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
+        ) {
+          void end()
 
           return
         }
@@ -1116,6 +1187,16 @@ export function useVoiceLiveConversation({
           }
 
           reread = delegationPrompt(session.contextWindow(), owned)
+        }
+
+        if (
+          ownerUnresolvedRef.current ||
+          !sameOwnerScope(ownerRef.current, startScopeOwner) ||
+          !sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
+        ) {
+          void end()
+
+          return
         }
 
         const source = reread ?? heard
@@ -1314,7 +1395,7 @@ export function useVoiceLiveConversation({
     }
 
     const sessionMode = modeRef.current
-    const session = LIVE_ENGINES[sessionMode].create(handlers, latest.current.callOwner?.() ?? ownerRef.current)
+    const session = LIVE_ENGINES[sessionMode].create(handlers, latest.current.callOwner?.() ?? startResolvedOwner)
 
     sessionRef.current = session
     startingRef.current = false
@@ -1322,10 +1403,36 @@ export function useVoiceLiveConversation({
     setStatus('thinking')
 
     try {
-      await session.start(latest.current.seedHistory())
+      if (!isOriginalOwnerConfirmed()) {
+        if (sessionRef.current === session) {
+          sessionRef.current = null
+        }
 
-      if (sessionRef.current !== session || startEpochRef.current !== epoch) {
+        if (startEpochRef.current === epoch) {
+          activeOwnerRef.current = null
+        }
+
         session.close()
+        setStatus('idle')
+
+        return
+      }
+
+      const history = latest.current.seedHistory()
+
+      await session.start(history, { isOwnerConfirmed: isOriginalOwnerConfirmed })
+
+      if (sessionRef.current !== session || !isOriginalOwnerConfirmed()) {
+        if (sessionRef.current === session) {
+          sessionRef.current = null
+        }
+
+        if (startEpochRef.current === epoch) {
+          activeOwnerRef.current = null
+        }
+
+        session.close()
+        setStatus('idle')
 
         return
       }
@@ -1337,9 +1444,20 @@ export function useVoiceLiveConversation({
         micFeed.reset()
       }
 
+      if (startEpochRef.current === epoch) {
+        activeOwnerRef.current = null
+      }
+
       session.close()
 
-      if (startEpochRef.current !== epoch) {
+      if (
+        startEpochRef.current !== epoch ||
+        ownerUnresolvedRef.current ||
+        !sameOwnerScope(ownerRef.current, startScopeOwner) ||
+        !sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
+      ) {
+        setStatus('idle')
+
         return
       }
 
@@ -1702,6 +1820,23 @@ export function useVoiceLiveConversation({
 
     wasEnabledRef.current = enabled
   }, [enabled, end, start])
+
+  // Cancel any in-flight startup or live session immediately if the enclosing
+  // chat's ownership becomes uncertain or moves to another owner.
+  useEffect(() => {
+    const active = activeOwnerRef.current
+
+    if (!active && !startingRef.current && !sessionRef.current) {
+      return
+    }
+
+    if (
+      ownerUnresolved ||
+      (active && !sameOwnerScope({ connectionId: ownerConnectionId, profile: ownerProfile }, active.scope))
+    ) {
+      void end()
+    }
+  }, [end, ownerConnectionId, ownerProfile, ownerUnresolved])
 
   useEffect(() => () => void end(), [end])
   useEffect(
