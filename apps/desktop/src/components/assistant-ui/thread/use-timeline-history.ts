@@ -8,11 +8,14 @@ import { $connection, getSessionOwnerHint } from '@/store/session'
 import { transcriptTailState } from '@/store/transcript-tail'
 
 import { cachedTimelineIndex, fetchTimelineIndex, type TimelineIndex, timelineIndexKey } from './timeline-index'
+import { useTranscriptWindow } from './transcript-window'
 
 /** A bounded metadata page after paint; more titles load only on explicit demand. */
 export function useTimelineHistory() {
   const view = useSessionView()
-  const storedId = useStoreSelector(view.$storedId, id => id)
+  const { historyScope, ownerUnresolved, skipOwnerPin } = useTranscriptWindow()
+  const rawStoredId = useStoreSelector(view.$storedId, id => id)
+  const storedId = ownerUnresolved ? null : rawStoredId
   const runtimeId = useStoreSelector(view.$runtimeId, id => id)
 
   const connectionId = useStoreSelector(
@@ -22,15 +25,18 @@ export function useTimelineHistory() {
 
   const activeProfile = useStoreSelector($activeGatewayProfile, profile => profile)
 
-  const owner = storedId
-    ? getSessionOwnerHint(storedId, connectionId ? { connectionId, profile: activeProfile } : undefined)
-    : undefined
+  const owner =
+    !historyScope && storedId && connectionId
+      ? getSessionOwnerHint(storedId, { connectionId, profile: activeProfile })
+      : undefined
 
-  const scope = owner
-    ? { connectionId: owner.connectionId, profile: owner.targetProfile || owner.profile }
-    : (transcriptTailState(storedId)?.profile ?? { connectionId, profile: activeProfile })
+  const scope =
+    historyScope ??
+    (owner
+      ? { connectionId: owner.connectionId, profile: owner.targetProfile || owner.profile }
+      : (transcriptTailState(storedId)?.profile ?? { connectionId, profile: activeProfile }))
 
-  const key = timelineIndexKey(storedId ?? '', scope)
+  const key = timelineIndexKey(storedId ?? '', scope, skipOwnerPin)
   const [index, setIndex] = useState<{ key: string; value: TimelineIndex } | null>(null)
   const [failed, setFailed] = useState<string | null>(null)
 
@@ -48,7 +54,7 @@ export function useTimelineHistory() {
       }
 
       try {
-        const value = await fetchTimelineIndex(storedId, scope, beyondRowId)
+        const value = await fetchTimelineIndex(storedId, scope, beyondRowId, skipOwnerPin)
 
         if (view.$storedId.get() === storedId && view.$runtimeId.get() === runtimeId) {
           setIndex({ key, value })
