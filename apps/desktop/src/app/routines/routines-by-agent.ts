@@ -70,13 +70,17 @@ export function routinesByAgent(jobs: readonly CronJob[], scope: string): Map<st
 }
 
 /** One agent's routines plus load-failure state for its scope, so a 401 or fetch failure never reads as empty. */
-export function useAgentRoutinesState(owner: { connectionId?: null | string; profile?: string }): AgentRoutinesState {
+export function useAgentRoutinesState(owner: {
+  ambiguous?: boolean
+  connectionId?: null | string
+  profile?: string
+}): AgentRoutinesState {
   const jobs = useStore($cronJobs)
   const snapshotScope = useStore($cronJobsSnapshotScope)
   const failure = useStore($cronJobsLoadFailure)
   const requestScope = useStore($apiRequestScope)
 
-  if (!owner.profile) {
+  if (owner.ambiguous || !owner.profile) {
     return { authFailed: false, error: null, failed: false, jobs: [] }
   }
 
@@ -89,7 +93,11 @@ export function useAgentRoutinesState(owner: { connectionId?: null | string; pro
   return { authFailed, error: failed ? failure?.error : null, failed, jobs: agentJobs }
 }
 
-/** One agent's routines; none while its owner is unknown. */
-export function useAgentRoutines(owner: { connectionId?: null | string; profile?: string }): CronJob[] {
+/** One agent's routines; none while its owner is unknown or ambiguous. */
+export function useAgentRoutines(owner: {
+  ambiguous?: boolean
+  connectionId?: null | string
+  profile?: string
+}): CronJob[] {
   return useAgentRoutinesState(owner).jobs
 }

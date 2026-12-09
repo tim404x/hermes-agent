@@ -72,21 +72,37 @@ export interface VoiceClientConfig {
 // ---------------------------------------------------------------------------
 
 const CONFIG_TTL_MS = 60_000
-let cached: { key: string; at: number; config: VoiceClientConfig } | null = null
-let inflight: { key: string; promise: Promise<null | VoiceClientConfig> } | null = null
+const LEGACY_PRIMARY_CACHE_KEY = '__legacy_primary__'
+const MAX_CACHED_SCOPES = 32
+
+const cachedByKey = new Map<string, { at: number; config: VoiceClientConfig }>()
+const inflightByKey = new Map<string, Promise<null | VoiceClientConfig>>()
 
 // `owner` is the speaking session's (connection, profile) — a Bot chat runs
 // on its own profile, on its own gateway; missing halves → the active scope.
+// Keep explicit `connectionId: null` (legacy connectionless remote primary) in
+// a distinct namespace from explicit `'local'` so credentials/endpoints never
+// alias across backends.
 function scopeKey(owner?: OwnerScope): string {
-  const conn = owner?.connectionId === null ? '' : owner?.connectionId || getApiRequestConnection() || 'local'
+  const conn =
+    owner?.connectionId === null
+      ? LEGACY_PRIMARY_CACHE_KEY
+      : owner?.connectionId?.trim() || getApiRequestConnection()?.trim() || LEGACY_PRIMARY_CACHE_KEY
 
-  return `${conn}::${owner?.profile || getApiRequestProfile() || 'default'}`
+  return `${conn}::${owner?.profile?.trim() || getApiRequestProfile()?.trim() || 'default'}`
+}
+
+function resolvedScopeKey(owner: ResolvedOwner): string {
+  const conn =
+    owner.connectionId === null ? LEGACY_PRIMARY_CACHE_KEY : owner.connectionId.trim() || LEGACY_PRIMARY_CACHE_KEY
+
+  return `${conn}::${owner.profile?.trim() || 'default'}`
 }
 
 /** Drop cached credentials (used by tests; scope changes rotate the key). */
 export function clearVoiceClientConfigCache(): void {
-  cached = null
-  inflight = null
+  cachedByKey.clear()
+  inflightByKey.clear()
 }
 
 export async function fetchVoiceClientConfig(owner?: OwnerScope): Promise<null | VoiceClientConfig> {
@@ -101,7 +117,7 @@ export async function fetchVoiceClientConfig(owner?: OwnerScope): Promise<null |
 /** The config for an owner resolved once for a whole voice operation: the
  *  lookup cannot drift to whatever scope is ambient by the time it runs. */
 export async function fetchVoiceClientConfigFor(owner: ResolvedOwner): Promise<null | VoiceClientConfig> {
-  return loadVoiceClientConfig(`${owner.connectionId || 'local'}::${owner.profile || 'default'}`, () =>
+  return loadVoiceClientConfig(resolvedScopeKey(owner), () =>
     hermesApiAs<VoiceConfigResponse>(owner, { path: '/api/audio/voice-config' })
   )
 }
@@ -112,15 +128,19 @@ async function loadVoiceClientConfig(
   key: string,
   fetchConfig: () => Promise<VoiceConfigResponse>
 ): Promise<null | VoiceClientConfig> {
-  if (cached && cached.key === key && Date.now() - cached.at < CONFIG_TTL_MS) {
+  const cached = cachedByKey.get(key)
+
+  if (cached && Date.now() - cached.at < CONFIG_TTL_MS) {
     return cached.config
   }
 
-  if (inflight && inflight.key === key) {
-    return inflight.promise
+  const inflight = inflightByKey.get(key)
+
+  if (inflight) {
+    return inflight
   }
 
-  const promise = (async () => {
+  const promise: Promise<null | VoiceClientConfig> = (async () => {
     try {
       const response = await fetchConfig()
 
@@ -129,20 +149,35 @@ async function loadVoiceClientConfig(
       }
 
       const config: VoiceClientConfig = { stt: response.stt, tts: response.tts }
-      cached = { key, at: Date.now(), config }
+      cachedByKey.delete(key)
+      cachedByKey.set(key, { at: Date.now(), config })
+
+      while (cachedByKey.size > MAX_CACHED_SCOPES) {
+        const oldest = cachedByKey.keys().next().value
+
+        if (oldest !== undefined) {
+          cachedByKey.delete(oldest)
+        } else {
+          break
+        }
+      }
 
       return config
     } catch {
       // Older backend without the endpoint / transient failure → relay.
       return null
-    } finally {
-      inflight = null
     }
   })()
 
-  inflight = { key, promise }
+  const tracked = promise.finally(() => {
+    if (inflightByKey.get(key) === tracked) {
+      inflightByKey.delete(key)
+    }
+  })
 
-  return promise
+  inflightByKey.set(key, tracked)
+
+  return tracked
 }
 
 // ---------------------------------------------------------------------------

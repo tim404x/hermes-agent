@@ -471,30 +471,33 @@ export function useVoiceLiveConversation({
     }
   }, [])
 
-  const end = useCallback(async () => {
-    startEpochRef.current += 1
-    startingRef.current = false
-    activeOwnerRef.current = null
+  const end = useCallback(
+    async (options?: { immediate?: boolean }) => {
+      startEpochRef.current += 1
+      startingRef.current = false
+      activeOwnerRef.current = null
 
-    if (utteranceTimerRef.current) {
-      window.clearTimeout(utteranceTimerRef.current)
-      utteranceTimerRef.current = null
-    }
+      if (utteranceTimerRef.current) {
+        window.clearTimeout(utteranceTimerRef.current)
+        utteranceTimerRef.current = null
+      }
 
-    userUtteranceRef.current = ''
-    spokenLines.flush()
-    shownRef.current = []
-    cancelFinishedNote()
-    const session = sessionRef.current
-    sessionRef.current = null
-    setDelegation(null)
-    ledger.clear()
-    speakingRef.current = false
-    session?.close()
-    setMuted(false)
-    levelStore.set(0)
-    setStatus('idle')
-  }, [cancelFinishedNote, ledger, levelStore, setDelegation, spokenLines])
+      userUtteranceRef.current = ''
+      spokenLines.flush()
+      shownRef.current = []
+      cancelFinishedNote()
+      const session = sessionRef.current
+      sessionRef.current = null
+      setDelegation(null)
+      ledger.clear()
+      speakingRef.current = false
+      session?.close(options?.immediate ? { immediate: true } : undefined)
+      setMuted(false)
+      levelStore.set(0)
+      setStatus('idle')
+    },
+    [cancelFinishedNote, ledger, levelStore, setDelegation, spokenLines]
+  )
 
   const start = useCallback(async () => {
     if (sessionRef.current || startingRef.current) {
@@ -623,7 +626,7 @@ export function useVoiceLiveConversation({
           !sameOwnerScope(ownerRef.current, startScopeOwner) ||
           !sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
         ) {
-          void end()
+          void end({ immediate: true })
 
           return
         }
@@ -673,7 +676,7 @@ export function useVoiceLiveConversation({
           !sameOwnerScope(ownerRef.current, startScopeOwner) ||
           !sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
         ) {
-          void end()
+          void end({ immediate: true })
 
           return
         }
@@ -788,7 +791,7 @@ export function useVoiceLiveConversation({
           activeOwnerRef.current = null
         }
 
-        session.close()
+        session.close({ immediate: true })
         setStatus('idle')
 
         return
@@ -807,7 +810,7 @@ export function useVoiceLiveConversation({
           activeOwnerRef.current = null
         }
 
-        session.close()
+        session.close({ immediate: true })
         setStatus('idle')
 
         return
@@ -966,6 +969,19 @@ export function useVoiceLiveConversation({
         return
       }
 
+      const active = activeOwnerRef.current
+
+      if (
+        ownerUnresolvedRef.current ||
+        !active ||
+        !sameOwnerScope(ownerRef.current, active.scope) ||
+        !sameResolvedOwner(resolveOwnerNow(ownerRef.current), active.resolved)
+      ) {
+        void end({ immediate: true })
+
+        return
+      }
+
       trackBusy()
       sendProgressNote()
 
@@ -1009,6 +1025,7 @@ export function useVoiceLiveConversation({
   }, [
     activeDelegation,
     busy,
+    end,
     ledger,
     refreshStatus,
     sayShown,
@@ -1075,7 +1092,7 @@ export function useVoiceLiveConversation({
       ownerUnresolved ||
       (active && !sameOwnerScope({ connectionId: ownerConnectionId, profile: ownerProfile }, active.scope))
     ) {
-      void end()
+      void end({ immediate: true })
     }
   }, [end, ownerConnectionId, ownerProfile, ownerUnresolved])
 

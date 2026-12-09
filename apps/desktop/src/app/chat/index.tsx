@@ -40,8 +40,6 @@ import {
   $resumeExhaustedSessionId,
   $sessionOwnerHintsVersion,
   $sessions,
-  getSessionOwnerHint,
-  getSessionOwnerHints,
   resolveComposerSessionKey,
   sessionMatchesStoredId
 } from '@/store/session'
@@ -144,25 +142,6 @@ interface ChatRuntimeBoundaryProps {
 }
 
 const NO_MESSAGES: ChatMessage[] = []
-
-/** Plain helper taking `hintsVersion` explicitly so React Compiler includes it in
- *  the memoization guard when persisted session owner hints change after mount.
- *  Refuses to let foreground `activeProfile` win when multiple distinct hints
- *  compete on the same connection with no bound runtime owner. */
-function readScopedOwnerHint(
-  storedId: string,
-  connectionId: string,
-  activeProfile: string,
-  _hintsVersion: number
-) {
-  const sameConnHints = getSessionOwnerHints(storedId).filter(hint => hint.connectionId.trim() === connectionId)
-
-  if (sameConnHints.length > 1) {
-    return undefined
-  }
-
-  return getSessionOwnerHint(storedId, { connectionId, profile: activeProfile })
-}
 
 /** Classify the transcript-tail read key for an unambiguous unscoped main chat
  *  without ever adopting a foreign gateway's tail entry via bare-ID wildcard,
@@ -333,27 +312,20 @@ export function ChatRuntimeBoundary({
     [boundHasTarget, boundProfile, effectiveBoundConnection, hintsVersion, parentScope.profile, storedId]
   )
 
-  // Only consult the scoped owner hint when we have an explicit active
-  // `connectionId`; an absent connection must never fall back to an unscoped
-  // singleton hint from another gateway. Skipped for fully scoped tiles.
-  const ownerRoute = useMemo(
-    () =>
-      !parentScope.profile && !parentScope.ownerUnresolved && !boundProfile && storedId && connectionId
-        ? readScopedOwnerHint(storedId, connectionId, activeProfile, hintsVersion)
-        : undefined,
-    [activeProfile, boundProfile, connectionId, hintsVersion, parentScope.ownerUnresolved, parentScope.profile, storedId]
-  )
-
   // The route is the user's own navigation: when it names the session this
   // surface is mounting, its owner outranks list rows and hints (while a
   // positively bound runtime still takes precedence).
   const explicitRouteOwner = !parentScope.profile && !parentScope.ownerUnresolved ? routeOwner : undefined
-  const fallbackOwner = chatOwnerRoute(explicitRouteOwner, ownerRoute)
+  const fallbackOwner = chatOwnerRoute(explicitRouteOwner, undefined)
 
   // When a bound runtime belongs to the primary profile pool and primary has no
   // registry connectionId (legacy connectionless remote), publish `null` rather
   // than `undefined` so `resolveOwnerNow` preserves the untagged primary instead
   // of inheriting an unrelated foreground registry gateway at mic-open.
+  // When no runtime owner or explicit route owner is present, leave `owner*`
+  // undefined so `useChatAgentScope` delegates to `useChatOwner`'s row-first +
+  // tile-first + hint-fallback ladder (so a stale persisted foreground hint can
+  // never beat a unique current row).
   const ownerConnection: null | string | undefined = boundProfile
     ? (enrichedBound?.connectionId || boundConnection || primaryConnectionId || null)
     : fallbackOwner.connectionId
@@ -365,9 +337,7 @@ export function ChatRuntimeBoundary({
         (enrichedBound?.targetProfile && enrichedBound.profile !== enrichedBound.targetProfile
           ? enrichedBound.profile
           : undefined))
-    : !explicitRouteOwner && ownerRoute?.targetProfile && ownerRoute.profile !== ownerRoute.targetProfile
-      ? ownerRoute.profile
-      : undefined
+    : undefined
 
   // A main-pane chat can keep the active profile while belonging to another
   // agent. Publish that chat's owner as an atomic pair for naming and voice

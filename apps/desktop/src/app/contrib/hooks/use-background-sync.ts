@@ -125,8 +125,18 @@ export function profileScopeForTranscriptSession(stored: ActiveTranscriptSession
   return stored.profile
 }
 
+function activeConnectionIdNow(): string {
+  const conn = $connection.get()
+
+  return conn?.connectionId?.trim() || (conn?.mode === 'local' ? 'local' : '')
+}
+
 /** Dedupe key for one active transcript's last published page signature. */
-function transcriptSignatureKey(stored: ActiveTranscriptSession, storedSessionId: string): string {
+function transcriptSignatureKey(
+  stored: ActiveTranscriptSession,
+  storedSessionId: string,
+  foregroundConnectionId?: string
+): string {
   if (stored.ownerRoute) {
     return JSON.stringify([
       stored.ownerRoute.connectionId,
@@ -139,6 +149,10 @@ function transcriptSignatureKey(stored: ActiveTranscriptSession, storedSessionId
 
   if (stored.connectionId === null) {
     return JSON.stringify(['__legacy_primary__', stored.profile ?? 'default', storedSessionId])
+  }
+
+  if (foregroundConnectionId) {
+    return JSON.stringify([foregroundConnectionId, stored.profile ?? 'default', storedSessionId])
   }
 
   return `${stored.profile ?? 'default'}:${storedSessionId}`
@@ -881,21 +895,14 @@ export async function reconcileTileTranscripts({
 
       // Passive: a hidden tile's refresh must never cold-start its owner
       // backend or hold a pool slot (#103375); no warm backend = retry next tick.
-      const skipUntaggedTileOwnerPin = Boolean(
-        resolvedSession &&
-          !resolvedSession.ownerRoute &&
-          resolvedSession.connectionId !== null &&
-          resolvedSession.profile?.trim()
-      )
-      const skipOlderTileOwnerPin = Boolean(
-        resolvedSession &&
-          (resolvedSession.ownerRoute || resolvedSession.connectionId === null || resolvedSession.profile?.trim())
-      )
+      // Owner resolution already ran above (including explicit routes, legacy
+      // primary, untagged rows, and unambiguous foreground `none`): never let
+      // client.ts bare-ID pin lookup redirect the fetch to a colliding hint.
       const tailRefresh = createTranscriptTailRefresh()
       try {
         const latest = await getLatestSessionMessages(storedSessionId, profileScope, {
           passive: true,
-          ...(skipUntaggedTileOwnerPin ? { skipOwnerPin: true } : {}),
+          skipOwnerPin: true,
           tailCapture: tailRefresh.sink
         })
         const replayAtReturn = pendingSessionReplay(runtimeSessionId)
@@ -947,7 +954,7 @@ export async function reconcileTileTranscripts({
         const messages = await extendRefreshPageToOverlap(
           toChatMessages(latest.messages),
           current?.messages ?? [],
-          olderPageReader(storedSessionId, profileScope, latest, skipOlderTileOwnerPin ? { skipOwnerPin: true } : undefined)
+          olderPageReader(storedSessionId, profileScope, latest, { skipOwnerPin: true })
         )
 
         if (stale()) {
@@ -1000,6 +1007,107 @@ export async function reconcileTileTranscripts({
   }
 }
 
+export type TranscriptHydrationTarget =
+  | { status: 'ambiguous' }
+  | {
+      isOwnerStillConfirmed: () => boolean
+      skipOwnerPin: boolean
+      status: 'ready'
+      storedProfile: ProfileScope
+    }
+
+/**
+ * Resolve the authoritative owner and mid-flight confirmation guard for a
+ * stored transcript hydration (`wiring.tsx` post-turn fallback, live-turn
+ * silence catch-up, peer sync). Returns `'ambiguous'` when multiple owners
+ * collide so callers defer instead of collapsing ambiguity to `undefined`.
+ */
+export function resolveTranscriptHydrationTarget(
+  storedSessionId: string,
+  runtimeSessionId: string
+): TranscriptHydrationTarget {
+  const resolveCurrent = () => {
+    const matchingTile = $sessionTiles
+      .get()
+      .find(tile => tile.runtimeId === runtimeSessionId && tile.storedSessionId === storedSessionId)
+
+    return matchingTile
+      ? resolveTileTranscriptOwner(matchingTile)
+      : resolveActiveTranscriptSessionState(storedSessionId, runtimeSessionId)
+  }
+
+  const resolved = resolveCurrent()
+
+  if (resolved.status === 'ambiguous') {
+    return { status: 'ambiguous' }
+  }
+
+  const resolvedSession = resolved.status === 'resolved' ? resolved.session : undefined
+  const startForegroundConn = activeConnectionIdNow()
+  const startForegroundProfile = normalizeProfileKey($activeGatewayProfile.get())
+  const initialKey = tileTranscriptSignatureKey({ storedSessionId }, resolvedSession)
+
+  return {
+    isOwnerStillConfirmed: () => {
+      const currentState = $sessionStates.get()[runtimeSessionId]
+
+      if (currentState?.storedSessionId && currentState.storedSessionId !== storedSessionId) {
+        return false
+      }
+
+      const live = resolveCurrent()
+
+      if (live.status === 'ambiguous') {
+        return false
+      }
+
+      if (resolved.status === 'resolved') {
+        if (live.status !== 'resolved') {
+          return false
+        }
+
+        if (
+          resolvedSession &&
+          !resolvedSession.ownerRoute &&
+          resolvedSession.connectionId !== null &&
+          activeConnectionIdNow() !== startForegroundConn
+        ) {
+          return false
+        }
+
+        return tileTranscriptSignatureKey({ storedSessionId }, live.session) === initialKey
+      }
+
+      const currentForegroundConn = activeConnectionIdNow()
+      const currentForegroundProfile = normalizeProfileKey($activeGatewayProfile.get())
+
+      if (currentForegroundConn !== startForegroundConn || currentForegroundProfile !== startForegroundProfile) {
+        return false
+      }
+
+      if (live.status === 'none') {
+        return true
+      }
+
+      const liveSession = live.session
+      const liveConn = liveSession.ownerRoute?.connectionId?.trim()
+      const liveProfile = normalizeProfileKey(
+        liveSession.ownerRoute?.targetProfile ?? liveSession.ownerRoute?.profile ?? liveSession.profile
+      )
+      const connMatches =
+        liveSession.connectionId === null
+          ? !startForegroundConn
+          : !liveConn || liveConn === startForegroundConn
+      const profileMatches = !liveProfile || liveProfile === startForegroundProfile
+
+      return connMatches && profileMatches
+    },
+    skipOwnerPin: true,
+    status: 'ready',
+    storedProfile: profileScopeForTranscriptSession(resolvedSession)
+  }
+}
+
 /** Best-effort post-turn fallback when the live stream did not carry an answer. */
 export async function hydrateStoredSessionTranscript({
   attempts,
@@ -1018,6 +1126,28 @@ export async function hydrateStoredSessionTranscript({
   storedProfile: ProfileScope
   updateSessionState: ActiveTranscriptRefreshDeps['updateSessionState']
 }): Promise<void> {
+  // Defense in depth: an unscoped caller that passed `storedProfile: undefined`
+  // must still defer whenever ownership of `(storedSessionId, runtimeSessionId)`
+  // is ambiguous across colliding gateways or profiles.
+  const isUnscopedAmbiguous = () => {
+    if (storedProfile !== undefined) {
+      return false
+    }
+
+    const matchingTile = $sessionTiles
+      .get()
+      .find(tile => tile.runtimeId === runtimeSessionId && tile.storedSessionId === storedSessionId)
+    const resolution = matchingTile
+      ? resolveTileTranscriptOwner(matchingTile)
+      : resolveActiveTranscriptSessionState(storedSessionId, runtimeSessionId)
+
+    return resolution.status === 'ambiguous'
+  }
+
+  if (isUnscopedAmbiguous()) {
+    return
+  }
+
   const replay = pendingSessionReplay(runtimeSessionId)
 
   if (replay && !(await replay)) {
@@ -1029,7 +1159,8 @@ export async function hydrateStoredSessionTranscript({
   const superseded = () =>
     tileRuntimeOwnsLiveState(runtimeSessionId) ||
     transcriptChangedDuringRead(messagesAtRequest, $sessionStates.get()[runtimeSessionId]?.messages) ||
-    (isOwnerStillConfirmed !== undefined && !isOwnerStillConfirmed())
+    (isOwnerStillConfirmed !== undefined && !isOwnerStillConfirmed()) ||
+    isUnscopedAmbiguous()
 
   for (let index = 0; index < Math.max(1, attempts); index += 1) {
     if (index > 0) {
@@ -1197,13 +1328,23 @@ export async function reconcileActiveTranscript({
     return
   }
 
+  const startForegroundConn = activeConnectionIdNow()
   const profileScope: ProfileScope = profileScopeForTranscriptSession(stored)
-  const signatureKey = transcriptSignatureKey(stored, storedSessionId)
-  const skipOwnerPin = Boolean(stored.ownerRoute || stored.connectionId === null)
+  const signatureKey = transcriptSignatureKey(stored, storedSessionId, startForegroundConn)
+  // `resolveSession` already selected the authoritative owner (or active
+  // connection untagged row); never let `client.ts` bare-ID owner pin lookup
+  // redirect the fetch to a colliding foreign hint.
+  const skipOlderOwnerPin = Boolean(
+    stored.ownerRoute ||
+      stored.connectionId === null ||
+      startForegroundConn ||
+      getSessionOwnerHints(storedSessionId).length > 0 ||
+      $sessionTiles.get().some(tile => tile.storedSessionId === storedSessionId)
+  )
   const tailRefresh = createTranscriptTailRefresh()
   try {
     const latest = await getLatestSessionMessages(storedSessionId, profileScope, {
-      ...(skipOwnerPin ? { skipOwnerPin: true } : {}),
+      skipOwnerPin: true,
       tailCapture: tailRefresh.sink
     })
     const replayAtReturn = pendingSessionReplay(runtimeSessionId)
@@ -1228,9 +1369,13 @@ export async function reconcileActiveTranscript({
         return true
       }
 
+      if (!stored.ownerRoute && stored.connectionId !== null && activeConnectionIdNow() !== startForegroundConn) {
+        return true
+      }
+
       const liveOwner = resolveSession(storedSessionId, runtimeSessionId)
 
-      return !liveOwner || transcriptSignatureKey(liveOwner, storedSessionId) !== signatureKey
+      return !liveOwner || transcriptSignatureKey(liveOwner, storedSessionId, activeConnectionIdNow()) !== signatureKey
     }
 
     const current = $sessionStates.get()[runtimeSessionId]
@@ -1260,7 +1405,7 @@ export async function reconcileActiveTranscript({
     const messages = await extendRefreshPageToOverlap(
       toChatMessages(latest.messages),
       current?.messages ?? [],
-      olderPageReader(storedSessionId, profileScope, latest, skipOwnerPin ? { skipOwnerPin: true } : undefined)
+      olderPageReader(storedSessionId, profileScope, latest, skipOlderOwnerPin ? { skipOwnerPin: true } : undefined)
     )
 
     if (stale()) {
@@ -1850,45 +1995,18 @@ export function useBackgroundSync({
       setLiveTurnBackend({
         request: requestGateway,
         refreshTranscript: (runtimeSessionId, storedSessionId) => {
-          const resolveCurrent = () => {
-            const matchingTile = $sessionTiles
-              .get()
-              .find(tile => tile.runtimeId === runtimeSessionId && tile.storedSessionId === storedSessionId)
+          const target = resolveTranscriptHydrationTarget(storedSessionId, runtimeSessionId)
 
-            return matchingTile
-              ? resolveTileTranscriptOwner(matchingTile)
-              : resolveActiveTranscriptSessionState(storedSessionId, runtimeSessionId)
-          }
-
-          const resolved = resolveCurrent()
-
-          if (resolved.status === 'ambiguous') {
+          if (target.status === 'ambiguous') {
             return Promise.resolve()
           }
 
-          const resolvedSession = resolved.status === 'resolved' ? resolved.session : undefined
-          const initialKey = tileTranscriptSignatureKey({ storedSessionId }, resolvedSession)
-          const skipOwnerPin = Boolean(
-            resolvedSession &&
-              (resolvedSession.ownerRoute || resolvedSession.connectionId === null || resolvedSession.profile?.trim())
-          )
-
           return hydrateStoredSessionTranscript({
             attempts: 3,
-            isOwnerStillConfirmed: () => {
-              const live = resolveCurrent()
-
-              if (live.status === 'ambiguous' || live.status !== resolved.status) {
-                return false
-              }
-
-              const liveSession = live.status === 'resolved' ? live.session : undefined
-
-              return tileTranscriptSignatureKey({ storedSessionId }, liveSession) === initialKey
-            },
+            isOwnerStillConfirmed: target.isOwnerStillConfirmed,
             runtimeSessionId,
-            skipOwnerPin,
-            storedProfile: profileScopeForTranscriptSession(resolvedSession),
+            skipOwnerPin: target.skipOwnerPin,
+            storedProfile: target.storedProfile,
             storedSessionId,
             updateSessionState
           })

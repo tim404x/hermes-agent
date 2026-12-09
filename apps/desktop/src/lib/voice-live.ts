@@ -159,7 +159,7 @@ export interface VoiceLiveTransport {
   wrapUp(delegationId: null | string, fullAnswer: string, remainingItems: number): void
   instruct(content: string): void
   setMuted(muted: boolean): void
-  close(): void
+  close(options?: { immediate?: boolean }): void
   /** The recent transcript window, newest last (re-read after a bare stop phrase settles). */
   contextWindow(): LiveTranscriptFragment[]
 }
@@ -854,9 +854,18 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     })
   }
 
-  /** Graceful close: ask for `session.closed`, tear down after it (or a timeout). */
-  close(): void {
+  /** Graceful close: ask for `session.closed`, tear down after it (or a timeout).
+   *  Pass `{ immediate: true }` on owner revocation to stop capture tracks and
+   *  tear down without waiting for server close acknowledgement. */
+  close(options?: { immediate?: boolean }): void {
     if (this.finalized) {
+      return
+    }
+
+    if (options?.immediate) {
+      this.send({ type: 'session.close' })
+      this.finish('close_requested', null)
+
       return
     }
 

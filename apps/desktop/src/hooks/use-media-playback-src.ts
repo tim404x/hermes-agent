@@ -36,7 +36,7 @@ export function useMediaPlaybackSrc(path: string) {
   // A transcript in a background tile streams through the tile's owner, not the foreground.
   const owner = useMemo(
     () =>
-      !ownerUnresolved && (scope.connectionId || scope.profile)
+      !ownerUnresolved && (scope.connectionId !== undefined || scope.profile)
         ? { connectionId: scope.connectionId, profile: scope.profile }
         : undefined,
     [ownerUnresolved, scope.connectionId, scope.profile]
@@ -54,7 +54,11 @@ export function useMediaPlaybackSrc(path: string) {
 
   const cacheKey = JSON.stringify([
     path,
-    ownerUnresolved ? '__unresolved__' : (owner?.connectionId ?? conn?.connectionId ?? ''),
+    ownerUnresolved
+      ? '__unresolved__'
+      : owner?.connectionId === null
+        ? '__legacy_primary__'
+        : (owner?.connectionId ?? conn?.connectionId ?? ''),
     ownerUnresolved ? '__unresolved__' : (owner?.profile ?? conn?.profile ?? ''),
     sessionId ?? ''
   ])

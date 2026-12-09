@@ -506,6 +506,18 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
   }
 }
 
+function pinVoicePlaybackOwner(options: VoicePlaybackOptions): VoicePlaybackOptions {
+  const connectionId =
+    options.connectionId === null ? null : options.connectionId || getApiRequestConnection() || null
+  const profile = options.profile || getApiRequestProfile() || undefined
+
+  return {
+    ...options,
+    connectionId,
+    ...(profile ? { profile } : {})
+  }
+}
+
 /**
  * Live-speak an in-progress reply: open a session, then `append` deltas and
  * `finish` when generation completes. Ladder: client-direct synthesis with
@@ -514,7 +526,8 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
  * gateway speak-stream WS relay → null (caller falls back to whole-text
  * `playSpeechText`).
  */
-export async function startSpeechStream(options: VoicePlaybackOptions): Promise<null | SpeechStreamSession> {
+export async function startSpeechStream(rawOptions: VoicePlaybackOptions): Promise<null | SpeechStreamSession> {
+  const options = pinVoicePlaybackOwner(rawOptions)
   const startSequence = sequence
 
   const direct = await directTtsConfig(options).catch(() => null)
@@ -739,13 +752,17 @@ async function playPrerendered(
   return true
 }
 
-async function startSpeechText(text: string, options: VoicePlaybackOptions): Promise<boolean> {
+async function startSpeechText(text: string, rawOptions: VoicePlaybackOptions): Promise<boolean> {
   const speakableText = sanitizeTextForSpeech(text)
 
   if (!speakableText) {
     return false
   }
 
+  // Snapshot the effective (connectionId, profile) synchronously at entry so
+  // mid-flight gateway/profile switches cannot redirect the async TTS fallback
+  // ladder (`directTtsConfig` -> `resolveSpeakStreamUrl` -> `playSpeechDataUrl`).
+  const options = pinVoicePlaybackOwner(rawOptions)
   const ownSequence = sequence
   const isCurrent = () => ownSequence === sequence
 

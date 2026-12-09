@@ -176,9 +176,9 @@ import { UpdatesOverlay } from '../updates-overlay'
 import { ContribWiringContext } from './context'
 import {
   hydrateStoredSessionTranscript,
-  profileScopeForTranscriptSession,
   reconcileActiveTranscript,
   resolveActiveTranscriptSession,
+  resolveTranscriptHydrationTarget,
   useBackgroundSync
 } from './hooks/use-background-sync'
 import { useDesktopIntegrations } from './hooks/use-desktop-integrations'
@@ -602,15 +602,19 @@ export function ContribWiring({ children }: { children: ReactNode }) {
         return
       }
 
-      const storedProfile = profileScopeForTranscriptSession(
-        resolveActiveTranscriptSession(storedSessionId, runtimeSessionId)
-      )
+      const target = resolveTranscriptHydrationTarget(storedSessionId, runtimeSessionId)
+
+      if (target.status === 'ambiguous') {
+        return
+      }
 
       await hydrateStoredSessionTranscript({
         attempts,
-        storedSessionId,
+        isOwnerStillConfirmed: target.isOwnerStillConfirmed,
         runtimeSessionId,
-        storedProfile,
+        skipOwnerPin: target.skipOwnerPin,
+        storedProfile: target.storedProfile,
+        storedSessionId,
         updateSessionState
       })
     },

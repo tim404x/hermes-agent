@@ -90,6 +90,28 @@ function sameVoiceOwnerScope(
   return a.connectionId === b.connectionId && a.profile === b.profile
 }
 
+function sameResolvedVoiceOwner(a: ResolvedOwner, b: ResolvedOwner): boolean {
+  return a.connectionId === b.connectionId && a.profile === b.profile
+}
+
+/** Return the speech owner options for a conversation turn: keeps the raw
+ *  `scopeOwner` shape when ambient still matches `conversation.owner` (so
+ *  unscoped callers preserve exact option keys), and explicitly pins
+ *  `conversation.owner` if ambient drifted mid-conversation. */
+function speechOwnerForConversation(
+  conversation: Conversation,
+  currentScope: { connectionId?: null | string; profile?: null | string }
+): { connectionId?: null | string; profile?: null | string } {
+  if (sameResolvedVoiceOwner(resolveOwnerNow(currentScope), conversation.owner)) {
+    return conversation.scopeOwner
+  }
+
+  return {
+    connectionId: conversation.owner.connectionId,
+    profile: conversation.owner.profile
+  }
+}
+
 /** How long a barge-triggered interrupt may take to settle before we submit
  *  the captured utterance anyway. */
 const INTERRUPT_SETTLE_TIMEOUT_MS = 5_000
@@ -1299,7 +1321,7 @@ export function useVoiceConversation({
         // `fallback` or was unavailable for this reply — POST each sentence
         // straight to /api/audio/speak (same server TTS) instead of re-probing.
         const playback = playSpeechText(sentence, {
-          ...conversation.scopeOwner,
+          ...speechOwnerForConversation(conversation, ownerRef.current),
           onFirstAudio: () => timing.mark('first_audio_play'),
           source: 'voice-conversation',
           syncOnly: true
@@ -1423,7 +1445,7 @@ export function useVoiceConversation({
         const sequenceBeforeStart = $voicePlayback.get().sequence
 
         const session = await startSpeechStream({
-          ...conversation.scopeOwner,
+          ...speechOwnerForConversation(conversation, ownerRef.current),
           onFirstAudio: () => timing.mark('first_audio_play'),
           source: 'voice-conversation'
         })

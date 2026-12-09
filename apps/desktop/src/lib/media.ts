@@ -234,11 +234,74 @@ async function readOwnerMediaDataUrl(path: string, via: OwnerScope, sessionId?: 
 
   const result = await hermesApi<string | { dataUrl?: string }>({
     path: `/api/fs/read-data-url?${query}`,
-    ...(via.connectionId ? { connectionId: via.connectionId } : {}),
+    ...(via.connectionId === null
+      ? { connectionId: undefined }
+      : via.connectionId
+        ? { connectionId: via.connectionId }
+        : {}),
     ...(via.profile ? { profile: via.profile } : {})
   })
 
   return typeof result === 'string' ? result : result.dataUrl || ''
+}
+
+function resolveMediaOwner(
+  owner: OwnerScope | undefined,
+  sessionId: string | undefined
+): { scopedSessionId: string | undefined; via: OwnerScope | undefined } {
+  const explicitConnectionId = owner?.connectionId === null ? null : owner?.connectionId?.trim() || undefined
+  const explicitProfile = owner?.profile?.trim() || undefined
+  const hasExplicitOwner = owner?.connectionId === null || Boolean(explicitConnectionId || explicitProfile)
+  const session = sessionId ? sessionFileOwnerScope(sessionId) : null
+
+  if (session) {
+    // Only let bare-ID session lookup refine the profile when it does not cross
+    // an explicit caller-confirmed connection or non-ambient tile owner.
+    const ambientConn = $connection.get()?.connectionId?.trim() || (isRemoteGateway() ? null : LOCAL_CONNECTION_ID)
+    const sessionConn = session.connectionId?.trim() || ambientConn
+    const inheritOwnerConnection = Boolean(
+      !session.connectionId &&
+        typeof explicitConnectionId === 'string' &&
+        !ambientOwnerConnectionId() &&
+        (!explicitProfile || explicitProfile === session.profile)
+    )
+    const crossesExplicitConnection =
+      (explicitConnectionId === null && Boolean(session.connectionId?.trim())) ||
+      (typeof explicitConnectionId === 'string' && !inheritOwnerConnection && sessionConn !== explicitConnectionId)
+    const crossesExplicitTileProfile =
+      Boolean(explicitConnectionId && explicitConnectionId !== ambientConn && explicitProfile) &&
+      session.profile !== explicitProfile
+
+    if (!crossesExplicitConnection && !crossesExplicitTileProfile) {
+      return {
+        scopedSessionId: sessionId,
+        via: {
+          ...session,
+          ...(explicitConnectionId === null
+            ? { connectionId: null }
+            : !session.connectionId && explicitConnectionId
+              ? { connectionId: explicitConnectionId }
+              : !session.connectionId && !isRemoteGateway()
+                ? { connectionId: LOCAL_CONNECTION_ID }
+                : {})
+        }
+      }
+    }
+  }
+
+  return {
+    scopedSessionId: undefined,
+    via: hasExplicitOwner
+      ? {
+          ...(owner?.connectionId === null
+            ? { connectionId: null }
+            : explicitConnectionId
+              ? { connectionId: explicitConnectionId }
+              : {}),
+          ...(explicitProfile ? { profile: explicitProfile } : {})
+        }
+      : undefined
+  }
 }
 
 export async function resolveMediaDisplaySrc(path: string, owner?: OwnerScope, sessionId?: string): Promise<string> {
@@ -249,17 +312,9 @@ export async function resolveMediaDisplaySrc(path: string, owner?: OwnerScope, s
   // A Docker agent's /workspace is its session's own sandbox. Only send
   // session_id alongside the profile/connection proven to own it; when the
   // owner is unknown, keep the read sessionless (#0ecbd041526).
-  // sessionFileOwnerScope omits connectionId when the session lives on the
-  // ambient connection, so restore LOCAL_CONNECTION_ID on local Electron
-  // sessions to keep them on the native reader (honoring Settings size limits).
-  const session = sessionId ? sessionFileOwnerScope(sessionId) : null
-  const via: OwnerScope | undefined = session
-    ? {
-        ...session,
-        ...(!session.connectionId && !isRemoteGateway() ? { connectionId: LOCAL_CONNECTION_ID } : {})
-      }
-    : owner
-  const scopedSessionId = session && sessionId ? sessionId : undefined
+  // An explicit caller-confirmed tile owner never yields to a cross-connection
+  // bare-ID collision from `sessionFileOwnerScope`.
+  const { scopedSessionId, via } = resolveMediaOwner(owner, sessionId)
   const nativeReader = window.hermesDesktop?.readFileDataUrl
 
   // An explicit local owner is this device, even with a remote foreground.
@@ -273,7 +328,7 @@ export async function resolveMediaDisplaySrc(path: string, owner?: OwnerScope, s
 
   // A tile can belong to a different gateway than the foreground. Pin both
   // halves at read admission rather than resolving them when the read settles.
-  if (window.hermesDesktop && (via?.connectionId || via?.profile)) {
+  if (window.hermesDesktop && (via?.connectionId !== undefined || via?.profile)) {
     return readOwnerMediaDataUrl(path, via, scopedSessionId)
   }
 
@@ -310,9 +365,11 @@ export function mediaImageKey(
   const revision = /^file:/i.test(path) ? (path.match(/[?#].*$/)?.[0] ?? '') : ''
 
   return JSON.stringify([
-    owner?.connectionId ||
-      connection?.connectionId ||
-      desktopFsCacheKey(connection && { ...connection, profile: owner?.profile ?? connection.profile }),
+    owner?.connectionId === null
+      ? '__legacy_primary__'
+      : owner?.connectionId ||
+        connection?.connectionId ||
+        desktopFsCacheKey(connection && { ...connection, profile: owner?.profile ?? connection.profile }),
     owner?.profile ?? connection?.profile ?? '',
     mediaSourceIdentity(path),
     revision,
@@ -382,37 +439,27 @@ export async function resolveMediaPlaybackSrc(path: string, owner?: OwnerScope, 
   }
 
   if (window.hermesDesktop && ['audio', 'video'].includes(mediaKind(path))) {
-    // A Docker agent's /workspace is its session's own sandbox. The session id goes only with
-    // the profile that owns it; with no known owner the clip names no session.
-    const session = sessionId ? sessionFileOwnerScope(sessionId) : null
-    const inheritOwnerConnection = Boolean(
-      session &&
-        !session.connectionId &&
-        owner?.connectionId &&
-        !ambientOwnerConnectionId() &&
-        (!owner.profile || owner.profile === session.profile)
-    )
-    const via: OwnerScope | undefined = session
-      ? { ...session, ...(inheritOwnerConnection ? { connectionId: owner?.connectionId } : {}) }
-      : owner
+    const { scopedSessionId, via } = resolveMediaOwner(owner, sessionId)
 
     if (window.hermesDesktop.getGatewayFileStreamUrl) {
       const conn = $connection.get()
+      const resolvedConnectionId =
+        via?.connectionId === null ? undefined : via?.connectionId || conn?.connectionId
 
       // A tile keeps its owner's profile for every ticket, renewals included, as its image reads do.
       return window.hermesDesktop.getGatewayFileStreamUrl({
-        connectionId: via?.connectionId || conn?.connectionId,
+        connectionId: resolvedConnectionId,
         // The gateway OS owns file-URI conversion, including drive letters and UNC hosts.
         path,
         profile: via?.profile || conn?.profile,
-        ...(session ? { sessionId } : {})
+        ...(scopedSessionId ? { sessionId: scopedSessionId } : {})
       })
     }
 
     // A pinned owner, `local` included, may follow a profile SSH/URL override, so main resolves
     // that owner's backend before reading the clip from this disk or its gateway.
-    return via?.connectionId?.trim() || isRemoteGateway()
-      ? mediaGatewayStreamUrl(path, via, session && isSessionRelativePath(path) ? sessionId : undefined)
+    return via?.connectionId?.trim() || via?.connectionId === null || isRemoteGateway()
+      ? mediaGatewayStreamUrl(path, via, scopedSessionId && isSessionRelativePath(path) ? scopedSessionId : undefined)
       : mediaStreamUrl(path)
   }
 
@@ -452,13 +499,14 @@ export function mediaExternalUrl(path: string): string {
 // resolve a session-relative path, which it refuses without one (#167008).
 export function mediaGatewayStreamUrl(path: string, owner?: OwnerScope, sessionId?: string): string {
   const conn = $connection.get()
-  const ownerConnectionId = owner?.connectionId?.trim() || undefined
+  const explicitNullConnection = owner?.connectionId === null
+  const ownerConnectionId = explicitNullConnection ? undefined : owner?.connectionId?.trim() || undefined
   const ownerProfile = owner?.profile?.trim() || undefined
 
-  if (ownerConnectionId || isRemoteGateway()) {
+  if (ownerConnectionId || isRemoteGateway() || (explicitNullConnection && Boolean(ownerProfile))) {
     const file = encodeURIComponent(path)
-    const connectionId = ownerConnectionId ?? conn?.connectionId
-    const profile = ownerConnectionId ? ownerProfile : ownerProfile || conn?.profile
+    const connectionId = explicitNullConnection ? undefined : (ownerConnectionId ?? conn?.connectionId)
+    const profile = ownerConnectionId || explicitNullConnection ? ownerProfile : ownerProfile || conn?.profile
 
     const scope = [
       connectionId ? `connectionId=${encodeURIComponent(connectionId)}` : '',
