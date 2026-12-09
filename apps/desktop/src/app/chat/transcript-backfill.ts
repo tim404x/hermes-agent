@@ -742,6 +742,8 @@ export interface BackfillRequest {
   storedSessionId: string
   /** Owner scope captured when the tail was hydrated. */
   profile?: TranscriptProfileScope
+  /** Skip bare-ID sessionReadOwnerPin and ambient connection merge when profile already names the confirmed owner. */
+  skipOwnerPin?: boolean
   /** Stale-response guard: called after the fetch resolves; when it reports
    *  false (the user switched sessions mid-flight) the page is discarded and
    *  the bookkeeping is left untouched, mirroring the isCurrentResume()
@@ -792,9 +794,20 @@ async function walkToOlderRows(
     let page
 
     try {
-      page = tail.nextCursor
-        ? await getOlderSessionMessages(storedSessionId, tail.profile, tail.nextOffset, undefined, tail.nextCursor)
-        : await getOlderSessionMessages(storedSessionId, tail.profile, tail.nextOffset)
+      if (request.skipOwnerPin) {
+        page = await getOlderSessionMessages(
+          storedSessionId,
+          tail.profile,
+          tail.nextOffset,
+          undefined,
+          tail.nextCursor,
+          { skipOwnerPin: true }
+        )
+      } else {
+        page = tail.nextCursor
+          ? await getOlderSessionMessages(storedSessionId, tail.profile, tail.nextOffset, undefined, tail.nextCursor)
+          : await getOlderSessionMessages(storedSessionId, tail.profile, tail.nextOffset)
+      }
     } catch {
       // Non-fatal: the action stays available and the next click retries.
       return undefined
@@ -880,12 +893,15 @@ export function backfillOlderTranscriptPage(request: BackfillRequest): Promise<b
 
     if (!openingTurnLoaded && !transcriptTailState(storedSessionId, profile)?.possiblyTruncated) {
       try {
-        const origin = await getSessionMessages(storedSessionId, tail.profile, {
+        const originQuery = {
           includeCompacted: true,
           limit: 20,
           offset: 0,
-          order: 'oldest'
-        })
+          order: 'oldest' as const
+        }
+        const origin = request.skipOwnerPin
+          ? await getSessionMessages(storedSessionId, tail.profile, originQuery, { skipOwnerPin: true })
+          : await getSessionMessages(storedSessionId, tail.profile, originQuery)
 
         if (request.isCurrent()) {
           request.applyOlderPage(toChatMessages(unhideOpeningUserRows(origin.messages)))

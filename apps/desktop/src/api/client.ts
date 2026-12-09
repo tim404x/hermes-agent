@@ -981,12 +981,14 @@ export interface ResolvedOwner {
   profile: null | string
 }
 
-/** Fill an owner's missing halves from the ambient scope, now. */
+/** Fill an owner's missing halves from the ambient scope, now. An explicit
+ *  `connectionId: null` names the untagged primary connection and is preserved
+ *  verbatim instead of adopting an unrelated ambient registry connection. */
 export function resolveOwnerNow(owner?: OwnerScope): ResolvedOwner {
   const ambient = $apiRequestScope.get()
 
   return {
-    connectionId: owner?.connectionId || ambient.connectionId || null,
+    connectionId: owner?.connectionId === null ? null : owner?.connectionId || ambient.connectionId || null,
     profile: owner?.profile || ambient.profile || null
   }
 }
@@ -1259,8 +1261,14 @@ export function setSessionOwnerResolver(resolver: SessionOwnerResolver | null): 
  *  named no profile, the owner's backend-facing profile rides along: the
  *  answering host resolves ?profile= against ITS OWN profiles. */
 export function sessionReadOwnerPin(id: string, profile?: ProfileScope): { connectionId?: string; profile?: string } {
-  if (profile && typeof profile === 'object' && String(profile.connectionId ?? '').trim()) {
-    return {}
+  if (profile && typeof profile === 'object') {
+    if (profile.connectionId === null) {
+      return { connectionId: undefined }
+    }
+
+    if (String(profile.connectionId ?? '').trim()) {
+      return {}
+    }
   }
 
   const owner = _sessionOwnerResolver?.(id)
@@ -1269,13 +1277,20 @@ export function sessionReadOwnerPin(id: string, profile?: ProfileScope): { conne
     return {}
   }
 
+  const ownerProfile = String(owner.targetProfile || owner.profile || '').trim()
+
+  if (owner.connectionId === null) {
+    return {
+      connectionId: undefined,
+      ...(profile == null && ownerProfile ? { profile: ownerProfile } : {})
+    }
+  }
+
   const connectionId = String(owner.connectionId ?? '').trim()
 
   if (!connectionId || connectionId === (ambientOwnerConnectionId() ?? 'local')) {
     return {}
   }
-
-  const ownerProfile = String(owner.targetProfile || owner.profile || '').trim()
 
   return {
     connectionId,
