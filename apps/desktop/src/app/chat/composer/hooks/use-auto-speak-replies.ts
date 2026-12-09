@@ -215,10 +215,14 @@ export function useAutoSpeakReplies({
 
         autoStartedReplies.add(reply.id)
 
+        const pinnedConnectionId =
+          connectionId === null ? null : resolvedOwner.connectionId || connectionId
+        const pinnedProfile = resolvedOwner.profile || profile
+
         void playSpeechText(reply.text, {
-          connectionId,
+          ...(pinnedConnectionId !== undefined ? { connectionId: pinnedConnectionId } : {}),
           messageId: reply.id,
-          profile,
+          ...(pinnedProfile !== undefined ? { profile: pinnedProfile } : {}),
           source: 'read-aloud',
           ...(segmentKey ? { turnKey: segmentKey } : {})
         }).then(

@@ -47,7 +47,7 @@ export function useChatItems(sessionId: null | string, owner: ChatOwner): ChatIt
   const retryVersionRef = useRef(0)
   const lastRetriedRowRef = useRef<typeof row>(undefined)
   const isWorking = Boolean(sessionId && workingSessionIds.includes(sessionId))
-  const rowId = row?.id ?? null
+  const rowId = owner.ambiguous ? null : (row?.id ?? null)
   const rowProfile = row?.profile ?? ''
   const rowConnectionId = row?.connection_id ?? ''
   const rowMessageCount = row?.message_count ?? 0
@@ -94,7 +94,7 @@ export function useChatItems(sessionId: null | string, owner: ChatOwner): ChatIt
     }
   }, [indexOwner, isWorking, retryVersion, rowConnectionId, rowId, rowLastActive, rowMessageCount, rowProfile, targetChatKey])
   const own = useMemo(() => {
-    if (!sessionId) {
+    if (!sessionId || owner.ambiguous) {
       return NONE
     }
 
@@ -112,7 +112,7 @@ export function useChatItems(sessionId: null | string, owner: ChatOwner): ChatIt
     const links = items.filter(item => item.kind === 'link')
 
     return { artifacts, files, links, chat }
-  }, [index.snapshot.chats, owner.profile, registry, row, sessionId])
+  }, [index.snapshot.chats, owner.ambiguous, owner.profile, registry, row, sessionId])
 
   return {
     ...own,
