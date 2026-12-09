@@ -973,7 +973,7 @@ def test_two_unrelated_opaque_vertex_bearers_have_distinct_owners_and_refuse_ado
         (
             "xai-oauth",
             "chat_completions",
-            "https://api.x.ai/v1",
+            "https://cli-chat-proxy.grok.com/v1",
             _make_jwt({"sub": "xai-user-1", "team_id": "team-9", "exp": 1000}),
             _make_jwt({"sub": "xai-user-1", "team_id": "team-9", "exp": 4600}),
         ),
