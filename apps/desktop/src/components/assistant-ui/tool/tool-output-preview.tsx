@@ -98,7 +98,7 @@ export function useToolOutputPreview(
       return {
         blocked: false,
         scope: profileScopeForTranscriptSession(resolved.session),
-        skipOwnerPin: Boolean(resolved.session.ownerRoute || resolved.session.connectionId === null)
+        skipOwnerPin: true
       }
     }
 
