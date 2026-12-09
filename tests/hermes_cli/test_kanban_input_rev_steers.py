@@ -7,6 +7,7 @@ import json
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -433,9 +434,18 @@ def test_queued_steer_does_not_authorize_complete_until_model_visible_delivery(
     premature = json.loads(kt._handle_complete({"summary": "shipped anyway"}))
     assert "error" in premature and "brief_changed" in premature["error"]
 
-    # Non-delivery (tail is not a tool result) must NOT drain, latch, or acknowledge.
-    non_tool_tail = [{"role": "user", "content": "work task"}]
+    # Non-delivery (tail is not a tool result, even with a prior-turn tool row) must NOT
+    # insert mid-history, drain, latch, or acknowledge.
+    non_tool_tail = [
+        {"role": "user", "content": "prior turn"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "old_tc"}]},
+        {"role": "tool", "tool_call_id": "old_tc", "content": "prior ok"},
+        {"role": "assistant", "content": "prior done"},
+        {"role": "user", "content": "work task"},
+    ]
+    prior_snapshot = list(non_tool_tail)
     assert _deliver_pending_steer_at_tool_tail(agent, non_tool_tail) is False
+    assert non_tool_tail == prior_snapshot
     assert agent._pending_steer is not None
     assert agent._turn_steer_delivered is False
     still_blocked = json.loads(kt._handle_complete({"summary": "shipped before tail delivery"}))
@@ -1807,12 +1817,22 @@ def test_begin_iteration_redirect_acks_only_delivered_steer_not_buffered_non_tai
             self._notice_work = None
             self._turn_user_intervened = False
             self._steer_cancels_model_call = True
-            self._steer_cancel_debounce_s = 1.5
+            self._steer_cancel_debounce_s = 60.0
             self._active_request_abort = None
             self._execution_thread_id = None
             self._current_streamed_assistant_text = ""
             self.max_iterations = 10
+            self.quiet_mode = True
+            self._budget_grace_call = False
             self._checkpoint_injected_this_iter = False
+            self._checkpoint_mgr = SimpleNamespace(new_turn=lambda: None)
+            self.iteration_budget = SimpleNamespace(consume=lambda: True, used=0, max_total=10)
+
+        def _strip_think_blocks(self, text: str) -> str:
+            return text or ""
+
+        def _touch_activity(self, _label: str) -> None:
+            pass
 
         def _persist_session(self, messages, conversation_history):
             pass
@@ -1846,9 +1866,19 @@ def test_begin_iteration_redirect_acks_only_delivered_steer_not_buffered_non_tai
     assert agent._pending_redirect is not None and "first redirect steer" in agent._pending_redirect
     assert agent._pending_steer is not None and "second buffered steer" in agent._pending_steer
 
-    # Non-tool tail: begin_iteration delivers & acks comment #1 (redirect), leaves comment #2 buffered & unacked.
-    messages = [{"role": "user", "content": "work task"}]
-    begin_iteration(
+    # Follow the real redirect retry handshake: preserve the staged redirect while clearing interrupt.
+    assert agent.clear_interrupt(preserve_redirect=True) is True
+
+    # Non-tool tail (with prior-turn tool row): begin_iteration delivers & acks comment #1 (redirect),
+    # leaves comment #2 buffered & unacked without inserting into the prior turn.
+    messages = [
+        {"role": "user", "content": "prior turn"},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "old_tc"}]},
+        {"role": "tool", "tool_call_id": "old_tc", "content": "prior ok"},
+        {"role": "assistant", "content": "prior done"},
+        {"role": "user", "content": "work task"},
+    ]
+    verdict = begin_iteration(
         agent,
         messages=messages,
         conversation_history=[],
@@ -1857,6 +1887,7 @@ def test_begin_iteration_redirect_acks_only_delivered_steer_not_buffered_non_tai
         interrupted=False,
         _turn_exit_reason=None,
     )
+    assert verdict.action == "fallthrough"
     assert agent._pending_redirect is None
     assert agent._pending_steer is not None and "second buffered steer" in agent._pending_steer
     still_blocked = json.loads(kt._handle_complete({"summary": "premature before steer 2"}))

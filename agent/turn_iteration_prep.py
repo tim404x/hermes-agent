@@ -382,11 +382,12 @@ def begin_iteration(
         # correction rows follow, the tail is no longer a tool result and an insert would bury it.
         _deliver_pending_steer_at_tool_tail(agent, messages)
         _apply_active_turn_redirect(agent, messages, _redirect_text)
-        try:
-            from tools.kanban_tools import confirm_delivered_comment_steers
-            confirm_delivered_comment_steers(agent, delivered_text=_redirect_text)
-        except Exception:
-            logger.debug("kanban redirect steer delivery ack failed", exc_info=True)
+        if not getattr(agent, "_interrupt_requested", False):
+            try:
+                from tools.kanban_tools import confirm_delivered_comment_steers
+                confirm_delivered_comment_steers(agent, delivered_text=_redirect_text)
+            except Exception:
+                logger.debug("kanban redirect steer delivery ack failed", exc_info=True)
         if isinstance(original_user_message, str):
             original_user_message = (
                 f"{original_user_message}\n\n" f"User correction during the turn: {_redirect_text}"
@@ -493,11 +494,16 @@ def apply_retry_restarts(
                 "refunding the iteration budget indefinitely.",
                 max_retries,
             )
-            # The correction that tripped the cap was never applied; hand it back as the
-            # next user turn (result["pending_steer"]) instead of losing it to clear_interrupt().
-            _unapplied = agent._drain_pending_redirect()
-            if _unapplied:
-                agent.steer(_unapplied)
+            # The correction that tripped the cap was never applied; restore it to the front
+            # of the steer buffer with ticket identities intact instead of losing tickets or
+            # losing the correction to clear_interrupt().
+            _requeue_redirect = getattr(agent, "_requeue_unapplied_redirect", None)
+            if callable(_requeue_redirect):
+                _requeue_redirect()
+            else:
+                _unapplied = agent._drain_pending_redirect()
+                if _unapplied:
+                    agent.steer(_unapplied)
             return _verdict("break")
         # Cancelled request produced no valid assistant item: reuse the same logical
         # iteration after the outer loop appends partial context + correction.

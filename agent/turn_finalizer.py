@@ -669,10 +669,13 @@ def _settle_leftover_steer(agent, result) -> None:
     from agent.interrupt_control import settle_turn_end_steer
 
     leftover = settle_turn_end_steer(agent)
-    # Record whether ANY unconsumed steer (ticketed or unticketed) remains after settlement
-    # without transferring ticketed text or changing queue ownership; a user Stop drops all
-    # steers so neither flag is set.
-    if leftover or getattr(agent, "_pending_steer", None):
+    # Record whether ANY unconsumed steer (ticketed or unticketed) remained at the exact
+    # settlement boundary without transferring ticketed text or changing queue ownership;
+    # a user Stop drops all steers so neither flag is set.
+    has_pending = vars(agent).pop("_last_settled_has_pending_steer", None)
+    if has_pending is None:
+        has_pending = bool(leftover) or bool(getattr(agent, "_pending_steer", None))
+    if has_pending:
         result["has_pending_steer"] = True
     if leftover:
         result["pending_steer"] = leftover
