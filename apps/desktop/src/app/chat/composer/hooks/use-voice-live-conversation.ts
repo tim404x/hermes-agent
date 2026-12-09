@@ -386,30 +386,33 @@ export function useVoiceLiveConversation({
     }
   }, [])
 
-  const end = useCallback(async () => {
-    startEpochRef.current += 1
-    startingRef.current = false
-    activeOwnerRef.current = null
+  const end = useCallback(
+    async (options?: { immediate?: boolean }) => {
+      startEpochRef.current += 1
+      startingRef.current = false
+      activeOwnerRef.current = null
 
-    if (utteranceTimerRef.current) {
-      window.clearTimeout(utteranceTimerRef.current)
-      utteranceTimerRef.current = null
-    }
+      if (utteranceTimerRef.current) {
+        window.clearTimeout(utteranceTimerRef.current)
+        utteranceTimerRef.current = null
+      }
 
-    userUtteranceRef.current = ''
-    spokenLines.flush()
-    finishedNote.cancel()
-    const session = sessionRef.current
-    sessionRef.current = null
-    setDelegation(null)
-    ledger.clear()
-    speakingRef.current = false
-    session?.close()
-    micFeed.reset()
-    setMuted(false)
-    levelStore.set(0)
-    setStatus('idle')
-  }, [finishedNote, ledger, levelStore, micFeed, setDelegation, spokenLines])
+      userUtteranceRef.current = ''
+      spokenLines.flush()
+      finishedNote.cancel()
+      const session = sessionRef.current
+      sessionRef.current = null
+      setDelegation(null)
+      ledger.clear()
+      speakingRef.current = false
+      session?.close(options?.immediate ? { immediate: true } : undefined)
+      micFeed.reset()
+      setMuted(false)
+      levelStore.set(0)
+      setStatus('idle')
+    },
+    [finishedNote, ledger, levelStore, micFeed, setDelegation, spokenLines]
+  )
 
   const start = useCallback(async () => {
     if (sessionRef.current || startingRef.current) {
@@ -701,7 +704,7 @@ export function useVoiceLiveConversation({
           !sameOwnerScope(ownerRef.current, startScopeOwner) ||
           !sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
         ) {
-          void end()
+          void end({ immediate: true })
 
           return
         }
@@ -734,13 +737,16 @@ export function useVoiceLiveConversation({
           return
         }
 
+        if (sessionRef.current !== session) {
+          return
+        }
+
         if (
-          sessionRef.current !== session ||
           ownerUnresolvedRef.current ||
           !sameOwnerScope(ownerRef.current, startScopeOwner) ||
           !sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
         ) {
-          void end()
+          void end({ immediate: true })
 
           return
         }
@@ -796,7 +802,7 @@ export function useVoiceLiveConversation({
           !sameOwnerScope(ownerRef.current, startScopeOwner) ||
           !sameResolvedOwner(resolveOwnerNow(ownerRef.current), startResolvedOwner)
         ) {
-          void end()
+          void end({ immediate: true })
 
           return
         }
@@ -891,7 +897,7 @@ export function useVoiceLiveConversation({
           activeOwnerRef.current = null
         }
 
-        session.close()
+        session.close({ immediate: true })
         setStatus('idle')
 
         return
@@ -910,7 +916,7 @@ export function useVoiceLiveConversation({
           activeOwnerRef.current = null
         }
 
-        session.close()
+        session.close({ immediate: true })
         setStatus('idle')
 
         return
@@ -1078,6 +1084,19 @@ export function useVoiceLiveConversation({
         return
       }
 
+      const active = activeOwnerRef.current
+
+      if (
+        ownerUnresolvedRef.current ||
+        !active ||
+        !sameOwnerScope(ownerRef.current, active.scope) ||
+        !sameResolvedOwner(resolveOwnerNow(ownerRef.current), active.resolved)
+      ) {
+        void end({ immediate: true })
+
+        return
+      }
+
       trackBusy()
 
       const now = Date.now()
@@ -1132,6 +1151,7 @@ export function useVoiceLiveConversation({
     askedCard,
     busy,
     corrections,
+    end,
     finishedNote,
     ledger,
     refreshStatus,
@@ -1196,7 +1216,7 @@ export function useVoiceLiveConversation({
       ownerUnresolved ||
       (active && !sameOwnerScope({ connectionId: ownerConnectionId, profile: ownerProfile }, active.scope))
     ) {
-      void end()
+      void end({ immediate: true })
     }
   }, [end, ownerConnectionId, ownerProfile, ownerUnresolved])
 

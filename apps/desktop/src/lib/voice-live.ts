@@ -180,7 +180,7 @@ export interface VoiceLiveTransport {
   wrapUp(delegationId: null | string, fullAnswer: string, remainingItems: number): void
   instruct(content: string): void
   setMuted(muted: boolean): void
-  close(): void
+  close(options?: { immediate?: boolean }): void
   /** The request was replaced: drop whatever of its reply is still waiting to be said. */
   dropQueuedSpeech?(): void
   /** The recent transcript window, newest last (re-read after a bare stop phrase settles). */
@@ -1013,8 +1013,10 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     })
   }
 
-  /** Graceful close: ask for `session.closed`, tear down after it (or a timeout). */
-  close(): void {
+  /** Graceful close: ask for `session.closed`, tear down after it (or a timeout).
+   *  Pass `{ immediate: true }` on owner revocation to stop capture tracks and
+   *  tear down without waiting for server close acknowledgement. */
+  close(options?: { immediate?: boolean }): void {
     if (this.finalized) {
       return
     }
@@ -1022,6 +1024,13 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     this.commentary.dispose()
     // Nothing is handed to Hermes from a call that is hanging up (a recovery due inside the close).
     this.utterances.dispose()
+
+    if (options?.immediate) {
+      this.send({ type: 'session.close' })
+      this.finish('close_requested', null)
+
+      return
+    }
 
     if (!this.send({ type: 'session.close' })) {
       this.finish('close_requested', null)
