@@ -41,13 +41,13 @@ export function useChatItems(sessionId: null | string, owner: ChatOwner): ChatIt
   const { row } = owner
 
   useEffect(() => {
-    if (row) {
+    if (row && !owner.ambiguous) {
       void ensureChatIndexed(row, indexOwner)
     }
-  }, [indexOwner, row])
+  }, [indexOwner, owner.ambiguous, row])
 
   const own = useMemo(() => {
-    if (!sessionId) {
+    if (!sessionId || owner.ambiguous) {
       return NONE
     }
 
@@ -65,7 +65,7 @@ export function useChatItems(sessionId: null | string, owner: ChatOwner): ChatIt
     const links = items.filter(item => item.kind === 'link')
 
     return { artifacts, files, links, chat }
-  }, [index.snapshot.chats, owner.profile, registry, row, sessionId])
+  }, [index.snapshot.chats, owner.ambiguous, owner.profile, registry, row, sessionId])
 
   return {
     ...own,
