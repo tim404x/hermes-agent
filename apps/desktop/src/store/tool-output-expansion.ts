@@ -54,7 +54,12 @@ function recordExpansionEntry(key: string, entry: ToolOutputExpansionEntry) {
  * Single-flight per (scope, session, rowId) and cached in `$toolOutputExpansions`
  * so background transcript refreshes never revert an expanded row to a preview.
  */
-export async function loadFullToolOutput(sessionId: string, rowId: number, scope?: ProfileScope): Promise<unknown> {
+export async function loadFullToolOutput(
+  sessionId: string,
+  rowId: number,
+  scope?: ProfileScope,
+  options?: { skipOwnerPin?: boolean }
+): Promise<unknown> {
   const key = toolOutputExpansionKey(sessionId, rowId, scope)
   const existing = $toolOutputExpansions.get()[key]
 
@@ -71,7 +76,11 @@ export async function loadFullToolOutput(sessionId: string, rowId: number, scope
   recordExpansionEntry(key, { status: 'loading' })
   const generation = cacheGeneration
 
-  const request: Promise<unknown> = getSessionMessage(sessionId, rowId, scope)
+  const request: Promise<unknown> = (
+    options?.skipOwnerPin
+      ? getSessionMessage(sessionId, rowId, scope, { skipOwnerPin: true })
+      : getSessionMessage(sessionId, rowId, scope)
+  )
     .then(response => {
       const parsed = parseStoredToolResult(response.message.content)
 

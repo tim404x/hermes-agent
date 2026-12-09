@@ -77,6 +77,7 @@ import {
   stopInterruptParams
 } from '../session/hooks/use-prompt-actions/stop-turn'
 import { useSubmitPrompt } from '../session/hooks/use-prompt-actions/submit'
+import { captureSubmissionDestination } from '../session/hooks/use-prompt-actions/submission-destination'
 import {
   isDeepTruncateRefusal,
   markSessionRecentlyInterrupted,
@@ -105,6 +106,8 @@ import type { ComposerScope } from './composer/scope'
 export function listTileSessionRow(deps: {
   cwd?: string
   model?: string
+  ownerRoute?: SessionProfileRoute
+  ownerUnresolved?: boolean
   preview: string
   runtimeId: string
   sessions: readonly SessionInfo[]
@@ -114,8 +117,8 @@ export function listTileSessionRow(deps: {
   // Bot Mode tabs mirror hidden relationship chats (canonical Bot Chats stay
   // off the Sessions list by design — the bot row is the only door), so a
   // first send must not seed a flagless row the refresh keep-list would then
-  // hold forever (#113273).
-  if (deps.workspaceMode === 'bots') {
+  // hold forever (#113273). Also refuse when the tile's owner is ambiguous.
+  if (deps.workspaceMode === 'bots' || deps.ownerUnresolved) {
     return false
   }
 
@@ -126,7 +129,9 @@ export function listTileSessionRow(deps: {
   }
 
   const knownOwner =
-    sessionTileOwnerRoute(deps.storedSessionId) ?? knownSessionOwner(deps.sessions, deps.storedSessionId)
+    deps.ownerRoute ??
+    sessionTileOwnerRoute(deps.storedSessionId) ??
+    knownSessionOwner(deps.sessions, deps.storedSessionId)
 
   const ownerRoute: SessionProfileRoute | undefined =
     knownOwner && typeof knownOwner === 'object' ? knownOwner : undefined
@@ -145,6 +150,99 @@ export function listTileSessionRow(deps: {
   return true
 }
 
+export type TileActionOwnerDecision =
+  | { status: 'delegate' }
+  | { status: 'refused' }
+  | { owner: SessionProfileRoute; status: 'route' }
+
+/**
+ * Resolve the authoritative owner for a tile's commands and uploads without
+ * letting a colliding global session-list row override the tile's displayed
+ * owner.
+ *
+ * Precedence:
+ * 1. Explicit `scope.ownerUnresolved` → refuse (never guess across colliding owners).
+ * 2. Persisted `tile.ownerRoute` (`sessionTileOwnerRoute`).
+ * 3. Bound runtime owner in `$sessionStates[runtimeId]` (matching `storedSessionId`).
+ * 4. Explicit `scope` owner published by `TileChat` (including explicit
+ *    `connectionId: null` for a connectionless legacy primary, which delegates
+ *    directly to `requestTileGateway` instead of scanning colliding rows).
+ * 5. Standalone fallback (no persisted tile route, bound runtime owner, or
+ *    explicit scope): scan `ownerLookupSessionRows()` only when matching rows
+ *    agree on a single owner; refuse if multiple distinct owners collide.
+ */
+export function resolveTileActionOwner(
+  storedSessionId: string,
+  runtimeId: string,
+  scope?: Pick<ComposerScope, 'connectionId' | 'ownerUnresolved' | 'profile'>
+): TileActionOwnerDecision {
+  if (scope?.ownerUnresolved) {
+    return { status: 'refused' }
+  }
+
+  const persistedRoute = sessionTileOwnerRoute(storedSessionId)
+
+  if (persistedRoute) {
+    return { owner: persistedRoute, status: 'route' }
+  }
+
+  const runtimeState = runtimeId ? $sessionStates.get()[runtimeId] : undefined
+
+  if (runtimeState && runtimeState.storedSessionId === storedSessionId && runtimeState.owner) {
+    if (typeof runtimeState.owner === 'object' && runtimeState.owner.connectionId.trim()) {
+      return { owner: runtimeState.owner, status: 'route' }
+    }
+
+    if (typeof runtimeState.owner === 'string' && runtimeState.owner.trim()) {
+      const scopeConn = typeof scope?.connectionId === 'string' ? scope.connectionId.trim() : ''
+      const scopeProfile = scope?.profile?.trim() || runtimeState.owner.trim()
+
+      if (scopeConn) {
+        return { owner: { connectionId: scopeConn, profile: scopeProfile }, status: 'route' }
+      }
+
+      // Primary-pool string runtime owner without a registry connectionId:
+      // delegate to `requestTileGateway` (which already carries the bound
+      // profile) instead of falling through to global colliding rows.
+      return { status: 'delegate' }
+    }
+  }
+
+  const scopeProfile = scope?.profile?.trim()
+
+  if (scopeProfile) {
+    if (typeof scope?.connectionId === 'string' && scope.connectionId.trim()) {
+      return { owner: { connectionId: scope.connectionId.trim(), profile: scopeProfile }, status: 'route' }
+    }
+
+    if (scope?.connectionId === null) {
+      return { status: 'delegate' }
+    }
+  }
+
+  const allMatches = ownerLookupSessionRows().filter(row => sessionMatchesStoredId(row, storedSessionId))
+  const exactMatches = allMatches.filter(row => row.id === storedSessionId)
+  const candidateRows = exactMatches.length > 0 ? exactMatches : allMatches
+
+  if (candidateRows.length > 1) {
+    const distinctOwners = new Set(
+      candidateRows.map(row => `${row.connection_id?.trim() || ''}\0${row.profile?.trim() || 'default'}`)
+    )
+
+    if (distinctOwners.size > 1) {
+      return { status: 'refused' }
+    }
+  }
+
+  const knownOwner: SessionOwnerScope = knownSessionOwner(candidateRows, storedSessionId)
+
+  if (knownOwner && typeof knownOwner === 'object' && knownOwner.connectionId.trim()) {
+    return { owner: knownOwner, status: 'route' }
+  }
+
+  return { status: 'delegate' }
+}
+
 interface SessionTileActionsArgs {
   requestGateway: GatewayRequester
   runtimeId: string
@@ -160,6 +258,8 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
   runtimeIdRef.current = runtimeId
   const storedIdRef = useRef(storedSessionId)
   storedIdRef.current = storedSessionId
+  const scopeRef = useRef(scope)
+  scopeRef.current = scope
   // A tile IS its session (see the comment on the useSubmitPrompt call below)
   // A tile owns one stable stored/runtime pair, so seed the shared ownership
   // cache explicitly rather than relying on the primary route cache.
@@ -202,17 +302,18 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
   const readState = useCallback(() => $sessionStates.get()[runtimeIdRef.current], [])
   const readMessages = useCallback(() => readState()?.messages ?? [], [readState])
 
-  // Tile session RPCs must follow the tile's composite owner even when the
-  // active gateway has moved to a same-named profile on another source.
+  // Tile session RPCs must follow the tile's displayed owner (persisted route,
+  // bound runtime owner, or explicit composer scope) and refuse when the owner
+  // is ambiguous — never letting a colliding list row override the tile.
   const requestSessionGateway = useCallback(
     <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal) => {
-      const knownOwner: SessionOwnerScope =
-        sessionTileOwnerRoute(storedIdRef.current) ?? knownSessionOwner(ownerLookupSessionRows(), storedIdRef.current)
+      const decision = resolveTileActionOwner(storedIdRef.current, runtimeIdRef.current, scopeRef.current)
 
-      // A bare profile is the legacy/unknown tile shape. Preserve its ambient
-      // behavior; only a composite route is strong enough to retarget a tile
-      // across same-named sources.
-      const owner: SessionOwnerScope = knownOwner && typeof knownOwner === 'object' ? knownOwner : undefined
+      if (decision.status === 'refused') {
+        return Promise.reject(new Error('Session owner is ambiguous; refusing to route tile command.'))
+      }
+
+      const owner: SessionOwnerScope = decision.status === 'route' ? decision.owner : undefined
 
       return requestForSessionProfile<T>(owner, requestGateway, method, params ?? {}, timeoutMs, signal)
     },
@@ -225,10 +326,13 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
   const listTileSession = useCallback((preview: string) => {
     const runtimeId = runtimeIdRef.current
     const state = $sessionStates.get()[runtimeId]
+    const decision = resolveTileActionOwner(storedIdRef.current, runtimeId, scopeRef.current)
 
     listTileSessionRow({
       cwd: state?.cwd,
       model: state?.model,
+      ownerRoute: decision.status === 'route' ? decision.owner : undefined,
+      ownerUnresolved: decision.status === 'refused',
       preview,
       runtimeId,
       sessions: $sessions.get(),
@@ -245,6 +349,19 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
       attachments: ComposerAttachment[],
       options: { updateComposerAttachments?: boolean } = {}
     ): Promise<{ attachments: ComposerAttachment[]; sessionId: string }> => {
+      const decision = resolveTileActionOwner(storedIdRef.current, sessionId, scopeRef.current)
+
+      if (decision.status === 'refused') {
+        throw new Error('Session owner is ambiguous; refusing to route tile upload.')
+      }
+
+      // Pin the upload destination in `capturedRequests` so
+      // `uploadComposerAttachment`'s `captureSubmissionDestination` reuses the
+      // tile's resolved owner instead of calling global `knownOwnerForSession`.
+      const pinnedUploadGateway = captureSubmissionDestination(storedIdRef.current, requestSessionGateway, {
+        owner: decision.status === 'route' ? decision.owner : undefined
+      }).requestGateway
+
       const remote = isSessionRemote(storedIdRef.current ?? sessionId)
       let liveSessionId = sessionId
       const synced: ComposerAttachment[] = []
@@ -267,7 +384,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
           const next = await uploadComposerAttachment(attachment, {
             backendCwd: readState()?.cwd,
             remote,
-            requestGateway: requestSessionGateway,
+            requestGateway: pinnedUploadGateway,
             sessionId: liveSessionId,
             storedSessionId: storedIdRef.current,
             onSessionRecovered
@@ -342,8 +459,24 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
     async (rawText: string, options?: SubmitTextOptions) => {
       const visibleText = rawText.trim()
       const attachments = options?.attachments ?? scope.attachments.$attachments.get()
+      const decision = resolveTileActionOwner(storedIdRef.current, runtimeIdRef.current, scopeRef.current)
+
+      if (decision.status === 'refused') {
+        notifyError(new Error('Session owner is ambiguous; refusing to route tile command.'), copy.promptFailed)
+
+        return false
+      }
 
       listTileSession(visibleText)
+
+      // Pin slash commands and ordinary submits to the tile's resolved owner so
+      // `useSubmitPrompt`'s `captureSubmissionDestination` never falls through
+      // to a colliding global list row via `knownOwnerForSession`.
+      const destination =
+        options?.destination ??
+        captureSubmissionDestination(storedIdRef.current, requestSessionGateway, {
+          owner: decision.status === 'route' ? decision.owner : undefined
+        })
 
       if (isSlashCommandText(visibleText)) {
         if (attachments.length && rejectsSlashAttachments(visibleText)) {
@@ -366,6 +499,7 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         const accepted = await delegate.executeSlash(visibleText, runtimeIdRef.current, {
           ...options,
           attachments,
+          destination,
           storedSessionId: storedIdRef.current,
           submitSlashPrompt: submitPromptText,
           syncSlashAttachments: syncAttachmentsForSubmit
@@ -374,9 +508,9 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         return accepted !== false
       }
 
-      return await submitPromptText(rawText, options)
+      return await submitPromptText(rawText, { ...options, destination })
     },
-    [copy, listTileSession, scope.attachments.$attachments, submitPromptText, syncAttachmentsForSubmit]
+    [copy, listTileSession, requestSessionGateway, scope.attachments.$attachments, submitPromptText, syncAttachmentsForSubmit]
   )
 
   const cancelRun = useCallback(async (intent?: 'advance') => {
