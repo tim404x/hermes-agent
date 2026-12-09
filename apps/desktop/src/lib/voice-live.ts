@@ -206,7 +206,7 @@ export interface VoiceLiveTransport {
   readonly connected: boolean
   sessionId: null | string
   activeDelegationId: null | string
-  start(history: LiveHistoryMessage[]): Promise<void>
+  start(history: LiveHistoryMessage[], options?: { isOwnerConfirmed?: () => boolean }): Promise<void>
   think(delegationId: null | string, content: string): void
   speak(delegationId: null | string, content: string): void
   /** Say one short "still working" line now, from the latest status note (null: none yet). */
@@ -486,13 +486,20 @@ export function toLiveHistory(
 }
 
 async function waitForIceGathering(connection: RTCPeerConnection): Promise<void> {
-  if (connection.iceGatheringState === 'complete') {
+  if (connection.iceGatheringState === 'complete' || connection.connectionState === 'closed') {
     return
   }
 
   await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      window.clearTimeout(timeout)
+      connection.removeEventListener?.('icegatheringstatechange', onState)
+      connection.removeEventListener?.('connectionstatechange', onConnectionState)
+    }
+
     const timeout = window.setTimeout(() => {
-      connection.removeEventListener('icegatheringstatechange', onState)
+      cleanup()
+      // Trickle is fine: the vendor answers with the candidates it has.
       resolve()
     }, ICE_GATHER_TIMEOUT_MS)
 
@@ -501,18 +508,22 @@ async function waitForIceGathering(connection: RTCPeerConnection): Promise<void>
         return
       }
 
-      window.clearTimeout(timeout)
-      connection.removeEventListener('icegatheringstatechange', onState)
+      cleanup()
       resolve()
     }
 
-    connection.addEventListener('icegatheringstatechange', onState)
-    connection.addEventListener('connectionstatechange', () => {
-      if (connection.connectionState === 'failed') {
-        window.clearTimeout(timeout)
+    function onConnectionState() {
+      if (connection.connectionState === 'closed') {
+        cleanup()
+        resolve()
+      } else if (connection.connectionState === 'failed') {
+        cleanup()
         reject(new Error('WebRTC connection failed'))
       }
-    })
+    }
+
+    connection.addEventListener('icegatheringstatechange', onState)
+    connection.addEventListener('connectionstatechange', onConnectionState)
   })
 }
 
@@ -628,9 +639,21 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     return transcriptWindow(this.transcript)
   }
 
-  async start(history: LiveHistoryMessage[]): Promise<void> {
+  private isStartAborted(isOwnerConfirmed?: () => boolean): boolean {
+    return this.finalized || this.hangingUp || (isOwnerConfirmed !== undefined && !isOwnerConfirmed())
+  }
+
+  async start(history: LiveHistoryMessage[], options?: { isOwnerConfirmed?: () => boolean }): Promise<void> {
     if (this.peer) {
       throw new Error('GPT-Live session already started')
+    }
+
+    const isOwnerConfirmed = options?.isOwnerConfirmed
+
+    if (this.isStartAborted(isOwnerConfirmed)) {
+      this.finish('close_requested', null)
+
+      return
     }
 
     // An insecure origin (a Webapp opened over plain HTTP from another machine) has no
@@ -649,7 +672,9 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     this.peer = connection
 
     connection.addEventListener('track', event => {
-      if (this.hangingUp) {
+      if (this.finalized || this.hangingUp) {
+        event.track?.stop?.()
+
         return
       }
 
@@ -668,9 +693,12 @@ export class VoiceLiveSession implements VoiceLiveTransport {
       audio: { autoGainControl: true, echoCancellation: true, noiseSuppression: true }
     })
 
-    // A hangup during any await below already ran finish(): stop what arrived late, go no further.
-    if (this.finalized || this.hangingUp) {
-      microphone.getTracks().forEach(track => track.stop())
+    if (this.isStartAborted(isOwnerConfirmed)) {
+      // Stop the newly acquired stream directly: if `close()` already ran
+      // while getUserMedia was pending, `this.finalized` is true so `finish()`
+      // will return early and would otherwise leave the hardware mic live.
+      microphone.getTracks?.().forEach(track => track.stop())
+      this.finish('close_requested', null)
 
       return
     }
@@ -711,10 +739,26 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     })
 
     const offer = await connection.createOffer()
+
+    if (this.isStartAborted(isOwnerConfirmed)) {
+      this.finish('close_requested', null)
+
+      return
+    }
+
     await connection.setLocalDescription(offer)
+
+    if (this.isStartAborted(isOwnerConfirmed)) {
+      this.finish('close_requested', null)
+
+      return
+    }
+
     await waitForIceGathering(connection)
 
-    if (this.finalized) {
+    if (this.isStartAborted(isOwnerConfirmed)) {
+      this.finish('close_requested', null)
+
       return
     }
 
@@ -746,8 +790,9 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     this.releaseId = typeof response?.release_id === 'string' && response.release_id ? response.release_id : null
     this.releaseOwner = requestOwner
 
-    if (this.finalized) {
+    if (this.isStartAborted(isOwnerConfirmed)) {
       this.release()
+      this.finish('close_requested', null)
 
       return
     }
@@ -1060,7 +1105,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
   /** Terminal for what the user hears and what the call hears; safe to repeat. */
   private stopMedia(): void {
     this.hangingUp = true
-    this.microphone?.getTracks().forEach(track => track.stop())
+    this.microphone?.getTracks?.().forEach(track => track.stop())
     this.talkOverTap?.close()
     this.talkOverTap = null
     this.talkOver.release()
@@ -1072,7 +1117,10 @@ export class VoiceLiveSession implements VoiceLiveTransport {
 
     this.analyser?.disconnect()
     this.audio.muted = true
-    this.audio.pause()
+
+    if (typeof this.audio.pause === 'function') {
+      this.audio.pause()
+    }
   }
 
   private closeOverDataChannel(): void {
@@ -1124,11 +1172,13 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     this.commentary.dispose()
     this.stopMedia()
     void this.audioContext?.close().catch(() => undefined)
-    this.events?.close()
-    this.peer?.close()
+    this.microphone?.getTracks?.().forEach(track => track.stop())
+    this.events?.close?.()
+    this.peer?.close?.()
     this.audio.srcObject = null
     // A call that dropped on Nous credits is still released.
     this.release()
+
     this.handlers.onClosed(reason, usageSeconds)
   }
 }

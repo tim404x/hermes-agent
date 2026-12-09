@@ -116,7 +116,13 @@ export function useComposerVoice({
 }: UseComposerVoiceArgs) {
   const { t } = useI18n()
   // A tile's composer speaks ITS transcript, not the primary chat's.
-  const { $messages } = useComposerScope()
+  const { $messages, connectionId: ownerConnectionId, ownerUnresolved, profile: ownerProfile } = useComposerScope()
+  const ownerUnresolvedRef = useRef(Boolean(ownerUnresolved))
+  ownerUnresolvedRef.current = Boolean(ownerUnresolved)
+  const [activeConversationOwner, setActiveConversationOwner] = useState<{
+    connectionId?: null | string
+    profile?: null | string
+  } | null>(null)
   // Where the voice's spoken lines are shown (store/voice-spoken-lines.ts): display only, they never
   // become a message, a submit or model input.
   const { beginSpokenLine, endSpokenLines, sendSpokenAside, submitFromVoice } = useVoiceSpokenLineBinding(
@@ -345,6 +351,11 @@ export function useComposerVoice({
    *  ends goes through here too, so an engine picked in between is the one
    *  that connects (and bills), never the call that just ended. */
   const activateConversation = useCallback(() => {
+    if (ownerUnresolvedRef.current) {
+      return
+    }
+
+    setActiveConversationOwner({ connectionId: ownerConnectionId, profile: ownerProfile })
     const status = $voiceLiveStatus.get()
     const mode = selectedVoiceChatMode(status)
     const liveMode = liveEngineToStart(status)
@@ -372,7 +383,7 @@ export function useComposerVoice({
     setActiveLiveMode(liveMode)
     setVoiceConversationActive(true)
     recordFeatureUse('voice_conversation')
-  }, [t])
+  }, [ownerConnectionId, ownerProfile, t])
 
   const callAgain = useCallback(() => {
     if (!callAgainBlockedRef.current) {
@@ -537,6 +548,24 @@ export function useComposerVoice({
   }
   const conversation = liveEngineActive ? liveConversation : chainedView
 
+  // Deactivate voice conversation UI + leases if ownership turns uncertain or
+  // moves to a different chat owner while active, so the composer does not
+  // wedge in an active-but-idle state.
+  useEffect(() => {
+    if (!voiceConversationActive || !activeConversationOwner) {
+      return
+    }
+
+    if (
+      ownerUnresolved ||
+      activeConversationOwner.connectionId !== ownerConnectionId ||
+      activeConversationOwner.profile !== ownerProfile
+    ) {
+      setActiveConversationOwner(null)
+      setVoiceConversationActive(false)
+      void conversation.end()
+    }
+  }, [activeConversationOwner, conversation, ownerConnectionId, ownerProfile, ownerUnresolved, voiceConversationActive])
   useEffect(() => {
     if (!voiceConversationActive) {
       // After the conversation hooks filed what the call was saying (their effects run first).
