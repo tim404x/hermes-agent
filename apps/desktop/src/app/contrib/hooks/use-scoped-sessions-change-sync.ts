@@ -32,9 +32,15 @@ import { refreshArchivedSessionsSoon } from '@/store/sidebar-archive'
 const SESSIONS_LIST_TICK_GAP_MS = 10_000
 
 interface ResolvedSessionOwner {
+  connectionId?: null | string
   ownerRoute?: SessionOwnerRoute
   profile?: null | string
 }
+
+type ResolvedTileOwnerResult =
+  | { session: ResolvedSessionOwner; status: 'resolved' }
+  | { status: 'ambiguous' }
+  | { status: 'none' }
 
 export interface ScopedSessionsChangeSyncParams {
   activeConnectionId: null | string
@@ -50,13 +56,103 @@ export interface ScopedSessionsChangeSyncParams {
   remainingTypingQuietMs: (nowMs: number) => number
   requestActiveTranscriptRefresh: (preservePending: boolean) => void
   resolveActiveSession: (storedSessionId: string, runtimeSessionId: string) => ResolvedSessionOwner | undefined
+  resolveActiveSessionState?: (storedSessionId: string, runtimeSessionId: string) => ResolvedTileOwnerResult
+  resolveTileOwner?: (tile: SessionTile) => ResolvedTileOwnerResult
+}
+
+function activeNoticeScope(
+  ctx: Pick<
+    ScopedSessionsChangeSyncParams,
+    | 'activeConnectionId'
+    | 'activeGatewayProfile'
+    | 'activeSessionId'
+    | 'activeStoredSessionId'
+    | 'resolveActiveSession'
+    | 'resolveActiveSessionState'
+  >
+): { connectionId: null | string; profile: string } | null {
+  if (!ctx.activeStoredSessionId || !ctx.activeSessionId) {
+    return null
+  }
+
+  if (ctx.resolveActiveSessionState) {
+    const resolved = ctx.resolveActiveSessionState(ctx.activeStoredSessionId, ctx.activeSessionId)
+
+    if (resolved.status === 'ambiguous') {
+      return null
+    }
+
+    if (resolved.status === 'resolved') {
+      const session = resolved.session
+
+      return {
+        connectionId: session.ownerRoute?.connectionId ?? (session.connectionId === null ? null : ctx.activeConnectionId),
+        profile:
+          session.ownerRoute?.targetProfile ??
+          session.ownerRoute?.profile ??
+          session.profile ??
+          ctx.activeGatewayProfile
+      }
+    }
+
+    return { connectionId: ctx.activeConnectionId, profile: ctx.activeGatewayProfile }
+  }
+
+  const activeTarget = ctx.resolveActiveSession(ctx.activeStoredSessionId, ctx.activeSessionId)
+
+  return {
+    connectionId:
+      activeTarget?.ownerRoute?.connectionId ?? (activeTarget?.connectionId === null ? null : ctx.activeConnectionId),
+    profile:
+      activeTarget?.ownerRoute?.targetProfile ??
+      activeTarget?.ownerRoute?.profile ??
+      activeTarget?.profile ??
+      ctx.activeGatewayProfile
+  }
+}
+
+function tileNoticeScope(
+  tile: SessionTile,
+  ctx: Pick<ScopedSessionsChangeSyncParams, 'activeConnectionId' | 'activeGatewayProfile' | 'resolveTileOwner'>
+): { connectionId: null | string; profile: string } | null {
+  if (ctx.resolveTileOwner) {
+    const resolved = ctx.resolveTileOwner(tile)
+
+    if (resolved.status === 'ambiguous') {
+      return null
+    }
+
+    if (resolved.status === 'resolved') {
+      const session = resolved.session
+      const conn =
+        session.ownerRoute?.connectionId ?? (session.connectionId === null ? null : ctx.activeConnectionId)
+      const profile =
+        session.ownerRoute?.targetProfile ??
+        session.ownerRoute?.profile ??
+        session.profile ??
+        ctx.activeGatewayProfile
+
+      return { connectionId: conn, profile }
+    }
+  }
+
+  return {
+    connectionId: tile.ownerRoute?.connectionId ?? ctx.activeConnectionId,
+    profile: tile.ownerRoute?.targetProfile ?? tile.ownerRoute?.profile ?? tile.ownerProfile ?? ctx.activeGatewayProfile
+  }
 }
 
 function noticeRelevantToWindow(
   notice: SessionsChangeNotice,
   ctx: Pick<
     ScopedSessionsChangeSyncParams,
-    'activeConnectionId' | 'activeGatewayProfile' | 'activeSessionId' | 'activeStoredSessionId' | 'resolveActiveSession'
+    | 'activeConnectionId'
+    | 'activeGatewayProfile'
+    | 'activeSessionId'
+    | 'activeStoredSessionId'
+    | 'resolveActiveSession'
+    | 'resolveActiveSessionState'
+    | 'resolveTileOwner'
   >
 ): boolean {
   const listScope = sidebarFetchProfile($sessionListProfileScope.get())
@@ -72,25 +168,16 @@ function noticeRelevantToWindow(
     return true
   }
 
-  if (ctx.activeStoredSessionId && ctx.activeSessionId) {
-    const activeTarget = ctx.resolveActiveSession(ctx.activeStoredSessionId, ctx.activeSessionId)
-    const ownerConn = activeTarget?.ownerRoute?.connectionId ?? ctx.activeConnectionId
-    const ownerProfile =
-      activeTarget?.ownerRoute?.targetProfile ??
-      activeTarget?.ownerRoute?.profile ??
-      activeTarget?.profile ??
-      ctx.activeGatewayProfile
+  const activeScope = activeNoticeScope(ctx)
 
-    if (sessionsNoticeMatchesOwner(notice, ownerConn, ownerProfile)) {
-      return true
-    }
+  if (activeScope && sessionsNoticeMatchesOwner(notice, activeScope.connectionId, activeScope.profile)) {
+    return true
   }
 
   for (const tile of $sessionTiles.get()) {
-    const tileConn = tile.ownerRoute?.connectionId ?? ctx.activeConnectionId
-    const tileProfile = tile.ownerRoute?.targetProfile ?? tile.ownerRoute?.profile ?? ctx.activeGatewayProfile
+    const scope = tileNoticeScope(tile, ctx)
 
-    if (sessionsNoticeMatchesOwner(notice, tileConn, tileProfile)) {
+    if (scope && sessionsNoticeMatchesOwner(notice, scope.connectionId, scope.profile)) {
       return true
     }
   }
@@ -187,25 +274,20 @@ function executeScopedSessionsChangeBatch(
     void refreshProjectTree()
   }
 
-  if (ctx.activeStoredSessionId && ctx.activeSessionId) {
-    const activeTarget = ctx.resolveActiveSession(ctx.activeStoredSessionId, ctx.activeSessionId)
-    const ownerConn = activeTarget?.ownerRoute?.connectionId ?? ctx.activeConnectionId
-    const ownerProfile =
-      activeTarget?.ownerRoute?.targetProfile ??
-      activeTarget?.ownerRoute?.profile ??
-      activeTarget?.profile ??
-      ctx.activeGatewayProfile
+  const activeScope = activeNoticeScope(ctx)
 
-    if (batchTouchesSession(batch, ownerConn, ownerProfile, ctx.activeStoredSessionId)) {
-      ctx.requestActiveTranscriptRefresh(true)
-    }
+  if (
+    activeScope &&
+    ctx.activeStoredSessionId &&
+    batchTouchesSession(batch, activeScope.connectionId, activeScope.profile, ctx.activeStoredSessionId)
+  ) {
+    ctx.requestActiveTranscriptRefresh(true)
   }
 
   const matchedTiles = $sessionTiles.get().filter(tile => {
-    const tileConn = tile.ownerRoute?.connectionId ?? ctx.activeConnectionId
-    const tileProfile = tile.ownerRoute?.targetProfile ?? tile.ownerRoute?.profile ?? ctx.activeGatewayProfile
+    const scope = tileNoticeScope(tile, ctx)
 
-    return batchTouchesSession(batch, tileConn, tileProfile, tile.storedSessionId)
+    return scope !== null && batchTouchesSession(batch, scope.connectionId, scope.profile, tile.storedSessionId)
   })
 
   if (matchedTiles.length > 0) {

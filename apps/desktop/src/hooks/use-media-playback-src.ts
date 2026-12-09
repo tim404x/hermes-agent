@@ -29,10 +29,17 @@ export function useMediaPlaybackSrc(path: string) {
   const kind = mediaKind(path)
   const scope = useComposerScope()
 
+  const ownerUnresolved = Boolean(scope.ownerUnresolved)
+  const ownerUnresolvedRef = useRef(ownerUnresolved)
+  ownerUnresolvedRef.current = ownerUnresolved
+
   // A transcript in a background tile streams through the tile's owner, not the foreground.
   const owner = useMemo(
-    () => (scope.connectionId || scope.profile ? { connectionId: scope.connectionId, profile: scope.profile } : undefined),
-    [scope.connectionId, scope.profile]
+    () =>
+      !ownerUnresolved && (scope.connectionId || scope.profile)
+        ? { connectionId: scope.connectionId, profile: scope.profile }
+        : undefined,
+    [ownerUnresolved, scope.connectionId, scope.profile]
   )
 
   // The transcript's own session: a Docker agent's /workspace clip lives in its sandbox.
@@ -47,15 +54,15 @@ export function useMediaPlaybackSrc(path: string) {
 
   const cacheKey = JSON.stringify([
     path,
-    owner?.connectionId ?? conn?.connectionId ?? '',
-    owner?.profile ?? conn?.profile ?? '',
+    ownerUnresolved ? '__unresolved__' : (owner?.connectionId ?? conn?.connectionId ?? ''),
+    ownerUnresolved ? '__unresolved__' : (owner?.profile ?? conn?.profile ?? ''),
     sessionId ?? ''
   ])
 
   // `reused`: the URL came from an earlier mount, so its ticket can have died with a gateway restart
   // and its first error gets one fresh URL even before it loaded.
   const [media, setMedia] = useState(() => {
-    const cached = cachedPlaybackSrc(cacheKey)
+    const cached = ownerUnresolved ? undefined : cachedPlaybackSrc(cacheKey)
 
     return { failed: false, path, reused: Boolean(cached), src: cached ?? '' }
   })
@@ -68,7 +75,7 @@ export function useMediaPlaybackSrc(path: string) {
   useEffect(() => {
     let cancelled = false
     let objectUrl = ''
-    const cached = kind === 'file' ? undefined : cachedPlaybackSrc(cacheKey)
+    const cached = kind === 'file' || ownerUnresolved ? undefined : cachedPlaybackSrc(cacheKey)
 
     setMedia(current =>
       cached && current.path === path && current.src === cached
@@ -76,7 +83,7 @@ export function useMediaPlaybackSrc(path: string) {
         : { failed: kind === 'file', path, reused: Boolean(cached), src: cached ?? '' }
     )
 
-    if (kind === 'file' || cached) {
+    if (kind === 'file' || cached || ownerUnresolved) {
       return
     }
 
@@ -107,7 +114,7 @@ export function useMediaPlaybackSrc(path: string) {
         URL.revokeObjectURL(objectUrl)
       }
     }
-  }, [cacheKey, kind, owner, path, sessionId])
+  }, [cacheKey, kind, owner, ownerUnresolved, path, sessionId])
 
   const onLoadedMetadata = useCallback((event: PlaybackEvent) => {
     const element = event.currentTarget
@@ -157,10 +164,22 @@ export function useMediaPlaybackSrc(path: string) {
         return
       }
 
+      if (ownerUnresolved) {
+        return
+      }
+
       const point = { element, paused: element.paused, time: element.currentTime }
 
       void resolveMediaPlaybackSrc(path, owner, sessionId)
         .then(fresh => {
+          if (ownerUnresolvedRef.current) {
+            if (fresh.startsWith('blob:')) {
+              URL.revokeObjectURL(fresh)
+            }
+
+            return
+          }
+
           if (fresh === failing || fresh.startsWith('blob:')) {
             if (fresh !== failing) {
               URL.revokeObjectURL(fresh)
@@ -181,7 +200,7 @@ export function useMediaPlaybackSrc(path: string) {
         })
         .catch(fail)
     },
-    [cacheKey, media.reused, media.src, owner, path, sessionId]
+    [cacheKey, media.reused, media.src, owner, ownerUnresolved, path, sessionId]
   )
 
   // An element with preload="none" fetches nothing for a new source until asked, so one
