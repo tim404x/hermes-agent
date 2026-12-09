@@ -222,11 +222,11 @@ _MAX_STEER_CANCELS_PER_RESPONSE = 2
 
 
 def _restore_redirected_steer_parts(agent, parts) -> None:
-    """A redirect that carried steers was dropped (stop / clear / turn-end settle) before the loop
-    applied it: put the steers back at the front of the buffer, unsettled, so the existing drains,
-    turn-end settlement, and hard-stop wipe treat them exactly as if the timer had never fired
-    (no loss, ``withdraw_steer`` still works). Lock order when called under ``_pending_redirect_lock``:
-    ``_pending_redirect_lock -> _pending_steer_lock``."""
+    """A redirect that carried steers was dropped (stop / clear / turn-end settle / restart cap)
+    before the loop applied it: put the steers back at the front of the buffer, unsettled, so
+    the existing drains, turn-end settlement, and hard-stop wipe treat them exactly as if the
+    timer had never fired (no loss, ``withdraw_steer`` still works). Lock order when called under
+    ``_pending_redirect_lock``: ``_pending_redirect_lock -> _pending_steer_lock``."""
     if not parts:
         return
     with _ic_lock(agent, "_pending_steer_lock"):
@@ -234,6 +234,31 @@ def _restore_redirected_steer_parts(agent, parts) -> None:
             if part.ticket is not None:
                 _steer_fates(agent).pop(part.ticket, None)
         _set_steer_parts(agent, list(parts) + _steer_parts(agent))
+
+
+def _rebuild_pending_redirect_locked(agent, chunks) -> None:
+    """Rebuild ``_pending_redirect``, ``_pending_redirect_voices``, ``_pending_redirect_steer_parts``,
+    and ``_pending_redirect_steer_only`` from ``chunks`` (caller holds ``_pending_redirect_lock``)."""
+    live = [(is_steer, list(parts)) for is_steer, parts in chunks if parts]
+    if not live:
+        agent._pending_redirect = None
+        vars(agent).pop("_pending_redirect_chunks", None)
+        vars(agent).pop("_pending_redirect_voices", None)
+        vars(agent).pop("_pending_redirect_steer_parts", None)
+        vars(agent).pop("_pending_redirect_steer_only", None)
+        return
+    agent._pending_redirect_chunks = live
+    agent._pending_redirect = "\n\n[Additional user correction]\n".join(
+        "\n".join(part.text for part in parts) for _, parts in live
+    )
+    # How each joined correction was given (voice_turn_route.spoken_mode reads them at apply).
+    agent._pending_redirect_voices = [part.voice for _, parts in live for part in parts]
+    steer_parts = [part for is_steer, parts in live if is_steer for part in parts]
+    if steer_parts:
+        agent._pending_redirect_steer_parts = steer_parts
+    else:
+        vars(agent).pop("_pending_redirect_steer_parts", None)
+    agent._pending_redirect_steer_only = all(is_steer for is_steer, _ in live)
 
 
 def _cancel_steer_cancel_timer(agent) -> None:
@@ -306,6 +331,7 @@ def _reset_interrupt_flags(agent, *, preserve_redirect: bool) -> None:
     if not preserve_redirect:
         agent._pending_redirect = None
         vars(agent).pop("_pending_redirect_parts", None)
+        vars(agent).pop("_pending_redirect_chunks", None)
         dropped_steer_parts = vars(agent).pop("_pending_redirect_steer_parts", None)
         vars(agent).pop("_pending_redirect_steer_only", None)
         _restore_redirected_steer_parts(agent, dropped_steer_parts)
@@ -406,6 +432,7 @@ class InterruptControlMixin:
             )
             self._pending_redirect = None
             vars(self).pop("_pending_redirect_parts", None)
+            vars(self).pop("_pending_redirect_chunks", None)
             _dropped_steer_parts = vars(self).pop("_pending_redirect_steer_parts", None)
             vars(self).pop("_pending_redirect_steer_only", None)
             # Atomic restoration under canonical lock order (_pending_redirect_lock -> _pending_steer_lock)
@@ -489,6 +516,7 @@ class InterruptControlMixin:
         ``withdraw_steer``."""
         with _ic_lock(self, "_pending_redirect_lock"):
             user_stop = is_user_stop(self)
+            vars(self).pop("_pending_redirect_chunks", None)
             dropped_steer_parts = vars(self).pop("_pending_redirect_steer_parts", None)
             vars(self).pop("_pending_redirect_steer_only", None)
             _restore_redirected_steer_parts(self, dropped_steer_parts)
@@ -498,6 +526,9 @@ class InterruptControlMixin:
             _clear_interrupt_signals(self)
             if user_stop:
                 _drop_pending_steers(self)
+            with _ic_lock(self, "_pending_steer_lock"):
+                has_remaining = bool(_steer_parts(self))
+            self._last_settled_has_pending_steer = bool(leftover) or has_remaining
             _cancel_steer_cancel_timer(self)
         return TurnEndSettlement(leftover, user_stop)
 
@@ -563,18 +594,22 @@ class InterruptControlMixin:
             self._steer_cancel_first_at = None
         if not _steer_cancel_eligible(self):
             return False
-        # Canonical lock order redirect -> steer (matches _settle_turn_end_steer, interrupt, and
-        # clear_interrupt so concurrent Stop/finalization and debounce can never AB-BA deadlock).
-        # The buffer is emptied only when the redirect is accepted under both locks, and the
-        # redirect remembers the parts so any stop/clear/settlement that drops it restores them
-        # atomically (_restore_redirected_steer_parts). Sockets are aborted after both locks release.
+        # Canonical lock order redirect (1) -> steer (2) -> cancel (3) (matches _settle_turn_end_steer,
+        # interrupt, clear_interrupt, and withdraw_steer so concurrent Stop/finalization and debounce
+        # can never AB-BA deadlock). Re-checking gen and eligibility inside the steer lock ensures a
+        # newer steer or streaming tool call that raced after the outer check aborts this callback.
+        # Ticket fates stay unsettled until _drain_pending_redirect() actually consumes the redirect
+        # for delivery, so withdraw_steer() can still reclaim staged tickets without resurrection.
+        # Thread signaling and abort-hook capture happen inside _pending_redirect_lock so a replacement
+        # request started after release can never be aborted by this stale callback.
+        abort_fn = None
         with _ic_lock(self, "_pending_redirect_lock"):
-            with _ic_lock(self, "_steer_cancel_lock"):
-                if gen != vars(self).get("_steer_cancel_gen"):
-                    return False  # invalidated by Stop, clear, settlement, or a newer steer
-            if not _steer_cancel_eligible(self):
-                return False
             with _ic_lock(self, "_pending_steer_lock"):
+                with _ic_lock(self, "_steer_cancel_lock"):
+                    if gen != vars(self).get("_steer_cancel_gen"):
+                        return False  # invalidated by Stop, clear, settlement, or a newer steer
+                if not _steer_cancel_eligible(self):
+                    return False
                 parts = _steer_parts(self)
                 if not parts:
                     return False
@@ -586,7 +621,8 @@ class InterruptControlMixin:
                     if part.ticket is not None:
                         _steer_fates(self)[part.ticket] = True
                 self._steer_cancels_since_response = int(vars(self).get("_steer_cancels_since_response") or 0) + 1
-        self._signal_redirect()
+            abort_fn = self._prepare_redirect_signal_locked()
+        self._invoke_redirect_abort(abort_fn)
         logger.info(
             "Steer upgraded to redirect: cancelled the in-flight model request to deliver %d message(s)",
             len(parts),
@@ -639,9 +675,12 @@ class InterruptControlMixin:
     def _redirect_model_request(self, cleaned: str, *, voice: Optional[str] = None, ticket=None) -> bool:
         """Cancel only the in-flight model request and queue ``cleaned`` as the correction the loop
         rebuilds with; False when no model request is in flight (or a hard stop is pending)."""
-        if not self._accept_redirect(cleaned, voice=voice, ticket=ticket):
-            return False
-        self._signal_redirect()
+        abort_fn = None
+        with _ic_lock(self, "_pending_redirect_lock"):
+            if not self._accept_redirect_locked(cleaned, voice=voice, ticket=ticket):
+                return False
+            abort_fn = self._prepare_redirect_signal_locked()
+        self._invoke_redirect_abort(abort_fn)
         return True
 
     def _accept_redirect_locked(
@@ -649,31 +688,32 @@ class InterruptControlMixin:
     ) -> bool:
         """Queue ``cleaned`` as the pending correction if a model request is in flight (caller
         holds ``_pending_redirect_lock``). ``steer_parts``: the steers this redirect carries
-        (debounced steer cancel); remembered so a stop/clear/settlement that drops the redirect
-        can put them back, and so a redirect made only of steers is delivered as a steer row."""
+        (debounced steer cancel); remembered so a stop/clear/settlement/restart-cap that drops
+        the redirect can put them back with ticket identity intact, and so a redirect made only
+        of steers is delivered as a steer row."""
         _model_active = getattr(self, "_model_request_active", None)
         if _model_active is None or not _model_active.is_set():
             return False  # response completed before we got the lock: surface queues a new turn
         existing = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
         if self._interrupt_requested and not existing:
             return False
-        # Until the next iteration takes this correction, Stop may still erase the draft.
-        # Leave its admission withdrawable even if the redirect is cleared without a drain.
-        earlier = vars(self).get("_pending_redirect_parts") or ([SteerPart(None, existing)] if existing else [])
-        added_parts = list(steer_parts) if steer_parts else [SteerPart(ticket, cleaned, voice)]
-        self._pending_redirect_parts = [*earlier, *added_parts]
-        self._pending_redirect = _redirect_text(self._pending_redirect_parts)
-        if ticket is not None and not steer_parts:
-            with _ic_lock(self, "_pending_steer_lock"):
-                _steer_fates(self)[ticket] = False
+        chunks = list(vars(self).get("_pending_redirect_chunks") or [])
+        if existing and not chunks:
+            prior_voices = vars(self).get("_pending_redirect_voices") or [None]
+            prior_voice = prior_voices[0] if len(set(prior_voices)) == 1 else None
+            chunks = [(bool(vars(self).get("_pending_redirect_steer_only")), [SteerPart(None, existing, prior_voice)])]
         if steer_parts:
-            self._pending_redirect_steer_parts = (
-                list(vars(self).get("_pending_redirect_steer_parts") or []) + list(steer_parts)
-            )
-        # A steer row only when every text in the redirect came from steers.
-        self._pending_redirect_steer_only = bool(steer_parts) and (
-            not existing or bool(vars(self).get("_pending_redirect_steer_only"))
-        )
+            normalized = [
+                part if isinstance(part, SteerPart) else SteerPart(part[0], part[1], None)
+                for part in steer_parts
+            ]
+            chunks.append((True, normalized))
+        else:
+            chunks.append((False, [SteerPart(ticket, cleaned, voice)]))
+            if ticket is not None:
+                with _ic_lock(self, "_pending_steer_lock"):
+                    _steer_fates(self)[ticket] = False
+        _rebuild_pending_redirect_locked(self, chunks)
         self._interrupt_requested = True
         self._interrupt_message = None
         self._turn_user_intervened = True
@@ -685,15 +725,30 @@ class InterruptControlMixin:
         with _ic_lock(self, "_pending_redirect_lock"):
             return self._accept_redirect_locked(cleaned, steer_parts=steer_parts, voice=voice, ticket=ticket)
 
-    def _signal_redirect(self) -> None:
-        """Interrupt only the model request: no fan-out to tool workers / child agents as interrupt() does."""
+    def _prepare_redirect_signal_locked(self):
+        """Mark the execution thread interrupted and capture the current request's abort hook
+        while holding ``_pending_redirect_lock`` so a replacement request started after release
+        cannot receive a stale thread signal or have its new abort hook invoked."""
         _execution_thread_id = getattr(self, "_execution_thread_id", None)
         if _execution_thread_id is not None:
             _set_interrupt(True, _execution_thread_id)
             self._interrupt_thread_signal_pending = False
         else:
             self._interrupt_thread_signal_pending = True
-        _ic_abort_active_request(self, "redirect_abort", "Failed to abort request for redirect")
+        return getattr(self, "_active_request_abort", None)
+
+    def _invoke_redirect_abort(self, abort_fn) -> None:
+        """Invoke a previously snapshotted request abort hook outside ``_pending_redirect_lock``."""
+        if callable(abort_fn):
+            try:
+                abort_fn("redirect_abort")
+            except Exception:
+                logger.debug("Failed to abort request for redirect", exc_info=True)
+
+    def _signal_redirect(self) -> None:
+        """Interrupt only the model request: no fan-out to tool workers / child agents as interrupt() does."""
+        abort_fn = self._prepare_redirect_signal_locked()
+        self._invoke_redirect_abort(abort_fn)
 
     def _has_pending_redirect(self) -> bool:
         """Return whether an active-turn redirect is waiting to be applied."""
@@ -701,25 +756,62 @@ class InterruptControlMixin:
             return bool(_ic_slot(self, "_pending_redirect_lock", "_pending_redirect"))
 
     def _drain_pending_redirect(self, *, unapplied: bool = False) -> Optional[str]:
-        """Take a correction for this iteration. At the restart cap only ticketless parts
-        become follow-ups: unread transfers return to their original FIFO positions."""
+        """Return and clear pending active-turn correction text, settling ticketed fates
+        atomically as consumed under canonical lock order ``redirect -> steer``. With
+        ``unapplied=True`` (restart cap fallback), only ticketless parts become follow-ups."""
         with _ic_lock(self, "_pending_redirect_lock"):
             text = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
             self._pending_redirect = None
-            parts = vars(self).pop("_pending_redirect_parts", []) if text else []
-            if unapplied and parts:
-                parts = [part for part in parts if part.ticket is None]
-                text = _redirect_text(parts)
-            elif parts:
-                with _ic_lock(self, "_pending_steer_lock"):
-                    for part in parts:
-                        if part.ticket is not None:
-                            _steer_fates(self)[part.ticket] = True
-            self._redirect_last_drain_voices = [part.voice for part in parts]
-            vars(self).pop("_pending_redirect_steer_parts", None)
+            voices = vars(self).pop("_pending_redirect_voices", None) or []
+            chunks = vars(self).pop("_pending_redirect_chunks", None)
+            vars(self).pop("_pending_redirect_parts", None)
+            steer_parts = vars(self).pop("_pending_redirect_steer_parts", None)
+            all_parts = [part for _, cparts in (chunks or ()) for part in cparts]
+            if unapplied and all_parts:
+                kept = [part for part in all_parts if part.ticket is None]
+                text = _redirect_text(kept)
+                self._redirect_last_drain_voices = [part.voice for part in kept]
+                steer_parts = None
+            else:
+                self._redirect_last_drain_voices = voices
             # Read once by _apply_active_turn_redirect: deliver as a steer row.
             self._applied_redirect_steer_only = bool(vars(self).pop("_pending_redirect_steer_only", False) and text)
+            ticket_parts = [] if unapplied else (all_parts or list(steer_parts or ()))
+            if ticket_parts:
+                with _ic_lock(self, "_pending_steer_lock"):
+                    for part in ticket_parts:
+                        if part.ticket is not None:
+                            _steer_fates(self)[part.ticket] = True
         return text
+
+    def _requeue_unapplied_redirect(self) -> bool:
+        """Restart-cap handback: move an unapplied pending redirect back to the front of the steer
+        buffer in chronological order with steer-cancel ticket identities preserved (no timer re-arm),
+        while leaving ticketed direct redirects unread so their owners can withdraw them in FIFO order."""
+        with _ic_lock(self, "_pending_redirect_lock"):
+            text = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
+            self._pending_redirect = None
+            chunks = vars(self).pop("_pending_redirect_chunks", None)
+            vars(self).pop("_pending_redirect_parts", None)
+            voices = vars(self).pop("_pending_redirect_voices", None) or []
+            vars(self).pop("_pending_redirect_steer_parts", None)
+            vars(self).pop("_pending_redirect_steer_only", None)
+            if chunks:
+                restored = [
+                    part
+                    for is_steer, parts in chunks
+                    for part in parts
+                    if is_steer or part.ticket is None
+                ]
+            elif text:
+                from agent.voice_turn_route import spoken_mode
+                restored = [SteerPart(None, text, spoken_mode(voices or [None]))]
+            else:
+                return False
+            if restored:
+                _restore_redirected_steer_parts(self, restored)
+            _cancel_steer_cancel_timer(self)
+        return True
 
     def _drain_pending_steer(self) -> Optional[str]:
         """Return the pending steer text (if any) and clear the slot; None when nothing is pending."""
@@ -747,26 +839,55 @@ class InterruptControlMixin:
     def withdraw_steer(self, ticket) -> bool:
         """Settle one ``steer(text, ticket=...)`` by identity (the gateway's transfer of a queued prompt):
         True when no drain handed it to the turn, either still buffered (taken out now; every other steer
-        stays, whatever its text) or dropped unread; False once a drain consumed it, or for an unknown one."""
+        stays, whatever its text) or dropped unread; False once a drain or staged redirect consumed it,
+        or for an unknown one. Once a caller observes False for a staged redirect ticket, detach that
+        ticket from the staged redirect so a later Stop cannot resurrect it. Uses canonical lock order
+        ``_pending_redirect_lock -> _pending_steer_lock``."""
         if ticket is None:
             return False
-        # An abandoned claim may never have run its finalizer. Do not leave a withdrawn
-        # correction on the cached agent, or remove an identical correction with another ticket.
         with _ic_lock(self, "_pending_redirect_lock"):
-            redirects = vars(self).get("_pending_redirect_parts") or []
-            if any(part.ticket == ticket for part in redirects):
-                self._pending_redirect_parts = [part for part in redirects if part.ticket != ticket]
-                self._pending_redirect = _redirect_text(self._pending_redirect_parts)
-                # A real Stop clears the parts under this same lock, so only the abandoned
-                # redirect's own interrupt can still be set here.
-                if not self._pending_redirect and self._interrupt_requested:
-                    _reset_interrupt_flags(self, preserve_redirect=False)
-                    _clear_interrupt_signals(self)
-        with _ic_lock(self, "_pending_steer_lock"):
-            parts = _steer_parts(self)
-            kept = [part for part in parts if part.ticket != ticket]
-            consumed = _steer_fates(self).pop(ticket, True)
-            if len(kept) == len(parts):
+            # An abandoned direct-redirect claim may never have run its finalizer. Do not leave
+            # a withdrawn correction on the cached agent, or remove an identical one with another ticket.
+            chunks = vars(self).get("_pending_redirect_chunks")
+            if chunks:
+                removed_direct = False
+                kept_chunks = []
+                for is_steer, cparts in chunks:
+                    if not is_steer and any(part.ticket == ticket for part in cparts):
+                        remaining = [part for part in cparts if part.ticket != ticket]
+                        removed_direct = True
+                        if remaining:
+                            kept_chunks.append((False, remaining))
+                    else:
+                        kept_chunks.append((is_steer, cparts))
+                if removed_direct:
+                    _rebuild_pending_redirect_locked(self, kept_chunks)
+                    if not self._pending_redirect and self._interrupt_requested:
+                        _reset_interrupt_flags(self, preserve_redirect=False)
+                        _clear_interrupt_signals(self)
+            with _ic_lock(self, "_pending_steer_lock"):
+                parts = _steer_parts(self)
+                kept = [part for part in parts if part.ticket != ticket]
+                consumed = _steer_fates(self).pop(ticket, True)
+                if len(kept) != len(parts):
+                    _set_steer_parts(self, kept)
+                    return True
+                if consumed is True:
+                    chunks = vars(self).get("_pending_redirect_chunks")
+                    if chunks:
+                        detached = False
+                        new_chunks = []
+                        for is_steer, cparts in chunks:
+                            if is_steer:
+                                updated = [
+                                    SteerPart(None, part.text, part.voice) if part.ticket == ticket else part
+                                    for part in cparts
+                                ]
+                                if updated != cparts:
+                                    detached = True
+                                new_chunks.append((True, updated))
+                            else:
+                                new_chunks.append((False, cparts))
+                        if detached:
+                            _rebuild_pending_redirect_locked(self, new_chunks)
                 return consumed is False
-            _set_steer_parts(self, kept)
-        return True
