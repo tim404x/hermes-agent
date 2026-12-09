@@ -1440,7 +1440,7 @@ function useReadAloudAction({
   const view = useSessionView()
   const sessionId = useStore(view.$runtimeId)
   // A Bot chat's session owns its own (connection, profile) → its own TTS voice.
-  const { connectionId, profile } = useComposerScope()
+  const { connectionId, ownerUnresolved, profile } = useComposerScope()
 
   const readAloudStatus =
     voicePlayback.source === 'read-aloud' && voicePlayback.messageId === messageId ? voicePlayback.status : 'idle'
@@ -1453,6 +1453,10 @@ function useReadAloudAction({
   // group — the read-aloud mirror of the two copy scopes (#118864).
   const read = useCallback(
     async (full: boolean) => {
+      if (ownerUnresolved) {
+        return
+      }
+
       const text = full ? getFullText() : getText()
 
       if (!text || $voicePlayback.get().status !== 'idle') {
@@ -1466,7 +1470,17 @@ function useReadAloudAction({
         notifyError(error, copy.readAloudFailed)
       }
     },
-    [connectionId, copy.readAloudFailed, getFullText, getText, messageId, profile, sessionId, view.$messages]
+    [
+      connectionId,
+      copy.readAloudFailed,
+      getFullText,
+      getText,
+      messageId,
+      ownerUnresolved,
+      profile,
+      sessionId,
+      view.$messages
+    ]
   )
 
   const onActivate = useCallback(
@@ -1478,7 +1492,7 @@ function useReadAloudAction({
   )
 
   return {
-    disabled: isPreparing || (!isSpeaking && anyPlaybackActive),
+    disabled: isPreparing || (!isSpeaking && (Boolean(ownerUnresolved) || anyPlaybackActive)),
     isPreparing,
     isSpeaking,
     menuLabel: isSpeaking ? copy.stopReading : copy.readAloud,

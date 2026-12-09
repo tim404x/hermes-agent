@@ -95,9 +95,17 @@ interface VoiceConversationOptions {
  */
 interface Conversation {
   owner: ResolvedOwner
+  scopeOwner: { connectionId?: null | string; profile?: null | string }
   /** This call talks back; false only once the agent reports it has no usable voice. */
   speaks: boolean
   warmup: Promise<void>
+}
+
+function sameVoiceOwnerScope(
+  a: { connectionId?: null | string; profile?: null | string },
+  b: { connectionId?: null | string; profile?: null | string }
+): boolean {
+  return a.connectionId === b.connectionId && a.profile === b.profile
 }
 
 /** How long a barge-triggered interrupt may take to settle before we submit
@@ -271,9 +279,11 @@ export function useVoiceConversation({
   // The scope's session owner (a Bot's own connection + profile) picks the TTS
   // voice; a ref keeps the long-lived turn closures below reading the current
   // value.
-  const { connectionId: ownerConnectionId, profile: ownerProfile } = useComposerScope()
+  const { connectionId: ownerConnectionId, ownerUnresolved, profile: ownerProfile } = useComposerScope()
   const ownerRef = useRef({ connectionId: ownerConnectionId, profile: ownerProfile })
   ownerRef.current = { connectionId: ownerConnectionId, profile: ownerProfile }
+  const ownerUnresolvedRef = useRef(Boolean(ownerUnresolved))
+  ownerUnresolvedRef.current = Boolean(ownerUnresolved)
   const [status, setStatus] = useState<ConversationStatus>('idle')
   const [muted, setMuted] = useState(false)
   const turnTimeoutRef = useRef<number | null>(null)
@@ -564,7 +574,11 @@ export function useVoiceConversation({
       clearTurnTimeout()
       setStatus('transcribing')
       const conversation = conversationRef.current
-      const live = () => conversation !== null && conversationRef.current === conversation
+      const live = () =>
+        conversation !== null &&
+        conversationRef.current === conversation &&
+        !ownerUnresolvedRef.current &&
+        sameVoiceOwnerScope(ownerRef.current, conversation.scopeOwner)
       const take = takeRef.current
       takeRef.current = null
       // The user's take closed: a new voice turn starts here. The take marks
@@ -711,6 +725,10 @@ export function useVoiceConversation({
       return
     }
 
+    if (ownerUnresolvedRef.current || !sameVoiceOwnerScope(ownerRef.current, conversation.scopeOwner)) {
+      return
+    }
+
     if (bargeCapturePendingRef.current) {
       return // the barge monitor is mid-capture and owns the mic
     }
@@ -719,7 +737,12 @@ export function useVoiceConversation({
       return
     }
 
-    const current = () => conversationRef.current === conversation && enabledRef.current && !mutedRef.current
+    const current = () =>
+      conversationRef.current === conversation &&
+      enabledRef.current &&
+      !mutedRef.current &&
+      !ownerUnresolvedRef.current &&
+      sameVoiceOwnerScope(ownerRef.current, conversation.scopeOwner)
     // enabled/muted/busy or an interleaved turn may change across each await.
     const stillIdle = () => current() && !busyRef.current && statusRef.current === 'idle'
 
@@ -763,6 +786,8 @@ export function useVoiceConversation({
       })
 
       if (!current()) {
+        handle.cancel()
+
         return
       }
 
@@ -861,7 +886,6 @@ export function useVoiceConversation({
     async (audio: Blob | null, take: ListenTake | null) => {
       const echoSource = bargeEchoTextRef.current
       const conversation = conversationRef.current
-
       /** Words that belong to the running turn: the answer to the card just asked aloud, or (mid-turn)
        *  an aside the turn takes ("what's twelve squared?"). Only a cancel or a refused aside falls
        *  through to interrupt. True when the turn took them. */
@@ -878,7 +902,11 @@ export function useVoiceConversation({
 
         return accepted && live()
       }
-      const live = () => conversation !== null && conversationRef.current === conversation
+      const live = () =>
+        conversation !== null &&
+        conversationRef.current === conversation &&
+        !ownerUnresolvedRef.current &&
+        sameVoiceOwnerScope(ownerRef.current, conversation.scopeOwner)
 
       /** The turn ended while the user talked over it and its answer was never heard: their words
        *  go out as that answer's follow-up, which says it again as changed by them (a correction
@@ -1249,6 +1277,14 @@ export function useVoiceConversation({
           return
         }
 
+        const conversation = conversationRef.current
+
+        if (!conversation || ownerUnresolvedRef.current || !sameVoiceOwnerScope(ownerRef.current, conversation.scopeOwner)) {
+          finishFallback(false, true)
+
+          return
+        }
+
         ensureBargeMonitor()
         playing = true
 
@@ -1256,7 +1292,7 @@ export function useVoiceConversation({
         // `fallback` or was unavailable for this reply — POST each sentence
         // straight to /api/audio/speak (same server TTS) instead of re-probing.
         const playback = playSpeechText(sentence, {
-          ...ownerRef.current,
+          ...conversation.scopeOwner,
           onFirstAudio: () => timing.mark('first_audio_play'),
           source: 'voice-conversation',
           syncOnly: true
@@ -1345,6 +1381,12 @@ export function useVoiceConversation({
         return
       }
 
+      const conversation = conversationRef.current
+
+      if (!conversation || ownerUnresolvedRef.current || !sameVoiceOwnerScope(ownerRef.current, conversation.scopeOwner)) {
+        return
+      }
+
       responseIdRef.current = responseId
       replySpeechStartedAtRef.current = Date.now()
       spokenSourceRef.current = ''
@@ -1362,20 +1404,30 @@ export function useVoiceConversation({
         // A playing acknowledgement finishes first: the reply's start would cut it mid-word.
         await ackGate.settled()
 
-        if (responseIdRef.current !== responseId) {
+        if (
+          responseIdRef.current !== responseId ||
+          conversationRef.current !== conversation ||
+          ownerUnresolvedRef.current ||
+          !sameVoiceOwnerScope(ownerRef.current, conversation.scopeOwner)
+        ) {
           return
         }
 
         const sequenceBeforeStart = $voicePlayback.get().sequence
 
         const session = await startSpeechStream({
-          ...ownerRef.current,
+          ...conversation.scopeOwner,
           onFirstAudio: () => timing.mark('first_audio_play'),
           source: 'voice-conversation'
         })
 
-        // The session may resolve after the loop moved on (barge, disable).
-        if (responseIdRef.current !== responseId) {
+        // The session may resolve after the loop moved on (barge, disable, or owner loss).
+        if (
+          responseIdRef.current !== responseId ||
+          conversationRef.current !== conversation ||
+          ownerUnresolvedRef.current ||
+          !sameVoiceOwnerScope(ownerRef.current, conversation.scopeOwner)
+        ) {
           if (session) {
             stopVoicePlayback()
           }
@@ -1445,6 +1497,10 @@ export function useVoiceConversation({
   )
 
   const start = useCallback(async () => {
+    if (ownerUnresolvedRef.current) {
+      return
+    }
+
     if (!onTranscribeAudio) {
       notify({
         kind: 'warning',
@@ -1465,13 +1521,23 @@ export function useVoiceConversation({
     clearVoiceSpeechFailure()
     // A fresh conversation: its owner is resolved now and kept to the end.
     // Replacing the ref also fences any continuation of a previous one.
-    const owner = resolveOwnerNow(ownerRef.current)
-    conversationRef.current = { owner, speaks: true, warmup: Promise.resolve() }
+    const scopeOwner = {
+      connectionId: ownerRef.current.connectionId,
+      profile: ownerRef.current.profile
+    }
+    const owner = resolveOwnerNow(scopeOwner)
+    conversationRef.current = {
+      owner,
+      scopeOwner,
+      speaks: true,
+      warmup: Promise.resolve()
+    }
     stopPendingRef.current = false
     listener.probeStreaming(owner)
     whenCallCannotSpeak(conversationRef)
-    void warmVoiceAcks([voiceCopy.ackCode, voiceCopy.ackDefault, voiceCopy.ackWeb], ownerRef.current, { fresh: true })
-
+    void warmVoiceAcks([voiceCopy.ackCode, voiceCopy.ackDefault, voiceCopy.ackWeb], scopeOwner, {
+      fresh: true
+    })
     pendingStartRef.current = true
     await startListening()
   }, [
@@ -1517,6 +1583,21 @@ export function useVoiceConversation({
     setMuted(false)
     setStatus('idle')
   }, [ackGate, consumePendingResponse, releaseCapture, timing])
+
+  useEffect(() => {
+    const conversation = conversationRef.current
+
+    if (!conversation) {
+      return
+    }
+
+    if (
+      ownerUnresolved ||
+      !sameVoiceOwnerScope({ connectionId: ownerConnectionId, profile: ownerProfile }, conversation.scopeOwner)
+    ) {
+      void end()
+    }
+  }, [end, ownerConnectionId, ownerProfile, ownerUnresolved])
 
   const stopTurn = useCallback(() => {
     if (statusRef.current === 'listening') {
