@@ -463,8 +463,9 @@ class TestSteerCancelConcurrencyAndSettlement:
     atomic cancel-budget accounting, and exact-once ticket fate."""
 
     @staticmethod
-    def _bare(*, enabled: bool = True, active: bool = True):
+    def _bare(*, enabled: bool = True, active: bool = True, debounce: float = 60.0):
         agent = _agent(enabled=enabled)
+        agent._steer_cancel_debounce_s = debounce
         if active:
             agent._model_request_active.set()
         return agent
@@ -502,7 +503,7 @@ class TestSteerCancelConcurrencyAndSettlement:
             def _run_settle():
                 try:
                     barrier.wait(timeout=2.0)
-                    out["leftover"] = settle_turn_end_steer(agent)
+                    out["leftover"] = settle_turn_end_steer(agent).leftover
                 except BaseException as exc:
                     errors.append(exc)
 
@@ -585,13 +586,13 @@ class TestSteerCancelConcurrencyAndSettlement:
         agent._steer_cancel_timer.cancel()
 
         # Settlement invalidates stale_gen while keeping the ticketed steer buffered.
-        assert settle_turn_end_steer(agent) is None
+        assert settle_turn_end_steer(agent).leftover is None
         assert agent._pending_steer == "first"
         # Even if a new request is active, the stale generation from before settlement is rejected.
         agent._model_request_active.set()
         assert agent._fire_steer_cancel(stale_gen) is False
         assert agent._pending_redirect is None
-        assert agent._steer_cancels_since_response == 0
+        assert int(getattr(agent, "_steer_cancels_since_response", 0)) == 0
         assert agent.withdraw_steer("t-keep") is True
         assert agent.withdraw_steer("t-keep") is False
 
@@ -606,10 +607,14 @@ class TestSteerCancelConcurrencyAndSettlement:
 
         barrier = threading.Barrier(2)
         results: list[bool] = []
+        errors: list[BaseException] = []
 
         def _fire():
-            barrier.wait(timeout=2.0)
-            results.append(agent._fire_steer_cancel(gen))
+            try:
+                barrier.wait(timeout=2.0)
+                results.append(agent._fire_steer_cancel(gen))
+            except BaseException as exc:
+                errors.append(exc)
 
         t1 = threading.Thread(target=_fire, daemon=True)
         t2 = threading.Thread(target=_fire, daemon=True)
@@ -618,7 +623,147 @@ class TestSteerCancelConcurrencyAndSettlement:
         t1.join(timeout=2.0)
         t2.join(timeout=2.0)
         assert not t1.is_alive() and not t2.is_alive()
+        assert not errors
+        assert len(results) == 2
         assert results.count(True) == 1
+        assert results.count(False) == 1
         assert agent._steer_cancels_since_response == _MAX_STEER_CANCELS_PER_RESPONSE
         assert agent._pending_redirect == "only-once"
         assert agent._pending_steer is None
+
+    def test_restart_cap_preserves_ticket_ownership_and_chronological_order(self):
+        from agent.turn_iteration_prep import apply_retry_restarts
+        from agent.turn_finalizer import _settle_leftover_steer
+
+        agent = self._bare()
+        agent.steer("same text", ticket="t-dup-1")
+        agent.steer("same text", ticket="t-dup-2")
+        agent.steer("older plain")
+        agent._steer_cancel_timer.cancel()
+        assert agent._fire_steer_cancel(agent._steer_cancel_gen) is True
+        # A newer unticketed steer arrives after the redirect was staged.
+        agent.steer("newer plain")
+        agent._steer_cancel_timer.cancel()
+
+        retry = SimpleNamespace(
+            restart_with_redirected_messages=True,
+            restart_with_compressed_messages=False,
+            restart_with_rebuilt_messages=False,
+        )
+        verdict = apply_retry_restarts(
+            agent,
+            _retry=retry,
+            response=None,
+            interrupted=False,
+            messages=[],
+            conversation_history=[],
+            user_message="hi",
+            api_kwargs={},
+            current_turn_user_idx=0,
+            final_response="",
+            retry_count=0,
+            max_retries=1,
+            api_call_count=1,
+            restart_count=1,
+            length_continue_retries=0,
+            _preflight_compression_blocked=False,
+            _turn_exit_reason=None,
+        )
+        assert verdict.action == "break"
+        assert verdict._turn_exit_reason == "redirect_restart_limit_exceeded"
+        assert agent._pending_redirect is None
+
+        result: dict = {}
+        _settle_leftover_steer(agent, result)
+        # Older plain text stays ahead of newer plain text; both identical-text tickets stay
+        # individually withdrawable once each.
+        assert result["pending_steer"] == "older plain\nnewer plain"
+        assert result["has_pending_steer"] is True
+        assert agent.withdraw_steer("t-dup-1") is True
+        assert agent.withdraw_steer("t-dup-1") is False
+        assert agent.withdraw_steer("t-dup-2") is True
+        assert agent.withdraw_steer("t-dup-2") is False
+
+    def test_withdraw_staged_redirect_ticket_has_no_resurrection_on_stop(self):
+        from agent.interrupt_control import settle_turn_end_steer
+
+        agent = self._bare()
+        agent.steer("staged transfer", ticket="t-staged")
+        agent.steer("unseen transfer", ticket="t-unseen")
+        agent._steer_cancel_timer.cancel()
+        assert agent._fire_steer_cancel(agent._steer_cancel_gen) is True
+
+        # Observing False while staged settles t-staged once and for all; a later Stop cannot resurrect it.
+        assert agent._steer_ticket_fates == {"t-staged": True, "t-unseen": True}
+        assert agent.withdraw_steer("t-staged") is False
+
+        # A subsequent hard Stop + settlement restores and drops unread t-unseen (reclaimable once),
+        # while t-staged stays settled (False).
+        agent.hard_interrupt()
+        settlement = settle_turn_end_steer(agent)
+        assert settlement.leftover is None
+        assert settlement.user_stop is True
+        assert agent.withdraw_steer("t-staged") is False
+        assert agent.withdraw_steer("t-unseen") is True
+        assert agent.withdraw_steer("t-unseen") is False
+
+    def test_fire_steer_cancel_captures_abort_hook_under_lock_not_replacement_request(self):
+        agent = self._bare()
+        aborted: list[tuple[str, str]] = []
+        hook1_entered = threading.Event()
+        release_hook1 = threading.Event()
+
+        def _abort_old(reason):
+            aborted.append(("old", reason))
+            hook1_entered.set()
+            release_hook1.wait(timeout=2.0)
+
+        def _abort_replacement(reason):
+            aborted.append(("replacement", reason))
+
+        agent._active_request_abort = _abort_old
+        agent.steer("cancel old")
+        gen = agent._steer_cancel_gen
+        agent._steer_cancel_timer.cancel()
+
+        # Simulate replacement request registering its new abort hook as soon as _pending_redirect_lock
+        # releases; _fire_steer_cancel must only invoke the snapshotted old abort hook.
+        orig_invoke = agent._invoke_redirect_abort
+
+        def _swap_before_invoke(abort_fn):
+            agent._active_request_abort = _abort_replacement
+            release_hook1.set()
+            return orig_invoke(abort_fn)
+
+        agent._invoke_redirect_abort = _swap_before_invoke
+        assert agent._fire_steer_cancel(gen) is True
+        assert aborted == [("old", "redirect_abort")]
+
+    def test_spoken_steer_cancel_preserves_voice_mode_through_redirect_and_restart_cap(self):
+        from agent.voice_turn_route import flag_spoken_redirect, spoken_mode
+
+        # Subcase A: spoken steer upgraded to redirect keeps voice metadata on drain + row flagging.
+        agent = self._bare()
+        agent.steer("check pricing", voice="live")
+        agent._steer_cancel_timer.cancel()
+        assert agent._fire_steer_cancel(agent._steer_cancel_gen) is True
+        drained = agent._drain_pending_redirect()
+        assert drained == "check pricing"
+        assert spoken_mode(agent._redirect_last_drain_voices) == "live"
+        row = flag_spoken_redirect(agent, {"role": "user", "content": drained, "api_content": drained})
+        assert (row.get("display_metadata") or {}).get("voice_aside") is True
+
+        # Subcase B: spoken ticketed steer hitting restart cap restores both ticket AND voice mode.
+        capped = self._bare()
+        capped.steer("keep voice", ticket="t-voice-1", voice="chained")
+        capped._steer_cancel_timer.cancel()
+        assert capped._fire_steer_cancel(capped._steer_cancel_gen) is True
+        assert capped._requeue_unapplied_redirect() is True
+        assert capped._pending_redirect is None
+        restored = capped._pending_steer_parts
+        assert len(restored) == 1
+        assert restored[0].ticket == "t-voice-1"
+        assert restored[0].text == "keep voice"
+        assert restored[0].voice == "chained"
+        assert capped.withdraw_steer("t-voice-1") is True
+        assert capped.withdraw_steer("t-voice-1") is False
