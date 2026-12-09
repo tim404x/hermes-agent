@@ -50,6 +50,7 @@ import { registryConnectionKind } from './connection-registry-state'
 import { dropDesktopMetricsForProfile, migrateDesktopMetricsForProfile } from './desktop-metrics'
 import { clearDurableStatusState } from './durable-status-holds'
 import { dialedGatewayModeFor } from './gateway'
+import { $primaryGatewayRoute } from './gateway-primary-route'
 import { primaryConnectionForProfile } from './gateway-shared-route'
 import { dropPortalAgentProjects, rekeyPortalAgentProjects } from './portal-projects'
 import {
@@ -1590,9 +1591,58 @@ export function knownOwnerForSession(sessionId: null | string | undefined, rows 
   return getRuntimeSessionOwner(sessionId) ?? durable
 }
 
-setSessionOwnerResolver(knownOwnerForSession, (id, profile) => lineageAliases(id, ownerLookupSessionRows().filter(
-  row => (!row.connection_id || row.connection_id === 'local') && normalizeProfileKey(row.profile) === profile && sessionMatchesStoredId(row, id)
-)))
+// Session-scoped REST reads (detail / messages / timeline) resolve their
+// connection pin through the SAME owner ladder as RPC dispatch (#125372).
+// On a legacy connectionless remote primary (`!connectionId && mode === 'remote'`),
+// if a stored session has an active primary string-bound runtime (and no tile or
+// tagged row on another gateway), keep REST reads connectionless instead of
+// letting a colliding bare-ID hint or foreground registry connection hijack them.
+setSessionOwnerResolver(
+  sessionId => {
+    const primary = $primaryGatewayRoute.get()
+
+    if (!primary.connectionId && primary.mode === 'remote') {
+      const tileOwner = sessionTileOwner(sessionId)
+      const hasTaggedRow = ownerLookupSessionRows().some(
+        row => sessionMatchesStoredId(row, sessionId) && Boolean(row.connection_id?.trim())
+      )
+
+      if (!isSessionOwnerRoute(tileOwner) && !hasTaggedRow) {
+        const states = $sessionStates.get() as Record<
+          string,
+          { owner?: SessionOwnerScope; storedSessionId?: null | string } | undefined
+        >
+        const matchingRuntimes = Object.values(states).filter(
+          (state): state is { owner: SessionOwnerScope; storedSessionId?: null | string } =>
+            Boolean(state && state.storedSessionId === sessionId && state.owner)
+        )
+
+        if (
+          matchingRuntimes.length > 0 &&
+          matchingRuntimes.every(state => typeof state.owner === 'string' && state.owner.trim())
+        ) {
+          const distinctProfiles = new Set(matchingRuntimes.map(state => (state.owner as string).trim()))
+
+          if (distinctProfiles.size === 1) {
+            return { connectionId: null, profile: [...distinctProfiles][0]! }
+          }
+        }
+      }
+    }
+
+    return knownOwnerForSession(sessionId)
+  },
+  (id, profile) =>
+    lineageAliases(
+      id,
+      ownerLookupSessionRows().filter(
+        row =>
+          (!row.connection_id || row.connection_id === 'local') &&
+          normalizeProfileKey(row.profile) === profile &&
+          sessionMatchesStoredId(row, id)
+      )
+    )
+)
 
 /** The profile whose chat is on screen — the rail's scope.
  *

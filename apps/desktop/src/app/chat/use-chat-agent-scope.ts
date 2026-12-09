@@ -1,53 +1,92 @@
 import { useStore } from '@nanostores/react'
 import { useMemo } from 'react'
 
-import { useStoreSelector } from '@/lib/use-session-slice'
-import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
-import { isSessionOwnerRoute, type SessionOwnerScope } from '@/store/session-request-router'
-import { $sessionStates } from '@/store/session-states'
+import { $connection } from '@/store/session'
 
 import type { ComposerScope } from './composer/scope'
 import { useChatOwner } from './use-chat-owner'
 
-/** The owner this open chat was resumed (or created) with, kept beside its runtime. It names a chat no list
- *  or hint does (archived, a delegate child), and a later focus on another machine cannot change it. */
-export function useResumedChatOwner(runtimeId: null | string, storedId: null | string): SessionOwnerScope {
-  return useStoreSelector($sessionStates, states => {
-    const state = runtimeId ? states[runtimeId] : undefined
-
-    // Mid-switch the previous chat's runtime can still be bound.
-    return storedId && state?.storedSessionId === storedId ? state.owner : undefined
-  })
-}
-
-/** The main composer's scope, with an existing chat's display owner as a matched pair. */
+/**
+ * The main composer's scope, with an existing chat's routing owner as an atomic
+ * `(connectionId, profile)` pair.
+ *
+ * An explicit `owner` (confirmed runtime/open/hint route) wins atomically so a
+ * legacy profile-only owner never mixes with an unrelated fallback connection.
+ * When `owner` misses, the list-based fallback stays strictly within the active
+ * connection and publishes backend `targetProfile` rather than a display alias.
+ */
 export function useChatAgentScope(
   sessionId: null | string,
   parentScope: ComposerScope,
-  owner: { connectionId?: string; profile?: string },
-  resumedOwner?: SessionOwnerScope
+  owner: { connectionId?: null | string; displayProfile?: string; profile?: string; targetProfile?: string },
+  activeConnectionId?: string
 ): ComposerScope {
-  // A tile's scope already names its owner and wins below, so skip the list scan for it.
-  const displayOwner = useChatOwner(parentScope.profile ? null : sessionId)
-  const primaryConnectionId = useStore($primaryGatewayRoute).connectionId
-  const resumedRoute = isSessionOwnerRoute(resumedOwner) ? resumedOwner : undefined
-  const resumedProfile = resumedRoute ? resumedRoute.targetProfile || resumedRoute.profile : resumedOwner
+  const connection = useStore($connection)
+  const ambientConnectionId = connection?.connectionId?.trim() || (connection?.mode === 'local' ? 'local' : '')
+  // Preserve `''` when on a legacy connectionless remote (`connection !== null`
+  // with empty `connectionId`) so `useChatOwner` stays strictly on untagged
+  // primary rows instead of falling back to unscoped foreign gateway hints.
+  const explicitActive = activeConnectionId !== undefined ? activeConnectionId.trim() : undefined
+  const scopedConnectionId =
+    explicitActive !== undefined
+      ? explicitActive || (connection ? '' : undefined)
+      : ambientConnectionId || (connection ? '' : undefined)
 
-  const resumed =
-    typeof resumedProfile === 'string' && resumedProfile.trim()
-      ? { connectionId: resumedRoute?.connectionId ?? primaryConnectionId, profile: resumedProfile.trim() }
+  const explicitProfile = (owner.targetProfile || owner.profile)?.trim() || undefined
+  const explicitConnectionId: null | string | undefined =
+    owner.connectionId === null ? null : owner.connectionId?.trim() || undefined
+  const explicitDisplayCandidate = owner.displayProfile?.trim() || owner.profile?.trim() || undefined
+  const explicitDisplayProfile =
+    explicitProfile && explicitDisplayCandidate && explicitDisplayCandidate !== explicitProfile
+      ? explicitDisplayCandidate
       : undefined
 
-  const connectionId = resumed ? resumed.connectionId : (owner.connectionId ?? displayOwner.connectionId)
-  const profile = resumed ? resumed.profile : (owner.profile ?? displayOwner.profile)
-  const profileOnly = resumed ? !resumedRoute : !owner.connectionId && displayOwner.profileOnly
-  const keepsParent = Boolean(parentScope.profile) && !resumed
+  // A tile's scope or an explicit confirmed owner already names the agent and
+  // wins below, so skip the session-list scan for it. Also skip when a tile
+  // explicitly marked its owner unresolved (ambiguous same-connection rows).
+  const needsFallback = Boolean(!parentScope.profile && !parentScope.ownerUnresolved && sessionId && !explicitProfile)
+  const displayOwner = useChatOwner(needsFallback ? sessionId : null, scopedConnectionId)
+
+  const fallbackProfile = displayOwner.targetProfile?.trim() || undefined
+  const fallbackConnectionId: null | string | undefined =
+    displayOwner.connectionId?.trim() || (scopedConnectionId === '' && fallbackProfile ? null : undefined)
+  const fallbackDisplayCandidate = displayOwner.profile?.trim() || undefined
+  const fallbackDisplayProfile =
+    fallbackProfile && fallbackDisplayCandidate && fallbackDisplayCandidate !== fallbackProfile
+      ? fallbackDisplayCandidate
+      : undefined
+
+  // Never cross a connection boundary on an unscoped fallback: if the fallback
+  // names a connection, it must match the active connection.
+  const fallbackAllowed = Boolean(
+    needsFallback &&
+      fallbackProfile &&
+      (!fallbackConnectionId || (scopedConnectionId && fallbackConnectionId === scopedConnectionId))
+  )
+
+  const resolvedProfile = explicitProfile ?? (fallbackAllowed ? fallbackProfile : undefined)
+  const resolvedConnectionId: null | string | undefined = explicitProfile
+    ? explicitConnectionId
+    : fallbackAllowed
+      ? fallbackConnectionId
+      : undefined
+  const resolvedDisplayProfile = explicitProfile
+    ? explicitDisplayProfile
+    : fallbackAllowed
+      ? fallbackDisplayProfile
+      : undefined
 
   return useMemo(() => {
-    if (keepsParent || !sessionId || !profile) {
+    if (parentScope.profile || parentScope.ownerUnresolved || !sessionId || !resolvedProfile) {
       return parentScope
     }
 
-    return { ...parentScope, connectionId: connectionId || undefined, profile, profileOnly }
-  }, [connectionId, keepsParent, parentScope, profile, profileOnly, sessionId])
+    return {
+      ...parentScope,
+      connectionId: resolvedConnectionId === null ? null : resolvedConnectionId || undefined,
+      ...(resolvedDisplayProfile ? { displayProfile: resolvedDisplayProfile } : {}),
+      profile: resolvedProfile,
+      profileOnly: explicitProfile ? !explicitConnectionId : displayOwner.profileOnly
+    }
+  }, [explicitConnectionId, explicitProfile, displayOwner.profileOnly, parentScope, resolvedConnectionId, resolvedDisplayProfile, resolvedProfile, sessionId])
 }
