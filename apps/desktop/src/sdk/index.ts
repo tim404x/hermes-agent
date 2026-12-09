@@ -987,20 +987,22 @@ export const host = {
           }
 
           if (options.workspaceMode === 'bots') {
-            openSession(
-              storedSessionId,
-              navigate,
-              intent,
-              {
-                ownerRoute: ownerRoute ?? undefined,
-                workspaceMode: 'bots',
-                workspaceOwnerKey: options.workspaceOwnerKey,
-                ...(options.tabTitle ? { workspaceTabTitle: options.tabTitle } : {})
-              },
-              { provisional: options.provisional }
-            )
+            const botsScope = {
+              ownerRoute: ownerRoute ?? undefined,
+              workspaceMode: 'bots' as const,
+              workspaceOwnerKey: options.workspaceOwnerKey,
+              ...(options.tabTitle ? { workspaceTabTitle: options.tabTitle } : {})
+            }
+
+            if (options.provisional) {
+              openSession(storedSessionId, navigate, intent, botsScope, { provisional: true })
+            } else {
+              openSession(storedSessionId, navigate, intent, botsScope)
+            }
+          } else if (options.provisional) {
+            openSession(storedSessionId, navigate, intent, undefined, { provisional: true })
           } else {
-            openSession(storedSessionId, navigate, intent, undefined, { provisional: options.provisional })
+            openSession(storedSessionId, navigate, intent)
           }
 
           // Judge the main surface AFTER the open: on a cold start the persisted

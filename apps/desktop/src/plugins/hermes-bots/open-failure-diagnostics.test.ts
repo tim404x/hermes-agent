@@ -11,6 +11,7 @@ const { ackStoredSessionIdMock, hostMock, requestForBotMock } = vi.hoisted(() =>
     navigate: vi.fn(),
     notify: vi.fn(),
     openSession: vi.fn(),
+    prepareUserOpen: vi.fn(),
     request: vi.fn(),
     state: {
       busy: { get: () => false },
@@ -81,8 +82,12 @@ describe('openRosterBot structured failure diagnostics', () => {
     vi.clearAllMocks()
     hostMock.focusOpenWorkspaceSession = undefined
     hostMock.state.focusedStoredSessionId.get = () => null
+    hostMock.ensureAgent.mockReset()
     hostMock.ensureAgent.mockResolvedValue(undefined)
+    hostMock.openSession.mockReset()
     hostMock.openSession.mockResolvedValue(undefined)
+    hostMock.prepareUserOpen.mockReset()
+    hostMock.prepareUserOpen.mockResolvedValue(undefined)
     requestForBotMock.mockResolvedValue({ sessions: [{ id: 'chat-1', message_count: 2, title: 'Bot Chat' }] })
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
   })

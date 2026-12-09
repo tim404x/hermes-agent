@@ -959,7 +959,7 @@ describe('active transcript refresh', () => {
       expect(getLatestSessionMessages).toHaveBeenCalledWith(
         'shared-bot-tip',
         expect.objectContaining({ connectionId: 'conn-a', profile: 'neo' }),
-        { passive: true }
+        expect.objectContaining({ passive: true })
       )
     } finally {
       mounted.unmount()

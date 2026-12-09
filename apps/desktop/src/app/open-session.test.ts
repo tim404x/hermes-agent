@@ -22,6 +22,7 @@ vi.mock('@/store/session-states', () => ({
   focusedSessionWorkspaceScope: () => focusedSessionWorkspaceScope(),
   focusOpenSession: (...args: unknown[]) => focusOpenSession(...args),
   frontMainIfSelected: (storedSessionId: string) => frontMainIfSelected(storedSessionId),
+  knownOwnerForSession: () => null,
   openSessionTile: (...args: unknown[]) => openSessionTile(...args),
   reuseBlankDraftTile: (...args: unknown[]) => reuseBlankDraftTile(...args),
   setSessionTileWorkspaceScope: (...args: unknown[]) => setSessionTileWorkspaceScope(...args)
