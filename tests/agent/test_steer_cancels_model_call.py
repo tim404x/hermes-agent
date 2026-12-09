@@ -453,3 +453,172 @@ class TestSteerCancelConfig:
             pass  # later sections may need a full agent; ours run first
         assert agent._steer_cancels_model_call is enabled
         assert agent._steer_cancel_debounce_s == debounce
+
+
+class TestSteerCancelConcurrencyAndSettlement:
+    """Concurrent Stop / turn-end settlement vs debounced steer-cancel timer.
+
+    Verifies the canonical ``_pending_redirect_lock -> _pending_steer_lock`` lock order
+    (no AB-BA deadlock), atomic restoration of unapplied redirect-buffered steers,
+    atomic cancel-budget accounting, and exact-once ticket fate."""
+
+    @staticmethod
+    def _bare(*, enabled: bool = True, active: bool = True):
+        agent = _agent(enabled=enabled)
+        if active:
+            agent._model_request_active.set()
+        return agent
+
+    def test_concurrent_stop_finalizer_and_debounce_never_deadlock_and_preserve_ticket_fate(self):
+        from agent.interrupt_control import is_user_stop, settle_turn_end_steer
+
+        for i in range(40):
+            agent = self._bare()
+            ticket = f"t-race-{i}"
+            agent.steer("plain")
+            agent.steer("transfer", ticket=ticket)
+            gen = agent._steer_cancel_gen
+            if agent._steer_cancel_timer is not None:
+                agent._steer_cancel_timer.cancel()
+
+            barrier = threading.Barrier(3)
+            out: dict = {}
+            errors: list[BaseException] = []
+
+            def _run_debounce():
+                try:
+                    barrier.wait(timeout=2.0)
+                    out["fired"] = agent._fire_steer_cancel(gen)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def _run_stop():
+                try:
+                    barrier.wait(timeout=2.0)
+                    agent.hard_interrupt()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def _run_settle():
+                try:
+                    barrier.wait(timeout=2.0)
+                    out["leftover"] = settle_turn_end_steer(agent)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=_run_debounce, daemon=True),
+                threading.Thread(target=_run_stop, daemon=True),
+                threading.Thread(target=_run_settle, daemon=True),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=2.0)
+                assert not t.is_alive(), f"Deadlock in concurrent stop/settle/debounce round {i}"
+            assert not errors, f"Worker raised in round {i}: {errors!r}"
+
+            # No redirect was ever drained/delivered to the model, so the ticketed steer MUST be
+            # reclaimable exactly once in EVERY interleaving.
+            assert agent.withdraw_steer(ticket) is True, f"Ticket lost in round {i}: out={out}"
+            assert agent.withdraw_steer(ticket) is False, f"Ticket reclaimed twice in round {i}"
+            if is_user_stop(agent):
+                # Stop won after settlement: leftover (if handed back before Stop) was ticketless only.
+                assert out.get("leftover") in (None, "plain")
+            else:
+                # Stop won before settlement: settlement observed Stop and dropped everything.
+                assert out.get("leftover") is None
+                assert agent._pending_steer is None
+                assert agent._pending_redirect is None
+
+    def test_turn_end_settlement_restores_unapplied_redirect_steers_for_normal_and_stop(self):
+        from agent.interrupt_control import _REASON_HARD_STOP
+        from agent.turn_finalizer import _settle_leftover_steer
+
+        # Subcase A: normal / soft-interrupt turn end with an unapplied steer-upgraded redirect
+        # carrying both ticketless and ticketed parts, plus a newer ticketless steer.
+        agent = self._bare()
+        agent.steer("plain-1")
+        agent.steer("transfer-1", ticket="t-1")
+        agent._steer_cancel_timer.cancel()
+        assert agent._fire_steer_cancel(agent._steer_cancel_gen) is True
+        # Second ticketless steer arrives after the redirect was staged.
+        agent.steer("plain-2")
+        if agent._steer_cancel_timer is not None:
+            agent._steer_cancel_timer.cancel()
+
+        result: dict = {}
+        _settle_leftover_steer(agent, result)
+        assert result["pending_steer"] == "plain-1\nplain-2"
+        assert result["has_pending_steer"] is True
+        assert agent._pending_redirect is None
+        assert agent._pending_steer == "transfer-1"
+        assert agent.withdraw_steer("t-1") is True
+        assert agent.withdraw_steer("t-1") is False
+
+        # Subcase B: user Stop at turn end drops unapplied redirect-buffered steers unread
+        # without scheduling pending_steer or setting has_pending_steer; ticket stays reclaimable once.
+        stopped = self._bare()
+        stopped.steer("plain-stop")
+        stopped.steer("transfer-stop", ticket="t-stop")
+        stopped._steer_cancel_timer.cancel()
+        assert stopped._fire_steer_cancel(stopped._steer_cancel_gen) is True
+        # Simulate user Stop state set directly before settlement.
+        stopped._hard_interrupt_requested.set()
+        stopped._tool_interrupt_reason = _REASON_HARD_STOP
+
+        stop_result: dict = {}
+        _settle_leftover_steer(stopped, stop_result)
+        assert "pending_steer" not in stop_result
+        assert "has_pending_steer" not in stop_result
+        assert stopped._pending_redirect is None
+        assert stopped._pending_steer is None
+        assert stopped.withdraw_steer("t-stop") is True
+        assert stopped.withdraw_steer("t-stop") is False
+
+    def test_stale_timer_generation_blocked_after_settlement_and_stop(self):
+        from agent.interrupt_control import settle_turn_end_steer
+
+        agent = self._bare()
+        agent.steer("first", ticket="t-keep")
+        stale_gen = agent._steer_cancel_gen
+        agent._steer_cancel_timer.cancel()
+
+        # Settlement invalidates stale_gen while keeping the ticketed steer buffered.
+        assert settle_turn_end_steer(agent) is None
+        assert agent._pending_steer == "first"
+        # Even if a new request is active, the stale generation from before settlement is rejected.
+        agent._model_request_active.set()
+        assert agent._fire_steer_cancel(stale_gen) is False
+        assert agent._pending_redirect is None
+        assert agent._steer_cancels_since_response == 0
+        assert agent.withdraw_steer("t-keep") is True
+        assert agent.withdraw_steer("t-keep") is False
+
+    def test_concurrent_debounce_fire_enforces_cancel_budget_atomically(self):
+        from agent.interrupt_control import _MAX_STEER_CANCELS_PER_RESPONSE
+
+        agent = self._bare()
+        agent._steer_cancels_since_response = _MAX_STEER_CANCELS_PER_RESPONSE - 1
+        agent.steer("only-once", ticket="t-budget")
+        gen = agent._steer_cancel_gen
+        agent._steer_cancel_timer.cancel()
+
+        barrier = threading.Barrier(2)
+        results: list[bool] = []
+
+        def _fire():
+            barrier.wait(timeout=2.0)
+            results.append(agent._fire_steer_cancel(gen))
+
+        t1 = threading.Thread(target=_fire, daemon=True)
+        t2 = threading.Thread(target=_fire, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert results.count(True) == 1
+        assert agent._steer_cancels_since_response == _MAX_STEER_CANCELS_PER_RESPONSE
+        assert agent._pending_redirect == "only-once"
+        assert agent._pending_steer is None
