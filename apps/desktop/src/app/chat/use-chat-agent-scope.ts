@@ -76,8 +76,21 @@ export function useChatAgentScope(
       ? fallbackDisplayProfile
       : undefined
 
+  const fallbackAmbiguous = Boolean(needsFallback && displayOwner.ambiguous)
+
   return useMemo(() => {
-    if (parentScope.profile || parentScope.ownerUnresolved || !sessionId || !resolvedProfile) {
+    if (parentScope.profile || parentScope.ownerUnresolved || !sessionId) {
+      return parentScope
+    }
+
+    if (fallbackAmbiguous) {
+      return {
+        ...parentScope,
+        ownerUnresolved: true
+      }
+    }
+
+    if (!resolvedProfile) {
       return parentScope
     }
 
@@ -87,5 +100,5 @@ export function useChatAgentScope(
       ...(resolvedDisplayProfile ? { displayProfile: resolvedDisplayProfile } : {}),
       profile: resolvedProfile
     }
-  }, [parentScope, resolvedConnectionId, resolvedDisplayProfile, resolvedProfile, sessionId])
+  }, [fallbackAmbiguous, parentScope, resolvedConnectionId, resolvedDisplayProfile, resolvedProfile, sessionId])
 }

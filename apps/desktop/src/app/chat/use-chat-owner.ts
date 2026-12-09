@@ -24,6 +24,8 @@ const EMPTY_ROWS: readonly SessionInfo[] = []
 const EMPTY_TILES: readonly SessionTile[] = []
 
 export interface ChatOwner {
+  /** True when multiple competing owners match the chat with no disambiguator. */
+  ambiguous?: boolean
   /** The chat's list row, when a list has it. */
   row: SessionInfo | undefined
   /** The agent (profile) that owns the chat; undefined while an existing chat's owner is unknown. */
@@ -147,9 +149,34 @@ function resolveChatOwnerRoute(
   primaryMode: 'local' | 'remote' | null,
   hintsVersion: number,
   messagingServerVersion: number
-): { route: SessionOwnerScope; row: SessionInfo | undefined } {
+): { ambiguous?: boolean; route: SessionOwnerScope; row: SessionInfo | undefined } {
   if (scopedConnection === undefined) {
-    const row = rows.find(session => sessionMatchesStoredId(session, sessionId))
+    const matchingRows = rows.filter(session => sessionMatchesStoredId(session, sessionId))
+    const exactRows = matchingRows.filter(session => session.id === sessionId)
+    const preferredRows = exactRows.length > 0 ? exactRows : matchingRows
+    const distinctOwners = new Set(
+      preferredRows.map(
+        session =>
+          `${session.connection_id?.trim() || primaryConnectionId || ''}\0${effectiveRowProfile(session, undefined, messagingServerVersion) || 'default'}`
+      )
+    )
+    const tileRoute = tileOwnerRoute(scopedTiles, EMPTY_ROWS, sessionId)
+
+    if (!tileRoute && distinctOwners.size > 1) {
+      const hints = getSessionOwnerHints(sessionId)
+
+      if (hints.length === 1) {
+        return { route: hints[0], row: undefined }
+      }
+
+      return { ambiguous: true, route: undefined, row: undefined }
+    }
+
+    if (!tileRoute && preferredRows.length === 0 && getSessionOwnerHints(sessionId).length > 1) {
+      return { ambiguous: true, route: undefined, row: undefined }
+    }
+
+    const row = preferredRows[0]
     const route = tileOwnerRoute(scopedTiles, rows, sessionId) ?? knownSessionOwner(rows, sessionId)
 
     return { route, row }
@@ -177,7 +204,11 @@ function resolveChatOwnerRoute(
       return { route: matchingTileProfile, row }
     }
 
-    if (row && !ambiguousRows) {
+    if (ambiguousRows) {
+      return { ambiguous: true, route: undefined, row: undefined }
+    }
+
+    if (row) {
       const rowProfile = effectiveRowProfile(row, '', messagingServerVersion)
 
       if (rowProfile) {
@@ -185,12 +216,10 @@ function resolveChatOwnerRoute(
       }
     }
 
-    if (!ambiguousRows) {
-      const known = knownSessionOwner(lookupRows, sessionId)
+    const known = knownSessionOwner(lookupRows, sessionId)
 
-      if (typeof known === 'string' && known.trim()) {
-        return { route: known.trim(), row }
-      }
+    if (typeof known === 'string' && known.trim()) {
+      return { route: known.trim(), row }
     }
 
     return { route: undefined, row }
@@ -240,23 +269,26 @@ function resolveChatOwnerRoute(
     }
   }
 
+  const sameConnHints = getSessionOwnerHints(sessionId).filter(hint => hint.connectionId.trim() === scopedConnection)
   const scopedHint = uniqueHintForConnection(sessionId, scopedConnection, hintsVersion)
 
   if (scopedHint) {
     return { route: scopedHint, row }
   }
 
-  if (!ambiguousRows) {
-    const known = knownSessionOwner(lookupRows, sessionId)
+  if (ambiguousRows || sameConnHints.length > 1) {
+    return { ambiguous: true, route: undefined, row: undefined }
+  }
 
-    if (known && routeMatchesConnection(known, scopedConnection, primaryConnectionId, primaryMode)) {
-      return {
-        route:
-          typeof known === 'object'
-            ? enrichSessionOwnerRoute(sessionId, known, hintsVersion)
-            : { connectionId: scopedConnection, profile: known },
-        row
-      }
+  const known = knownSessionOwner(lookupRows, sessionId)
+
+  if (known && routeMatchesConnection(known, scopedConnection, primaryConnectionId, primaryMode)) {
+    return {
+      route:
+        typeof known === 'object'
+          ? enrichSessionOwnerRoute(sessionId, known, hintsVersion)
+          : { connectionId: scopedConnection, profile: known },
+      row
     }
   }
 
@@ -359,7 +391,7 @@ export function useChatOwner(sessionId: null | string, scopeConnectionId?: strin
     [hintsVersion, messagingServerVersion, primaryConnectionId, primaryMode, rows, scopedConnection, scopedTiles, sessionId]
   )
 
-  const { route, row } = resolved
+  const { ambiguous, route, row } = resolved
 
   const ownerProfile =
     typeof route === 'string' ? route : (route?.profile ?? (!sessionId ? (draft?.profile ?? profile) : undefined))
@@ -373,10 +405,10 @@ export function useChatOwner(sessionId: null | string, scopeConnectionId?: strin
     route && typeof route === 'object'
       ? route.connectionId
       : sessionId
-        ? scopedConnection !== undefined && !route
+        ? ambiguous || (scopedConnection !== undefined && !route)
           ? undefined
           : (primary.connectionId ?? undefined)
         : (draft?.connectionId ?? undefined)
 
-  return { row, profile: ownerProfile, targetProfile, connectionId }
+  return { ...(ambiguous ? { ambiguous: true } : {}), row, profile: ownerProfile, targetProfile, connectionId }
 }

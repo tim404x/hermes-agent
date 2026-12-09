@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useRef } from 'react'
 
+import { resolveOwnerNow } from '@/hermes'
 import { releaseUnplayedSpokenReply, spokenReplyOf, spokenSegmentKey } from '@/lib/spoken-reply'
 import { playSpeechText, stopVoicePlayback } from '@/lib/voice-playback'
 import { ownsAmbientCue } from '@/store/ambient'
@@ -106,9 +107,25 @@ export function useAutoSpeakReplies({
   const enabled = useStore($autoSpeakReplies)
   // Wake on THIS composer's transcript: a tile subscribed to the primary's
   // would never fire on its own replies (and would fire on someone else's).
-  const { $messages, connectionId, profile } = useComposerScope()
-  const latest = useRef({ connectionId, conversationActive, failureLabel, markSpoken, pendingReply, profile })
-  latest.current = { connectionId, conversationActive, failureLabel, markSpoken, pendingReply, profile }
+  const { $messages, connectionId, ownerUnresolved, profile } = useComposerScope()
+  const latest = useRef({
+    connectionId,
+    conversationActive,
+    failureLabel,
+    markSpoken,
+    ownerUnresolved: Boolean(ownerUnresolved),
+    pendingReply,
+    profile
+  })
+  latest.current = {
+    connectionId,
+    conversationActive,
+    failureLabel,
+    markSpoken,
+    ownerUnresolved: Boolean(ownerUnresolved),
+    pendingReply,
+    profile
+  }
   useEffect(() => {
     if (!enabled) {
       const playback = $voicePlayback.get()
@@ -134,9 +151,17 @@ export function useAutoSpeakReplies({
     let attemptSeq = 0
 
     const speakLatest = () => {
-      const { connectionId, conversationActive, failureLabel, markSpoken, pendingReply, profile } = latest.current
+      const {
+        connectionId,
+        conversationActive,
+        failureLabel,
+        markSpoken,
+        ownerUnresolved: currentOwnerUnresolved,
+        pendingReply,
+        profile
+      } = latest.current
 
-      if (conversationActive || $voicePlayback.get().status !== 'idle') {
+      if (currentOwnerUnresolved || conversationActive || $voicePlayback.get().status !== 'idle') {
         return
       }
 
@@ -147,6 +172,7 @@ export function useAutoSpeakReplies({
       }
 
       const attempt = ++attemptSeq
+      const resolvedOwner = resolveOwnerNow({ connectionId, profile })
 
       markSpoken()
       const marked = spokenReplyOf(sessionId)
@@ -164,9 +190,25 @@ export function useAutoSpeakReplies({
           return
         }
 
-        if (!owns) {
-          // Another window owns this turn, or this message was already voiced.
-          console.debug('[auto-speak] claim already taken', claimKey)
+        const currentResolved = resolveOwnerNow({
+          connectionId: latest.current.connectionId,
+          profile: latest.current.profile
+        })
+
+        if (
+          !owns ||
+          latest.current.ownerUnresolved ||
+          latest.current.connectionId !== connectionId ||
+          latest.current.profile !== profile ||
+          currentResolved.connectionId !== resolvedOwner.connectionId ||
+          currentResolved.profile !== resolvedOwner.profile
+        ) {
+          if (owns) {
+            releaseUnplayedSpokenReply(sessionId, marked)
+          } else {
+            // Another window owns this turn, or this message was already voiced.
+            console.debug('[auto-speak] claim already taken', claimKey)
+          }
 
           return
         }
