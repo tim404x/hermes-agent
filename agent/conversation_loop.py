@@ -1675,6 +1675,35 @@ def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
     return None
 
 
+def _outbound_user_text_for_steer_ack(api_kwargs: Any) -> str:
+    """Extract literal user-role text from the exact outbound ``api_kwargs`` that
+    produced a model response. Checking the sent wire payload (not raw ``s.user_message``)
+    ensures ASCII-stripped requests never false-ack stripped non-ASCII instructions, while
+    recovery turns that carry a previously failed handed-back prompt in history still ack
+    once the model actually receives it."""
+    if not isinstance(api_kwargs, dict):
+        return ""
+    raw_msgs = api_kwargs.get("messages")
+    if not isinstance(raw_msgs, list):
+        raw_msgs = api_kwargs.get("input")
+    if not isinstance(raw_msgs, list):
+        return ""
+    parts: list[str] = []
+    for msg in raw_msgs:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and content:
+            parts.append(content)
+        elif isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict):
+                    txt = block.get("text")
+                    if isinstance(txt, str) and txt:
+                        parts.append(txt)
+    return "\n".join(parts)
+
+
 def _run_conversation_turn(
     agent,
     user_message: Any,
@@ -1782,6 +1811,7 @@ def _run_conversation_turn(
     _prelude_action, _prelude_result = play_prelude(agent, s, prelude)
     if _prelude_action == "return":
         return _prelude_result
+    _initial_prompt_steer_confirmed = False
     while _prelude_action != "break" and allows_another_model_call(agent, s.api_call_count):
         if _run_phase(begin_iteration, agent, s).action == "break":
             break
@@ -1828,6 +1858,15 @@ def _run_conversation_turn(
                 return _ri.result
             if _ri.action == "continue":
                 continue
+            if not _initial_prompt_steer_confirmed:
+                _initial_prompt_steer_confirmed = True
+                _outbound_user_text = _outbound_user_text_for_steer_ack(s.api_kwargs)
+                if _outbound_user_text:
+                    try:
+                        from tools.kanban_tools import confirm_delivered_comment_steers
+                        confirm_delivered_comment_steers(agent, delivered_text=_outbound_user_text)
+                    except Exception:
+                        logger.debug("kanban initial-prompt steer delivery ack failed", exc_info=True)
             _v = _run_phase(
                 run_tool_round if s.assistant_message.tool_calls else finish_text_response, agent, s
             )
