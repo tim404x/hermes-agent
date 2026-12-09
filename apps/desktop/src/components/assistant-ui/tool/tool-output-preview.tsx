@@ -3,10 +3,12 @@
 import { useStore } from '@nanostores/react'
 import { useMemo } from 'react'
 
+import { ambientOwnerConnectionId, getApiRequestProfile } from '@/api/client'
+import { useComposerScope } from '@/app/chat/composer/scope'
 import { useSessionView } from '@/app/chat/session-view'
 import {
   profileScopeForTranscriptSession,
-  resolveActiveTranscriptSession
+  resolveActiveTranscriptSessionState
 } from '@/app/contrib/hooks/use-background-sync'
 import { Button } from '@/components/ui/button'
 import { toolResultRecord } from '@/lib/tool-result-metadata'
@@ -52,26 +54,77 @@ export function useToolOutputPreview(
   part: Pick<ToolPart, 'result' | 'resultRowId' | 'resultTruncated'>
 ): ToolOutputPreviewState {
   const { result, resultRowId, resultTruncated } = part
+  const composerScope = useComposerScope()
   const { $runtimeId, $storedId, $transcriptStoredId } = useSessionView()
   const transcriptStoredId = useStoreSelector($transcriptStoredId ?? $storedId, id => id)
   const selectedStoredId = useStoreSelector($storedId, id => id)
   const runtimeId = useStoreSelector($runtimeId, id => id)
   const storedSessionId = transcriptStoredId ?? selectedStoredId
 
-  // The owner this surface's transcript was read from (a tile's own route), so
-  // Show all and Copy fetch the row that preview came from.
-  const previewScope = useMemo(() => {
+  // The owner this surface's transcript was read from (enclosing ComposerScope,
+  // tile route, or bound runtime owner), so Show all and Copy fetch the row
+  // that preview came from — and refuse rather than guessing on ambiguity.
+  const {
+    blocked: ownerBlocked,
+    scope: previewScope,
+    skipOwnerPin
+  } = useMemo(() => {
     if (!resultTruncated || !storedSessionId) {
-      return undefined
+      return { blocked: false, scope: undefined, skipOwnerPin: false }
     }
 
-    const owner = resolveActiveTranscriptSession(storedSessionId, runtimeId ?? '')
+    if (composerScope.ownerUnresolved) {
+      return { blocked: true, scope: undefined, skipOwnerPin: false }
+    }
 
-    return owner ? profileScopeForTranscriptSession(owner) : transcriptTailState(storedSessionId)?.profile
-  }, [resultTruncated, runtimeId, storedSessionId])
+    if (composerScope.profile) {
+      return {
+        blocked: false,
+        scope: {
+          connectionId: composerScope.connectionId,
+          profile: composerScope.profile
+        },
+        skipOwnerPin: true
+      }
+    }
+
+    const resolved = resolveActiveTranscriptSessionState(storedSessionId, runtimeId ?? '')
+
+    if (resolved.status === 'ambiguous') {
+      return { blocked: true, scope: undefined, skipOwnerPin: false }
+    }
+
+    if (resolved.status === 'resolved') {
+      return {
+        blocked: false,
+        scope: profileScopeForTranscriptSession(resolved.session),
+        skipOwnerPin: Boolean(resolved.session.ownerRoute || resolved.session.connectionId === null)
+      }
+    }
+
+    const activeConnection = ambientOwnerConnectionId()
+    const activeProfile = getApiRequestProfile()
+    const activeTailScope =
+      activeConnection || activeProfile
+        ? { connectionId: activeConnection || undefined, profile: activeProfile || undefined }
+        : undefined
+
+    return {
+      blocked: false,
+      scope: transcriptTailState(storedSessionId, activeTailScope)?.profile,
+      skipOwnerPin: false
+    }
+  }, [
+    composerScope.connectionId,
+    composerScope.ownerUnresolved,
+    composerScope.profile,
+    resultTruncated,
+    runtimeId,
+    storedSessionId
+  ])
 
   const expansionKey =
-    resultTruncated && resultRowId !== undefined && storedSessionId
+    resultTruncated && resultRowId !== undefined && storedSessionId && !ownerBlocked
       ? toolOutputExpansionKey(storedSessionId, resultRowId, previewScope)
       : null
 
@@ -81,23 +134,39 @@ export function useToolOutputPreview(
   const expandedFull = expansion?.status === 'loaded'
   const effectiveResult = expandedFull ? expansion.result : result
   const isTruncatedPreview = Boolean(resultTruncated && resultRowId !== undefined && !expandedFull)
-  const canFetch = isTruncatedPreview && Boolean(storedSessionId) && resultRowId !== undefined
+  const canFetch = isTruncatedPreview && Boolean(storedSessionId) && resultRowId !== undefined && !ownerBlocked
 
   const onShowAll = canFetch
     ? () => {
-        void loadFullToolOutput(storedSessionId!, resultRowId!, previewScope).catch(() => undefined)
+        void loadFullToolOutput(
+          storedSessionId!,
+          resultRowId!,
+          previewScope,
+          skipOwnerPin ? { skipOwnerPin: true } : undefined
+        ).catch(() => undefined)
       }
     : undefined
 
   const resolveCopyText = (stablePart: ToolPart, fallbackText: string): string | (() => Promise<string>) => {
-    if (!canFetch) {
+    if (!isTruncatedPreview || !storedSessionId || resultRowId === undefined) {
       return fallbackText
+    }
+
+    if (ownerBlocked) {
+      return async () => {
+        throw new Error('Session owner is ambiguous; cannot load full tool output safely.')
+      }
     }
 
     // A failed fetch rejects into CopyButton's "Copy failed" state; copying the
     // clipped preview instead would report success for incomplete output.
     return async () => {
-      const fullResult = await loadFullToolOutput(storedSessionId!, resultRowId!, previewScope)
+      const fullResult = await loadFullToolOutput(
+        storedSessionId,
+        resultRowId,
+        previewScope,
+        skipOwnerPin ? { skipOwnerPin: true } : undefined
+      )
       const fullPart: ToolPart = { ...stablePart, result: fullResult, resultTruncated: undefined }
       const fullView = buildToolView(fullPart, inlineDiffFromResult(toolResultRecord(fullPart)))
 
