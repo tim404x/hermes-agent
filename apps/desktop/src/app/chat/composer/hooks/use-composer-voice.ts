@@ -138,7 +138,13 @@ export function useComposerVoice({
 }: UseComposerVoiceArgs) {
   const { t } = useI18n()
   // A tile's composer speaks ITS transcript, not the primary chat's.
-  const { $messages } = useComposerScope()
+  const { $messages, connectionId: ownerConnectionId, ownerUnresolved, profile: ownerProfile } = useComposerScope()
+  const ownerUnresolvedRef = useRef(Boolean(ownerUnresolved))
+  ownerUnresolvedRef.current = Boolean(ownerUnresolved)
+  const [activeConversationOwner, setActiveConversationOwner] = useState<{
+    connectionId?: null | string
+    profile?: null | string
+  } | null>(null)
   // This chat's agent (its status picks the engine, its config takes writes) and deferred actions' host.
   const { host: voiceActionHost, owner: voiceOwner } = useVoiceActionHost()
   // Where the voice's spoken lines are shown (store/voice-spoken-lines.ts): display only, they never
@@ -369,6 +375,11 @@ export function useComposerVoice({
    *  that connects (and bills), never the call that just ended. */
   const beginConversation = useCallback(
     (status: null | VoiceLiveStatus) => {
+      if (ownerUnresolvedRef.current) {
+        return
+      }
+
+      setActiveConversationOwner({ connectionId: ownerConnectionId, profile: ownerProfile })
       const mode = selectedVoiceChatMode(status)
       const liveMode = liveEngineToStart(status)
 
@@ -397,13 +408,17 @@ export function useComposerVoice({
       setVoiceConversationActive(true)
       recordFeatureUse('voice_conversation')
     },
-    [t, voiceActionHost]
+    [ownerConnectionId, ownerProfile, t, voiceActionHost]
   )
 
   // A press (click, shortcut, reconnect) before this chat's own agent has answered reads that
   // agent's status first: another agent's engine, or chained by default, must never start. The
   // read is a pending start: a teardown meanwhile, a disabled composer or another owner drops it.
   const activateConversation = useCallback(() => {
+    if (ownerUnresolvedRef.current) {
+      return
+    }
+
     const owner = voiceActionHost.owner()
     const status = voiceLiveStatusFor(owner)
 
@@ -659,6 +674,24 @@ export function useComposerVoice({
   }
   const conversation = liveEngineActive ? liveConversation : chainedView
 
+  // Deactivate voice conversation UI + leases if ownership turns uncertain or
+  // moves to a different chat owner while active, so the composer does not
+  // wedge in an active-but-idle state.
+  useEffect(() => {
+    if (!voiceConversationActive || !activeConversationOwner) {
+      return
+    }
+
+    if (
+      ownerUnresolved ||
+      activeConversationOwner.connectionId !== ownerConnectionId ||
+      activeConversationOwner.profile !== ownerProfile
+    ) {
+      setActiveConversationOwner(null)
+      setVoiceConversationActive(false)
+      void conversation.end()
+    }
+  }, [activeConversationOwner, conversation, ownerConnectionId, ownerProfile, ownerUnresolved, voiceConversationActive])
   useEffect(() => {
     if (!voiceConversationActive) {
       // After the conversation hooks filed what the call was saying (their effects run first).

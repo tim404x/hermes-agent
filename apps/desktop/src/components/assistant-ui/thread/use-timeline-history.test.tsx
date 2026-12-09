@@ -18,8 +18,17 @@ vi.mock('@/api/client', () => ({
 }))
 vi.mock('@/app/chat/session-view', () => ({ useSessionView: () => view }))
 vi.mock('@/store/profile', () => ({ $activeGatewayProfile: atom('default') }))
-vi.mock('@/store/session', () => ({ $connection: atom({ mode: 'local' }), getSessionOwnerHint: () => undefined }))
-vi.mock('@/store/transcript-tail', () => ({ pageHonorsLatestOrder: () => true, transcriptTailState: () => undefined }))
+vi.mock('@/store/session', () => ({
+  $connection: atom({ mode: 'local' }),
+  $sessionOwnerHintsVersion: atom(0),
+  getSessionOwnerHint: () => undefined,
+  getSessionOwnerHints: () => []
+}))
+vi.mock('@/store/transcript-tail', () => ({
+  $transcriptTailBySessionId: atom({}),
+  pageHonorsLatestOrder: () => true,
+  transcriptTailState: () => undefined
+}))
 
 const { sessionCreatedThisRun } = vi.hoisted(() => ({ sessionCreatedThisRun: vi.fn(() => false) }))
 
