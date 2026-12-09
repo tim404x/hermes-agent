@@ -1900,3 +1900,444 @@ def test_begin_iteration_redirect_acks_only_delivered_steer_not_buffered_non_tai
     assert agent._pending_steer is None
     done = json.loads(kt._handle_complete({"summary": "both steers delivered and handled"}))
     assert done["ok"] is True
+
+
+def _make_turn_loop_agent(tmp_path):
+    """Build a minimal offline AIAgent wired for real run_conversation() turn-loop tests."""
+    from unittest.mock import MagicMock, patch
+    from run_agent import AIAgent
+
+    with (
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
+        patch("agent.process_bootstrap.OpenAI"),
+        patch("run_agent._hermes_home", tmp_path),
+        patch("agent.model_metadata.fetch_model_metadata", return_value={}),
+    ):
+        agent = AIAgent(
+            api_key="test-key-1234567890",
+            base_url="https://openrouter.ai/api/v1",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+    agent.client = MagicMock()
+    agent._cached_system_prompt = "You are helpful."
+    agent._use_prompt_caching = False
+    agent.tool_delay = 0
+    agent.compression_enabled = False
+    agent.save_trajectories = False
+    agent._steer_cancels_model_call = False
+    agent._api_max_retries = 1
+    agent._flush_messages_to_session_db = MagicMock(return_value=True)
+    agent._persist_session = MagicMock()
+    agent._save_trajectory = MagicMock()
+    agent._cleanup_task_resources = MagicMock()
+    agent.valid_tool_names = {"check_step", "kanban_complete"}
+    return agent
+
+
+def test_turn_end_handed_back_steer_consumed_as_next_turn_prompt_acks_once_on_delivery(
+    board_env, tmp_path, monkeypatch
+):
+    """HANDOFF §3.7 path: an operator comment buffered until turn end is handed back in
+    ``pending_steer``, then consumed by ``session_kanban._run_card_turn`` as the next
+    turn's initial prompt. Its receipt must NOT be recorded before the model actually
+    receives that prompt, must be recorded exactly ONCE upon actual delivery, and must
+    unblock ``kanban_complete`` on that follow-up turn."""
+    from unittest.mock import patch
+    from gateway import session_kanban
+    from tests.agent.test_run_agent import _mock_response, _mock_tool_call
+
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="handback ack", body="v1", assignee="default")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+        claim_lock = claimed.claim_lock
+
+    _pin_worker_env(monkeypatch, tid, run_id, "default")
+    agent = _make_turn_loop_agent(tmp_path)
+    # Seed watermark at claim boundary.
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is False
+
+    ack_calls: list[tuple[str, int, object, object]] = []
+    real_ack = kb.acknowledge_run_comments
+
+    def _spy_ack(conn, task_id, *, run_id, up_to_comment_id=None, witnessed_comment_ids=None):
+        ack_calls.append((task_id, run_id, up_to_comment_id, tuple(sorted(witnessed_comment_ids or ()))))
+        return real_ack(
+            conn,
+            task_id,
+            run_id=run_id,
+            up_to_comment_id=up_to_comment_id,
+            witnessed_comment_ids=witnessed_comment_ids,
+        )
+
+    monkeypatch.setattr(kb, "acknowledge_run_comments", _spy_ack)
+    monkeypatch.setattr(session_kanban, "_bound_claim_is_live", lambda _ctx: True)
+    monkeypatch.setattr("agent.turn_stop_gates._kanban_stop_nudge", lambda *_a, **_kw: None)
+
+    seen_wire_prompts: list[list[dict]] = []
+    cid_holder: dict[str, int] = {}
+    call_idx = 0
+
+    real_inject = kt.inject_new_comments_from_env
+
+    def _fake_api_create(api_kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        seen_wire_prompts.append(list(api_kwargs.get("messages") or []))
+        if call_idx == 1:
+            # Turn 1 (text-only): operator comment lands mid-API-call and stays buffered until turn end.
+            with kbc.connect_closing(db_path) as conn:
+                cid_holder["cid"] = kb.add_comment(conn, tid, author="neo", body="verify checksum before finishing")
+            kt._comment_poll_last_attempt = 0.0
+            assert real_inject(agent) is True
+            return _mock_response(content="first turn done", finish_reason="stop")
+        if call_idx == 2:
+            # Turn 2 iteration 1: BEFORE model response returns, receipt must STILL be unrecorded.
+            with kbc.connect_closing(db_path) as conn:
+                acked = kbrr.run_acked_comment_id(conn, tid, run_id)
+                assert acked is not None and acked < cid_holder["cid"]
+            assert ack_calls == []
+            # Model sees the handed-back steer as this turn's user prompt and calls a non-terminal tool first.
+            assert any(
+                m.get("role") == "user" and "verify checksum before finishing" in str(m.get("content", ""))
+                for m in seen_wire_prompts[-1]
+            )
+            return _mock_response(
+                content=None,
+                tool_calls=[_mock_tool_call("check_step", "{}", "tc_check")],
+                finish_reason="tool_calls",
+            )
+        if call_idx == 3:
+            # Turn 2 iteration 2: model now calls kanban_complete.
+            return _mock_response(
+                content=None,
+                tool_calls=[_mock_tool_call("kanban_complete", json.dumps({"summary": "checksum verified"}), "tc_done")],
+                finish_reason="tool_calls",
+            )
+        return _mock_response(content="all done", finish_reason="stop")
+
+    agent._interruptible_api_call = _fake_api_create
+
+    def _fake_tool_dispatch(name, args, _task_id=None, **_kw):
+        if name == "check_step":
+            # After Turn 2 API call #1 delivered the prompt, acked_comment_id is already live!
+            with kbc.connect_closing(db_path) as conn:
+                assert kbrr.run_acked_comment_id(conn, tid, run_id) == cid_holder["cid"]
+            return "checksum ok"
+        if name == "kanban_complete":
+            return kt._handle_complete(args)
+        return "checksum ok"
+
+    context = {"db": str(db_path), "task_id": tid, "run_id": run_id, "claim_lock": claim_lock}
+    with patch("tools.calls.handle_function_call", side_effect=_fake_tool_dispatch):
+        # Prevent extra comment polls during tool heartbeat from interfering with our controlled poll.
+        monkeypatch.setattr(kt, "inject_new_comments_from_env", lambda _a: False)
+        result = session_kanban._run_card_turn(agent, context, "work kanban task", [])
+
+    assert "pending_steer" not in result
+    assert result["final_response"] == "all done"
+    # Receipt recorded EXACTLY ONCE for cid across Turn 2's 2 iterations.
+    assert len(ack_calls) == 1
+    assert ack_calls[0] == (tid, run_id, None, (cid_holder["cid"],))
+    with kbc.connect_closing(db_path) as conn:
+        row = conn.execute("SELECT acked_comment_id FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+        assert row is not None and row["acked_comment_id"] == cid_holder["cid"]
+        assert kb.get_task(conn, tid).status == "done"
+        receipts = kbrr.list_result_receipts(conn, tid)
+        assert len(receipts) == 1
+        assert receipts[0].input_rev == kbrr.compute_input_rev(conn, tid)
+
+
+def test_turn_end_handed_back_steer_not_acked_when_claim_closed_or_next_turn_fails(
+    board_env, tmp_path, monkeypatch
+):
+    """Non-delivery proof for HANDOFF §3.7:
+    1) If the bound claim is no longer live when Turn 1 hands back ``pending_steer``,
+       Turn 2 never runs and the comment remains unacknowledged (``brief_changed``).
+    2) If Turn 2 starts but fails before any model response arrives (retries exhausted),
+       the comment remains unacknowledged (``brief_changed``)."""
+    from gateway import session_kanban
+    from tests.agent.test_run_agent import _mock_response
+
+    _, db_path = board_env
+
+    # Sub-case 1: bound claim closed before Turn 2 starts.
+    with kbc.connect_closing(db_path) as conn:
+        tid1 = kb.create_task(conn, title="closed claim handback", body="v1", assignee="default")
+        c1 = kb.claim_task(conn, tid1)
+        assert c1 is not None and c1.current_run_id is not None
+        rid1, lock1 = c1.current_run_id, c1.claim_lock
+
+    _pin_worker_env(monkeypatch, tid1, rid1, "default")
+    agent1 = _make_turn_loop_agent(tmp_path)
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent1) is False
+    monkeypatch.setattr(session_kanban, "_bound_claim_is_live", lambda _ctx: False)
+    monkeypatch.setattr("agent.turn_stop_gates._kanban_stop_nudge", lambda *_a, **_kw: None)
+
+    def _turn1_closed(_api_kwargs):
+        with kbc.connect_closing(db_path) as conn:
+            kb.add_comment(conn, tid1, author="neo", body="do not ack under closed claim")
+        kt._comment_poll_last_attempt = 0.0
+        assert kt.inject_new_comments_from_env(agent1) is True
+        return _mock_response(content="turn 1 finished", finish_reason="stop")
+
+    agent1._interruptible_api_call = _turn1_closed
+    ctx1 = {"db": str(db_path), "task_id": tid1, "run_id": rid1, "claim_lock": lock1}
+    res1 = session_kanban._run_card_turn(agent1, ctx1, "work task 1", [])
+    assert "do not ack under closed claim" in str(res1.get("pending_steer") or "")
+    err1 = json.loads(kt._handle_complete({"summary": "premature 1"}))
+    assert "error" in err1 and "brief_changed" in err1["error"]
+
+    # Sub-case 2: Turn 2 starts under live claim, but fails before any model response.
+    with kbc.connect_closing(db_path) as conn:
+        tid2 = kb.create_task(conn, title="failed turn2 handback", body="v1", assignee="default")
+        c2 = kb.claim_task(conn, tid2)
+        assert c2 is not None and c2.current_run_id is not None
+        rid2, lock2 = c2.current_run_id, c2.claim_lock
+
+    _pin_worker_env(monkeypatch, tid2, rid2, "default")
+    agent2 = _make_turn_loop_agent(tmp_path)
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent2) is False
+    monkeypatch.setattr(session_kanban, "_bound_claim_is_live", lambda _ctx: True)
+
+    calls2 = 0
+
+    def _turn2_fails(_api_kwargs):
+        nonlocal calls2
+        calls2 += 1
+        if calls2 == 1:
+            with kbc.connect_closing(db_path) as conn:
+                kb.add_comment(conn, tid2, author="neo", body="do not ack when turn 2 errors")
+            kt._comment_poll_last_attempt = 0.0
+            assert kt.inject_new_comments_from_env(agent2) is True
+            return _mock_response(content="turn 1 finished", finish_reason="stop")
+        raise RuntimeError("simulated provider outage on turn 2")
+
+    agent2._interruptible_api_call = _turn2_fails
+    ctx2 = {"db": str(db_path), "task_id": tid2, "run_id": rid2, "claim_lock": lock2}
+    res2 = session_kanban._run_card_turn(agent2, ctx2, "work task 2", [])
+    assert calls2 == 2
+    assert res2.get("failed") is True
+    err2 = json.loads(kt._handle_complete({"summary": "premature 2"}))
+    assert "error" in err2 and "brief_changed" in err2["error"]
+
+
+def test_turn_end_handed_back_steer_ack_isolates_newer_comment_queued_during_turn2(
+    board_env, tmp_path, monkeypatch
+):
+    """When Turn 2 delivers handed-back comment #1 as its initial prompt and comment #2
+    arrives concurrently during Turn 2's API call, initial-prompt confirmation must ack
+    ONLY comment #1 and leave comment #2 blocking ``kanban_complete``."""
+    from unittest.mock import patch
+    from gateway import session_kanban
+    from tests.agent.test_run_agent import _mock_response, _mock_tool_call
+
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="turn2 isolation", body="v1", assignee="default")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+        claim_lock = claimed.claim_lock
+
+    _pin_worker_env(monkeypatch, tid, run_id, "default")
+    agent = _make_turn_loop_agent(tmp_path)
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is False
+    monkeypatch.setattr(session_kanban, "_bound_claim_is_live", lambda _ctx: True)
+    monkeypatch.setattr("agent.turn_stop_gates._kanban_stop_nudge", lambda *_a, **_kw: None)
+
+    cids: dict[str, int] = {}
+    calls = 0
+
+    def _api(_api_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            with kbc.connect_closing(db_path) as conn:
+                cids["c1"] = kb.add_comment(conn, tid, author="neo", body="first handback instruction")
+            kt._comment_poll_last_attempt = 0.0
+            assert kt.inject_new_comments_from_env(agent) is True
+            return _mock_response(content="turn 1 done", finish_reason="stop")
+        if calls == 2:
+            # Comment #2 arrives mid-API-call while model is only seeing comment #1.
+            with kbc.connect_closing(db_path) as conn:
+                cids["c2"] = kb.add_comment(conn, tid, author="neo", body="second newer hold instruction")
+            kt._comment_poll_last_attempt = 0.0
+            assert kt.inject_new_comments_from_env(agent) is True
+            # Model tries to complete immediately without having seen comment #2.
+            return _mock_response(
+                content=None,
+                tool_calls=[_mock_tool_call("kanban_complete", json.dumps({"summary": "too early"}), "tc_premature")],
+                finish_reason="tool_calls",
+            )
+        if calls == 3:
+            # After post-tool steer drain delivers comment #2, model completes for real.
+            return _mock_response(
+                content=None,
+                tool_calls=[_mock_tool_call("kanban_complete", json.dumps({"summary": "both handled"}), "tc_final")],
+                finish_reason="tool_calls",
+            )
+        return _mock_response(content="finished after c2", finish_reason="stop")
+
+    agent._interruptible_api_call = _api
+    complete_outputs: list[dict] = []
+
+    def _dispatch(name, args, _task_id=None, **_kw):
+        if name == "kanban_complete":
+            raw = kt._handle_complete(args)
+            complete_outputs.append(json.loads(raw))
+            return raw
+        return "ok"
+
+    context = {"db": str(db_path), "task_id": tid, "run_id": run_id, "claim_lock": claim_lock}
+    with patch("tools.calls.handle_function_call", side_effect=_dispatch):
+        result = session_kanban._run_card_turn(agent, context, "work task", [])
+
+    # First kanban_complete MUST have been rejected (c1 acked, c2 still unread); second MUST succeed.
+    assert len(complete_outputs) == 2
+    assert "error" in complete_outputs[0] and "brief_changed" in complete_outputs[0]["error"]
+    assert complete_outputs[1]["ok"] is True
+    assert result["final_response"] == "finished after c2"
+    with kbc.connect_closing(db_path) as conn:
+        row = conn.execute("SELECT acked_comment_id FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+        assert row is not None and row["acked_comment_id"] == cids["c2"]
+        assert kb.get_task(conn, tid).status == "done"
+
+
+def test_turn_end_handed_back_steer_ascii_stripped_outbound_does_not_false_ack(
+    board_env, tmp_path, monkeypatch
+):
+    """If ASCII sanitization strips non-ASCII instructions from the outbound wire request
+    (leaving raw ``s.user_message`` intact), the model never saw the full operator comment
+    and receipt confirmation MUST NOT fire."""
+    from gateway import session_kanban
+    from tests.agent.test_run_agent import _mock_response
+
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="ascii strip no false ack", body="v1", assignee="default")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id, claim_lock = claimed.current_run_id, claimed.claim_lock
+
+    _pin_worker_env(monkeypatch, tid, run_id, "default")
+    agent = _make_turn_loop_agent(tmp_path)
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is False
+    monkeypatch.setattr(session_kanban, "_bound_claim_is_live", lambda _ctx: True)
+    monkeypatch.setattr("agent.turn_stop_gates._kanban_stop_nudge", lambda *_a, **_kw: None)
+
+    calls = 0
+
+    def _api(api_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            with kbc.connect_closing(db_path) as conn:
+                kb.add_comment(conn, tid, author="neo", body="停止发布")
+            kt._comment_poll_last_attempt = 0.0
+            assert kt.inject_new_comments_from_env(agent) is True
+            return _mock_response(content="turn 1 done", finish_reason="stop")
+        # Simulate ASCII payload sanitization stripping the non-ASCII instruction from outbound api_kwargs.
+        for msg in api_kwargs.get("messages") or []:
+            if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                msg["content"] = msg["content"].encode("ascii", "ignore").decode("ascii")
+        return _mock_response(content="turn 2 responded to stripped payload", finish_reason="stop")
+
+    agent._interruptible_api_call = _api
+    ctx = {"db": str(db_path), "task_id": tid, "run_id": run_id, "claim_lock": claim_lock}
+    res = session_kanban._run_card_turn(agent, ctx, "work task", [])
+    assert calls == 2
+    assert res["final_response"] == "turn 2 responded to stripped payload"
+    # Because the outbound wire message lost "停止发布", completion MUST still fail with brief_changed.
+    err = json.loads(kt._handle_complete({"summary": "premature after stripped ascii"}))
+    assert "error" in err and "brief_changed" in err["error"]
+
+
+def test_turn_end_handed_back_steer_recovery_nudge_acks_carried_history_once(
+    board_env, tmp_path, monkeypatch
+):
+    """When Turn 2 fails retryably on the handed-back prompt and a recovery nudge turn
+    replays the failed turn's messages as conversation_history, the successful recovery
+    response delivers the carried operator note and records its receipt exactly once."""
+    from unittest.mock import patch
+    from gateway import session_kanban
+    from tests.agent.test_run_agent import _mock_response, _mock_tool_call
+
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="recovery nudge handback ack", body="v1", assignee="default")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id, claim_lock = claimed.current_run_id, claimed.claim_lock
+
+    _pin_worker_env(monkeypatch, tid, run_id, "default")
+    agent = _make_turn_loop_agent(tmp_path)
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is False
+    monkeypatch.setattr(session_kanban, "_bound_claim_is_live", lambda _ctx: True)
+    monkeypatch.setattr("agent.turn_stop_gates._kanban_stop_nudge", lambda *_a, **_kw: None)
+
+    ack_calls: list[tuple[str, int, object]] = []
+    real_ack = kb.acknowledge_run_comments
+
+    def _spy_ack(conn, task_id, *, run_id, up_to_comment_id=None, witnessed_comment_ids=None):
+        ack_calls.append((task_id, run_id, tuple(sorted(witnessed_comment_ids or ()))))
+        return real_ack(
+            conn, task_id, run_id=run_id,
+            up_to_comment_id=up_to_comment_id,
+            witnessed_comment_ids=witnessed_comment_ids,
+        )
+
+    monkeypatch.setattr(kb, "acknowledge_run_comments", _spy_ack)
+    cid_holder: dict[str, int] = {}
+    calls = 0
+
+    def _api(_api_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            with kbc.connect_closing(db_path) as conn:
+                cid_holder["cid"] = kb.add_comment(conn, tid, author="neo", body="check hash on retry")
+            kt._comment_poll_last_attempt = 0.0
+            assert kt.inject_new_comments_from_env(agent) is True
+            return _mock_response(content="turn 1 done", finish_reason="stop")
+        if calls == 2:
+            # Turn 2 fails retryably before model responds.
+            raise RuntimeError("transient provider disconnect")
+        if calls == 3:
+            # Recovery turn carries Turn 2's messages in history + new recovery nudge.
+            return _mock_response(
+                content=None,
+                tool_calls=[_mock_tool_call("kanban_complete", json.dumps({"summary": "recovered and verified"}), "tc_rec")],
+                finish_reason="tool_calls",
+            )
+        return _mock_response(content="recovered done", finish_reason="stop")
+
+    agent._interruptible_api_call = _api
+    ctx = {"db": str(db_path), "task_id": tid, "run_id": run_id, "claim_lock": claim_lock}
+    failed_res = session_kanban._run_card_turn(agent, ctx, "work task", [])
+    assert failed_res.get("failed") is True
+    assert ack_calls == []
+
+    # Recovery nudge carries failed_res['messages'] as history (same pattern as session_kanban recovery).
+    with patch("tools.calls.handle_function_call", side_effect=lambda name, args, *_a, **_kw: kt._handle_complete(args)):
+        rec_res = agent.run_conversation(
+            "Continue your work after the transient disconnect.",
+            conversation_history=failed_res.get("messages") or [],
+        )
+    assert rec_res["final_response"] == "recovered done"
+    assert ack_calls == [(tid, run_id, (cid_holder["cid"],))]
+    with kbc.connect_closing(db_path) as conn:
+        row = conn.execute("SELECT acked_comment_id FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+        assert row is not None and row["acked_comment_id"] == cid_holder["cid"]
+        assert kb.get_task(conn, tid).status == "done"
