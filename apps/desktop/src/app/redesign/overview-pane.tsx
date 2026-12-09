@@ -258,7 +258,11 @@ function focusReviewTarget() {
   focusable?.focus()
 }
 
-function useRoutineToggle(connectionId: null | string | undefined, profile: null | string | undefined) {
+function useRoutineToggle(
+  connectionId: null | string | undefined,
+  profile: null | string | undefined,
+  ambiguous = false
+) {
   const { t } = useI18n()
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set())
 
@@ -280,6 +284,10 @@ function useRoutineToggle(connectionId: null | string | undefined, profile: null
     })
 
   const toggle = async (job: CronJob) => {
+    if (ambiguous) {
+      return
+    }
+
     const targetProfile = job.profile ?? profile ?? 'default'
     const key = `${targetProfile}\u0000${job.id}`
     const paused = routinePaused(job)
@@ -331,9 +339,19 @@ const NO_SESSIONS: SessionInfo[] = []
  *  belongs to the one in front, as the conversation header reads it. The profile list describes the
  *  machine in front only: another machine's agent reads neutrally until its own roster arrives,
  *  never as a same-named local profile. */
-function useOverviewAgent(connectionId: string | undefined, sessionId: null | string, profile: null | string) {
+function useOverviewAgent(
+  connectionId: string | undefined,
+  sessionId: null | string,
+  profile: null | string,
+  ambiguous = false
+) {
   const agentLabel = useAgentLabel()
   const { agents, owner } = useSimplifiedAgents(NO_SESSIONS)
+
+  if (ambiguous) {
+    return { name: '', orbConnectionId: undefined }
+  }
+
   const name = profile || 'default'
   const machine = machineOrderKey(connectionId ?? (sessionId ? undefined : owner))
   const agent = agents.find(item => item.profile === name && machineOrderKey(item.connectionId) === machine)
@@ -462,13 +480,14 @@ function OverviewPaneContent() {
   const runtimeId = useStore($activeSessionId)
   const ambientProfile = useStore($activeGatewayProfile)
   const owner = useChatOwner(focusedId)
+  const ownerAmbiguous = Boolean(owner.ambiguous)
   const { authFailed: routinesAuthFailed, failed: routinesFailed, jobs: routines } = useAgentRoutinesState(owner)
   const items = useChatItems(focusedId, owner)
   const needs = useNeedsItems(runtimeId, focusedId)
   const status = useAgentStatus(owner.connectionId, runtimeId, focusedId, needs.length > 0)
-  const { pending, toggle } = useRoutineToggle(owner.connectionId, owner.profile)
-  const profile = owner.profile ?? ambientProfile
-  const { name, orbConnectionId } = useOverviewAgent(owner.connectionId, focusedId, profile)
+  const { pending, toggle } = useRoutineToggle(owner.connectionId, ownerAmbiguous ? null : owner.profile, ownerAmbiguous)
+  const profile = ownerAmbiguous ? null : (owner.profile ?? ambientProfile)
+  const { name, orbConnectionId } = useOverviewAgent(owner.connectionId, focusedId, profile, ownerAmbiguous)
   const [itemFilter, setItemFilter] = useState<'all' | 'artifacts' | 'files' | 'links'>('all')
 
   const openRoutine = (job: (typeof routines)[number]) => {
@@ -477,12 +496,17 @@ function OverviewPaneContent() {
   }
 
   /** The Routines page creates on this window's machine. A bot whose owner is another machine
-   *  therefore offers no New routine here: its sheet would write to the wrong backend. */
-  const canCreateRoutine = normalizeRoutineConnectionId(owner.connectionId) === activeGatewayConnectionId()
+   *  or ambiguous therefore offers no New routine here: its sheet would write to the wrong backend/agent. */
+  const canCreateRoutine =
+    !ownerAmbiguous && normalizeRoutineConnectionId(owner.connectionId) === activeGatewayConnectionId()
 
   /** New routine starts the Routines page's own create sheet for this chat's agent, then lands on
    *  Routines: the sheet is the one place a routine is made, exactly as an agent's page opens it. */
   const createRoutine = () => {
+    if (ownerAmbiguous) {
+      return
+    }
+
     openRoutineSheet({ mode: 'create', profile: profile ?? null })
     void navigate(CRON_ROUTE)
   }
@@ -575,7 +599,9 @@ function OverviewPaneContent() {
           </section>
         )}
 
-        <OverviewAgentScreen connectionId={owner.connectionId ?? null} profile={profile || 'default'} />
+        {!ownerAmbiguous && (
+          <OverviewAgentScreen connectionId={owner.connectionId ?? null} profile={profile || 'default'} />
+        )}
 
         <OverviewRoutinesSection
           authFailed={routinesAuthFailed}
