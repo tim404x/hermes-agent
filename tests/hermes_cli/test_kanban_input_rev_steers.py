@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -1777,3 +1778,94 @@ def test_live_poll_skips_automated_telemetry_author_notes_while_delivering_expli
     kt._comment_poll_last_attempt = 0.0
     assert kt.inject_new_comments_from_env(agent) is True
     assert any("ABORT POD NOW" in s for s in agent.steers)
+
+
+def test_begin_iteration_redirect_acks_only_delivered_steer_not_buffered_non_tail_steer(
+    board_env, monkeypatch
+):
+    """When begin_iteration applies a redirect carrying comment #1 while comment #2 sits
+    buffered in _pending_steer: on a non-tool tail, ONLY comment #1 is delivered and acked
+    (comment #2 stays buffered and keeps kanban_complete blocked); once a tool tail exists,
+    delivering comment #2 unblocks kanban_complete."""
+    from agent.interrupt_control import InterruptControlMixin
+    from agent.turn_iteration_prep import begin_iteration, _deliver_pending_steer_at_tool_tail
+
+    class _IterAgent(InterruptControlMixin):
+        def __init__(self):
+            self._pending_steer = None
+            self._pending_redirect = None
+            self._interrupt_requested = False
+            self._interrupt_message = None
+            self._tool_interrupt_reason = None
+            self._hard_interrupt_requested = threading.Event()
+            self._pending_redirect_lock = threading.Lock()
+            self._pending_steer_lock = threading.Lock()
+            self._steer_cancel_lock = threading.Lock()
+            self._model_request_active = threading.Event()
+            self._model_request_active.set()
+            self._turn_steer_delivered = False
+            self._notice_work = None
+            self._turn_user_intervened = False
+            self._steer_cancels_model_call = True
+            self._steer_cancel_debounce_s = 1.5
+            self._active_request_abort = None
+            self._execution_thread_id = None
+            self._current_streamed_assistant_text = ""
+            self.max_iterations = 10
+            self._checkpoint_injected_this_iter = False
+
+        def _persist_session(self, messages, conversation_history):
+            pass
+
+    _, db_path = board_env
+    with kbc.connect_closing(db_path) as conn:
+        tid = kb.create_task(conn, title="redirect vs tail ack", body="v1", assignee="default")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None and claimed.current_run_id is not None
+        run_id = claimed.current_run_id
+        kb.add_comment(conn, tid, author="neo", body="first redirect steer")
+
+    _pin_worker_env(monkeypatch, tid, run_id, "default")
+    agent = _IterAgent()
+
+    # Poll comment #1 into _pending_steer and upgrade it to a pending redirect.
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is True
+    gen = agent._steer_cancel_gen
+    if agent._steer_cancel_timer is not None:
+        agent._steer_cancel_timer.cancel()
+    assert agent._fire_steer_cancel(gen) is True
+
+    # Comment #2 arrives and sits buffered in _pending_steer (NOT in the redirect).
+    with kbc.connect_closing(db_path) as conn:
+        kb.add_comment(conn, tid, author="neo", body="second buffered steer")
+    kt._comment_poll_last_attempt = 0.0
+    assert kt.inject_new_comments_from_env(agent) is True
+    if agent._steer_cancel_timer is not None:
+        agent._steer_cancel_timer.cancel()
+    assert agent._pending_redirect is not None and "first redirect steer" in agent._pending_redirect
+    assert agent._pending_steer is not None and "second buffered steer" in agent._pending_steer
+
+    # Non-tool tail: begin_iteration delivers & acks comment #1 (redirect), leaves comment #2 buffered & unacked.
+    messages = [{"role": "user", "content": "work task"}]
+    begin_iteration(
+        agent,
+        messages=messages,
+        conversation_history=[],
+        original_user_message="work task",
+        api_call_count=0,
+        interrupted=False,
+        _turn_exit_reason=None,
+    )
+    assert agent._pending_redirect is None
+    assert agent._pending_steer is not None and "second buffered steer" in agent._pending_steer
+    still_blocked = json.loads(kt._handle_complete({"summary": "premature before steer 2"}))
+    assert "error" in still_blocked and "brief_changed" in still_blocked["error"]
+
+    # Once a tool result is the live tail, delivering comment #2 acks it and unblocks complete.
+    messages.append({"role": "assistant", "content": None, "tool_calls": [{"id": "tc1"}]})
+    messages.append({"role": "tool", "tool_call_id": "tc1", "content": "ok"})
+    assert _deliver_pending_steer_at_tool_tail(agent, messages) is True
+    assert agent._pending_steer is None
+    done = json.loads(kt._handle_complete({"summary": "both steers delivered and handled"}))
+    assert done["ok"] is True
