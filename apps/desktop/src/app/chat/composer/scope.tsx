@@ -38,6 +38,14 @@ export interface ComposerScope {
    *  runtime id`). Per-session presentation such as a pending reply keys on
    *  it, so switching chats cannot leak one chat's quote into another. */
   sessionKey?: null | string
+  /** Display profile alias when `profile` carries a backend `targetProfile`
+   *  (e.g. a remote override whose roster entry is keyed by alias). Routing
+   *  consumers read `profile`; display naming reads `displayProfile || profile`. */
+  displayProfile?: null | string
+  /** Set when an enclosing split tile explicitly declined to pick an owner (e.g.
+   *  ambiguous same-connection rows with no matching hint) so child boundaries do
+   *  not re-resolve against unrelated foreground hints. */
+  ownerUnresolved?: boolean
   /** Focus-bus routing key (`'main'` | `'tile:<id>'`). */
   target: ComposerTarget
 }
