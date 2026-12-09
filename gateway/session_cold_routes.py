@@ -143,11 +143,17 @@ class SessionColdRoutesMixin:
             return None, True
         if self._pinned_db() is None:
             return None, True
+        if not hasattr(self, "sessions_dir"):
+            return None, True
         store = self._routing_persistence
         if store is None:
             return None, False
+        routing = getattr(store, "routing", None)
+        lookup_fn = getattr(routing, "routing_key_for_session", None)
+        if not callable(lookup_fn):
+            return None, True
         try:
-            key = store.routing.routing_key_for_session(
+            key = lookup_fn(
                 session_id, routing_scope=cold_routing_scope(self._routing_scope()),
             )
             return (str(key) if isinstance(key, str) and key else None), True
@@ -290,8 +296,14 @@ class SessionColdRoutesMixin:
             if fail_closed:
                 raise AuthorityRefusal("storage_unavailable")
             return None
+        bindings = getattr(owner_store, "bindings", None)
+        status_fn = getattr(bindings, "local_binding_status", None)
+        if not callable(status_fn):
+            if fail_closed:
+                raise AuthorityRefusal("storage_unavailable")
+            return None
         try:
-            status = owner_store.bindings.local_binding_status(owner_sid, route=session_key)
+            status = status_fn(owner_sid, route=session_key)
         except (*STORE_FAILURES, sqlite3.Error, OSError) as exc:
             if fail_closed:
                 raise AuthorityRefusal("storage_unavailable") from exc
