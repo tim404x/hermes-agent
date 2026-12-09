@@ -7,6 +7,7 @@ import { registry } from '@/contrib/registry'
 import { stubMenuDomApis } from '@/test/jsdom'
 
 import { PANE_TOGGLE_REVEAL_EVENT } from '../..'
+import { DEFAULT_HOT_HIDDEN_PANE_CAP } from '../../pane-lifecycle'
 import { usePaneGroup, usePaneLifecycle, usePaneVisible } from '../../pane-visibility'
 import { group, type LayoutNode, split } from '../model'
 import {
@@ -343,26 +344,33 @@ it('reloads only the explicit epoch target, even while it is hidden', () => {
 it('keeps live tabs outside the bounded cache while ordinary tabs still park', () => {
   registerPane('live')
 
-  for (const id of ['a', 'b', 'c', 'd']) {
+  // Create more ordinary tabs than DEFAULT_HOT_HIDDEN_PANE_CAP + 1 (active + hot-hidden cap)
+  // so the oldest ordinary tab ('a') is evicted past the bounded cache while 'live' stays hot.
+  const ordinary = Array.from({ length: DEFAULT_HOT_HIDDEN_PANE_CAP + 2 }, (_, index) =>
+    String.fromCharCode('a'.charCodeAt(0) + index)
+  )
+  const newest = ordinary[ordinary.length - 1]
+
+  for (const id of ordinary) {
     registerPane(id, false)
   }
 
-  const panes = ['live', 'a', 'b', 'c', 'd']
+  const panes = ['live', ...ordinary]
   setTree(group(panes, { id: 'zone' }))
   render(<LayoutTreeRoot />)
   const page = guest()!
 
-  for (const active of ['a', 'b', 'c', 'd']) {
+  for (const active of ordinary) {
     setTree(group(panes, { id: 'zone', active }))
   }
 
   expect(guest()).toBe(page)
   expect(page.dataset.lifecycle).toBe('hot-hidden')
   expect(guest('a')).toBeNull()
-  expect(guest('d')).not.toBeNull()
-  setTree(group(panes, { id: 'zone', active: 'd', minimized: true }))
+  expect(guest(newest)).not.toBeNull()
+  setTree(group(panes, { id: 'zone', active: newest, minimized: true }))
   expect(guest()).toBe(page)
-  expect(guest('d')).toBeNull()
+  expect(guest(newest)).toBeNull()
   expect(disconnected).not.toContain(page)
 })
 
