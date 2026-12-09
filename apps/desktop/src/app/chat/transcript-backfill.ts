@@ -667,7 +667,8 @@ export function graftRefreshedTailOntoBackfill(refreshedTail: ChatMessage[], pre
 export function olderPageReader(
   storedSessionId: string,
   scope: ProfileScope,
-  page: null | Pick<SessionMessagesResponse, 'messages' | 'pagination'> | undefined
+  page: null | Pick<SessionMessagesResponse, 'messages' | 'pagination'> | undefined,
+  options?: { skipOwnerPin?: boolean }
 ): () => Promise<ChatMessage[] | null> {
   let state = page ? tailStateFromPage(page) : undefined
 
@@ -677,9 +678,13 @@ export function olderPageReader(
     }
 
     const usedCursor = Boolean(state.nextCursor)
-    const older = state.nextCursor
-      ? await getOlderSessionMessages(storedSessionId, scope, state.nextOffset, undefined, state.nextCursor)
-      : await getOlderSessionMessages(storedSessionId, scope, state.nextOffset)
+    const older = options?.skipOwnerPin
+      ? await getOlderSessionMessages(storedSessionId, scope, state.nextOffset, undefined, state.nextCursor, {
+          skipOwnerPin: true
+        })
+      : state.nextCursor
+        ? await getOlderSessionMessages(storedSessionId, scope, state.nextOffset, undefined, state.nextCursor)
+        : await getOlderSessionMessages(storedSessionId, scope, state.nextOffset)
     state = tailStateFromPage(older, undefined, usedCursor ? state.nextOffset : undefined)
 
     if (older.messages.length === 0 && !state.possiblyTruncated) {
