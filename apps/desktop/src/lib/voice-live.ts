@@ -215,7 +215,7 @@ export interface VoiceLiveTransport {
   wrapUp(delegationId: null | string, fullAnswer: string, remainingItems: number): void
   instruct(content: string): void
   setMuted(muted: boolean): void
-  close(): void
+  close(options?: { immediate?: boolean }): void
   /** The request was replaced: drop whatever of its reply is still waiting to be said. */
   dropQueuedSpeech?(): void
   /** The recent transcript window, newest last (re-read after a bare stop phrase settles). */
@@ -1088,9 +1088,25 @@ export class VoiceLiveSession implements VoiceLiveTransport {
   /** Hang up: the user's media stops now (mic, both captures, the talk-over detector, the voice),
    *  `session.close` goes out on the data channel at once, and the call tears down on
    *  `session.closed` (or a timeout). On Nous credits the gateway close runs beside it, never
-   *  gating it. */
-  close(): void {
-    if (this.finalized || this.hangingUp) {
+   *  gating it. Pass `{ immediate: true }` on owner revocation to tear down immediately without
+   *  waiting for server close acknowledgement. */
+  close(options?: { immediate?: boolean }): void {
+    if (this.finalized) {
+      return
+    }
+
+    if (options?.immediate) {
+      this.commentary.dispose()
+      this.utterances.dispose()
+      this.stopMedia()
+      this.release()
+      this.send({ type: 'session.close' })
+      this.finish('close_requested', null)
+
+      return
+    }
+
+    if (this.hangingUp) {
       return
     }
 
