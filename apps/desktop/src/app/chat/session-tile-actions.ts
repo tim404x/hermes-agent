@@ -76,8 +76,8 @@ import {
   stopHoldNotStored,
   stopInterruptParams
 } from '../session/hooks/use-prompt-actions/stop-turn'
-import { useSubmitPrompt } from '../session/hooks/use-prompt-actions/submit'
 import { captureSubmissionDestination } from '../session/hooks/use-prompt-actions/submission-destination'
+import { useSubmitPrompt } from '../session/hooks/use-prompt-actions/submit'
 import {
   isDeepTruncateRefusal,
   markSessionRecentlyInterrupted,
