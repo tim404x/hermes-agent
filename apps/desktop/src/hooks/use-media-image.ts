@@ -32,20 +32,29 @@ export function useMediaImage(
 ) {
   const connection = useStore($connection)
   const scope = useComposerScope()
+  const ownerUnresolved = Boolean(scope.ownerUnresolved)
+  const ownerUnresolvedRef = useRef(ownerUnresolved)
+  ownerUnresolvedRef.current = ownerUnresolved
   const { $runtimeId, $storedId } = useSessionView()
   const storedId = useStore($storedId)
   const runtimeId = useStore($runtimeId)
   const sessionId = storedId || runtimeId || undefined
-  const connectionId = scope.connectionId || connection?.connectionId
+  const connectionId =
+    scope.connectionId === null ? null : scope.connectionId || connection?.connectionId
   const profile = scope.profile ?? connection?.profile
 
   const owner = useMemo(
-    () => (scope.connectionId || scope.profile ? { connectionId, profile } : undefined),
-    [scope.connectionId, scope.profile, connectionId, profile]
+    () =>
+      !ownerUnresolved && (scope.connectionId !== undefined || scope.profile)
+        ? { connectionId, profile }
+        : undefined,
+    [ownerUnresolved, scope.connectionId, scope.profile, connectionId, profile]
   )
 
-  const key = mediaImageKey(path, connection, owner, sessionId)
-  const ownerKey = mediaImageKey('', connection, owner, sessionId)
+  const key = ownerUnresolved
+    ? `__unresolved__\0${path}\0${sessionId ?? ''}`
+    : mediaImageKey(path, connection, owner, sessionId)
+  const ownerKey = ownerUnresolved ? '__unresolved__' : mediaImageKey('', connection, owner, sessionId)
 
   const initialState = () => {
     const dimensions = intrinsic ?? getMediaImageDimensions(key)
@@ -95,14 +104,14 @@ export function useMediaImage(
   const proxyRetriedRef = useRef(false)
 
   const retryThroughGatewayProxy = () => {
-    if (proxyRetriedRef.current || !path || !isInlineMediaSrc(path) || !/^https?:/i.test(path)) {
+    if (ownerUnresolved || proxyRetriedRef.current || !path || !isInlineMediaSrc(path) || !/^https?:/i.test(path)) {
       return
     }
 
     proxyRetriedRef.current = true
 
     void gatewayImageProxyDataUrl(path, owner).then(dataUrl => {
-      if (dataUrl) {
+      if (dataUrl && !ownerUnresolvedRef.current) {
         setState(current =>
           current.key === key && current.failed && !current.loaded
             ? { ...current, src: dataUrl, failed: false }
@@ -115,7 +124,7 @@ export function useMediaImage(
   useEffect(() => {
     let cancelled = false
 
-    if (path && !isInlineMediaSrc(path)) {
+    if (!ownerUnresolved && path && !isInlineMediaSrc(path)) {
       void resolveMediaDisplaySrc(path, owner, sessionId).then(
         src => {
           if (!cancelled) {
@@ -138,7 +147,7 @@ export function useMediaImage(
     return () => {
       cancelled = true
     }
-  }, [key, path, owner, sessionId])
+  }, [key, owner, ownerUnresolved, path, sessionId])
 
   const onLoad = (image: HTMLImageElement) => {
     rememberMediaImageDimensions(key, image.naturalWidth, image.naturalHeight)

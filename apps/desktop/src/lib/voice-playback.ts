@@ -213,7 +213,7 @@ export async function resolveSpeakStreamUrl(owner?: OwnerScope): Promise<null | 
     // instead of the profile the user is actually talking to (#90051-adjacent
     // desktop-remote voice report, Aug 2026).
     const profile = owner?.profile || getApiRequestProfile()
-    const connectionId = owner?.connectionId || getApiRequestConnection()
+    const connectionId = owner?.connectionId === null ? null : owner?.connectionId || getApiRequestConnection()
 
     // A host whose gateway ticket opens only `/api/ws` mints the stream its own ticket.
     if (desktop.getAudioWsUrl) {

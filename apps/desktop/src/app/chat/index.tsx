@@ -41,6 +41,7 @@ import {
   $sessionOwnerHintsVersion,
   $sessions,
   getSessionOwnerHint,
+  getSessionOwnerHints,
   resolveComposerSessionKey,
   sessionMatchesStoredId
 } from '@/store/session'
@@ -145,14 +146,56 @@ interface ChatRuntimeBoundaryProps {
 const NO_MESSAGES: ChatMessage[] = []
 
 /** Plain helper taking `hintsVersion` explicitly so React Compiler includes it in
- *  the memoization guard when persisted session owner hints change after mount. */
+ *  the memoization guard when persisted session owner hints change after mount.
+ *  Refuses to let foreground `activeProfile` win when multiple distinct hints
+ *  compete on the same connection with no bound runtime owner. */
 function readScopedOwnerHint(
   storedId: string,
   connectionId: string,
   activeProfile: string,
   _hintsVersion: number
 ) {
+  const sameConnHints = getSessionOwnerHints(storedId).filter(hint => hint.connectionId.trim() === connectionId)
+
+  if (sameConnHints.length > 1) {
+    return undefined
+  }
+
   return getSessionOwnerHint(storedId, { connectionId, profile: activeProfile })
+}
+
+/** Classify the transcript-tail read key for an unambiguous unscoped main chat
+ *  without ever adopting a foreign gateway's tail entry via bare-ID wildcard,
+ *  returning primitive tags so `useMemo` keeps referential stability across
+ *  unrelated `$transcriptTailBySessionId` updates. */
+function classifySafeTailReadScope(
+  storedId: null | string,
+  tailProfile: { connectionId?: string; profile: string } | undefined,
+  connectionId: string,
+  activeProfile: string | undefined,
+  ownerUnresolved: boolean
+): 'active' | 'bare' | 'explicit' | 'none' {
+  if (ownerUnresolved) {
+    return 'none'
+  }
+
+  if (tailProfile) {
+    return 'explicit'
+  }
+
+  if (!storedId) {
+    return 'none'
+  }
+
+  if (connectionId || activeProfile) {
+    const activeScope = { connectionId: connectionId || undefined, profile: activeProfile || undefined }
+
+    if (transcriptTailState(storedId, activeScope)) {
+      return 'active'
+    }
+  }
+
+  return 'bare'
 }
 
 /**
@@ -340,6 +383,11 @@ export function ChatRuntimeBoundary({
     connection ? connectionId : undefined
   )
 
+  const ownerUnresolved = Boolean(parentScope.ownerUnresolved || composerScope.ownerUnresolved)
+  // Subscribed (not read imperatively) so the "Show earlier" affordance
+  // appears/retires as tail hydrations and backfill pages record their state.
+  const transcriptTailStates = useStore($transcriptTailBySessionId)
+
   // Share the resolved routing owner across composer, history window, and
   // transcript retention so a same-connection row/hint never routes composer
   // and history to different profiles. Pair `tailProfile` with the explicit
@@ -362,21 +410,49 @@ export function ChatRuntimeBoundary({
     [resolvedTailProfile, tailConnection]
   )
   // Scope transcript-tail reads strictly to the resolved owner. When
-  // `parentScope.ownerUnresolved` is true, refuse tail lookups/backfill rather
-  // than falling through to an unscoped single-entry lookup across gateways.
-  // When `parentScope.ownerUnresolved` is false and no explicit `tailProfile`
-  // is published (e.g. bare-keyed single-profile sessions), keep `undefined`
-  // so bare tail keys continue to match.
-  const tailReadScope = parentScope.ownerUnresolved ? undefined : tailProfile
+  // `ownerUnresolved` is true (from either a split tile or an ambiguous main
+  // chat), refuse tail lookups/backfill completely. When `ownerUnresolved` is
+  // false and no explicit `tailProfile` is published, check the active
+  // connection/profile or exact bare key only — never wildcard across gateways.
+  // Memoized on primitive tags so unrelated tail-store updates never churn
+  // downstream retention or callback identities.
+  const tailReadScopeKind = transcriptTailStates
+    ? classifySafeTailReadScope(storedId, tailProfile, connectionId, activeProfile, ownerUnresolved)
+    : 'none'
+  const tailReadScope = useMemo<{ connectionId?: string; profile?: string } | null | undefined>(() => {
+    if (tailReadScopeKind === 'explicit') {
+      return tailProfile
+    }
+
+    if (tailReadScopeKind === 'active') {
+      return { connectionId: connectionId || undefined, profile: activeProfile || undefined }
+    }
+
+    if (tailReadScopeKind === 'bare') {
+      return null
+    }
+
+    return undefined
+  }, [activeProfile, connectionId, tailProfile, tailReadScopeKind])
+  const connectionlessPrimary = Boolean(connection && !connectionId)
+  const historyScope = useMemo(
+    () =>
+      tailProfile ??
+      (connectionlessPrimary
+        ? { connectionId: null, profile: activeProfile }
+        : { connectionId: connectionId || undefined, profile: activeProfile }),
+    [activeProfile, connectionId, connectionlessPrimary, tailProfile]
+  )
+  const historySkipOwnerPin = Boolean(tailProfile || connectionlessPrimary)
   const tailOwnerIdentity = JSON.stringify([
     tailConnection ?? '',
     resolvedTailProfile ?? '',
     connectionId,
     activeProfile ?? '',
-    Boolean(parentScope.ownerUnresolved)
+    ownerUnresolved
   ])
-  const ownerUnresolvedRef = useRef(Boolean(parentScope.ownerUnresolved))
-  ownerUnresolvedRef.current = Boolean(parentScope.ownerUnresolved)
+  const ownerUnresolvedRef = useRef(ownerUnresolved)
+  ownerUnresolvedRef.current = ownerUnresolved
   const suppressMessagesRef = useRef(suppressMessages)
   suppressMessagesRef.current = suppressMessages
   const tailOwnerIdentityRef = useRef(tailOwnerIdentity)
@@ -389,14 +465,15 @@ export function ChatRuntimeBoundary({
       tailProfile,
       connectionId,
       activeProfile,
+      connectionlessPrimary,
       suppressMessages,
-      Boolean(parentScope.ownerUnresolved)
+      ownerUnresolved
     ]),
-    storedId: parentScope.ownerUnresolved ? null : storedId,
-    scope: tailProfile ?? { connectionId: connectionId || undefined, profile: activeProfile },
-    skipOwnerPin: Boolean(tailProfile),
+    storedId: ownerUnresolved ? null : storedId,
+    scope: historyScope,
+    skipOwnerPin: historySkipOwnerPin,
     isCurrent: () =>
-      !parentScope.ownerUnresolved &&
+      !ownerUnresolved &&
       !suppressMessages &&
       view.$storedId.get() === storedId &&
       view.$runtimeId.get() === runtimeId
@@ -448,13 +525,8 @@ export function ChatRuntimeBoundary({
 
   const currentMessages = history.page?.messages ?? windowedMessages
   const paintedMessages = usePaintedMessages(currentMessages, messages, runtimeId)
-  // Subscribed (not read imperatively) so the "Show earlier" affordance
-  // appears/retires as tail hydrations and backfill pages record their state.
-  const transcriptTailStates = useStore($transcriptTailBySessionId)
   const tailState =
-    !parentScope.ownerUnresolved && storedId && transcriptTailStates
-      ? transcriptTailState(storedId, tailReadScope)
-      : undefined
+    !ownerUnresolved && storedId && transcriptTailStates ? transcriptTailState(storedId, tailReadScope) : undefined
   const restBackfillAvailable = Boolean(tailState?.possiblyTruncated)
   // Release the store's paged-through history (persisted rows older than the
   // window) instead of retaining it for the window's lifetime (#77311). A
@@ -462,7 +534,7 @@ export function ChatRuntimeBoundary({
   // transcript or an unresolved owner, so all three opt out.
   useTranscriptRetention({
     anchorId: windowed ? (windowedMessages[0]?.id ?? null) : null,
-    enabled: !parentScope.ownerUnresolved && !suppressMessages && !history.page,
+    enabled: !ownerUnresolved && !suppressMessages && !history.page,
     profile: tailReadScope,
     runtimeId,
     storedSessionId: storedId
@@ -571,8 +643,8 @@ export function ChatRuntimeBoundary({
       revealRow,
       returnToLatest,
       historyScope: tailProfile ?? null,
-      ownerUnresolved: Boolean(parentScope.ownerUnresolved),
-      skipOwnerPin: Boolean(tailProfile),
+      ownerUnresolved,
+      skipOwnerPin: historySkipOwnerPin,
       // Live navigation reads the session store. Broadcasting the changing
       // live tail here invalidates the entire transcript's navigation context.
       currentMessages: historicalMessages ?? [],
@@ -581,11 +653,12 @@ export function ChatRuntimeBoundary({
     }),
     [
       expandWindow,
+      historySkipOwnerPin,
       olderAvailable,
       revealNewer,
       revealRow,
       returnToLatest,
-      parentScope.ownerUnresolved,
+      ownerUnresolved,
       tailProfile,
       historicalMessages,
       isHistorical,

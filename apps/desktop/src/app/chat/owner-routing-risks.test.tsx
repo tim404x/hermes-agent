@@ -13,11 +13,14 @@ import {
   setSessionOwnerResolver
 } from '@/api/client'
 import { speakText } from '@/api/system'
+import { useVoiceConversation } from '@/app/chat/composer/hooks/use-voice-conversation'
 import { useVoiceLiveConversation } from '@/app/chat/composer/hooks/use-voice-live-conversation'
+import { useVoiceRecorder } from '@/app/chat/composer/hooks/use-voice-recorder'
 import {
   type ComposerScope,
   ComposerScopeProvider,
-  MAIN_COMPOSER_SCOPE
+  MAIN_COMPOSER_SCOPE,
+  useComposerScope
 } from '@/app/chat/composer/scope'
 import {
   listTileSessionRow,
@@ -29,8 +32,10 @@ import { _resetTranscriptBackfillForTests } from '@/app/chat/transcript-backfill
 import {
   profileScopeForTranscriptSession,
   reconcileActiveTranscript,
+  reconcileTileTranscripts,
   resolveActiveTranscriptSession,
-  resolveActiveTranscriptSessionState
+  resolveActiveTranscriptSessionState,
+  resolveTileTranscriptOwner
 } from '@/app/contrib/hooks/use-background-sync'
 import { useTranscriptWindow } from '@/components/assistant-ui/thread/transcript-window'
 import { toolEntryDisclosureId } from '@/components/assistant-ui/tool/fallback-model/targets'
@@ -49,7 +54,8 @@ import {
   $sessions,
   $unlistedSessionOwnerRows,
   _resetSessionOwnerHintsForTests,
-  setConnection
+  setConnection,
+  setSessionOwnerHint
 } from '@/store/session'
 import {
   $sessionStates,
@@ -325,6 +331,357 @@ describe('Desktop ownership risks — defensive regressions (synthetic local own
 
       expect(api).not.toHaveBeenCalled()
       expect(result.current.status).toBe('idle')
+    })
+
+    it('aborts Voice Live before POSTing history when owner becomes unresolved across async beforeMicOpen', async () => {
+      const stopTrack = vi.fn()
+      const getUserMedia = vi.fn(async () => ({
+        getAudioTracks: () => [{ stop: stopTrack }],
+        getTracks: () => [{ stop: stopTrack }]
+      }))
+      installSyntheticWebRTC()
+      Object.defineProperty(window.navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getUserMedia }
+      })
+      const api = installSyntheticApi()
+      setApiRequestConnection('local')
+      setApiRequestProfile('alpha')
+
+      const beforeMicDeferred = Promise.withResolvers<void>()
+      let currentScope: ComposerScope = {
+        ...MAIN_COMPOSER_SCOPE,
+        connectionId: 'local',
+        ownerUnresolved: false,
+        profile: 'beta',
+        target: 'main'
+      }
+
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <ComposerScopeProvider value={currentScope}>{children}</ComposerScopeProvider>
+      )
+
+      const { rerender, result, unmount } = renderHook(
+        () =>
+          useVoiceLiveConversation({
+            beforeMicOpen: () => beforeMicDeferred.promise,
+            busy: false,
+            consumePendingResponse: vi.fn(),
+            enabled: true,
+            onSubmit: vi.fn(),
+            pendingResponse: () => null,
+            seedHistory: () => [
+              { content: [{ text: 'secret beta chat', type: 'input_text' }], role: 'user', type: 'message' }
+            ]
+          }),
+        { wrapper }
+      )
+
+      let startPromise!: Promise<void>
+      act(() => {
+        startPromise = result.current.start()
+      })
+
+      // Ownership turns uncertain while beforeMicOpen is still pending.
+      currentScope = { ...MAIN_COMPOSER_SCOPE, ownerUnresolved: true, target: 'main' }
+      rerender()
+
+      await act(async () => {
+        beforeMicDeferred.resolve()
+        await startPromise
+      })
+
+      expect(api).not.toHaveBeenCalled()
+      expect(getUserMedia).not.toHaveBeenCalled()
+      expect(result.current.status).toBe('idle')
+      unmount()
+    })
+
+    it('aborts Voice Live when chat owner switches away during beforeMicOpen or WebRTC offer setup', async () => {
+      const stopTrack = vi.fn()
+      const offerStarted = Promise.withResolvers<void>()
+      const offerDeferred = Promise.withResolvers<void>()
+      const PeerConnection = class {
+        addEventListener = () => undefined
+        addTrack = () => undefined
+        close = () => undefined
+        connectionState = 'new'
+        createDataChannel = () => ({
+          addEventListener: () => undefined,
+          close: () => undefined,
+          readyState: 'open' as const,
+          send: () => undefined
+        })
+        createOffer = async () => {
+          offerStarted.resolve()
+          await offerDeferred.promise
+
+          return {}
+        }
+        iceGatheringState = 'complete'
+        localDescription = { sdp: 'v=0\r\noffer' }
+        setLocalDescription = async () => undefined
+        setRemoteDescription = async () => undefined
+      }
+      // Minimal Audio mock intentionally omitting `pause()` to verify clean teardown.
+      const originalAudio = globalThis.Audio
+      Object.defineProperty(globalThis, 'Audio', {
+        configurable: true,
+        value: class {
+          autoplay = true
+          srcObject: unknown = null
+          play = async () => undefined
+        }
+      })
+      Object.defineProperty(globalThis, 'RTCPeerConnection', { configurable: true, value: PeerConnection })
+      Object.defineProperty(window.navigator, 'mediaDevices', {
+        configurable: true,
+        value: {
+          getUserMedia: async () => ({
+            getAudioTracks: () => [{ stop: stopTrack }],
+            getTracks: () => [{ stop: stopTrack }]
+          })
+        }
+      })
+
+      try {
+        const api = installSyntheticApi()
+        setApiRequestConnection('local')
+        setApiRequestProfile('alpha')
+
+        let currentScope: ComposerScope = {
+          ...MAIN_COMPOSER_SCOPE,
+          connectionId: 'local',
+          ownerUnresolved: false,
+          profile: 'beta',
+          target: 'main'
+        }
+
+        const wrapper = ({ children }: { children: ReactNode }) => (
+          <ComposerScopeProvider value={currentScope}>{children}</ComposerScopeProvider>
+        )
+
+        const { rerender, result, unmount } = renderHook(
+          () =>
+            useVoiceLiveConversation({
+              busy: false,
+              consumePendingResponse: vi.fn(),
+              enabled: true,
+              onSubmit: vi.fn(),
+              pendingResponse: () => null,
+              seedHistory: () => [
+                { content: [{ text: 'beta secret', type: 'input_text' }], role: 'user', type: 'message' }
+              ]
+            }),
+          { wrapper }
+        )
+
+        let startPromise!: Promise<void>
+        act(() => {
+          startPromise = result.current.start()
+        })
+
+        // Wait until getUserMedia has acquired the mic and WebRTC createOffer is in flight.
+        await offerStarted.promise
+
+        // Switch the chat owner to alpha mid-WebRTC setup before the session POST fires.
+        currentScope = {
+          ...MAIN_COMPOSER_SCOPE,
+          connectionId: 'local',
+          ownerUnresolved: false,
+          profile: 'alpha',
+          target: 'main'
+        }
+        rerender()
+
+        await act(async () => {
+          offerDeferred.resolve()
+          await startPromise
+        })
+
+        expect(api).not.toHaveBeenCalled()
+        expect(stopTrack).toHaveBeenCalled()
+        expect(result.current.status).toBe('idle')
+        unmount()
+      } finally {
+        Object.defineProperty(globalThis, 'Audio', { configurable: true, value: originalAudio })
+      }
+    })
+
+    it('stops a late-resolving getUserMedia track when Voice Live is closed mid-permission', async () => {
+      installSyntheticWebRTC()
+      const stopTrack = vi.fn()
+      const micDeferred = Promise.withResolvers<{ getAudioTracks: () => Array<{ stop: () => void }>; getTracks: () => Array<{ stop: () => void }> }>()
+      const micRequested = Promise.withResolvers<void>()
+      Object.defineProperty(window.navigator, 'mediaDevices', {
+        configurable: true,
+        value: {
+          getUserMedia: () => {
+            micRequested.resolve()
+
+            return micDeferred.promise
+          }
+        }
+      })
+      const api = installSyntheticApi()
+      setApiRequestConnection('local')
+      setApiRequestProfile('beta')
+
+      let currentScope: ComposerScope = {
+        ...MAIN_COMPOSER_SCOPE,
+        connectionId: 'local',
+        ownerUnresolved: false,
+        profile: 'beta',
+        target: 'main'
+      }
+
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <ComposerScopeProvider value={currentScope}>{children}</ComposerScopeProvider>
+      )
+
+      const { rerender, result, unmount } = renderHook(
+        () =>
+          useVoiceLiveConversation({
+            busy: false,
+            consumePendingResponse: vi.fn(),
+            enabled: true,
+            onSubmit: vi.fn(),
+            pendingResponse: () => null,
+            seedHistory: () => [{ content: [{ text: 'beta secret', type: 'input_text' }], role: 'user', type: 'message' }]
+          }),
+        { wrapper }
+      )
+
+      let startPromise!: Promise<void>
+      act(() => {
+        startPromise = result.current.start()
+      })
+
+      await micRequested.promise
+
+      // Ownership turns uncertain while getUserMedia is awaiting permission (closes session first).
+      currentScope = { ...MAIN_COMPOSER_SCOPE, ownerUnresolved: true, target: 'main' }
+      rerender()
+
+      await act(async () => {
+        micDeferred.resolve({
+          getAudioTracks: () => [{ stop: stopTrack }],
+          getTracks: () => [{ stop: stopTrack }]
+        })
+        await startPromise
+      })
+
+      expect(api).not.toHaveBeenCalled()
+      expect(stopTrack).toHaveBeenCalledTimes(1)
+      expect(result.current.status).toBe('idle')
+      unmount()
+    })
+
+    it('keeps explicitly owned Voice Live startup working even if foreground profile switches mid-beforeMicOpen', async () => {
+      installSyntheticWebRTC()
+      const api = installSyntheticApi()
+      setApiRequestConnection('local')
+      setApiRequestProfile('alpha')
+
+      const beforeMicDeferred = Promise.withResolvers<void>()
+      const explicitScope: ComposerScope = {
+        ...MAIN_COMPOSER_SCOPE,
+        connectionId: 'local',
+        ownerUnresolved: false,
+        profile: 'beta',
+        target: 'tile:beta'
+      }
+
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <ComposerScopeProvider value={explicitScope}>{children}</ComposerScopeProvider>
+      )
+
+      const { result, unmount } = renderHook(
+        () =>
+          useVoiceLiveConversation({
+            beforeMicOpen: () => beforeMicDeferred.promise,
+            busy: false,
+            consumePendingResponse: vi.fn(),
+            enabled: true,
+            onSubmit: vi.fn(),
+            pendingResponse: () => null,
+            seedHistory: () => [{ content: [{ text: 'beta hello', type: 'input_text' }], role: 'user', type: 'message' }]
+          }),
+        { wrapper }
+      )
+
+      let startPromise!: Promise<void>
+      act(() => {
+        startPromise = result.current.start()
+      })
+
+      // Foreground switches to gamma, while this tile's explicit owner stays local/beta.
+      setApiRequestProfile('gamma')
+
+      await act(async () => {
+        beforeMicDeferred.resolve()
+        await startPromise
+      })
+
+      expect(api).toHaveBeenCalledTimes(1)
+      const req = api.mock.calls[0]![0] as Record<string, unknown>
+      expect(req.path).toBe('/api/audio/voice-live/session')
+      expect(req.connectionId).toBe('local')
+      expect(req.profile).toBe('beta')
+      unmount()
+    })
+
+    it('refuses chained voice conversation and dictation startup when ownerUnresolved is true', async () => {
+      const getUserMedia = vi.fn(async () => ({ getAudioTracks: () => [], getTracks: () => [] }))
+      Object.defineProperty(window.navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getUserMedia }
+      })
+      const api = installSyntheticApi(async () => ({ ok: true }))
+      setApiRequestConnection('local')
+      setApiRequestProfile('alpha')
+
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <ComposerScopeProvider value={{ ...MAIN_COMPOSER_SCOPE, ownerUnresolved: true, target: 'main' }}>
+          {children}
+        </ComposerScopeProvider>
+      )
+
+      const { result: convResult, unmount: unmountConv } = renderHook(
+        () =>
+          useVoiceConversation({
+            busy: false,
+            consumePendingResponse: vi.fn(),
+            enabled: true,
+            onSubmit: vi.fn(),
+            onTranscribeAudio: vi.fn(async () => 'hello'),
+            pendingResponse: () => null
+          }),
+        { wrapper }
+      )
+
+      const { result: recResult, unmount: unmountRec } = renderHook(
+        () =>
+          useVoiceRecorder({
+            focusInput: vi.fn(),
+            maxRecordingSeconds: 30,
+            onTranscribeAudio: vi.fn(async () => 'hello'),
+            onTranscript: vi.fn()
+          }),
+        { wrapper }
+      )
+
+      await act(async () => {
+        await convResult.current.start()
+        recResult.current.dictate()
+      })
+
+      expect(getUserMedia).not.toHaveBeenCalled()
+      expect(api).not.toHaveBeenCalled()
+      expect(convResult.current.status).toBe('idle')
+      expect(recResult.current.voiceStatus).toBe('idle')
+      unmountConv()
+      unmountRec()
     })
 
     it('strips cleared connectionId directly in hermesApi without letting connectionScoped override', async () => {
@@ -887,6 +1244,320 @@ describe('Desktop ownership risks — defensive regressions (synthetic local own
       const toolReq = api.mock.calls[0]![0] as Record<string, unknown>
       expect(toolReq.path).toBe('/api/sessions/shared-tool-sess/messages/42?profile=legacy-prof')
       expect('connectionId' in toolReq).toBe(false)
+    })
+
+    it('marks ambiguous same-connection main chat ownerUnresolved, blocking foreground alpha, foreign tail, history, and voice', async () => {
+      installSyntheticWebRTC()
+      const api = installSyntheticApi()
+      setConnection({ connectionId: 'local', mode: 'local' } as never)
+      setApiRequestConnection('local')
+      setApiRequestProfile('alpha')
+      $activeGatewayProfile.set('alpha')
+      $activeProfile.set('alpha')
+
+      const storedId = 'ambig-main-sess'
+      $sessions.set([
+        makeSessionInfo({ connection_id: 'local', id: storedId, profile: 'alpha' }),
+        makeSessionInfo({ connection_id: 'local', id: storedId, profile: 'beta' })
+      ])
+      recordTranscriptTail(
+        storedId,
+        {
+          messages: [{ content: 'foreign-tail', id: 10, role: 'assistant', timestamp: 10 }],
+          pagination: { has_more: true, limit: 1, next_cursor: 'cursor-foreign', offset: 0, order: 'latest', returned: 1 }
+        },
+        { connectionId: 'gw-foreign', profile: 'foreign' },
+        { connectionId: 'gw-foreign', profile: 'foreign' }
+      )
+
+      const view: SessionView = {
+        ...PRIMARY_SESSION_VIEW,
+        $messages: atom(toChatMessages([{ content: 'local-view', id: 1, role: 'user', timestamp: 1 }])),
+        $runtimeId: atom<string | null>('rt-main-ambig'),
+        $storedId: atom<string | null>(storedId)
+      }
+
+      let observedWindow!: ReturnType<typeof useTranscriptWindow>
+      let observedScope!: ComposerScope
+      let voiceHandle!: ReturnType<typeof useVoiceLiveConversation>
+
+      function MainAmbiguityProbe() {
+        observedWindow = useTranscriptWindow()
+        observedScope = useComposerScope()
+        voiceHandle = useVoiceLiveConversation({
+          busy: false,
+          consumePendingResponse: vi.fn(),
+          enabled: true,
+          onSubmit: vi.fn(),
+          pendingResponse: () => null,
+          seedHistory: () => [{ content: [{ text: 'ambig history', type: 'input_text' }], role: 'user', type: 'message' }]
+        })
+
+        return (
+          <div
+            data-connection={observedScope.connectionId ?? ''}
+            data-older={String(observedWindow.olderAvailable)}
+            data-profile={observedScope.profile ?? ''}
+            data-testid="main-ambig-probe"
+            data-unresolved={String(Boolean(observedScope.ownerUnresolved))}
+            data-window-unresolved={String(Boolean(observedWindow.ownerUnresolved))}
+          />
+        )
+      }
+
+      render(
+        <SessionViewProvider value={view}>
+          <ChatRuntimeBoundary
+            busy={false}
+            onCancel={vi.fn()}
+            onEdit={vi.fn()}
+            onReload={vi.fn()}
+            onThreadMessagesChange={vi.fn()}
+            suppressMessages={false}
+          >
+            <MainAmbiguityProbe />
+          </ChatRuntimeBoundary>
+        </SessionViewProvider>
+      )
+
+      const probe = screen.getByTestId('main-ambig-probe')
+      expect(probe.dataset.unresolved).toBe('true')
+      expect(probe.dataset.windowUnresolved).toBe('true')
+      expect(probe.dataset.connection).toBe('')
+      expect(probe.dataset.profile).toBe('')
+      expect(probe.dataset.older).toBe('false')
+
+      let grew: boolean | void = undefined
+      await act(async () => {
+        grew = await observedWindow.expandWindow()
+        await observedWindow.revealRow(1, new AbortController().signal)
+        await voiceHandle.start()
+      })
+
+      expect(grew).toBe(false)
+      expect(api).not.toHaveBeenCalled()
+
+      // Competing hints on the same connection also stay ownerUnresolved (foreground alpha must not win).
+      act(() => {
+        setSessionOwnerHint(storedId, { connectionId: 'local', profile: 'alpha' })
+        setSessionOwnerHint(storedId, { connectionId: 'local', profile: 'beta' })
+      })
+
+      expect(probe.dataset.unresolved).toBe('true')
+      expect(probe.dataset.windowUnresolved).toBe('true')
+      expect(probe.dataset.profile).toBe('')
+
+      // Disambiguating with a single same-connection hint restores confirmed ownership.
+      act(() => {
+        _resetSessionOwnerHintsForTests({ storage: true })
+        setSessionOwnerHint(storedId, { connectionId: 'local', profile: 'beta' })
+      })
+
+      expect(probe.dataset.unresolved).toBe('false')
+      expect(probe.dataset.windowUnresolved).toBe('false')
+      expect(probe.dataset.connection).toBe('local')
+      expect(probe.dataset.profile).toBe('beta')
+    })
+
+    it('keeps an unscoped unambiguous main chat from adopting a foreign gateway transcript tail', () => {
+      setConnection({ connectionId: 'local', mode: 'local' } as never)
+      $activeGatewayProfile.set('alpha')
+      $activeProfile.set('alpha')
+
+      const storedId = 'unlisted-main-sess'
+      // Only a foreign gateway recorded a truncated tail for this id.
+      recordTranscriptTail(
+        storedId,
+        {
+          messages: [{ content: 'foreign-only', id: 20, role: 'assistant', timestamp: 20 }],
+          pagination: { has_more: true, limit: 1, next_cursor: 'cursor-foreign', offset: 0, order: 'latest', returned: 1 }
+        },
+        { connectionId: 'gw-foreign', profile: 'foreign' },
+        { connectionId: 'gw-foreign', profile: 'foreign' }
+      )
+
+      const view: SessionView = {
+        ...PRIMARY_SESSION_VIEW,
+        $messages: atom(toChatMessages([{ content: 'local-only', id: 1, role: 'user', timestamp: 1 }])),
+        $runtimeId: atom<string | null>('rt-unlisted'),
+        $storedId: atom<string | null>(storedId)
+      }
+
+      function TailProbe() {
+        const win = useTranscriptWindow()
+
+        return <div data-older={String(win.olderAvailable)} data-testid="tail-probe" />
+      }
+
+      render(
+        <SessionViewProvider value={view}>
+          <ChatRuntimeBoundary
+            busy={false}
+            onCancel={vi.fn()}
+            onEdit={vi.fn()}
+            onReload={vi.fn()}
+            onThreadMessagesChange={vi.fn()}
+            suppressMessages={false}
+          >
+            <TailProbe />
+          </ChatRuntimeBoundary>
+        </SessionViewProvider>
+      )
+
+      expect(screen.getByTestId('tail-probe').dataset.older).toBe('false')
+
+      // Recording a tail for the active (local, alpha) scope still enables Show earlier.
+      act(() => {
+        recordTranscriptTail(
+          storedId,
+          {
+            messages: [{ content: 'local-tail', id: 15, role: 'assistant', timestamp: 15 }],
+            pagination: { has_more: true, limit: 1, next_cursor: 'cursor-local', offset: 0, order: 'latest', returned: 1 }
+          },
+          { connectionId: 'local', profile: 'alpha' },
+          { connectionId: 'local', profile: 'alpha' }
+        )
+      })
+
+      expect(screen.getByTestId('tail-probe').dataset.older).toBe('true')
+    })
+
+    it('routes passive reconcileTileTranscripts via bound runtime owner despite colliding bot B and defers ambiguous tiles', async () => {
+      const storedId = 'tile-shared-id'
+      const runtimeA = 'rt-A'
+      const runtimeAmbig = 'rt-ambig'
+      const runtimeLegacy = 'rt-legacy'
+
+      setConnection({ connectionId: 'local', mode: 'local' } as never)
+      setApiRequestConnection('gw-B')
+      setApiRequestProfile('bot-B')
+      // Poison bare-ID fallback to point at colliding bot B.
+      setSessionOwnerResolver(() => ({ connectionId: 'gw-B', profile: 'bot-B' }))
+
+      // Colliding list row for bot B, while tile rt-A has NO tile.ownerRoute but IS bound in $sessionStates.
+      $sessions.set([makeSessionInfo({ connection_id: 'gw-B', id: storedId, profile: 'bot-B' })])
+      $sessionStates.set({
+        [runtimeA]: {
+          ...createClientSessionState(storedId),
+          owner: { connectionId: 'gw-A', profile: 'bot-A' },
+          storedSessionId: storedId
+        }
+      })
+      $sessionTiles.set([{ runtimeId: runtimeA, storedSessionId: storedId }])
+
+      expect(resolveTileTranscriptOwner({ runtimeId: runtimeA, storedSessionId: storedId })).toEqual({
+        session: {
+          ownerRoute: { connectionId: 'gw-A', profile: 'bot-A' },
+          profile: 'bot-A'
+        },
+        status: 'resolved'
+      })
+
+      const api = installSyntheticApi(async () => ({
+        messages: [{ content: 'from-bot-A', id: 1, role: 'assistant', timestamp: 1 }],
+        pagination: { limit: 120, offset: 0, order: 'latest', returned: 1 },
+        session_id: storedId
+      }))
+      const updateSessionState = vi.fn((_id, updater) => updater(createClientSessionState(storedId)))
+
+      await reconcileTileTranscripts({
+        requestSequenceRef: { current: 0 },
+        signatureRef: { current: new Map() },
+        updateSessionState
+      })
+
+      expect(api).toHaveBeenCalledTimes(1)
+      const reqA = api.mock.calls[0]![0] as Record<string, unknown>
+      expect(reqA.connectionId).toBe('gw-A')
+      expect(reqA.profile).toBe('bot-A')
+      expect(updateSessionState).toHaveBeenCalledTimes(1)
+
+      // 2. Ambiguous tile without tile.ownerRoute or bound runtime owner defers (0 reads, 0 writes).
+      api.mockClear()
+      updateSessionState.mockClear()
+      $sessions.set([
+        makeSessionInfo({ connection_id: 'local', id: 'tile-ambig-id', profile: 'alpha' }),
+        makeSessionInfo({ connection_id: 'local', id: 'tile-ambig-id', profile: 'beta' })
+      ])
+      $sessionStates.set({ [runtimeAmbig]: createClientSessionState('tile-ambig-id') })
+      $sessionTiles.set([{ runtimeId: runtimeAmbig, storedSessionId: 'tile-ambig-id' }])
+
+      expect(resolveTileTranscriptOwner({ runtimeId: runtimeAmbig, storedSessionId: 'tile-ambig-id' })).toEqual({
+        status: 'ambiguous'
+      })
+
+      await reconcileTileTranscripts({
+        requestSequenceRef: { current: 0 },
+        signatureRef: { current: new Map() },
+        updateSessionState
+      })
+
+      expect(api).not.toHaveBeenCalled()
+      expect(updateSessionState).not.toHaveBeenCalled()
+
+      // 3. Mid-flight bound-owner change discards the stale tile transcript response.
+      const deferred = Promise.withResolvers<unknown>()
+      const raceApi = installSyntheticApi(() => deferred.promise)
+      $sessions.set([makeSessionInfo({ connection_id: 'gw-B', id: storedId, profile: 'bot-B' })])
+      $sessionStates.set({
+        [runtimeA]: {
+          ...createClientSessionState(storedId),
+          owner: { connectionId: 'gw-A', profile: 'bot-A' },
+          storedSessionId: storedId
+        }
+      })
+      $sessionTiles.set([{ runtimeId: runtimeA, storedSessionId: storedId }])
+
+      const racePromise = reconcileTileTranscripts({
+        requestSequenceRef: { current: 0 },
+        signatureRef: { current: new Map() },
+        updateSessionState
+      })
+
+      await waitFor(() => expect(raceApi).toHaveBeenCalledTimes(1))
+      $sessionStates.set({
+        [runtimeA]: {
+          ...createClientSessionState(storedId),
+          owner: { connectionId: 'gw-C', profile: 'bot-C' },
+          storedSessionId: storedId
+        }
+      })
+      deferred.resolve({
+        messages: [{ content: 'stale-bot-A', id: 2, role: 'assistant', timestamp: 2 }],
+        pagination: { limit: 120, offset: 0, order: 'latest', returned: 1 },
+        session_id: storedId
+      })
+      await racePromise
+      expect(updateSessionState).not.toHaveBeenCalled()
+
+      // 4. Connectionless legacy primary bound runtime owner stays untagged (never gw-B).
+      $primaryGatewayRoute.set({ connectionId: null, mode: 'remote' })
+      setConnection({ connectionId: '', mode: 'remote' } as never)
+      const legacyApi = installSyntheticApi(async () => ({
+        messages: [{ content: 'from-legacy', id: 3, role: 'assistant', timestamp: 3 }],
+        pagination: { limit: 120, offset: 0, order: 'latest', returned: 1 },
+        session_id: 'tile-legacy-id'
+      }))
+      $sessionStates.set({
+        [runtimeLegacy]: {
+          ...createClientSessionState('tile-legacy-id'),
+          owner: 'legacy-prof',
+          storedSessionId: 'tile-legacy-id'
+        }
+      })
+      $sessionTiles.set([{ runtimeId: runtimeLegacy, storedSessionId: 'tile-legacy-id' }])
+
+      await reconcileTileTranscripts({
+        requestSequenceRef: { current: 0 },
+        signatureRef: { current: new Map() },
+        updateSessionState
+      })
+
+      expect(legacyApi).toHaveBeenCalledTimes(1)
+      const legacyReq = legacyApi.mock.calls[0]![0] as Record<string, unknown>
+      expect(legacyReq.profile).toBe('legacy-prof')
+      expect('connectionId' in legacyReq).toBe(false)
+      expect(updateSessionState).toHaveBeenCalledTimes(1)
     })
   })
 })

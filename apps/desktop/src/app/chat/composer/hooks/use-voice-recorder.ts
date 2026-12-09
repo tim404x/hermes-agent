@@ -31,9 +31,17 @@ interface VoiceRecorderOptions {
  */
 interface Dictation {
   owner: ResolvedOwner
+  scopeOwner: { connectionId?: null | string; profile?: null | string }
   warmup: Promise<void>
   /** Live STT session (stt.streaming): resolves to null when the host has no live wire. */
   live?: () => Promise<DictationStreamSession | null>
+}
+
+function sameDictationOwner(
+  a: { connectionId?: null | string; profile?: null | string },
+  b: { connectionId?: null | string; profile?: null | string }
+): boolean {
+  return a.connectionId === b.connectionId && a.profile === b.profile
 }
 
 export function useVoiceRecorder({
@@ -48,9 +56,11 @@ export function useVoiceRecorder({
   const { handle, levelStore, recording } = useMicRecorder(voiceCopy)
   // The scope's session owner (a Bot tile's own connection + profile); the
   // main composer leaves it unset and the ambient scope fills it at mic-open.
-  const { connectionId: ownerConnectionId, profile: ownerProfile } = useComposerScope()
+  const { connectionId: ownerConnectionId, ownerUnresolved, profile: ownerProfile } = useComposerScope()
   const ownerRef = useRef({ connectionId: ownerConnectionId, profile: ownerProfile })
   ownerRef.current = { connectionId: ownerConnectionId, profile: ownerProfile }
+  const ownerUnresolvedRef = useRef(Boolean(ownerUnresolved))
+  ownerUnresolvedRef.current = Boolean(ownerUnresolved)
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>('idle')
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [partial, setPartial] = useState('')
@@ -94,7 +104,11 @@ export function useVoiceRecorder({
     clearTimers()
     const dictation = dictationRef.current
     const result = await handle.stop()
-    const live = () => dictation !== null && dictationRef.current === dictation
+    const live = () =>
+      dictation !== null &&
+      dictationRef.current === dictation &&
+      !ownerUnresolvedRef.current &&
+      sameDictationOwner(ownerRef.current, dictation.scopeOwner)
     // An empty take never reaches the draft: `insertText('')` appends a stray newline in BOTH
     // composers. Stop-and-send is the one path that still acts on an empty transcript (it sends
     // whatever the person already typed); plain stop just closes silently.
@@ -187,6 +201,10 @@ export function useVoiceRecorder({
   }
 
   const start = async () => {
+    if (ownerUnresolvedRef.current) {
+      return
+    }
+
     if (!onTranscribeAudio) {
       notify({ kind: 'warning', title: voiceCopy.unavailable, message: voiceCopy.transcriptionUnavailable })
 
@@ -197,10 +215,17 @@ export function useVoiceRecorder({
       return
     }
 
-    const owner = resolveOwnerNow(ownerRef.current)
+    const startScopeOwner = {
+      connectionId: ownerRef.current.connectionId,
+      profile: ownerRef.current.profile
+    }
+    const owner = resolveOwnerNow(startScopeOwner)
+    const ownerConfirmed = () =>
+      !ownerUnresolvedRef.current && sameDictationOwner(ownerRef.current, startScopeOwner)
+
     let dictation: Dictation
-    const stream = liveStream(owner, () => dictationRef.current === dictation)
-    dictation = { live: stream.session, owner, warmup: Promise.resolve() }
+    const stream = liveStream(owner, ownerConfirmed, () => dictationRef.current === dictation)
+    dictation = { live: stream.session, owner, scopeOwner: startScopeOwner, warmup: Promise.resolve() }
     dictationRef.current = dictation
 
     try {
@@ -210,7 +235,11 @@ export function useVoiceRecorder({
         onPcmRate: stream.open
       })
 
-      if (dictationRef.current !== dictation) {
+      if (dictationRef.current !== dictation || !ownerConfirmed()) {
+        handle.cancel()
+        finish(dictation)
+        setVoiceStatus('idle')
+
         return
       }
 
@@ -242,7 +271,8 @@ export function useVoiceRecorder({
   // Live dictation plumbing for one take: chunks captured before the socket opens are buffered
   // (bounded) and flushed, so the first words reach the provider too. `session()` is null when the
   // host has no live wire, or when the meter never reported a rate (no PCM tap this take).
-  const liveStream = (owner: ResolvedOwner, isActive: () => boolean) => {
+  const liveStream = (owner: ResolvedOwner, ownerConfirmed: () => boolean, isCurrent: () => boolean) => {
+    const isActive = () => ownerConfirmed() && isCurrent()
     let session: DictationStreamSession | null = null
     let settled = false
     let buffered: ArrayBuffer[] = []
@@ -255,9 +285,27 @@ export function useVoiceRecorder({
     }
 
     const open = (sampleRate: number) => {
+      if (!ownerConfirmed()) {
+        return
+      }
+
       opening = (async () => {
         const config = await fetchVoiceClientConfigFor(owner).catch(() => null)
+
+        if (!isActive()) {
+          return null
+        }
+
         const opened = config?.stt.streaming ? await openDictationStream(owner, sampleRate, onPartial) : null
+
+        if (!isActive()) {
+          opened?.cancel()
+          buffered = []
+          settled = true
+
+          return null
+        }
+
         for (const chunk of opened ? buffered : []) {
           opened!.pushAudio(chunk)
         }
@@ -298,6 +346,24 @@ export function useVoiceRecorder({
       void syncSttLease(VOICE_INPUT_LEASE, false, dictation.owner)
     }
   }
+
+  // Cancel an active dictation immediately if ownership becomes uncertain or changes.
+  const cancelRef = useRef(cancel)
+  cancelRef.current = cancel
+  useEffect(() => {
+    const dictation = dictationRef.current
+
+    if (!dictation) {
+      return
+    }
+
+    if (
+      ownerUnresolved ||
+      !sameDictationOwner({ connectionId: ownerConnectionId, profile: ownerProfile }, dictation.scopeOwner)
+    ) {
+      cancelRef.current()
+    }
+  }, [ownerConnectionId, ownerProfile, ownerUnresolved])
 
   const dictate = () => {
     if (recording) {

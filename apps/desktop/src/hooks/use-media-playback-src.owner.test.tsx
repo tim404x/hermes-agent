@@ -120,3 +120,23 @@ it('routes an Electron local tile through its owner backend on an untagged remot
   await waitFor(() => expect(result.current.src).not.toBe(''))
   expect(result.current.src).toBe('hermes-media://remote/%2Ftmp%2Fclip.mp4?connectionId=local&profile=laptop')
 })
+
+it('defers playback source ticket fetch when ComposerScope marks ownerUnresolved', async () => {
+  seedWebappSession('served-token')
+  const fetchSpy = vi.fn(async () => new Response(JSON.stringify({ ticket: 'leak-ticket' }), { status: 200 }))
+  vi.stubGlobal('fetch', fetchSpy)
+  expect(installBrowserDesktopBridge()).toBe(true)
+  setApiRequestConnection(LOCAL_CONNECTION_ID)
+  setApiRequestProfile('foreground')
+  $connection.set({ connectionId: LOCAL_CONNECTION_ID, mode: 'remote', profile: 'foreground' } as never)
+
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <ComposerScopeProvider value={{ ...MAIN_COMPOSER_SCOPE, ownerUnresolved: true }}>{children}</ComposerScopeProvider>
+  )
+
+  const { result } = renderHook(() => useMediaPlaybackSrc('/srv/ambig/clip.mp4'), { wrapper })
+
+  await Promise.resolve()
+  expect(fetchSpy).not.toHaveBeenCalled()
+  expect(result.current.src).toBe('')
+})

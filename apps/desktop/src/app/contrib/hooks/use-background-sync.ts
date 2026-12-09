@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 
+import { enrichSessionOwnerRoute } from '@/app/chat/session-tile-owner'
 import {
   extendRefreshPageToOverlap,
   graftRefreshedTailOntoBackfill,
@@ -39,6 +40,7 @@ import {
 } from '@/store/live-sync'
 import { $onBattery, batteryPollInterval } from '@/store/power'
 import {
+  $activeGatewayProfile,
   $profileScope,
   ALL_PROFILES,
   normalizeProfileKey,
@@ -68,6 +70,7 @@ import {
   confirmReconnectSettlesExcept,
   noteSessionEvent,
   publishSessionState,
+  runtimeSessionOwner,
   SESSION_WATCHDOG_TIMEOUT_MS,
   setLiveTurnBackend,
   setSessionStalled
@@ -167,24 +170,39 @@ export function resolveActiveTranscriptSessionState(
     (primaryRoute?.mode === 'local' ? 'local' : '') ||
     (!primaryRoute?.connectionId && !primaryRoute?.mode && connection?.mode === 'local' ? 'local' : '')
 
-  // Bound runtime owner from `$sessionStates[runtimeSessionId]`: prefer the
-  // runtime's own owner ahead of global list rows so colliding rows from
-  // another gateway or profile never hijack background sync or tool reads.
+  // Bound runtime owner from `$sessionStates[runtimeSessionId]` (or inbound
+  // runtime event ownership): prefer the runtime's own owner ahead of global
+  // list rows so colliding rows from another gateway or profile never hijack
+  // background sync or tool reads.
   const runtimeState = runtimeSessionId ? $sessionStates.get()[runtimeSessionId] : undefined
+  const runtimeBoundOwner =
+    runtimeState && runtimeState.storedSessionId === storedSessionId
+      ? (runtimeState.owner ?? runtimeSessionOwner(runtimeSessionId))
+      : !runtimeState && runtimeSessionId
+        ? runtimeSessionOwner(runtimeSessionId)
+        : undefined
 
-  if (runtimeState && runtimeState.storedSessionId === storedSessionId && runtimeState.owner) {
-    if (typeof runtimeState.owner === 'object' && runtimeState.owner.connectionId.trim()) {
-      return { session: { ownerRoute: runtimeState.owner, profile: runtimeState.owner.profile }, status: 'resolved' }
+  if (runtimeBoundOwner) {
+    if (typeof runtimeBoundOwner === 'object' && runtimeBoundOwner.connectionId.trim()) {
+      const enriched = enrichSessionOwnerRoute(storedSessionId, runtimeBoundOwner) ?? runtimeBoundOwner
+
+      return { session: { ownerRoute: enriched, profile: enriched.profile }, status: 'resolved' }
     }
 
-    if (typeof runtimeState.owner === 'string' && runtimeState.owner.trim()) {
-      const boundProfile = runtimeState.owner.trim()
+    if (typeof runtimeBoundOwner === 'string' && runtimeBoundOwner.trim()) {
+      const boundProfile = runtimeBoundOwner.trim()
 
       if (primaryConnectionId) {
+        const enriched =
+          enrichSessionOwnerRoute(storedSessionId, { connectionId: primaryConnectionId, profile: boundProfile }) ?? {
+            connectionId: primaryConnectionId,
+            profile: boundProfile
+          }
+
         return {
           session: {
-            ownerRoute: { connectionId: primaryConnectionId, profile: boundProfile },
-            profile: boundProfile
+            ownerRoute: enriched,
+            profile: enriched.profile
           },
           status: 'resolved'
         }
@@ -255,6 +273,21 @@ export function resolveActiveTranscriptSessionState(
       }
 
       return { session: { profile: matched.profile }, status: 'resolved' }
+    }
+
+    // Multiple colliding rows exist across other gateways and none match the
+    // active connection: never fall through to `'none'` (where bare-ID owner
+    // pin resolution would arbitrarily pick colliding row 0).
+    if (distinctConns.size > 1) {
+      if (activeConnectionId) {
+        const connHints = getSessionOwnerHints(storedSessionId).filter(h => h.connectionId.trim() === activeConnectionId)
+
+        if (connHints.length === 1) {
+          return { session: { ownerRoute: connHints[0]!, profile: connHints[0]!.profile }, status: 'resolved' }
+        }
+      }
+
+      return { status: 'ambiguous' }
     }
   }
 
@@ -379,37 +412,216 @@ function emptyPageOverPopulatedTranscript(
   return page.length === 0 && Boolean(current?.messages.length) && current?.storedSessionId === storedSessionId
 }
 
-type TileTranscriptTarget = { ownerRoute?: SessionOwnerRoute; storedSessionId: string; runtimeId?: string }
+type TileTranscriptTarget = {
+  ownerProfile?: string
+  ownerRoute?: SessionOwnerRoute
+  storedSessionId: string
+  runtimeId?: string
+}
 
-/** Signature key per tile — carries the owner route so two connections/profiles
- *  sharing a stored id (or a tile re-homed to another owner) never alias. */
-function tileTranscriptSignatureKey(tile: TileTranscriptTarget): string {
-  const route = tile.ownerRoute
+/** Resolve the authoritative owner for a workspace tile before any passive
+ *  transcript read or fingerprint lookup. Explicit `tile.ownerRoute` wins,
+ *  followed by the tile runtime's bound owner (`$sessionStates[runtimeId].owner`
+ *  or inbound `runtimeSessionOwner`), then `tile.ownerProfile`, then the
+ *  ambiguity-aware list/hint resolver. Ambiguous collisions return
+ *  `{ status: 'ambiguous' }` so passive sync defers instead of reading a
+ *  colliding bot's transcript. */
+export function resolveTileTranscriptOwner(tile: TileTranscriptTarget): ActiveTranscriptSessionResolution {
+  const storedSessionId = tile.storedSessionId
 
-  return `tile:${route ? `${route.connectionId}:${route.targetProfile ?? route.profile}:` : ''}${tile.storedSessionId}`
+  if (!storedSessionId) {
+    return { status: 'none' }
+  }
+
+  if (tile.ownerRoute?.connectionId.trim()) {
+    const enriched = enrichSessionOwnerRoute(storedSessionId, tile.ownerRoute) ?? tile.ownerRoute
+
+    return { session: { ownerRoute: enriched, profile: enriched.profile }, status: 'resolved' }
+  }
+
+  const connection = $connection.get()
+  const primaryRoute = $primaryGatewayRoute.get()
+  const primaryConnectionId =
+    primaryRoute?.connectionId?.trim() ||
+    (primaryRoute?.mode === 'local' ? 'local' : '') ||
+    (!primaryRoute?.connectionId && !primaryRoute?.mode && connection?.mode === 'local' ? 'local' : '')
+
+  const runtimeSessionId = tile.runtimeId
+  const runtimeState = runtimeSessionId ? $sessionStates.get()[runtimeSessionId] : undefined
+  const runtimeBoundOwner =
+    runtimeState && runtimeState.storedSessionId === storedSessionId
+      ? (runtimeState.owner ?? runtimeSessionOwner(runtimeSessionId))
+      : !runtimeState && runtimeSessionId
+        ? runtimeSessionOwner(runtimeSessionId)
+        : undefined
+
+  if (runtimeBoundOwner) {
+    if (typeof runtimeBoundOwner === 'object' && runtimeBoundOwner.connectionId.trim()) {
+      const enriched = enrichSessionOwnerRoute(storedSessionId, runtimeBoundOwner) ?? runtimeBoundOwner
+
+      return { session: { ownerRoute: enriched, profile: enriched.profile }, status: 'resolved' }
+    }
+
+    if (typeof runtimeBoundOwner === 'string' && runtimeBoundOwner.trim()) {
+      const boundProfile = runtimeBoundOwner.trim()
+
+      if (primaryConnectionId) {
+        const enriched =
+          enrichSessionOwnerRoute(storedSessionId, { connectionId: primaryConnectionId, profile: boundProfile }) ?? {
+            connectionId: primaryConnectionId,
+            profile: boundProfile
+          }
+
+        return { session: { ownerRoute: enriched, profile: enriched.profile }, status: 'resolved' }
+      }
+
+      return { session: { connectionId: null, profile: boundProfile }, status: 'resolved' }
+    }
+  }
+
+  const explicitProfile = tile.ownerProfile?.trim()
+
+  if (explicitProfile) {
+    if (primaryConnectionId) {
+      const enriched =
+        enrichSessionOwnerRoute(storedSessionId, { connectionId: primaryConnectionId, profile: explicitProfile }) ?? {
+          connectionId: primaryConnectionId,
+          profile: explicitProfile
+        }
+
+      return { session: { ownerRoute: enriched, profile: enriched.profile }, status: 'resolved' }
+    }
+
+    return { session: { connectionId: null, profile: explicitProfile }, status: 'resolved' }
+  }
+
+  return resolveActiveTranscriptSessionState(storedSessionId, runtimeSessionId ?? '')
+}
+
+function resolvedTileSessionForKeys(
+  tile: TileTranscriptTarget,
+  resolvedSession?: ActiveTranscriptSession
+): ActiveTranscriptSession | undefined {
+  if (resolvedSession !== undefined) {
+    return resolvedSession
+  }
+
+  const resolved = resolveTileTranscriptOwner(tile)
+
+  return resolved.status === 'resolved' ? resolved.session : undefined
+}
+
+/** Signature key per tile — carries the resolved owner route so two
+ *  connections/profiles sharing a stored id (or a tile re-homed to another
+ *  owner, even when `tile.ownerRoute` is absent) never alias. */
+function tileTranscriptSignatureKey(
+  tile: TileTranscriptTarget,
+  resolvedSession?: ActiveTranscriptSession
+): string {
+  const effective = resolvedTileSessionForKeys(tile, resolvedSession)
+  const route = effective?.ownerRoute ?? tile.ownerRoute
+
+  if (route) {
+    return `tile:${route.connectionId}:${route.targetProfile ?? route.profile}:${tile.storedSessionId}`
+  }
+
+  if (effective?.connectionId === null) {
+    return `tile:__legacy_primary__:${normalizeProfileKey(effective.profile)}:${tile.storedSessionId}`
+  }
+
+  if (effective?.profile?.trim()) {
+    return `tile:__profile__:${normalizeProfileKey(effective.profile)}:${tile.storedSessionId}`
+  }
+
+  return `tile:${tile.storedSessionId}`
 }
 
 /** Owner-scoped row fingerprint key for the pre-fetch gate (#95767).
  *  Scoped strictly by `(connectionId, targetProfile, storedId)` so two tiles
  *  with the same stored id on different connections never collide. */
-function tileRowFingerprintKey(tile: TileTranscriptTarget): string {
-  const route = tile.ownerRoute
-  const conn = (route?.connectionId ?? '').trim()
-  const profile = normalizeProfileKey(route?.targetProfile ?? route?.profile)
+function tileRowFingerprintKey(
+  tile: TileTranscriptTarget,
+  resolvedSession?: ActiveTranscriptSession
+): string {
+  const effective = resolvedTileSessionForKeys(tile, resolvedSession)
+  const route = effective?.ownerRoute ?? tile.ownerRoute
 
-  return `tile-meta:${route ? `${conn}:${profile}:` : ''}${tile.storedSessionId}`
+  if (route) {
+    const conn = route.connectionId.trim()
+    const profile = normalizeProfileKey(route.targetProfile ?? route.profile)
+
+    return `tile-meta:${conn}:${profile}:${tile.storedSessionId}`
+  }
+
+  if (effective?.connectionId === null) {
+    return `tile-meta:__legacy_primary__:${normalizeProfileKey(effective.profile)}:${tile.storedSessionId}`
+  }
+
+  if (effective?.profile?.trim()) {
+    return `tile-meta:__profile__:${normalizeProfileKey(effective.profile)}:${tile.storedSessionId}`
+  }
+
+  return `tile-meta:${tile.storedSessionId}`
 }
 
-/** The session row backing a tile, if it is listed in the sidebar slices.
- *  Listed slices only, never ownerLookupSessionRows(): its owner-only stubs
- *  include parked hidden rows no list page refreshes, so their fingerprint
- *  would freeze the tile. Hidden Bot Chat tiles get their live fingerprint
- *  from the polled bot roster's `canonical_session` mirror instead. */
-function tileListRow(storedSessionId: string) {
-  return (
-    $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId)) ??
-    $messagingSessions.get().find(session => sessionMatchesStoredId(session, storedSessionId))
+/** The session row backing a tile, if it is listed in the sidebar slices and
+ *  matches the tile's resolved owner. Listed slices only, never
+ *  ownerLookupSessionRows(): its owner-only stubs include parked hidden rows
+ *  no list page refreshes, so their fingerprint would freeze the tile. Hidden
+ *  Bot Chat tiles get their live fingerprint from the polled bot roster's
+ *  `canonical_session` mirror instead. */
+function tileListRow(storedSessionId: string, owner?: ActiveTranscriptSession) {
+  const candidates = [
+    ...$sessions.get().filter(session => sessionMatchesStoredId(session, storedSessionId)),
+    ...$messagingSessions.get().filter(session => sessionMatchesStoredId(session, storedSessionId))
+  ]
+
+  if (candidates.length === 0) {
+    return undefined
+  }
+
+  const primaryRoute = $primaryGatewayRoute.get()
+  const connection = $connection.get()
+  const primaryConnectionId =
+    primaryRoute?.connectionId?.trim() ||
+    (primaryRoute?.mode === 'local' ? 'local' : '') ||
+    (!primaryRoute?.connectionId && !primaryRoute?.mode && connection?.mode === 'local' ? 'local' : '')
+
+  if (owner?.ownerRoute) {
+    const targetConn = owner.ownerRoute.connectionId.trim()
+    const allowedProfiles = new Set(
+      [owner.ownerRoute.profile, owner.ownerRoute.targetProfile]
+        .filter((value): value is string => Boolean(value?.trim()))
+        .map(normalizeProfileKey)
+    )
+
+    return candidates.find(row => {
+      const rowConn = row.connection_id?.trim() || primaryConnectionId
+      const rowProfile = normalizeProfileKey(row.profile)
+
+      return rowConn === targetConn && (allowedProfiles.size === 0 || allowedProfiles.has(rowProfile))
+    })
+  }
+
+  if (owner?.connectionId === null) {
+    const targetProfile = normalizeProfileKey(owner.profile)
+
+    return candidates.find(row => !row.connection_id?.trim() && normalizeProfileKey(row.profile) === targetProfile)
+  }
+
+  if (owner?.profile?.trim()) {
+    const targetProfile = normalizeProfileKey(owner.profile)
+    const matching = candidates.filter(row => normalizeProfileKey(row.profile) === targetProfile)
+    const distinctConns = new Set(matching.map(row => row.connection_id?.trim() || primaryConnectionId))
+
+    return distinctConns.size === 1 ? matching[0] : undefined
+  }
+
+  const distinctOwners = new Set(
+    candidates.map(row => `${row.connection_id?.trim() || primaryConnectionId}\0${normalizeProfileKey(row.profile)}`)
   )
+
+  return distinctOwners.size === 1 ? candidates[0] : undefined
 }
 
 /**
@@ -432,11 +644,11 @@ function pruneClosedTileSignatures(
   signatureRef: MutableRefObject<Map<string, string>>,
   tiles: readonly TileTranscriptTarget[]
 ): void {
-  const openSignatureKeys = new Set(tiles.map(tileTranscriptSignatureKey))
+  const openSignatureKeys = new Set(tiles.map(tile => tileTranscriptSignatureKey(tile)))
   // The pre-fetch row fingerprints (#95767) live in the same map under
   // `tile-meta:` keys — they track open tiles the same way, so a closed tile
   // prunes both and the map never grows one entry per ever-opened tile.
-  const openFingerprintKeys = new Set(tiles.map(tileRowFingerprintKey))
+  const openFingerprintKeys = new Set(tiles.map(tile => tileRowFingerprintKey(tile)))
 
   for (const signatureKey of signatureRef.current.keys()) {
     if (!openSignatureKeys.has(signatureKey) && !openFingerprintKeys.has(signatureKey)) {
@@ -453,7 +665,7 @@ function pruneClosedTileRequestSequences(
     return
   }
 
-  const openKeys = new Set(tiles.map(tileTranscriptSignatureKey))
+  const openKeys = new Set(tiles.map(tile => tileTranscriptSignatureKey(tile)))
 
   for (const key of tileRequestSequencesRef.current.keys()) {
     if (!openKeys.has(key)) {
@@ -479,18 +691,18 @@ function beginTileTranscriptRequest(
   return () => tileRequestSequencesRef.current.get(signatureKey) !== requestId
 }
 
-function isTileStillPresent(
+function findLiveTile(
   storedSessionId: string,
   runtimeSessionId: string,
   tilesOverride: TileTranscriptTarget[] | undefined,
   preserveOtherSignatures: boolean
-): boolean {
+): TileTranscriptTarget | undefined {
   // Scoped production passes (`preserveOtherSignatures: true`) pass a filtered
   // subset of tiles to request, so liveness MUST check the live `$sessionTiles`
   // store; only direct unit tests with a synthetic `tilesOverride` check the override.
   const source = tilesOverride && !preserveOtherSignatures ? tilesOverride : $sessionTiles.get()
 
-  return source.some(t => t.storedSessionId === storedSessionId && t.runtimeId === runtimeSessionId)
+  return source.find(t => t.storedSessionId === storedSessionId && t.runtimeId === runtimeSessionId)
 }
 
 export async function reconcileTileTranscripts({
@@ -543,15 +755,84 @@ export async function reconcileTileTranscripts({
       continue
     }
 
-    const tileStillPresent = () =>
-      isTileStillPresent(storedSessionId, runtimeSessionId, tilesOverride, preserveOtherSignatures)
+    const liveTileNow = () =>
+      findLiveTile(storedSessionId, runtimeSessionId, tilesOverride, preserveOtherSignatures)
 
-    // Bot tiles are pinned to an exact owner (connection + target profile);
-    // read from that backend, not whichever profile is foreground. Tiles
-    // without a route keep the legacy local read.
-    const profileScope = profileScopeForTranscriptSession(tile)
+    // Resolve the tile's authoritative owner (explicit `tile.ownerRoute`, else
+    // bound runtime owner, else `tile.ownerProfile`, else unambiguous list/hint
+    // owner). Defer completely when ownership is ambiguous so passive sync
+    // never reads or overwrites a colliding bot's transcript.
+    const ownerResolution = resolveTileTranscriptOwner(tile)
 
-    const signatureKey = tileTranscriptSignatureKey(tile)
+    if (ownerResolution.status === 'ambiguous') {
+      continue
+    }
+
+    const resolvedSession = ownerResolution.status === 'resolved' ? ownerResolution.session : undefined
+    const profileScope = profileScopeForTranscriptSession(resolvedSession)
+    const signatureKey = tileTranscriptSignatureKey(tile, resolvedSession)
+    const activeConnNow = () => {
+      const conn = $connection.get()
+
+      return conn?.connectionId?.trim() || (conn?.mode === 'local' ? 'local' : '')
+    }
+    const activeProfileNow = () => normalizeProfileKey($activeGatewayProfile.get())
+    const startForegroundConn = activeConnNow()
+    const startForegroundProfile = activeProfileNow()
+    const ownerStillConfirmed = () => {
+      const liveTile = liveTileNow()
+
+      if (!liveTile) {
+        return false
+      }
+
+      const currentState = $sessionStates.get()[runtimeSessionId]
+
+      if (currentState?.storedSessionId && currentState.storedSessionId !== storedSessionId) {
+        return false
+      }
+
+      const liveResolution = resolveTileTranscriptOwner(liveTile)
+
+      if (liveResolution.status === 'ambiguous') {
+        return false
+      }
+
+      if (ownerResolution.status === 'resolved') {
+        return (
+          liveResolution.status === 'resolved' &&
+          tileTranscriptSignatureKey(liveTile, liveResolution.session) === signatureKey
+        )
+      }
+
+      // Unscoped tile started on the unambiguous foreground `(startForegroundConn,
+      // startForegroundProfile)`: allow a sidebar delta (`getSession`) that
+      // materializes the SAME foreground owner mid-flight, but reject any
+      // foreground switch or resolution onto a different owner.
+      const currentForegroundConn = activeConnNow()
+      const currentForegroundProfile = activeProfileNow()
+
+      if (currentForegroundConn !== startForegroundConn || currentForegroundProfile !== startForegroundProfile) {
+        return false
+      }
+
+      if (liveResolution.status === 'none') {
+        return true
+      }
+
+      const liveSession = liveResolution.session
+      const liveConn = liveSession.ownerRoute?.connectionId?.trim()
+      const liveProfile = normalizeProfileKey(
+        liveSession.ownerRoute?.targetProfile ?? liveSession.ownerRoute?.profile ?? liveSession.profile
+      )
+      const connMatches =
+        liveSession.connectionId === null
+          ? !startForegroundConn
+          : !liveConn || liveConn === startForegroundConn
+      const profileMatches = !liveProfile || liveProfile === startForegroundProfile
+
+      return connMatches && profileMatches
+    }
 
     // Pre-fetch gate (#95767): when the session's sidebar row (or, for hidden
     // Bot Chat tiles on non-authoritative ticks, the live polled bot roster's
@@ -561,10 +842,11 @@ export async function reconcileTileTranscripts({
     // suppress a hidden tile refresh, and tiles explicitly named in a scoped
     // change notice (`preserveOtherSignatures`) bypass the gate so a concurrent
     // delta row patch cannot mask a known transcript update.
-    const listRow = tileListRow(storedSessionId)
-    const rosterFingerprint = listRow ? null : findBotRosterCanonicalFingerprint(tile)
+    const listRow = tileListRow(storedSessionId, resolvedSession)
+    const rosterTile = resolvedSession?.ownerRoute ? { ...tile, ownerRoute: resolvedSession.ownerRoute } : tile
+    const rosterFingerprint = listRow ? null : findBotRosterCanonicalFingerprint(rosterTile)
     const rowFingerprint = listRow ? sessionListFingerprint(listRow) : rosterFingerprint
-    const rowFingerprintKey = tileRowFingerprintKey(tile)
+    const rowFingerprintKey = tileRowFingerprintKey(tile, resolvedSession)
     const allowPreFetchSkip = !preserveOtherSignatures && (Boolean(listRow) || !bypassRosterFingerprintGate)
 
     if (
@@ -584,7 +866,7 @@ export async function reconcileTileTranscripts({
         continue
       }
 
-      if (requestSuperseded() || !tileStillPresent() || tileRuntimeOwnsLiveState(runtimeSessionId)) {
+      if (requestSuperseded() || !ownerStillConfirmed() || tileRuntimeOwnsLiveState(runtimeSessionId)) {
         continue
       }
 
@@ -599,10 +881,21 @@ export async function reconcileTileTranscripts({
 
       // Passive: a hidden tile's refresh must never cold-start its owner
       // backend or hold a pool slot (#103375); no warm backend = retry next tick.
+      const skipUntaggedTileOwnerPin = Boolean(
+        resolvedSession &&
+          !resolvedSession.ownerRoute &&
+          resolvedSession.connectionId !== null &&
+          resolvedSession.profile?.trim()
+      )
+      const skipOlderTileOwnerPin = Boolean(
+        resolvedSession &&
+          (resolvedSession.ownerRoute || resolvedSession.connectionId === null || resolvedSession.profile?.trim())
+      )
       const tailRefresh = createTranscriptTailRefresh()
       try {
         const latest = await getLatestSessionMessages(storedSessionId, profileScope, {
           passive: true,
+          ...(skipUntaggedTileOwnerPin ? { skipOwnerPin: true } : {}),
           tailCapture: tailRefresh.sink
         })
         const replayAtReturn = pendingSessionReplay(runtimeSessionId)
@@ -616,7 +909,7 @@ export async function reconcileTileTranscripts({
           requestSuperseded() ||
           tileRuntimeOwnsLiveState(runtimeSessionId) ||
           transcriptChangedDuringRead(messagesAtRequest, $sessionStates.get()[runtimeSessionId]?.messages) ||
-          !tileStillPresent()
+          !ownerStillConfirmed()
 
         const current = $sessionStates.get()[runtimeSessionId]
 
@@ -654,7 +947,7 @@ export async function reconcileTileTranscripts({
         const messages = await extendRefreshPageToOverlap(
           toChatMessages(latest.messages),
           current?.messages ?? [],
-          olderPageReader(storedSessionId, profileScope, latest)
+          olderPageReader(storedSessionId, profileScope, latest, skipOlderTileOwnerPin ? { skipOwnerPin: true } : undefined)
         )
 
         if (stale()) {
@@ -710,12 +1003,16 @@ export async function reconcileTileTranscripts({
 /** Best-effort post-turn fallback when the live stream did not carry an answer. */
 export async function hydrateStoredSessionTranscript({
   attempts,
+  isOwnerStillConfirmed,
+  skipOwnerPin = false,
   storedSessionId,
   runtimeSessionId,
   storedProfile,
   updateSessionState
 }: {
   attempts: number
+  isOwnerStillConfirmed?: () => boolean
+  skipOwnerPin?: boolean
   storedSessionId: string
   runtimeSessionId: string
   storedProfile: ProfileScope
@@ -731,7 +1028,8 @@ export async function hydrateStoredSessionTranscript({
 
   const superseded = () =>
     tileRuntimeOwnsLiveState(runtimeSessionId) ||
-    transcriptChangedDuringRead(messagesAtRequest, $sessionStates.get()[runtimeSessionId]?.messages)
+    transcriptChangedDuringRead(messagesAtRequest, $sessionStates.get()[runtimeSessionId]?.messages) ||
+    (isOwnerStillConfirmed !== undefined && !isOwnerStillConfirmed())
 
   for (let index = 0; index < Math.max(1, attempts); index += 1) {
     if (index > 0) {
@@ -745,6 +1043,7 @@ export async function hydrateStoredSessionTranscript({
     const tailRefresh = createTranscriptTailRefresh()
     try {
       const latest = await getLatestSessionMessages(storedSessionId, storedProfile, {
+        ...(skipOwnerPin ? { skipOwnerPin: true } : {}),
         tailCapture: tailRefresh.sink
       })
       const replayAtReturn = pendingSessionReplay(runtimeSessionId)
@@ -768,7 +1067,7 @@ export async function hydrateStoredSessionTranscript({
       const messages = await extendRefreshPageToOverlap(
         toChatMessages(latest.messages),
         $sessionStates.get()[runtimeSessionId]?.messages ?? [],
-        olderPageReader(storedSessionId, storedProfile, latest)
+        olderPageReader(storedSessionId, storedProfile, latest, skipOwnerPin ? { skipOwnerPin: true } : undefined)
       )
 
       if (superseded()) {
@@ -1550,16 +1849,50 @@ export function useBackgroundSync({
     () =>
       setLiveTurnBackend({
         request: requestGateway,
-        refreshTranscript: (runtimeSessionId, storedSessionId) =>
-          hydrateStoredSessionTranscript({
+        refreshTranscript: (runtimeSessionId, storedSessionId) => {
+          const resolveCurrent = () => {
+            const matchingTile = $sessionTiles
+              .get()
+              .find(tile => tile.runtimeId === runtimeSessionId && tile.storedSessionId === storedSessionId)
+
+            return matchingTile
+              ? resolveTileTranscriptOwner(matchingTile)
+              : resolveActiveTranscriptSessionState(storedSessionId, runtimeSessionId)
+          }
+
+          const resolved = resolveCurrent()
+
+          if (resolved.status === 'ambiguous') {
+            return Promise.resolve()
+          }
+
+          const resolvedSession = resolved.status === 'resolved' ? resolved.session : undefined
+          const initialKey = tileTranscriptSignatureKey({ storedSessionId }, resolvedSession)
+          const skipOwnerPin = Boolean(
+            resolvedSession &&
+              (resolvedSession.ownerRoute || resolvedSession.connectionId === null || resolvedSession.profile?.trim())
+          )
+
+          return hydrateStoredSessionTranscript({
             attempts: 3,
+            isOwnerStillConfirmed: () => {
+              const live = resolveCurrent()
+
+              if (live.status === 'ambiguous' || live.status !== resolved.status) {
+                return false
+              }
+
+              const liveSession = live.status === 'resolved' ? live.session : undefined
+
+              return tileTranscriptSignatureKey({ storedSessionId }, liveSession) === initialKey
+            },
             runtimeSessionId,
-            storedProfile: profileScopeForTranscriptSession(
-              resolveActiveTranscriptSession(storedSessionId, runtimeSessionId)
-            ),
+            skipOwnerPin,
+            storedProfile: profileScopeForTranscriptSession(resolvedSession),
             storedSessionId,
             updateSessionState
           })
+        }
       }),
     [requestGateway, updateSessionState]
   )
@@ -1734,7 +2067,9 @@ export function useBackgroundSync({
     refreshSessions,
     remainingTypingQuietMs,
     requestActiveTranscriptRefresh,
-    resolveActiveSession: resolveActiveTranscriptSession
+    resolveActiveSession: resolveActiveTranscriptSession,
+    resolveActiveSessionState: resolveActiveTranscriptSessionState,
+    resolveTileOwner: resolveTileTranscriptOwner
   })
 
   // Reconcile open hidden Bot Chat tiles as soon as the polled bot roster
@@ -1753,17 +2088,26 @@ export function useBackgroundSync({
           return false
         }
 
-        if (tileListRow(tile.storedSessionId)) {
+        const ownerResolution = resolveTileTranscriptOwner(tile)
+
+        if (ownerResolution.status === 'ambiguous') {
           return false
         }
 
-        const fingerprint = findBotRosterCanonicalFingerprint(tile)
+        const resolvedSession = ownerResolution.status === 'resolved' ? ownerResolution.session : undefined
+
+        if (tileListRow(tile.storedSessionId, resolvedSession)) {
+          return false
+        }
+
+        const rosterTile = resolvedSession?.ownerRoute ? { ...tile, ownerRoute: resolvedSession.ownerRoute } : tile
+        const fingerprint = findBotRosterCanonicalFingerprint(rosterTile)
 
         if (fingerprint === null) {
           return false
         }
 
-        return tileSignatureRef.current.get(tileRowFingerprintKey(tile)) !== fingerprint
+        return tileSignatureRef.current.get(tileRowFingerprintKey(tile, resolvedSession)) !== fingerprint
       })
 
       if (hasChangedHiddenTile) {

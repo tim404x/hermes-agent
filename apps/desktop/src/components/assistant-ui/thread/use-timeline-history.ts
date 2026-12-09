@@ -1,14 +1,37 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { useSessionView } from '@/app/chat/session-view'
 import { sessionCreatedThisRun } from '@/app/session/hooks/use-session-actions/created-this-run'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $connection, getSessionOwnerHint } from '@/store/session'
-import { transcriptTailState } from '@/store/transcript-tail'
+import {
+  $connection,
+  $sessionOwnerHintsVersion,
+  getSessionOwnerHint,
+  getSessionOwnerHints
+} from '@/store/session'
+import { $transcriptTailBySessionId, transcriptTailState } from '@/store/transcript-tail'
 
 import { cachedTimelineIndex, fetchTimelineIndex, type TimelineIndex, timelineIndexKey } from './timeline-index'
 import { useTranscriptWindow } from './transcript-window'
+
+/** Plain helper taking `hintsVersion` explicitly so React Compiler re-evaluates
+ *  when persisted owner hints change, and refusing to let foreground
+ *  `activeProfile` win when multiple hints compete on the same connection. */
+function readUniqueTimelineOwnerHint(
+  storedId: string,
+  connectionId: string,
+  activeProfile: string,
+  _hintsVersion: number
+) {
+  const sameConnHints = getSessionOwnerHints(storedId).filter(hint => hint.connectionId.trim() === connectionId)
+
+  if (sameConnHints.length > 1) {
+    return undefined
+  }
+
+  return getSessionOwnerHint(storedId, { connectionId, profile: activeProfile })
+}
 
 /** A bounded metadata page after paint; more titles load only on explicit demand. */
 export function useTimelineHistory() {
@@ -18,25 +41,45 @@ export function useTimelineHistory() {
   const storedId = ownerUnresolved ? null : rawStoredId
   const runtimeId = useStoreSelector(view.$runtimeId, id => id)
 
+  const hasConnection = useStoreSelector($connection, connection => Boolean(connection))
   const connectionId = useStoreSelector(
     $connection,
     connection => connection?.connectionId || (connection?.mode === 'local' ? 'local' : '')
   )
 
   const activeProfile = useStoreSelector($activeGatewayProfile, profile => profile)
+  const hintsVersion = useStoreSelector($sessionOwnerHintsVersion, version => version)
+  const tailStates = useStoreSelector($transcriptTailBySessionId, states => states)
 
   const owner =
     !historyScope && storedId && connectionId
-      ? getSessionOwnerHint(storedId, { connectionId, profile: activeProfile })
+      ? readUniqueTimelineOwnerHint(storedId, connectionId, activeProfile, hintsVersion)
       : undefined
 
-  const scope =
-    historyScope ??
-    (owner
-      ? { connectionId: owner.connectionId, profile: owner.targetProfile || owner.profile }
-      : (transcriptTailState(storedId)?.profile ?? { connectionId, profile: activeProfile }))
+  const activeScope = { connectionId: connectionId || undefined, profile: activeProfile || undefined }
+  const tailScope =
+    storedId && tailStates
+      ? (transcriptTailState(storedId, activeScope)?.profile ?? transcriptTailState(storedId, null)?.profile)
+      : undefined
 
-  const key = timelineIndexKey(storedId ?? '', scope, skipOwnerPin)
+  const connectionlessPrimary = hasConnection && !connectionId
+  const effectiveSkipOwnerPin = skipOwnerPin || (connectionlessPrimary && !historyScope && !owner)
+
+  const ownerConn = owner?.connectionId
+  const ownerProfile = owner ? owner.targetProfile || owner.profile : undefined
+  const scope = useMemo(
+    () =>
+      historyScope ??
+      (ownerConn
+        ? { connectionId: ownerConn, profile: ownerProfile }
+        : (tailScope ??
+          (connectionlessPrimary
+            ? { connectionId: null, profile: activeProfile }
+            : { connectionId, profile: activeProfile }))),
+    [activeProfile, connectionId, connectionlessPrimary, historyScope, ownerConn, ownerProfile, tailScope]
+  )
+
+  const key = timelineIndexKey(storedId ?? '', scope, effectiveSkipOwnerPin)
   const [index, setIndex] = useState<{ key: string; value: TimelineIndex } | null>(null)
   const [failed, setFailed] = useState<string | null>(null)
 
@@ -54,7 +97,7 @@ export function useTimelineHistory() {
       }
 
       try {
-        const value = await fetchTimelineIndex(storedId, scope, beyondRowId, skipOwnerPin)
+        const value = await fetchTimelineIndex(storedId, scope, beyondRowId, effectiveSkipOwnerPin)
 
         if (view.$storedId.get() === storedId && view.$runtimeId.get() === runtimeId) {
           setIndex({ key, value })
@@ -64,9 +107,8 @@ export function useTimelineHistory() {
         // Old backends keep the loaded rail and their explicit Show earlier path.
         setFailed(key)
       }
-      // Owner is represented by key; do not restart on object identity alone.
     },
-    [key, storedId, runtimeId, view]
+    [effectiveSkipOwnerPin, key, runtimeId, scope, storedId, view]
   )
 
   useEffect(() => {
