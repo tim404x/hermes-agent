@@ -745,10 +745,20 @@ export function getSessionMessages(
 export function getSessionMessage(
   id: string,
   messageId: number,
-  profile?: ProfileScope
+  profile?: ProfileScope,
+  options: { skipOwnerPin?: boolean } = {}
 ): Promise<SessionMessageResponse> {
   const query = new URLSearchParams()
-  const sessionScope = { ...sessionScoped(profile), ...sessionReadOwnerPin(id, profile) }
+  const pin = options.skipOwnerPin ? {} : sessionReadOwnerPin(id, profile)
+  const clearAmbientConnection =
+    ('connectionId' in pin && pin.connectionId === undefined) ||
+    (typeof profile === 'object' && profile !== null && profile.connectionId === null) ||
+    (Boolean(options.skipOwnerPin) && typeof profile === 'object' && profile !== null && !profile.connectionId)
+  const sessionScope = {
+    ...sessionScoped(profile),
+    ...pin,
+    ...(clearAmbientConnection ? { connectionId: undefined } : {})
+  }
 
   if (sessionScope.profile) {
     query.set('profile', sessionScope.profile)
@@ -844,6 +854,7 @@ export function getLatestSessionMessages(
      *  seed is adopted ONCE; consumer-started reads never settle into a cache. */
     handoff?: 'consume' | 'seed'
     passive?: boolean
+    skipOwnerPin?: boolean
     tailCapture?: TranscriptTailCaptureSink
   } = {}
 ): Promise<SessionMessagesResponse> {
@@ -851,10 +862,11 @@ export function getLatestSessionMessages(
   // (ambient, profile string, or explicit pin). Otherwise refreshes create
   // duplicate tail entries and "Show earlier" cannot resolve the loaded tail.
   // Capture before awaiting: the active gateway may change during the read.
-  const pin = sessionReadOwnerPin(id, profile)
+  const pin = options.skipOwnerPin ? {} : sessionReadOwnerPin(id, profile)
   const clearAmbientConnection =
     ('connectionId' in pin && pin.connectionId === undefined) ||
-    (typeof profile === 'object' && profile !== null && profile.connectionId === null)
+    (typeof profile === 'object' && profile !== null && profile.connectionId === null) ||
+    (Boolean(options.skipOwnerPin) && typeof profile === 'object' && profile !== null && !profile.connectionId)
   const route = {
     ...connectionScoped(),
     ...sessionScoped(profile),

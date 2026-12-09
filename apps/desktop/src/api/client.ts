@@ -967,7 +967,11 @@ export interface OwnerScope {
 export function ownerScoped(owner?: OwnerScope): { connectionId?: string; priority?: 'foreground'; profile?: string } {
   return {
     ...profileScoped(owner?.profile || undefined),
-    ...(owner?.connectionId ? { connectionId: owner.connectionId } : {})
+    ...(owner?.connectionId === null
+      ? { connectionId: undefined }
+      : owner?.connectionId
+        ? { connectionId: owner.connectionId }
+        : {})
   }
 }
 
@@ -1151,6 +1155,18 @@ export function ambientOwnerConnectionId(): string | undefined {
  *  underneath it. (It used to omit the key for 'local', which made the pin
  *  unable to beat the ambient tag; helpers then had to bypass this wrapper.) */
 export function hermesApi<T>(request: HermesApiRequest): Promise<T> {
+  // An explicit `connectionId: undefined` (emitted by
+  // `ownerScoped({ connectionId: null })` or `sessionReadOwnerPin` for a
+  // connectionless legacy primary) must clear the ambient registry connection
+  // rather than letting `connectionScoped()` re-target the request. An
+  // explicit `connectionId: null` already overrides `connectionScoped()` via
+  // spread and is preserved intact for callers that check `connectionId: null`.
+  if ('connectionId' in request && request.connectionId === undefined) {
+    const { connectionId: _cleared, ...rest } = request
+
+    return callApiCoalesced<T>(rest)
+  }
+
   return callApiCoalesced<T>({ ...connectionScoped(), ...request })
 }
 
