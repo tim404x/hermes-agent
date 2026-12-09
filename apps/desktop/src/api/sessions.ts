@@ -681,12 +681,24 @@ export function getSessionMessages(
     includeCompacted?: boolean
     toolPreviewChars?: number
   } = {},
-  options: { fresh?: boolean; passive?: boolean } = {}
+  options: { fresh?: boolean; passive?: boolean; skipOwnerPin?: boolean } = {}
 ): Promise<SessionMessagesResponse> {
   const query = new URLSearchParams()
 
-  // Owner connection pin (#125372) — see getSession.
-  const sessionScope = { ...sessionScoped(profile), ...sessionReadOwnerPin(id, profile) }
+  // Owner connection pin (#125372) — see getSession. When `skipOwnerPin` is
+  // set, the caller already resolved an explicit atomic owner (e.g. a
+  // connectionless legacy remote or tile) and must neither follow a foreign
+  // bare-id hint nor inherit `hermesApi`'s ambient `connectionScoped()`.
+  const pin = options.skipOwnerPin ? {} : sessionReadOwnerPin(id, profile)
+  const clearAmbientConnection =
+    ('connectionId' in pin && pin.connectionId === undefined) ||
+    (typeof profile === 'object' && profile !== null && profile.connectionId === null) ||
+    (Boolean(options.skipOwnerPin) && typeof profile === 'object' && profile !== null && !profile.connectionId)
+  const sessionScope = {
+    ...sessionScoped(profile),
+    ...pin,
+    ...(clearAmbientConnection ? { connectionId: undefined } : {})
+  }
 
   if (sessionScope.profile) {
     query.set('profile', sessionScope.profile)
@@ -839,9 +851,18 @@ export function getLatestSessionMessages(
   // (ambient, profile string, or explicit pin). Otherwise refreshes create
   // duplicate tail entries and "Show earlier" cannot resolve the loaded tail.
   // Capture before awaiting: the active gateway may change during the read.
-  const route = { ...connectionScoped(), ...sessionScoped(profile), ...sessionReadOwnerPin(id, profile) }
+  const pin = sessionReadOwnerPin(id, profile)
+  const clearAmbientConnection =
+    ('connectionId' in pin && pin.connectionId === undefined) ||
+    (typeof profile === 'object' && profile !== null && profile.connectionId === null)
+  const route = {
+    ...connectionScoped(),
+    ...sessionScoped(profile),
+    ...pin,
+    ...(clearAmbientConnection ? { connectionId: undefined } : {})
+  }
   // Only the lookup key is normalized — backfill replays `route` verbatim.
-  const ambientConnectionId = route.connectionId || ambientOwnerConnectionId()
+  const ambientConnectionId = clearAmbientConnection ? undefined : route.connectionId || ambientOwnerConnectionId()
   const ambientProfile = getApiRequestProfile() || 'default'
   const { tailCapture, ...requestOptions } = options
   const coalesce = !tailCapture && !options.fresh
@@ -1087,15 +1108,21 @@ export function getOlderSessionMessages(
   profile: ProfileScope,
   offset: number,
   limit: number = LATEST_SESSION_MESSAGES_LIMIT,
-  beforeCursor?: string
+  beforeCursor?: string,
+  options: { skipOwnerPin?: boolean } = {}
 ): Promise<SessionMessagesResponse> {
-  return getSessionMessages(id, profile, {
-    includeCompacted: true,
-    limit,
-    ...(beforeCursor ? { beforeCursor } : { offset }),
-    order: 'latest',
-    toolPreviewChars: TOOL_OUTPUT_PREVIEW_CHARS
-  })
+  return getSessionMessages(
+    id,
+    profile,
+    {
+      includeCompacted: true,
+      limit,
+      ...(beforeCursor ? { beforeCursor } : { offset }),
+      order: 'latest',
+      toolPreviewChars: TOOL_OUTPUT_PREVIEW_CHARS
+    },
+    options
+  )
 }
 
 /** getAllSessionMessages stopped: the transcript is over the Desktop safe-load cap. */

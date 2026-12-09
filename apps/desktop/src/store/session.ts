@@ -235,7 +235,7 @@ export function knownSessionProfile(sessions: readonly SessionInfo[], sessionId:
   return typeof owner === 'string' ? owner : (owner?.targetProfile ?? owner?.profile)?.trim() || undefined
 }
 
-function messagingListOwnerForOmittedProfile(session: SessionInfo | undefined): SessionOwnerScope {
+export function messagingListOwnerForOmittedProfile(session: SessionInfo | undefined): SessionOwnerScope {
   if (!session || !isMessagingSource(session.source) || !messagingListServer) {
     return undefined
   }
@@ -1015,8 +1015,18 @@ export interface MessagingListServer {
 
 let messagingListServer: MessagingListServer | null = null
 
+/** Monotonic counter bumped whenever `setMessagingListServer` changes so
+ *  subscribers that derive owner routes from omitted-profile messaging rows
+ *  recompute even if `setMessagingSessions` retains the previous array ref. */
+export const $messagingListServerVersion = atom(0)
+
 export function setMessagingListServer(server: MessagingListServer | null): void {
+  const prev = messagingListServer
   messagingListServer = server
+
+  if (prev?.connectionId !== server?.connectionId || prev?.profile !== server?.profile) {
+    $messagingListServerVersion.set($messagingListServerVersion.get() + 1)
+  }
 }
 
 export function messagingListServerForFetch(

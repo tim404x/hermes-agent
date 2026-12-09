@@ -25,6 +25,7 @@ import { useIncrementalExternalStoreRuntime } from '@/lib/incremental-external-s
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import { parkQueuedPrompts } from '@/store/composer-queue'
+import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $introSplash } from '@/store/intro-splash'
 import { $activeGatewayProfile, $gatewaySwapTarget, $hydrationSyncProfile } from '@/store/profile'
 import { $profileSwitchFailure } from '@/store/profile-switch-state'
@@ -37,6 +38,7 @@ import {
   $introPersonality,
   $introSeed,
   $resumeExhaustedSessionId,
+  $sessionOwnerHintsVersion,
   $sessions,
   getSessionOwnerHint,
   resolveComposerSessionKey,
@@ -76,6 +78,7 @@ import { ResumeExhaustedOverlay } from './resume-exhausted-overlay'
 import { isRouteSessionMismatch, routeOwnerForPrimarySession } from './route-session-state'
 import { useRuntimeMessageRepository } from './runtime-repository'
 import { ScrollToBottomButton } from './scroll-to-bottom-button'
+import { enrichSessionOwnerRoute } from './session-tile-owner'
 import { useSessionView } from './session-view'
 import { routedSessionIsLoading, threadLoadingState } from './thread-loading'
 import {
@@ -140,6 +143,17 @@ interface ChatRuntimeBoundaryProps {
 }
 
 const NO_MESSAGES: ChatMessage[] = []
+
+/** Plain helper taking `hintsVersion` explicitly so React Compiler includes it in
+ *  the memoization guard when persisted session owner hints change after mount. */
+function readScopedOwnerHint(
+  storedId: string,
+  connectionId: string,
+  activeProfile: string,
+  _hintsVersion: number
+) {
+  return getSessionOwnerHint(storedId, { connectionId, profile: activeProfile })
+}
 
 /**
  * The view's $messages, live only while this surface is the VISIBLE tab.
@@ -214,39 +228,158 @@ export function ChatRuntimeBoundary({
   const runtimeId = useStore(view.$runtimeId)
   const storedId = useStore(view.$storedId)
   const connection = useStore($connection)
+  const primaryRoute = useStore($primaryGatewayRoute)
   const activeProfile = useStore($activeGatewayProfile)
+  const hintsVersion = useStore($sessionOwnerHintsVersion)
   const connectionId = connection?.connectionId || (connection?.mode === 'local' ? 'local' : '')
+  const primaryConnectionId =
+    primaryRoute?.connectionId?.trim() ||
+    (primaryRoute?.mode === 'local' ? 'local' : undefined) ||
+    (!primaryRoute?.connectionId && !primaryRoute?.mode && connection?.mode === 'local' ? 'local' : undefined)
 
-  const hintedOwner = storedId
-    ? getSessionOwnerHint(storedId, connectionId ? { connectionId, profile: activeProfile } : undefined)
-    : undefined
-
-  // The route is the user's own navigation: when it names the session this
-  // surface is mounting, its owner outranks list rows and hints. A chat opened
-  // from another profile keeps the active gateway profile, and its row may not
-  // be in the loaded page yet (or at all, for a hidden chat), so without this
-  // the composer would keep naming the previously selected profile.
-  const { connectionId: ownerConnection, profile: ownerProfile } = chatOwnerRoute(routeOwner, hintedOwner)
-
-  const tailProfile = useMemo(
-    () => (ownerProfile ? { connectionId: ownerConnection, profile: ownerProfile } : undefined),
-    [ownerConnection, ownerProfile]
-  )
-
-  // A main-pane chat can keep the active profile while belonging to another
-  // agent. Publish that chat's owner as a matched pair for naming and voice
-  // playback; a tile's scope already names its owner and is kept as is.
   const parentScope = useComposerScope()
-  const composerScope = useChatAgentScope(storedId, parentScope, {
-    connectionId: ownerConnection,
-    profile: ownerProfile
+
+  // Reactive bound runtime owner from `$sessionStates[runtimeId]`: only trusted
+  // when the runtime is positively bound to THIS `storedId`, and serialized to
+  // a scalar string so `useStoreSelector` bails out across streaming flushes.
+  // Outranks the ambient `(connectionId, activeProfile)` hint so a chat created
+  // or resumed on gateway B while gateway A stays in front keeps routing to B.
+  const boundOwnerKey = useStoreSelector($sessionStates, states => {
+    if (parentScope.profile || !runtimeId || !storedId) {
+      return ''
+    }
+
+    const state = states[runtimeId]
+
+    if (!state || state.storedSessionId !== storedId || !state.owner) {
+      return ''
+    }
+
+    if (typeof state.owner === 'string') {
+      return `\n${state.owner}\n\n`
+    }
+
+    const conn = state.owner.connectionId.trim()
+    const target = (state.owner.targetProfile || state.owner.profile).trim()
+    const display = state.owner.profile.trim()
+    const hasTarget = state.owner.targetProfile ? '1' : ''
+
+    return `${conn}\n${target}\n${display !== target ? display : ''}\n${hasTarget}`
   })
 
-  const history = useHistoryWindow({
-    scopeKey: JSON.stringify([runtimeId, storedId, tailProfile, connectionId, activeProfile, suppressMessages]),
+  const [boundConnection = '', boundProfile = '', boundDisplayProfile = '', boundHasTarget = ''] = boundOwnerKey
+    ? boundOwnerKey.split('\n')
+    : []
+
+  // When a bound runtime owner came from a `connection_id`-tagged row or a
+  // primary-gateway string owner (so `state.owner` carries the display alias
+  // without `targetProfile`), enrich it with any matching same-connection owner
+  // hint so routing still uses the backend `targetProfile`. Skipped for fully
+  // scoped tiles (`parentScope.profile`) and memoized so streaming flushes
+  // never re-scan hints.
+  const effectiveBoundConnection = boundConnection || primaryConnectionId || ''
+  const enrichedBound = useMemo(
+    () =>
+      !parentScope.profile && storedId && effectiveBoundConnection && boundProfile && !boundHasTarget
+        ? enrichSessionOwnerRoute(
+            storedId,
+            { connectionId: effectiveBoundConnection, profile: boundProfile },
+            hintsVersion
+          )
+        : undefined,
+    [boundHasTarget, boundProfile, effectiveBoundConnection, hintsVersion, parentScope.profile, storedId]
+  )
+
+  // Only consult the scoped owner hint when we have an explicit active
+  // `connectionId`; an absent connection must never fall back to an unscoped
+  // singleton hint from another gateway. Skipped for fully scoped tiles.
+  const ownerRoute = useMemo(
+    () =>
+      !parentScope.profile && !parentScope.ownerUnresolved && !boundProfile && storedId && connectionId
+        ? readScopedOwnerHint(storedId, connectionId, activeProfile, hintsVersion)
+        : undefined,
+    [activeProfile, boundProfile, connectionId, hintsVersion, parentScope.ownerUnresolved, parentScope.profile, storedId]
+  )
+
+  // The route is the user's own navigation: when it names the session this
+  // surface is mounting, its owner outranks list rows and hints (while a
+  // positively bound runtime still takes precedence).
+  const explicitRouteOwner = !parentScope.profile && !parentScope.ownerUnresolved ? routeOwner : undefined
+  const fallbackOwner = chatOwnerRoute(explicitRouteOwner, ownerRoute)
+
+  // When a bound runtime belongs to the primary profile pool and primary has no
+  // registry connectionId (legacy connectionless remote), publish `null` rather
+  // than `undefined` so `resolveOwnerNow` preserves the untagged primary instead
+  // of inheriting an unrelated foreground registry gateway at mic-open.
+  const ownerConnection: null | string | undefined = boundProfile
+    ? (enrichedBound?.connectionId || boundConnection || primaryConnectionId || null)
+    : fallbackOwner.connectionId
+  const ownerProfile = boundProfile
+    ? (enrichedBound?.targetProfile || enrichedBound?.profile || boundProfile)
+    : fallbackOwner.profile
+  const ownerDisplayProfile = boundProfile
+    ? (boundDisplayProfile ||
+        (enrichedBound?.targetProfile && enrichedBound.profile !== enrichedBound.targetProfile
+          ? enrichedBound.profile
+          : undefined))
+    : !explicitRouteOwner && ownerRoute?.targetProfile && ownerRoute.profile !== ownerRoute.targetProfile
+      ? ownerRoute.profile
+      : undefined
+
+  // A main-pane chat can keep the active profile while belonging to another
+  // agent. Publish that chat's owner as an atomic pair for naming and voice
+  // playback; a tile's scope already names its owner and is kept as is.
+  const composerScope = useChatAgentScope(
     storedId,
+    parentScope,
+    {
+      connectionId: ownerConnection,
+      displayProfile: ownerDisplayProfile,
+      profile: ownerProfile
+    },
+    connection ? connectionId : undefined
+  )
+
+  // Share the resolved routing owner across composer, history window, and
+  // transcript retention so a same-connection row/hint never routes composer
+  // and history to different profiles. Pair `tailProfile` with the explicit
+  // active `connectionId` when the owner came from an untagged same-connection
+  // row (so `transcriptTailState` matches `'local'` and `sessionReadOwnerPin`
+  // cannot cross gateways), while preserving a confirmed profile even on a
+  // legacy remote connection without a registry `connectionId`. Never
+  // re-enrich `composerScope.profile`: every producer (`session-tile.tsx`,
+  // `enrichedBound`, `ownerRoute`, `useChatAgentScope`) already publishes the
+  // backend `targetProfile`.
+  const tailConnection =
+    composerScope.connectionId === null
+      ? undefined
+      : composerScope.connectionId ||
+        (parentScope.profile || boundProfile ? primaryConnectionId : connectionId) ||
+        undefined
+  const resolvedTailProfile = composerScope.profile || undefined
+  const tailProfile = useMemo(
+    () => (resolvedTailProfile ? { connectionId: tailConnection, profile: resolvedTailProfile } : undefined),
+    [resolvedTailProfile, tailConnection]
+  )
+
+  const history = useHistoryWindow({
+    scopeKey: JSON.stringify([
+      runtimeId,
+      storedId,
+      tailProfile,
+      connectionId,
+      activeProfile,
+      suppressMessages,
+      Boolean(parentScope.ownerUnresolved)
+    ]),
+    storedId: parentScope.ownerUnresolved ? null : storedId,
     scope: tailProfile ?? { connectionId: connectionId || undefined, profile: activeProfile },
-    isCurrent: () => !suppressMessages && view.$storedId.get() === storedId && view.$runtimeId.get() === runtimeId
+    skipOwnerPin: Boolean(tailProfile),
+    isCurrent: () =>
+      !parentScope.ownerUnresolved &&
+      !suppressMessages &&
+      view.$storedId.get() === storedId &&
+      view.$runtimeId.get() === runtimeId
   })
 
   // History is a static display page. The live store continues streaming but
@@ -295,6 +428,11 @@ export function ChatRuntimeBoundary({
 
   const currentMessages = history.page?.messages ?? windowedMessages
   const paintedMessages = usePaintedMessages(currentMessages, messages, runtimeId)
+  // Subscribed (not read imperatively) so the "Show earlier" affordance
+  // appears/retires as tail hydrations and backfill pages record their state.
+  const transcriptTailStates = useStore($transcriptTailBySessionId)
+  const tailState = storedId && transcriptTailStates ? transcriptTailState(storedId, tailProfile) : undefined
+  const restBackfillAvailable = Boolean(tailState?.possiblyTruncated)
   // Release the store's paged-through history (persisted rows older than the
   // window) instead of retaining it for the window's lifetime (#77311). A
   // static history page is not the live store, and neither is a suppressed
@@ -307,11 +445,6 @@ export function ChatRuntimeBoundary({
     storedSessionId: storedId
   })
   const runtimeMessageRepository = useRuntimeMessageRepository(paintedMessages)
-  // Subscribed (not read imperatively) so the "Show earlier" affordance
-  // appears/retires as tail hydrations and backfill pages record their state.
-  const transcriptTailStates = useStore($transcriptTailBySessionId)
-  const tailState = storedId && transcriptTailStates ? transcriptTailState(storedId, tailProfile) : undefined
-  const restBackfillAvailable = Boolean(tailState?.possiblyTruncated)
 
   const expandWindow = useCallback(
     async (beforePrepend?: () => void) => {
@@ -344,6 +477,7 @@ export function ChatRuntimeBoundary({
       await backfillOlderTranscriptPage({
         storedSessionId: storedId,
         profile: tailProfile,
+        skipOwnerPin: Boolean(tailProfile),
         // Stale-response guard: a session switch remounts/re-keys this view;
         // checking the live atoms (not captured props) discards a page that
         // resolves after the user moved on — same pattern as isCurrentResume.
@@ -398,6 +532,9 @@ export function ChatRuntimeBoundary({
       expandNewerWindow: revealNewer,
       revealRow,
       returnToLatest,
+      historyScope: tailProfile ?? null,
+      ownerUnresolved: Boolean(parentScope.ownerUnresolved),
+      skipOwnerPin: Boolean(tailProfile),
       // Live navigation reads the session store. Broadcasting the changing
       // live tail here invalidates the entire transcript's navigation context.
       currentMessages: historicalMessages ?? [],
@@ -410,6 +547,8 @@ export function ChatRuntimeBoundary({
       revealNewer,
       revealRow,
       returnToLatest,
+      parentScope.ownerUnresolved,
+      tailProfile,
       historicalMessages,
       isHistorical,
       newerAvailable

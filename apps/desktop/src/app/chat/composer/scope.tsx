@@ -34,6 +34,14 @@ export interface ComposerScope {
   /** Owner profile of this scope's session (a Bot tile runs on the Bot's own
    *  profile). Voice playback synthesizes with it; undefined → active profile. */
   profile?: null | string
+  /** Display profile alias when `profile` carries a backend `targetProfile`
+   *  (e.g. a remote override whose roster entry is keyed by alias). Routing
+   *  consumers read `profile`; display naming reads `displayProfile || profile`. */
+  displayProfile?: null | string
+  /** Set when an enclosing split tile explicitly declined to pick an owner (e.g.
+   *  ambiguous same-connection rows with no matching hint) so child boundaries do
+   *  not re-resolve against unrelated foreground hints. */
+  ownerUnresolved?: boolean
   /** Focus-bus routing key (`'main'` | `'tile:<id>'`). */
   target: ComposerTarget
 }

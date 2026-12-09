@@ -45,8 +45,10 @@ import { type ResolvedOwner, transcribeAudio } from '@/hermes'
 import { runtimeTranslations, useI18n } from '@/i18n'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
+import { useStoreSelector } from '@/lib/use-session-slice'
 import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
 import { createComposerAttachmentScope, draftTitleFor, takeSessionDraft } from '@/store/composer'
+import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
 import { $gatewaySwitching } from '@/store/gateway-switch'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
 import { $activeGatewayProfile, $gatewaySwapTarget, $profiles } from '@/store/profile'
@@ -56,17 +58,20 @@ import {
   $connection,
   $cronSessions,
   $gatewayState,
+  $messagingListServerVersion,
   $messagingSessions,
   $selectedStoredSessionId,
+  $sessionOwnerHintsVersion,
   $sessions,
   $unlistedSessionOwnerRows,
+  knownSessionOwner,
   ownerLookupSessionRows,
   sessionMatchesStoredId,
   sessionPinId
 } from '@/store/session'
 import { sessionNeedsInput } from '@/store/session-card-wait'
 import { isSessionRemovalPending } from '@/store/session-removal'
-import { requestForSessionProfile } from '@/store/session-request-router'
+import { requestForSessionProfile, type SessionOwnerRoute } from '@/store/session-request-router'
 import {
   $botChatScopes,
   $sessionStates,
@@ -89,10 +94,11 @@ import { SessionDraftTitle } from './session-draft-title'
 import { startSessionDrag } from './session-drag'
 import { SessionStatusDot } from './session-status-dot'
 import { useSessionTileActions } from './session-tile-actions'
-import { tileOwnerRoute } from './session-tile-owner'
+import { enrichSessionOwnerRoute, tileOwnerRoute } from './session-tile-owner'
 import { reasoningEffortPending, type SessionView, SessionViewProvider } from './session-view'
 import { SessionActionsMenu, SessionContextMenu } from './sidebar/session-actions-menu'
 import { lastVisibleMessageIsUser } from './thread-loading'
+import { effectiveRowProfile, uniqueHintForConnection } from './use-chat-owner'
 
 import { ChatView } from '.'
 
@@ -285,22 +291,260 @@ function TileChat({
   const sessionRows = useStore($sessions)
   const cronRows = useStore($cronSessions)
   const messagingRows = useStore($messagingSessions)
+  const unlistedRows = useStore($unlistedSessionOwnerRows)
+  const connection = useStore($connection)
+  const primaryRoute = useStore($primaryGatewayRoute)
+  const hintsVersion = useStore($sessionOwnerHintsVersion)
+  const messagingServerVersion = useStore($messagingListServerVersion)
+  const activeConnectionId = connection?.connectionId?.trim() || (connection?.mode === 'local' ? 'local' : undefined)
+  const primaryConnectionId =
+    primaryRoute?.connectionId?.trim() ||
+    (primaryRoute?.mode === 'local' ? 'local' : undefined) ||
+    (!primaryRoute?.connectionId && !primaryRoute?.mode && connection?.mode === 'local' ? 'local' : undefined)
 
-  const ownerRoute = useMemo(() => {
-    const rows = cronRows.length || messagingRows.length ? [...sessionRows, ...cronRows, ...messagingRows] : sessionRows
+  // Reactive bound runtime owner from `$sessionStates[runtimeId]`: for a split
+  // tile without an explicit `tile.ownerRoute`, prefer the runtime's own bound
+  // owner (both object routes and primary-gateway profile strings) ahead of
+  // scanning the global session lists by bare `storedSessionId` so a colliding
+  // row from another gateway cannot hijack tile RPCs, ComposerScope, or history.
+  const boundOwnerKey = useStoreSelector($sessionStates, states => {
+    const state = states[runtimeId]
 
-    return tileOwnerRoute(tiles, rows, storedSessionId)
-  }, [cronRows, messagingRows, sessionRows, storedSessionId, tiles])
+    if (!state || state.storedSessionId !== storedSessionId || !state.owner) {
+      return ''
+    }
+
+    if (typeof state.owner === 'string') {
+      const profile = state.owner.trim()
+
+      return profile ? `\n${profile}\n` : ''
+    }
+
+    const conn = state.owner.connectionId.trim()
+
+    if (!conn) {
+      return ''
+    }
+
+    const profile = state.owner.profile.trim() || 'default'
+    const target = state.owner.targetProfile?.trim() || ''
+
+    return `${conn}\n${profile}\n${target}`
+  })
+
+  const { ambiguous: ownerAmbiguous, fallbackProfile: knownStringProfile, route: ownerRoute } = useMemo((): {
+    ambiguous?: boolean
+    fallbackProfile: string | undefined
+    route: SessionOwnerRoute | undefined
+  } => {
+    const matchingTile = tiles.find(tile => tile.storedSessionId === storedSessionId)
+    const explicitTileRoute = matchingTile?.ownerRoute
+    const [boundConn = '', boundProfile = '', boundTarget = ''] = boundOwnerKey ? boundOwnerKey.split('\n') : []
+
+    if (explicitTileRoute?.connectionId) {
+      const explicitConn = explicitTileRoute.connectionId.trim()
+      const explicitProfile = explicitTileRoute.profile.trim()
+
+      if (!explicitTileRoute.targetProfile && boundTarget && boundConn === explicitConn) {
+        if (boundProfile === explicitProfile || boundTarget === explicitProfile) {
+          return { fallbackProfile: undefined, route: { ...explicitTileRoute, targetProfile: boundTarget } }
+        }
+      }
+
+      return { fallbackProfile: undefined, route: enrichSessionOwnerRoute(storedSessionId, explicitTileRoute, hintsVersion) }
+    }
+
+    if (boundOwnerKey) {
+      if (boundConn) {
+        return {
+          fallbackProfile: undefined,
+          route: enrichSessionOwnerRoute(
+            storedSessionId,
+            {
+              connectionId: boundConn,
+              profile: boundProfile || 'default',
+              ...(boundTarget ? { targetProfile: boundTarget } : {})
+            },
+            hintsVersion
+          )
+        }
+      }
+
+      // A string-bound runtime belongs to the primary gateway's profile pool:
+      // when `primaryConnectionId` is known (e.g. `'local'`), return the
+      // enriched primary route so composer, model options, and gateway RPCs
+      // all stay pinned to primary even when another gateway is in front;
+      // never fall through to bare-ID row scanning across other gateways.
+      if (primaryConnectionId && boundProfile) {
+        return {
+          fallbackProfile: undefined,
+          route: enrichSessionOwnerRoute(
+            storedSessionId,
+            { connectionId: primaryConnectionId, profile: boundProfile },
+            hintsVersion
+          )
+        }
+      }
+
+      return { fallbackProfile: boundProfile || undefined, route: undefined }
+    }
+
+    const explicitTileProfile = matchingTile?.ownerProfile?.trim()
+
+    if (explicitTileProfile) {
+      if (primaryConnectionId) {
+        return {
+          fallbackProfile: undefined,
+          route: enrichSessionOwnerRoute(
+            storedSessionId,
+            { connectionId: primaryConnectionId, profile: explicitTileProfile },
+            hintsVersion
+          )
+        }
+      }
+
+      return { fallbackProfile: explicitTileProfile, route: undefined }
+    }
+
+    const listedRows: readonly SessionInfo[] =
+      cronRows.length || messagingRows.length ? [...sessionRows, ...cronRows, ...messagingRows] : sessionRows
+    let allRows: readonly SessionInfo[] = listedRows
+
+    if (unlistedRows.length) {
+      const listedIds = new Set(listedRows.map(row => row.id))
+      const liveStubs = unlistedRows.filter((stub: SessionInfo) => !listedIds.has(stub.id))
+
+      if (liveStubs.length) {
+        allRows = [...listedRows, ...liveStubs]
+      }
+    }
+
+    const matchingRows = allRows.filter(row => sessionMatchesStoredId(row, storedSessionId))
+    const exactMatchingRows = matchingRows.filter(row => row.id === storedSessionId)
+    const preferredRows = exactMatchingRows.length > 0 ? exactMatchingRows : matchingRows
+    const primaryConnKey = primaryConnectionId || '__connectionless_primary__'
+    const distinctConns = new Set(preferredRows.map(row => row.connection_id?.trim() || primaryConnKey))
+    const rows =
+      distinctConns.size > 1
+        ? preferredRows.filter(row => {
+            const rowConn = row.connection_id?.trim()
+
+            if (activeConnectionId) {
+              return rowConn
+                ? rowConn === activeConnectionId
+                : Boolean(primaryConnectionId && primaryConnectionId === activeConnectionId)
+            }
+
+            // Connectionless primary in front: keep untagged primary rows only.
+            return !rowConn
+          })
+        : preferredRows
+
+    const rowScopedConn = (row: SessionInfo) => row.connection_id?.trim() || primaryConnectionId || ''
+    const distinctProfiles = new Set(
+      rows.map(row => effectiveRowProfile(row, rowScopedConn(row), messagingServerVersion) || 'default')
+    )
+    const ambiguousRows = distinctProfiles.size > 1
+
+    if (rows.length > 0 && !ambiguousRows) {
+      const resolvedProfiles = rows
+        .map(row => effectiveRowProfile(row, rowScopedConn(row), messagingServerVersion))
+        .filter(Boolean)
+
+      if (resolvedProfiles.length === rows.length) {
+        const matched = rows[0]!
+        const resolvedProfile = resolvedProfiles[0]!
+        const rowConn = matched.connection_id?.trim() || primaryConnectionId || ''
+
+        if (rowConn) {
+          return {
+            fallbackProfile: undefined,
+            route: enrichSessionOwnerRoute(
+              storedSessionId,
+              { connectionId: rowConn, profile: resolvedProfile },
+              hintsVersion
+            )
+          }
+        }
+
+        return { fallbackProfile: resolvedProfile, route: undefined }
+      }
+    }
+
+    // When multiple profiles on the SAME connection share this id, stay on that
+    // connection and consult only its unique connection-scoped hint — never
+    // fall through to a bare-ID lookup that could adopt a foreign gateway hint
+    // or fail when another gateway also has a hint.
+    if (ambiguousRows) {
+      const rowConns = new Set(rows.map(row => row.connection_id?.trim() || primaryConnKey))
+
+      if (rowConns.size === 1) {
+        const onlyConn = [...rowConns][0]!
+
+        if (onlyConn !== '__connectionless_primary__') {
+          const scopedHint = uniqueHintForConnection(storedSessionId, onlyConn, hintsVersion)
+
+          if (scopedHint) {
+            return { fallbackProfile: undefined, route: scopedHint }
+          }
+        }
+
+        return { ambiguous: true, fallbackProfile: undefined, route: undefined }
+      }
+    }
+
+    const lookupRows: readonly SessionInfo[] = ambiguousRows ? [] : rows
+    const fromTileOrHint = enrichSessionOwnerRoute(
+      storedSessionId,
+      tileOwnerRoute(tiles, lookupRows, storedSessionId),
+      hintsVersion
+    )
+
+    if (fromTileOrHint) {
+      return { fallbackProfile: undefined, route: fromTileOrHint }
+    }
+
+    const knownOwner = knownSessionOwner(lookupRows, storedSessionId)
+
+    if (typeof knownOwner === 'string' && knownOwner.trim()) {
+      if (primaryConnectionId) {
+        return {
+          fallbackProfile: undefined,
+          route: enrichSessionOwnerRoute(
+            storedSessionId,
+            { connectionId: primaryConnectionId, profile: knownOwner.trim() },
+            hintsVersion
+          )
+        }
+      }
+
+      return { fallbackProfile: knownOwner.trim(), route: undefined }
+    }
+
+    return { fallbackProfile: undefined, route: undefined }
+  }, [
+    activeConnectionId,
+    boundOwnerKey,
+    cronRows,
+    hintsVersion,
+    messagingRows,
+    messagingServerVersion,
+    primaryConnectionId,
+    sessionRows,
+    storedSessionId,
+    tiles,
+    unlistedRows
+  ])
 
   const requestTileGateway = useCallback(
     <T,>(method: string, params?: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<T> =>
-      requestForSessionProfile<T>(ownerRoute, requestGateway, method, params, timeoutMs, signal),
-    [ownerRoute, requestGateway]
+      requestForSessionProfile<T>(ownerRoute ?? knownStringProfile, requestGateway, method, params, timeoutMs, signal),
+    [knownStringProfile, ownerRoute, requestGateway]
   )
 
   const { selectModel } = useModelControls({
-    cacheOwnerConnectionId: ownerRoute?.connectionId || undefined,
-    cacheProfile: ownerRoute?.targetProfile || ownerRoute?.profile || undefined,
+    cacheOwnerConnectionId: ownerRoute?.connectionId || (knownStringProfile ? primaryConnectionId : undefined),
+    cacheProfile: ownerRoute?.targetProfile || ownerRoute?.profile || knownStringProfile || undefined,
     queryClient,
     requestGateway: requestTileGateway
   })
@@ -317,15 +561,22 @@ function TileChat({
       $awaitingInput: sessionAwaitingInput(runtimeId),
       $messages: view.$messages,
       attachments,
-      connectionId: ownerRoute?.connectionId || undefined,
-      profile: ownerRoute?.targetProfile || ownerRoute?.profile || undefined,
+      connectionId: ownerRoute?.connectionId || (knownStringProfile ? (primaryConnectionId ?? null) : undefined),
+      ...(ownerRoute?.targetProfile && ownerRoute.profile && ownerRoute.profile !== ownerRoute.targetProfile
+        ? { displayProfile: ownerRoute.profile }
+        : {}),
+      ...(ownerAmbiguous ? { ownerUnresolved: true } : {}),
+      profile: ownerRoute?.targetProfile || ownerRoute?.profile || knownStringProfile || undefined,
       target: `tile:${storedSessionId}`
     }),
     [
       attachments,
+      knownStringProfile,
+      ownerAmbiguous,
       ownerRoute?.connectionId,
       ownerRoute?.profile,
       ownerRoute?.targetProfile,
+      primaryConnectionId,
       runtimeId,
       storedSessionId,
       view.$messages
@@ -386,25 +637,19 @@ function TileChat({
 
   // Per-tile model menu — rendered under this tile's SessionView so the pill
   // + switch target THIS runtime, not the primary (which may be mid-turn).
+  const resolvedTileProfile =
+    ownerRoute?.targetProfile || ownerRoute?.profile || knownStringProfile || activeGatewayProfile
   const modelMenuContent = useMemo(
     () =>
       gatewayOpen ? (
         <ModelMenuPanel
           onSelectModel={selectModel}
           ownerConnectionId={ownerRoute?.connectionId || undefined}
-          profile={ownerRoute?.targetProfile || ownerRoute?.profile || activeGatewayProfile}
+          profile={resolvedTileProfile}
           requestGateway={requestTileGateway}
         />
       ) : null,
-    [
-      activeGatewayProfile,
-      gatewayOpen,
-      ownerRoute?.connectionId,
-      ownerRoute?.profile,
-      ownerRoute?.targetProfile,
-      requestTileGateway,
-      selectModel
-    ]
+    [gatewayOpen, ownerRoute?.connectionId, requestTileGateway, resolvedTileProfile, selectModel]
   )
 
   const reasoningMenuContent = useMemo(
@@ -413,19 +658,11 @@ function TileChat({
         <ReasoningMenuPanel
           onSelectModel={selectModel}
           ownerConnectionId={ownerRoute?.connectionId || undefined}
-          profile={ownerRoute?.targetProfile || ownerRoute?.profile || activeGatewayProfile}
+          profile={resolvedTileProfile}
           requestGateway={requestTileGateway}
         />
       ) : null,
-    [
-      activeGatewayProfile,
-      gatewayOpen,
-      ownerRoute?.connectionId,
-      ownerRoute?.profile,
-      ownerRoute?.targetProfile,
-      requestTileGateway,
-      selectModel
-    ]
+    [gatewayOpen, ownerRoute?.connectionId, requestTileGateway, resolvedTileProfile, selectModel]
   )
 
   return (
@@ -435,7 +672,7 @@ function TileChat({
           gateway={gateway}
           modelMenuContent={modelMenuContent}
           modelOptionsOwnerConnectionId={ownerRoute?.connectionId || undefined}
-          modelOptionsProfile={ownerRoute?.targetProfile || ownerRoute?.profile || activeGatewayProfile}
+          modelOptionsProfile={resolvedTileProfile}
           onAddContextRef={addContextRefAttachment}
           onAddUrl={onAddUrl}
           onAttachDroppedItems={composer.attachDroppedItems}

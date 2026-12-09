@@ -1,5 +1,6 @@
 import { createContext, type ReactNode, useContext, useMemo } from 'react'
 
+import type { ProfileScope } from '@/api/client'
 import type { ChatMessage } from '@/lib/chat-messages'
 
 export interface TranscriptWindowValue {
@@ -9,6 +10,14 @@ export interface TranscriptWindowValue {
   revealRow?: (rowId: number, signal: AbortSignal) => Promise<string | null>
   /** Cancel any pending jump and reselect the current live tail. */
   returnToLatest?: () => void
+  /** Resolved atomic owner scope from ChatRuntimeBoundary for history/timeline reads. */
+  historyScope?: ProfileScope
+  /** Set when an enclosing split tile explicitly declined to pick an owner
+   *  (ambiguous same-connection rows with no hint) so timeline fetches stay
+   *  dormant instead of falling back to an unrelated foreground gateway. */
+  ownerUnresolved?: boolean
+  /** Skip bare-ID sessionReadOwnerPin when historyScope already names the confirmed owner. */
+  skipOwnerPin?: boolean
   isHistorical?: boolean
   newerAvailable?: boolean
   /** Selected historical page; live navigation reads the session store. */
@@ -27,6 +36,9 @@ const DEFAULT_TRANSCRIPT_WINDOW: Required<TranscriptWindowValue> = {
   expandNewerWindow: async () => false,
   revealRow: async () => null,
   returnToLatest: () => {},
+  historyScope: null,
+  ownerUnresolved: false,
+  skipOwnerPin: false,
   isHistorical: false,
   newerAvailable: false,
   currentMessages: []

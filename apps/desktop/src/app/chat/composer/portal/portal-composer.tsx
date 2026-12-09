@@ -50,7 +50,11 @@ function composerView(state: {
 
 /** The chat's actual owner: a Bot chat's scope names it even while the active profile differs. */
 function composerOwner(scope: ComposerScope, profile?: null | string) {
-  return { connectionId: scope.connectionId ?? null, profile: scope.profile || profile }
+  return {
+    connectionId: scope.connectionId ?? null,
+    displayProfile: scope.displayProfile || scope.profile || profile,
+    profile: scope.profile || profile
+  }
 }
 
 /**
@@ -99,7 +103,7 @@ export function PortalComposer(props: PortalComposerProps) {
   const c = t.composer
   const advanced = useStore($interfaceMode) === 'advanced'
   const scope = useComposerScope()
-  const { connectionId: effectiveConnectionId, profile: effectiveProfile } = composerOwner(scope, profile)
+  const { connectionId: effectiveConnectionId, displayProfile: effectiveDisplayProfile } = composerOwner(scope, profile)
   const aui = useAui()
   // Subscribe only to the empty/non-empty boolean edge instead of full `composer.text` so typing
   // characters 2..N never re-renders the entire Portal composer card chrome.
@@ -113,7 +117,7 @@ export function PortalComposer(props: PortalComposerProps) {
   )
   const getDraftLength = useCallback(() => aui.composer().getState().text.length, [aui])
   const grown = usePortalComposerGrown(editorRef, attachments.length)
-  const agent = useAgentName(effectiveProfile, effectiveConnectionId)
+  const agent = useAgentName(effectiveDisplayProfile, effectiveConnectionId)
   const [touched, setTouched] = useState(false)
   const dictating = dictation.status !== 'idle'
   const { announce, region } = props
@@ -159,7 +163,7 @@ export function PortalComposer(props: PortalComposerProps) {
           connectionId={effectiveConnectionId}
           conversation={conversation}
           disabled={disabled}
-          profile={effectiveProfile}
+          profile={effectiveDisplayProfile}
         />
         {region}
       </div>

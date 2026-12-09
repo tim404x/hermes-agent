@@ -38,13 +38,20 @@ interface HistoryPage {
   boundaryRowId?: number
 }
 
-function historyRoute(storedId: string, scope: ProfileScope) {
+function historyRoute(storedId: string, scope: ProfileScope, skipOwnerPin = false) {
   // Owner connection pin (#125372): an around-read for a session owned by
   // another registry connection must read THAT host, not the ambient one.
+  // Skip the bare-id owner pin when the caller already resolved an explicit
+  // atomic owner (for example, a legacy connectionless remote or connectionless
+  // tile whose profile must never inherit a foreign registry connection from
+  // either `sessionReadOwnerPin` or `hermesApi`'s ambient `connectionScoped()`).
+  const clearAmbientConnection = skipOwnerPin && typeof scope === 'object' && scope !== null && !scope.connectionId
+
   return {
     ...capabilityScoped(scope),
     ...(typeof scope === 'object' && scope?.connectionId === 'local' ? { connectionId: 'local' } : {}),
-    ...sessionReadOwnerPin(storedId, scope)
+    ...(clearAmbientConnection ? { connectionId: undefined } : {}),
+    ...(skipOwnerPin ? {} : sessionReadOwnerPin(storedId, scope))
   }
 }
 
@@ -56,11 +63,12 @@ export async function fetchHistoryWindow(
   storedId: string,
   rowId: number,
   scope: ProfileScope,
-  signal: AbortSignal
+  signal: AbortSignal,
+  skipOwnerPin = false
 ): Promise<HistoryPage> {
   signal.throwIfAborted()
 
-  const route = historyRoute(storedId, scope)
+  const route = historyRoute(storedId, scope, skipOwnerPin)
   const query = new URLSearchParams({
     row_id: String(rowId),
     limit: String(HISTORY_WINDOW_LIMIT),
@@ -108,7 +116,8 @@ async function fetchNewerHistoryPage(
   storedId: string,
   endOffset: number,
   scope: ProfileScope,
-  signal: AbortSignal
+  signal: AbortSignal,
+  skipOwnerPin = false
 ): Promise<{
   messages: ChatMessage[]
   headRowId?: number
@@ -118,7 +127,7 @@ async function fetchNewerHistoryPage(
 }> {
   signal.throwIfAborted()
 
-  const route = historyRoute(storedId, scope)
+  const route = historyRoute(storedId, scope, skipOwnerPin)
 
   const query = new URLSearchParams({
     order: 'oldest',
@@ -235,16 +244,17 @@ async function resolveShiftedNewerPage(
   storedId: string,
   scope: ProfileScope,
   current: HistoryPage,
-  signal: AbortSignal
+  signal: AbortSignal,
+  skipOwnerPin = false
 ): Promise<{ changed: boolean; page: HistoryPage }> {
   const userRows = current.messages.flatMap(message =>
     message.role === 'user' && message.rowId !== undefined ? [message.rowId] : []
   )
 
-  const marks = await windowMarks(storedId, scope, userRows)
+  const marks = await windowMarks(storedId, scope, userRows, skipOwnerPin)
 
   if (marks.last !== null) {
-    const reread = await fetchHistoryWindow(storedId, marks.last, scope, signal)
+    const reread = await fetchHistoryWindow(storedId, marks.last, scope, signal, skipOwnerPin)
 
     if (reread.endOffset > current.endOffset) {
       return { changed: true, page: spliceFromPrompt(current, reread, marks.last) }
@@ -255,7 +265,7 @@ async function resolveShiftedNewerPage(
     return { changed: false, page: marks.complete ? { ...current, newerAvailable: false } : current }
   }
 
-  const jumped = await fetchHistoryWindow(storedId, marks.next, scope, signal)
+  const jumped = await fetchHistoryWindow(storedId, marks.next, scope, signal, skipOwnerPin)
 
   return mergeJumpedNewerHistoryPage(current, jumped)
 }
@@ -265,18 +275,19 @@ interface HistoryWindowOptions {
   scopeKey: string
   storedId: string | null
   scope: ProfileScope
+  skipOwnerPin?: boolean
   isCurrent: () => boolean
 }
 
 /** A single replaceable display page, never merged into the live message store. */
-export function useHistoryWindow({ scopeKey, storedId, scope, isCurrent }: HistoryWindowOptions) {
+export function useHistoryWindow({ scopeKey, storedId, scope, skipOwnerPin = false, isCurrent }: HistoryWindowOptions) {
   const lifetime = useMemo(() => ({ scopeKey }), [scopeKey])
-  const latest = useRef({ lifetime, page: null as HistoryPage | null, storedId, scope, isCurrent })
+  const latest = useRef({ lifetime, page: null as HistoryPage | null, storedId, scope, skipOwnerPin, isCurrent })
   const pending = useRef<AbortController | null>(null)
   const [selection, setSelection] = useState<{ lifetime: object; page: HistoryPage } | null>(null)
   const page = selection?.lifetime === lifetime ? selection.page : null
 
-  latest.current = { lifetime, page, storedId, scope, isCurrent }
+  latest.current = { lifetime, page, storedId, scope, skipOwnerPin, isCurrent }
 
   const cancel = useCallback(() => {
     pending.current?.abort()
@@ -317,7 +328,7 @@ export function useHistoryWindow({ scopeKey, storedId, scope, isCurrent }: Histo
 
       try {
         const next = await Promise.race([
-          fetchHistoryWindow(captured.storedId, rowId, captured.scope, controller.signal),
+          fetchHistoryWindow(captured.storedId, rowId, captured.scope, controller.signal, captured.skipOwnerPin),
           aborted
         ])
 
@@ -378,7 +389,7 @@ export function useHistoryWindow({ scopeKey, storedId, scope, isCurrent }: Histo
       pending.current = controller
 
       try {
-        const rowId = await previousPromptRowId(captured.storedId, captured.scope, anchor)
+        const rowId = await previousPromptRowId(captured.storedId, captured.scope, anchor, captured.skipOwnerPin)
 
         if (rowId === null || controller.signal.aborted) {
           // A complete index that lists no prompt before this window means the
@@ -390,7 +401,7 @@ export function useHistoryWindow({ scopeKey, storedId, scope, isCurrent }: Histo
             anchor !== undefined &&
             !controller.signal.aborted &&
             latest.current.page === current &&
-            cachedTimelineIndex(timelineIndexKey(captured.storedId, captured.scope))?.complete
+            cachedTimelineIndex(timelineIndexKey(captured.storedId, captured.scope, captured.skipOwnerPin))?.complete
           ) {
             setSelection({ lifetime: captured.lifetime, page: { ...current, olderAvailable: false } })
           }
@@ -398,7 +409,13 @@ export function useHistoryWindow({ scopeKey, storedId, scope, isCurrent }: Histo
           return false
         }
 
-        const next = await fetchHistoryWindow(captured.storedId, rowId, captured.scope, controller.signal)
+        const next = await fetchHistoryWindow(
+          captured.storedId,
+          rowId,
+          captured.scope,
+          controller.signal,
+          captured.skipOwnerPin
+        )
         const merged = mergeOlderHistoryPages(current, next)
 
         // A window replaced while this one was in flight owns the display page.
@@ -457,7 +474,13 @@ export function useHistoryWindow({ scopeKey, storedId, scope, isCurrent }: Histo
       !captured.isCurrent()
 
     try {
-      const next = await fetchNewerHistoryPage(captured.storedId, current.endOffset, captured.scope, controller.signal)
+      const next = await fetchNewerHistoryPage(
+        captured.storedId,
+        current.endOffset,
+        captured.scope,
+        controller.signal,
+        captured.skipOwnerPin
+      )
 
       if (isStale()) {
         return false
@@ -470,7 +493,13 @@ export function useHistoryWindow({ scopeKey, storedId, scope, isCurrent }: Histo
       // proves it continues this window; otherwise continue on /around's own
       // rows (resolveShiftedNewerPage).
       if (current.boundaryRowId !== undefined && next.headRowId !== current.boundaryRowId) {
-        const resolved = await resolveShiftedNewerPage(captured.storedId, captured.scope, current, controller.signal)
+        const resolved = await resolveShiftedNewerPage(
+          captured.storedId,
+          captured.scope,
+          current,
+          controller.signal,
+          captured.skipOwnerPin
+        )
 
         if (isStale()) {
           return false

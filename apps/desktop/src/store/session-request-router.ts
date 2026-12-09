@@ -1,6 +1,7 @@
-import type { ProfileScope } from '@/hermes'
+import type { ProfileScope, SessionInfo } from '@/hermes'
 import { requestGatewayForAgent, requestGatewayForProfile, retainGatewayForSessionTurn } from '@/store/gateway'
 
+import { messagingListOwnerForOmittedProfile } from './session'
 import { resetBackgroundPollingGuardAfterRebind } from './session-gone-latch'
 
 /**
@@ -51,7 +52,7 @@ export function profileScopeForSessionOwner(owner: SessionOwnerScope): ProfileSc
  *  across refreshes). A row without a connection tag yields undefined — a bare
  *  profile is not an exact owner. */
 export function sessionOwnerRouteFromRow(
-  row: { connection_id?: null | string; profile?: null | string } | null | undefined
+  row: { connection_id?: null | string; id?: string; profile?: null | string; source?: null | string } | null | undefined
 ): SessionOwnerRoute | undefined {
   const connectionId = String(row?.connection_id ?? '').trim()
 
@@ -59,7 +60,23 @@ export function sessionOwnerRouteFromRow(
     return undefined
   }
 
-  return { connectionId, profile: String(row?.profile ?? '').trim() || 'default' }
+  const explicit = String(row?.profile ?? '').trim()
+
+  if (explicit) {
+    return { connectionId, profile: explicit }
+  }
+
+  // A tagged messaging row whose server omitted `profile` belongs to the
+  // messaging list server's confirmed profile on the SAME connection (#108102).
+  if (row && typeof row.id === 'string') {
+    const served = messagingListOwnerForOmittedProfile(row as SessionInfo)
+
+    if (served && typeof served === 'object' && served.connectionId.trim() === connectionId && served.profile.trim()) {
+      return { connectionId, profile: served.profile.trim() }
+    }
+  }
+
+  return { connectionId, profile: 'default' }
 }
 
 // ── Session-scoped RPC routing (the #89206 class) ───────────────────────────
