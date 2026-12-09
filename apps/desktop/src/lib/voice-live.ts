@@ -640,6 +640,11 @@ export class VoiceLiveSession implements VoiceLiveTransport {
       throw new DOMException('Microphone capture is unavailable here', 'NotSupportedError')
     }
 
+    // Snapshot the routing scope at start() entry so a mid-setup gateway or
+    // profile switch during getUserMedia/ICE gathering cannot redirect the
+    // session POST (carrying chat history + SDP) or release to another backend.
+    const requestOwner = resolveOwnerNow(this.owner ?? undefined)
+
     const connection = new RTCPeerConnection()
     this.peer = connection
 
@@ -718,10 +723,6 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     if (!sdp) {
       throw new Error('Missing local SDP offer')
     }
-
-    // Resolved once, ambient connection included: the create and the release must reach the same
-    // backend profile even when the user switches gateways mid-call.
-    const requestOwner = resolveOwnerNow(this.owner ?? undefined)
 
     const response = await hermesApiAs<{
       auth_fallback?: unknown
