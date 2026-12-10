@@ -141,10 +141,11 @@ class CredentialFileReport(NamedTuple):
 
 
 def _register_one(relative_path: str, container_base: str = "/root/.hermes") -> str:
-    """One registration attempt: ``"registered"``, ``"missing"`` (absent, dangling, or outside
-    HERMES_HOME) or ``"refused"`` (present, but the mount guard denies it). Any earlier registration
-    for the same destination is dropped unless this attempt registers it again, so a file that
-    turned into a refused store never keeps mounting from a stale entry."""
+    """One registration attempt: ``"registered"``, ``"missing"`` (absent, dangling, outside
+    HERMES_HOME, or Hermes' own agent state) or ``"refused"`` (present, but the read-guard mount
+    policy denies it). Any earlier registration for the same destination is dropped unless this
+    attempt registers it again, so a file that turned into a refused store never keeps mounting
+    from a stale entry."""
     hermes_home = get_hermes_home()
     container_path = f"{container_base.rstrip('/')}/{relative_path}"
     resolved = _contained_host_path(
@@ -162,12 +163,13 @@ def _register_one(relative_path: str, container_base: str = "/root/.hermes") -> 
         _get_registered().pop(container_path, None)
         return "refused"
     # Both spellings: the declared one (a protected name that is a symlink elsewhere is still
-    # protected) and the resolved file the upload reads.
+    # protected) and the resolved file the upload reads. Agent state is never a skill credential
+    # file, so like an escaping path it stays a missing-credential failure rather than ready.
     if (_is_agent_state(Path(os.path.normpath(relative_path)).parts)
             or _is_agent_state(resolved.relative_to(hermes_home.resolve()).parts)):
         logger.warning("credential_files: refused %r — Hermes agent state is not a skill credential file", relative_path)
         _get_registered().pop(container_path, None)
-        return "refused"
+        return "missing"
 
     _get_registered()[container_path] = str(resolved)
     logger.debug("credential_files: registered %s -> %s", resolved, container_path)
