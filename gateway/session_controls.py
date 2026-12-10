@@ -628,8 +628,9 @@ class AuthorityConnection:
         try:
             ref = await async_resolve_titled_session(self.authority, self.actor, title, missing_ok=True) if title else None
         except AuthorityRefusal as exc:
-            from gateway.session_bot import unadoptable_bot_chat
-            if exc.reason != 'not_found' or (held := unadoptable_bot_chat(self.authority, self.actor, title)) is None:
+            from gateway.session_bot import async_unadoptable_bot_chat
+            if (exc.reason != 'not_found'
+                    or (held := await async_unadoptable_bot_chat(self.authority, self.actor, title)) is None):
                 raise
             ref = None  # moved aside below, once the replacement request has been validated
         if (not ref and title == 'Bot Chat'
@@ -658,7 +659,7 @@ class AuthorityConnection:
                 from gateway.session_bot import _displace_bot_chat
                 logger.warning("Bot Chat title held by %s, history no open can adopt: moving it aside", held)
                 if (not await tracked_write(self.authority, partial(_displace_bot_chat, store, held))
-                        and store.sessions.get_by_title(title) is not None):
+                        and await asyncio.to_thread(store.sessions.get_by_title, title) is not None):
                     raise AuthorityRefusal('not_found')
             if isinstance(ref, dict):
                 # The creation commit runs off the owner loop: a held writer must not freeze
@@ -739,8 +740,8 @@ class AuthorityConnection:
                 resolved = await async_resolve_titled_session(
                     self.authority, self.actor, params['title'], missing_ok=True, with_rows=True)
             except AuthorityRefusal as exc:
-                from gateway.session_bot import unadoptable_bot_chat
-                if exc.reason != 'not_found' or unadoptable_bot_chat(
+                from gateway.session_bot import async_unadoptable_bot_chat
+                if exc.reason != 'not_found' or await async_unadoptable_bot_chat(
                         self.authority, self.actor, params['title']) is None:
                     raise
                 resolved = None  # its validated titled create handles displacement

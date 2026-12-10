@@ -754,3 +754,144 @@ async def test_title_lookup_never_undoes_midflight_reset_or_leaks_cold_catchup_o
         await owner_conn.close()
         await stranger_conn.close()
         close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
+async def test_unadoptable_bot_chat_fallback_runs_off_loop_and_keeps_detached_check_on_loop(tmp_path, monkeypatch):
+    """Upstream owner-only Bot Chat fallback runs SQLite checks off-loop while keeping authority.sessions on-loop."""
+    import gateway.session_worker_reservation as reservation
+    from gateway.session_authority import LiveSession
+    from gateway.session_bot import async_unadoptable_bot_chat
+
+    monkeypatch.setattr(reservation, 'owner_worker_subject', lambda: 'uid:1000')
+    authority, store, _runner = await _make_authority(tmp_path, monkeypatch)
+    owner_conn = _connect(
+        authority,
+        user_id='uid:1000',
+        capabilities=('session:read', 'session:create', 'session:submit', 'session:control'),
+    )
+    stranger_conn = _connect(
+        authority,
+        user_id='uid:2000',
+        capabilities=('session:read', 'session:create'),
+    )
+    try:
+        db = authority.persistence
+        loop_tid = threading.get_ident()
+        profile_dir = str(store_location(db.scope).parent)
+
+        # 1. Foreign-login Desktop Bot Chat: owner fallback runs off-loop while loop heartbeats advance,
+        #    and still refuses not_found without displacing the row.
+        seed_session(db, 'desktop_foreign', 'desktop', title='Bot Chat')
+        raw_holder(db)._execute_write(
+            lambda c: c.execute("UPDATE sessions SET user_id = 'github:alice' WHERE id = 'desktop_foreign'"),
+        )
+        orig_get_by_title = db.sessions.get_by_title
+        entered, release = threading.Event(), threading.Event()
+        fallback_threads = []
+
+        def blocking_get_by_title(title):
+            fallback_threads.append(threading.get_ident())
+            entered.set()
+            assert release.wait(2.0), 'unadoptable Bot Chat fallback held the gateway event loop'
+            return orig_get_by_title(title)
+
+        monkeypatch.setattr(db.sessions, 'get_by_title', blocking_get_by_title)
+
+        # Non-owner fast-path refusal never invokes get_by_title.
+        stranger_reply = await stranger_conn.dispatch(
+            {'id': 50, 'method': 'session.list', 'params': {'title': 'Bot Chat', 'include_hidden': True}},
+        )
+        assert stranger_reply['error']['message'] == 'not_found', stranger_reply
+        assert fallback_threads == []
+
+        desktop_reply, ticks = await _heartbeat_while_blocked(
+            lambda: owner_conn.dispatch(
+                {'id': 51, 'method': 'session.list', 'params': {'title': 'Bot Chat', 'include_hidden': True}},
+            ),
+            entered,
+            release,
+        )
+        assert ticks >= 3
+        assert desktop_reply['error']['message'] == 'not_found', desktop_reply
+        assert fallback_threads and all(tid != loop_tid for tid in fallback_threads)
+        assert db.sessions.get_by_title is blocking_get_by_title
+        monkeypatch.setattr(db.sessions, 'get_by_title', orig_get_by_title)
+        assert db.sessions.get_by_title('Bot Chat').session_id == 'desktop_foreign'
+
+        # 2. Unadoptable TUI Bot Chat: both session.list and session.create run fallback off-loop,
+        #    and session.create displaces the holder and mints a bound local Bot Chat.
+        db.sessions.delete('desktop_foreign', media_root=tmp_path)
+        seed_session(db, 'unadoptable_tui', 'tui', title='Bot Chat')
+        raw_holder(db)._execute_write(
+            lambda c: c.execute("UPDATE sessions SET user_id = 'nous:acct' WHERE id = 'unadoptable_tui'"),
+        )
+        seed_messages(db, 'unadoptable_tui', {'role': 'user', 'content': 'earlier'})
+
+        monkeypatch.setattr(db.sessions, 'get_by_title', blocking_get_by_title)
+        for req_id, method, params in (
+            (52, 'session.list', {'title': 'Bot Chat', 'include_hidden': True}),
+            (53, 'session.create', {'title': 'Bot Chat', 'hidden': True, 'cwd': profile_dir}),
+        ):
+            fallback_threads.clear()
+            entered.clear()
+            release.clear()
+            reply, ticks = await _heartbeat_while_blocked(
+                lambda m=method, p=params, i=req_id: owner_conn.dispatch({'id': i, 'method': m, 'params': p}),
+                entered,
+                release,
+            )
+            assert ticks >= 3
+            assert 'result' in reply, reply
+            assert fallback_threads and all(tid != loop_tid for tid in fallback_threads)
+            if method == 'session.list':
+                assert reply['result'] == {'sessions': [], 'scope': 'stored'}
+        monkeypatch.setattr(db.sessions, 'get_by_title', orig_get_by_title)
+        new_row = db.sessions.get_by_title('Bot Chat')
+        assert new_row is not None and new_row.session_id != 'unadoptable_tui'
+        assert str(new_row.chat_id or '').startswith('local-')
+        assert db.sessions.get('unadoptable_tui').title == 'Bot Chat (tui unadoptable_tui)'
+
+        # 3. Handed-off Bot Chat with a mounted detached live session: SQLite runs off-loop while
+        #    authority.sessions.get runs strictly on the owner loop thread.
+        db.sessions.delete(new_row.session_id, media_root=tmp_path)
+        ho_route = 'agent:main:telegram:dm:12345'
+        origin = SessionSource(platform=Platform.TELEGRAM, chat_id='12345', user_id='uid:1000', chat_type='dm')
+        seed_session(db, 'ho_bot', 'telegram', chat_id='12345', user_id='uid:1000', session_key=ho_route,
+                     title='Bot Chat')
+        raw_holder(db)._execute_write(
+            lambda c: c.execute("UPDATE sessions SET created_source = 'gui' WHERE id = 'ho_bot'"),
+        )
+        from gateway.session_detached import detach
+        live_detached = LiveSession(origin, ho_route)
+        detach(authority, live_detached, 'ho_bot')
+
+        sessions_read_threads = []
+
+        class _TrackedSessions(dict):
+            def get(self, key, default=None):
+                sessions_read_threads.append((key, threading.get_ident()))
+                return super().get(key, default)
+
+        tracked_sessions = _TrackedSessions(authority.sessions)
+        tracked_sessions['ho_bot'] = live_detached
+        monkeypatch.setattr(authority, 'sessions', tracked_sessions)
+
+        fallback_threads.clear()
+        entered.clear()
+        release.clear()
+        monkeypatch.setattr(db.sessions, 'get_by_title', blocking_get_by_title)
+        displaced, ticks = await _heartbeat_while_blocked(
+            lambda: async_unadoptable_bot_chat(authority, owner_conn.actor, 'Bot Chat'),
+            entered,
+            release,
+        )
+        assert ticks >= 3
+        assert displaced == 'ho_bot'
+        assert fallback_threads and all(tid != loop_tid for tid in fallback_threads)
+        assert ('ho_bot', loop_tid) in sessions_read_threads
+        assert all(tid == loop_tid for _, tid in sessions_read_threads)
+    finally:
+        await owner_conn.close()
+        await stranger_conn.close()
+        close_stores_under(authority.persistence.scope.profile_dir)

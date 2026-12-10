@@ -289,6 +289,36 @@ def displaceable_bot_chat(authority, row, subject=None):
     return None if _kept_local_history(store.sessions.store_owner(), tip, owner_rule(), subject) else row['id']
 
 
+def _inspect_displaceable_bot_chat(authority, row, subject=None):
+    """Read-only off-loop-safe classification for :func:`displaceable_bot_chat`.
+
+    Never reads owner-loop ``authority.sessions``. Returns ``('displace', row_id)``,
+    ``('keep', None)``, or ``('check_detached', (row_id, lane_session_id))`` when a
+    handed-off lane's route still names the chat and only owner-loop ``live.detached``
+    can classify it as superseded."""
+    row = _row_fields(row)
+    if str(row.get('chat_id') or '').startswith('local-'):
+        return ('keep', None)
+    store = authority_persistence(authority)
+    tip = store.sessions.get(store.lineage.tip(row['id']))
+    tip = None if tip is None else _row_fields(tip)
+    from gateway.session_route_recovery import prepare_handed_off_mount
+    if tip is not None and (prepared := prepare_handed_off_mount(authority, tip['id'])) is not None:
+        owner_id, _owner_row, _plan, _snapshot, other_conversation, _source = prepared
+        if other_conversation:
+            return ('displace', row['id'])
+        return ('check_detached', (row['id'], owner_id))
+    for candidate in (row, tip):
+        if candidate is None or str(candidate.get('chat_id') or '').startswith('local-'):
+            return ('keep', None)
+        chat_id = str(candidate.get('chat_id') or '')
+        marks = store.bindings.binding_marks(chat_id or candidate['id'])
+        if marks.policy or marks.legacy:
+            return ('keep', None)
+    kept = _kept_local_history(store.sessions.store_owner(), tip, owner_rule(), subject)
+    return ('keep', None) if kept else ('displace', row['id'])
+
+
 def unadoptable_bot_chat(authority, actor, title):
     """The id of a canonical Bot Chat no open can adopt (``displaceable_bot_chat``) when *actor* is the host
     owner (native Desktop, or a Webapp login), else None. The owner's Bot Chat lookup reads it as absent and
@@ -299,6 +329,31 @@ def unadoptable_bot_chat(authority, actor, title):
         return None
     row = authority_persistence(authority).sessions.get_by_title(title)
     return None if row is None else displaceable_bot_chat(authority, row, actor.subject)
+
+
+async def async_unadoptable_bot_chat(authority, actor, title):
+    """Off-loop twin of :func:`unadoptable_bot_chat`: SQLite and route-index checks run off the
+    owner loop via ``read_to_thread``, while the live ``authority.sessions`` detached check stays
+    strictly on the owner loop."""
+    if (title != 'Bot Chat' or 'session:create' not in actor.capabilities
+            or actor.subject != owner_rule().host_subject):
+        return None
+    from gateway.read_executor import read_to_thread
+
+    def _lookup():
+        row = authority_persistence(authority).sessions.get_by_title(title)
+        if row is None:
+            return ('keep', None)
+        return _inspect_displaceable_bot_chat(authority, row, actor.subject)
+
+    verdict, payload = await read_to_thread(_lookup)
+    if verdict == 'displace':
+        return payload
+    if verdict == 'check_detached':
+        row_id, lane_sid = payload
+        live = authority.sessions.get(lane_sid)
+        return row_id if (live is not None and live.detached) else None
+    return None
 
 
 def _row_fields(row):
