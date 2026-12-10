@@ -230,13 +230,20 @@ def prepare_local_session(authority, sid, *, catch_up=True):
         if not catch_up and bindings.compression_adoptable(binding):
             raise _CatchUpPending('storage_unavailable')
         bindings.validate_lineage(binding)
+        from gateway.session_cold_routes import compression_ancestor_chain
+        comp_ancestors = compression_ancestor_chain(
+            authority_persistence(authority),
+            entry.session_id,
+            receipt.get('lineage') or (entry.session_id,),
+        )
+        receipt = dict(receipt, _compression_ancestors=comp_ancestors)
         store = getattr(authority.runner, 'session_store', None)
         peek_cold = getattr(store, 'peek_cold_local_entry', None)
         if callable(peek_cold):
             cold_entry = peek_cold(
                 route,
                 expected_session_id=entry.session_id,
-                lineage=receipt.get('lineage') or (entry.session_id,),
+                lineage=(entry.session_id, *comp_ancestors),
                 fail_closed=True,
             )
             if cold_entry is not None:
@@ -273,9 +280,20 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
         source = adapter.kept_source(source)
         with _proven_route(authority, store, route, receipt, route_proof) as (current, stray):
             if current is not None and current.session_id != target:
-                if not stray:
+                lineage = receipt.get('lineage', [sid])
+                comp_ancestors = receipt.get('_compression_ancestors') or ()
+                if current.session_id in comp_ancestors:
+                    # Stale compression ancestor in hot store: preserve route-level overrides
+                    # onto *entry* (which already targets the validated tip).
+                    pass
+                elif current.session_id in lineage:
+                    # Pre-reset ancestor in lineage: adopt the fresh post-reset receipt entry
+                    # without carrying pre-reset overrides, pins, or counters.
+                    current = None
+                elif not stray:
                     raise AuthorityRefusal('admission_conflict')
-                current = None
+                else:
+                    current = None
             # The receipt is the creation copy; a persisted entry for the same target keeps the
             # route's explicit ``/yolo`` toggle (an OFF over a ``--yolo`` launch must survive a
             # cold restore) plus any persisted route-level overrides/metadata/prompt pin.
