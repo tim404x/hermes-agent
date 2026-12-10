@@ -29,6 +29,7 @@ from hermes_cli.config import get_hermes_home
 from agent.redaction.exact_stream import ExactValueStreamScrubber
 
 from gateway.systemd_scope import (
+    HERMES_BATCH_SLICE, _DEFAULT_BATCH_CPU_WEIGHT, _DEFAULT_BATCH_IO_WEIGHT, _DEFAULT_BATCH_NICE,
     _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process, _stop_systemd_unit,
     _systemd_run_user_scope_available, systemd_user_bus_env)
 
@@ -704,23 +705,60 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 logger.debug("Could not resolve environment temp dir: %s", exc)
         return tempfile.gettempdir()
 
+    @staticmethod
+    def _managed_worker_cgroup_info() -> tuple[bool, bool]:
+        """Return ``(in_managed_scope, in_batch_slice)`` from ``/proc/self/cgroup``.
+
+        A managed worker runs inside a per-turn ``hermes-managed-<gw>-<hex>.scope`` that
+        ``ManagedWorker.close()`` stops when the turn ends. Background jobs registered in the
+        process registry are meant to outlive the turn and be adopted by the next turn, so
+        they must launch in their own ``hermes-worker-proc_<id>.scope`` rather than sharing
+        the per-turn scope. Jobs launched from a batch managed worker inherit
+        ``hermes-batch.slice`` priority so they never escape batch throttling.
+        """
+        if not _IS_LINUX:
+            return False, False
+        try:
+            text = Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False, False
+        for line in text.splitlines():
+            if line.startswith("0::"):
+                cg_path = line.partition("::")[2]
+                in_managed = "/hermes-managed-" in cg_path
+                return in_managed, in_managed and f"/{HERMES_BATCH_SLICE}/" in cg_path
+        return False, False
+
     def _scope_argv(self, session: ProcessSession, safe_command: str, unit_suffix: str, label: str) -> list[str]:
         """Login-shell argv for *safe_command* (parity with LocalEnvironment: rc files
         sourced, user tools on PATH), wrapped in a transient systemd scope when we are
         the supervised gateway (own cgroup: an OOM kills only the worker, not the
-        gateway and its messaging control plane)."""
+        gateway and its messaging control plane) or a scoped managed worker (so registered
+        background jobs outlive the per-turn ``hermes-managed-*`` scope)."""
         argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
-        if in_supervised_gateway and _systemd_run_user_scope_available():
+        in_managed_scope, in_batch_slice = (
+            (False, False) if in_supervised_gateway else self._managed_worker_cgroup_info()
+        )
+        if (in_supervised_gateway or in_managed_scope) and _systemd_run_user_scope_available():
             session.systemd_unit = f"hermes-worker-{unit_suffix}.scope"
+            if in_batch_slice:
+                return _build_systemd_scope_argv(
+                    argv,
+                    unit_suffix=unit_suffix,
+                    slice_name=HERMES_BATCH_SLICE,
+                    nice=_DEFAULT_BATCH_NICE,
+                    cpu_weight=_DEFAULT_BATCH_CPU_WEIGHT,
+                    io_weight=_DEFAULT_BATCH_IO_WEIGHT,
+                )
             return _build_systemd_scope_argv(argv, unit_suffix=unit_suffix)
-        if in_supervised_gateway:
-            # Under a supervisor but no private cgroup: a worker OOM can still take
-            # the whole gateway down.
+        if in_supervised_gateway or in_managed_scope:
+            # Under a supervisor or per-turn scope without a separate cgroup: an OOM or
+            # per-turn scope teardown can kill this background job.
             logger.debug(
                 "%s background executor not isolated in a systemd scope "
-                "(systemd-run --user unavailable); worker shares the gateway cgroup.", label)
+                "(systemd-run --user unavailable); worker shares the caller cgroup.", label)
         return argv
 
     @staticmethod
@@ -830,12 +868,33 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session.process, session.output_log = proc, str(log or "")
         session.pid = proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
+        if session.systemd_unit and _IS_LINUX and self._managed_worker_cgroup_info()[0]:
+            # Wait briefly for systemd-run --user --scope to migrate the child out of the
+            # per-turn hermes-managed-* scope into its own hermes-worker-* scope before
+            # returning the handle, so an immediate turn finish + ManagedWorker.close()
+            # cannot race and kill the newly registered background job.
+            self._wait_for_scope_migration(proc, session.systemd_unit)
         try:
             self._track_started(session, self._log_reader_loop if log else self._reader_loop, f"proc-reader-{session.id}")
         except Exception:
             self._reap_untracked(session, proc)
             raise
         return session
+
+    @staticmethod
+    def _wait_for_scope_migration(proc: subprocess.Popen, unit_name: str, timeout: float = 2.0) -> None:
+        """Poll ``/proc/<pid>/cgroup`` until *unit_name* appears, *proc* exits, or *timeout*."""
+        deadline = time.monotonic() + timeout
+        cgroup_file = Path(f"/proc/{proc.pid}/cgroup")
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return
+            try:
+                if unit_name in cgroup_file.read_text(encoding="utf-8", errors="replace"):
+                    return
+            except OSError:
+                return
+            time.sleep(0.01)
 
     def adopt_local(
         self, proc: subprocess.Popen, *, command: str, cwd: Optional[str], task_id: str = "",
