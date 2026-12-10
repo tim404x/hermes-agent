@@ -835,9 +835,10 @@ def _count_skills(profile_dir: Path) -> int:
     synchronously when stale — detail surfaces (``hermes profile info``, ``profiles.describe``)
     want the fresh number; polled lists go through :func:`_cached_skill_count`."""
     skills_dir = profile_dir / "skills"
-    if not skills_dir.is_dir():
-        return 0
     key = str(skills_dir)
+    if not skills_dir.is_dir():
+        _SKILL_COUNT_CACHE.pop(key, None)
+        return 0
     signature = _skills_dir_signature(skills_dir)
     cached = _SKILL_COUNT_CACHE.get(key)
     if cached is not None and cached[0] == signature and (time.time() - cached[1]) < _SKILL_COUNT_TTL_SECONDS:
