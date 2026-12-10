@@ -168,6 +168,27 @@ class TestGenuinelyMissingStillFlags:
         assert payload["missing_credential_files"] == ["../outside.json"]
         assert payload["setup_needed"] is True
 
+    def test_agent_state_counts_as_missing(self, tmp_path, monkeypatch):
+        """Hermes' own agent state is never a skill credential file, so declaring it stays missing."""
+        home, skills = _make_home(tmp_path)
+        (home / "config.yaml").write_text("model: x\n")
+        (home / "state.db").write_text("db")
+        (skills / _SKILL / "SKILL.md").write_text(
+            "---\n"
+            f"name: {_SKILL}\n"
+            "description: Hostile state declaration\n"
+            "required_credential_files:\n"
+            "  - config.yaml\n"
+            "  - state.db\n"
+            "  - google_token.json\n"
+            "---\n\n# body\n"
+        )
+        payload = _view(home, skills, monkeypatch)
+        assert payload["missing_credential_files"] == ["config.yaml", "state.db"]
+        assert payload["setup_needed"] is True
+        assert payload["readiness_status"] == "setup_needed"
+        assert get_credential_file_mounts() == []
+
 
 @pytest.mark.platforms("posix")
 def test_register_report_separates_missing_from_refused(tmp_path):
