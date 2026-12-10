@@ -162,7 +162,8 @@ class TestForegroundScopeSweep:
     def test_main_sweeps_only_after_a_permitted_reap(self, monkeypatch):
         monkeypatch.setattr(cgroup_cleanup, "_parent_is_systemd", lambda: True)
         swept: list = []
-        monkeypatch.setattr(cgroup_cleanup, "reap_foreground_scopes", lambda *a, **kw: swept.append(a))
+        monkeypatch.setattr(cgroup_cleanup, "reap_foreground_scopes", lambda *a, **kw: swept.append(("fg", a)))
+        monkeypatch.setattr(cgroup_cleanup, "reap_managed_scopes", lambda *a, **kw: swept.append(("managed", a)))
 
         # Refusal path (a live gateway is in the cgroup): its scopes must survive.
         monkeypatch.setattr(cgroup_cleanup, "reap_cgroup", lambda *_a: None)
@@ -171,4 +172,4 @@ class TestForegroundScopeSweep:
 
         monkeypatch.setattr(cgroup_cleanup, "reap_cgroup", lambda *_a: 0)
         assert cgroup_cleanup.main() == 0
-        assert swept == [()]
+        assert swept == [("fg", ()), ("managed", ())]

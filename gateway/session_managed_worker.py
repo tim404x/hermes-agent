@@ -5,18 +5,36 @@ from collections import deque
 from dataclasses import asdict, replace
 from functools import partial
 import json
+import logging
 import os
 import queue
+import re
+import shutil
 import threading
 from types import SimpleNamespace
 from pathlib import Path
 import subprocess
 import sys
 import time
+import uuid
 
 from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interval, encode_frame, read_frame
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from persistence.core.errors import AuthorityRefusal
+
+logger = logging.getLogger(__name__)
+
+# Distinct prefix from ``hermes-worker-*`` (restart-safe cron/kanban launchers) and
+# ``hermes-fg-*`` (foreground terminal commands) so host drop-ins on ``hermes-worker-.scope.d``
+# do not apply a MemoryMax ceiling and ExecStopPost can sweep dead gateway scopes safely.
+_MANAGED_SCOPE_PREFIX = 'hermes-managed'
+_MANAGED_SCOPE_RE = re.compile(rf'^{re.escape(_MANAGED_SCOPE_PREFIX)}-([1-9][0-9]*)-[0-9a-f]{{8}}\.scope$')
+_MANAGED_DEGRADED_CONSEQUENCE = (
+    'managed workers are spawned directly inside the gateway cgroup without systemd scope '
+    'isolation (heavy worker descendants can contend with gateway interactive serving). '
+    'On a system-level service install, enable user linger (`sudo loginctl enable-linger <user>`).'
+)
+_managed_scope_degraded_warned = False
 
 # The interpreter only imports psutil before it introduces itself; a child silent this long
 # is wedged (loader/stdio stall), not slow.
@@ -163,8 +181,10 @@ def worker_turn_scope(frame):
 
 
 class ManagedWorker:
-    def __init__(self, process):
+    def __init__(self, process, *, systemd_unit=None):
         self.process = process
+        self.systemd_unit = systemd_unit
+        self._scope_stopped = False
         # Verified interpreter behind the handle (a launcher trampoline may sit between).
         self.worker = None
         self.write_lock = threading.Lock()
@@ -346,6 +366,15 @@ class ManagedWorker:
                 pass
         (self.process.kill if kill else self.process.terminate)()
 
+    def _stop_scope(self):
+        """Stop this worker's transient systemd scope (idempotent once confirmed, non-blocking)
+        so any descendant that escaped the process group (e.g. ``setsid``) is reaped too."""
+        if not self.systemd_unit or self._scope_stopped:
+            return
+        from gateway.systemd_scope import _stop_systemd_unit
+        if _stop_systemd_unit(self.systemd_unit, no_block=True):
+            self._scope_stopped = True
+
     def close(self):
         self.closed.set()
         self._demand.release()  # a reader parked between frames exits; one mid-read ends at EOF
@@ -362,6 +391,7 @@ class ManagedWorker:
                 self.process.wait(timeout=5)
         else:
             self._signal_worker(kill=True)
+        self._stop_scope()
         if self.writer.ident is not None:
             self.writer.join(timeout=5)
         self.process.stdin.close()
@@ -617,33 +647,189 @@ async def _settle_lost(authority, row, scope, recording):
         await tracked_write(authority, partial(lose_admission_worker, authority, row, scope))
 
 
-async def _spawn_registered_worker(authority, ref, row):
+def _warn_managed_scope_degraded(detail):
+    """Report degraded managed-worker cgroup isolation once per process."""
+    global _managed_scope_degraded_warned
+    if _managed_scope_degraded_warned:
+        return
+    _managed_scope_degraded_warned = True
+    logger.warning('%s; %s', detail, _MANAGED_DEGRADED_CONSEQUENCE)
+
+
+def _is_batch_managed_worker(row, policy):
+    """True when a managed worker runs batch/unattended work (Kanban cards, finite/unattended
+    turns, Hermes-launched automation) rather than an interactive human session."""
+    if getattr(policy, 'kanban_json', None) is not None:
+        return True
+    payload = row.get('payload') if isinstance(row, dict) else None
+    return isinstance(payload, dict) and (
+        payload.get('unattended') is True
+        or payload.get('finite') is True
+        or payload.get('hermes_launched') is True
+    )
+
+
+def _managed_worker_scope_argv(cmd, env, *, batch):
+    """Wrap *cmd* in a transient ``systemd-run --user --scope`` when running under a
+    systemd-supervised Linux gateway, isolating managed workers and all their descendants
+    outside ``hermes-gateway.service``.
+
+    Batch workers (Kanban, unattended, finite, Hermes-launched) land in ``hermes-batch.slice``
+    at low CPU/IO priority (nice 10, CPUWeight=30, IOWeight=30). Interactive managed workers
+    land in their own transient scope outside the gateway cgroup at normal priority (nice 0,
+    default user slice) so they neither starve the gateway nor inherit batch throttling.
+    Neither imposes a per-worker ``MemoryMax`` cap so legitimate ML/test workloads are never
+    OOM-killed at 1–4 GiB.
+
+    ``systemd_user_bus_env()`` is resolved from the gateway's own environment (matching the
+    availability probe and ``systemctl --user stop``) and overlaid onto the launcher env only.
+    An ``env`` exec trampoline restores the worker's exact ``XDG_RUNTIME_DIR``,
+    ``DBUS_SESSION_BUS_ADDRESS``, and ``INVOCATION_ID`` (which ``systemd-run --scope``
+    unconditionally sets before ``exec``) while preserving PID, PPID, process group, and
+    stdio framing.
+    """
+    from gateway import systemd_scope
+    if os.name == 'nt' or not (systemd_scope._IS_LINUX and os.environ.get('INVOCATION_ID')):
+        return cmd, None, env
+    if not systemd_scope._is_supervised_gateway_process():
+        return cmd, None, env
+    if not systemd_scope._systemd_run_user_scope_available():
+        _warn_managed_scope_degraded('systemd-run --user --scope is unavailable')
+        return cmd, None, env
+    # Always resolve the systemd user manager from the gateway's own environment (never a
+    # worker's private XDG_RUNTIME_DIR, which could point at an unrelated bus or falsely mark
+    # scopes unavailable process-wide).
+    gw_probe = dict(os.environ)
+    gw_probe.pop('DBUS_SESSION_BUS_ADDRESS', None)
+    gw_bus = systemd_scope.systemd_user_bus_env(gw_probe)
+    if 'DBUS_SESSION_BUS_ADDRESS' not in gw_bus:
+        systemd_scope.scoped_spawn_lost_user_bus(gw_probe)
+        _warn_managed_scope_degraded('user D-Bus session is gone')
+        return cmd, None, env
+    base_env = os.environ if env is None else env
+    spawn_env = dict(base_env)
+    for key in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):
+        if key in gw_bus:
+            spawn_env[key] = gw_bus[key]
+    unset_args = []
+    set_args = []
+    for key in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):
+        if key in base_env:
+            if spawn_env.get(key) != base_env[key]:
+                set_args.append(f'{key}={base_env[key]}')
+        elif key in spawn_env:
+            unset_args.extend(('-u', key))
+    # systemd-run --scope unconditionally writes INVOCATION_ID before exec(); always restore
+    # the worker's exact value (or unset it when absent in base_env).
+    if 'INVOCATION_ID' in base_env:
+        set_args.append(f"INVOCATION_ID={base_env['INVOCATION_ID']}")
+    else:
+        unset_args.extend(('-u', 'INVOCATION_ID'))
+    env_bin = shutil.which('env', path=spawn_env.get('PATH')) or '/usr/bin/env'
+    inner = [env_bin, *unset_args, '--', *set_args, *cmd]
+    suffix = f'{os.getpid()}-{uuid.uuid4().hex[:8]}'
+    if batch:
+        scoped = systemd_scope._build_systemd_scope_argv(
+            inner,
+            unit_suffix=suffix,
+            prefix=_MANAGED_SCOPE_PREFIX,
+            memory_max=False,
+            slice_name=systemd_scope.HERMES_BATCH_SLICE,
+            nice=systemd_scope._DEFAULT_BATCH_NICE,
+            cpu_weight=systemd_scope._DEFAULT_BATCH_CPU_WEIGHT,
+            io_weight=systemd_scope._DEFAULT_BATCH_IO_WEIGHT,
+        )
+    else:
+        scoped = systemd_scope._build_systemd_scope_argv(
+            inner,
+            unit_suffix=suffix,
+            prefix=_MANAGED_SCOPE_PREFIX,
+            memory_max=False,
+            nice=0,
+        )
+    if scoped == inner:
+        _warn_managed_scope_degraded('no systemd-run wrapper could be built')
+        return cmd, None, env
+    return scoped, f'{_MANAGED_SCOPE_PREFIX}-{suffix}.scope', spawn_env
+
+
+def _scoped_wrapper_lost_manager():
+    """Re-check user systemd reachability without relying on a cached True verdict after a
+    scoped wrapper exits before ``hello``. Returns True when the manager is unavailable."""
+    from gateway import systemd_scope
+    if systemd_scope.scoped_spawn_lost_user_bus(dict(os.environ)):
+        return True
+    with systemd_scope._SYSTEMD_SCOPE_PROBE_LOCK:
+        systemd_scope._SYSTEMD_SCOPE_AVAILABLE = None
+        systemd_scope._SYSTEMD_SCOPE_PROBED_AT = 0.0
+    return not systemd_scope._systemd_run_user_scope_available()
+
+
+def managed_scope_pid(unit_name):
+    """The gateway PID encoded in a managed-worker scope name, or ``None`` if not one."""
+    match = _MANAGED_SCOPE_RE.match(unit_name)
+    return int(match.group(1)) if match else None
+
+
+def sweep_dead_managed_scopes():
+    """Stop every loaded ``hermes-managed-<gw_pid>-*.scope`` whose gateway PID is gone."""
+    from gateway import systemd_scope
+    from gateway.status import _pid_exists
+    swept = 0
+    for unit in systemd_scope.list_systemd_user_scope_units(f'{_MANAGED_SCOPE_PREFIX}-*.scope'):
+        pid = managed_scope_pid(unit)
+        if pid is None or _pid_exists(pid):
+            continue
+        if systemd_scope._stop_systemd_unit(unit, no_block=True):
+            swept += 1
+    return swept
+
+
+async def _spawn_registered_worker(authority, ref, row, policy=None, *, allow_scope=True):
     """Spawn the turn's child and register it for Stops: ``(worker, process)``, or None when the spawn was cancelled (the
     interrupted result is already recorded). The generation stays marked spawning until registration."""
     spawning = _mark_spawning(authority, ref, row)
     generation = row.get('generation')
+    worker = None
     try:
         env = await asyncio.to_thread(_worker_env, authority)
         cwd = (await asyncio.to_thread(Path(__file__).resolve)).parents[1]
+        cmd = [sys.executable, '-m', 'agent.managed_worker']
+        if allow_scope:
+            argv, scope_unit, spawn_env = await asyncio.to_thread(
+                _managed_worker_scope_argv, cmd, env, batch=_is_batch_managed_worker(row, policy))
+        else:
+            argv, scope_unit, spawn_env = cmd, None, env
         from gateway.session_worker_spawn import acquire_process
         from gateway.session_managed_worker_log import worker_log_path
         log_path = worker_log_path(authority.profile_id)
-        process = await acquire_process(subprocess.Popen, [sys.executable, '-m', 'agent.managed_worker'],
-            cwd=cwd, stdin=subprocess.PIPE, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL if log_path is None else subprocess.PIPE, **WORKER_POPEN)
-        from terminal_backends.local import _normalize_child_priority
-        _normalize_child_priority(process.pid, process_group=bool(WORKER_POPEN.get('start_new_session')))
+        process = await acquire_process(subprocess.Popen, argv,
+            cwd=cwd, stdin=subprocess.PIPE, env=spawn_env, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL if log_path is None else subprocess.PIPE,
+            systemd_unit=scope_unit, **WORKER_POPEN)
+        worker = ManagedWorker(process, systemd_unit=scope_unit) if scope_unit else ManagedWorker(process)
+        if scope_unit is None:
+            # Direct fallback: reset elevated gateway niceness (e.g. Nice=-5) back to 0.
+            # Scoped spawns already set target niceness via systemd-run --nice=10/0 (calling
+            # _normalize_child_priority on a Nice=10 batch worker could raise it back to 0).
+            pid = getattr(process, 'pid', None)
+            if isinstance(pid, int):
+                from terminal_backends.local import _normalize_child_priority
+                _normalize_child_priority(pid, process_group=bool(WORKER_POPEN.get('start_new_session')))
+        if log_path is not None:
+            worker.drain_stderr(log_path)
     except asyncio.CancelledError:
         # acquire_process owns late-child cleanup; no bootstrap or reservation was sent.
+        if worker is not None:
+            await asyncio.to_thread(worker.close)
         spawning.pop(ref.session_id, None)
         _interrupted_before_bootstrap(authority, row, _latched_stop_cause(authority, ref.session_id, generation))
         return None
     except BaseException:
+        if worker is not None:
+            await asyncio.to_thread(worker.close)
         spawning.pop(ref.session_id, None)
         raise
-    worker = ManagedWorker(process)
-    if log_path is not None:
-        worker.drain_stderr(log_path)
     workers = getattr(authority, '_managed_workers', None)
     if workers is None:
         workers = authority._managed_workers = {}
@@ -725,7 +911,7 @@ async def execute_managed(authority, ref, row, policy):
         return refusal
     if _stopped_before_spawn(authority, ref, row):
         return ''
-    spawned = await _spawn_registered_worker(authority, ref, row)
+    spawned = await _spawn_registered_worker(authority, ref, row, policy)
     if spawned is None:
         return ''
     worker, process = spawned
@@ -738,7 +924,27 @@ async def execute_managed(authority, ref, row, policy):
     try:
         # The interpreter behind the handle introduces itself first; the owner verifies that
         # identity (alive, same birth, descends from the handle) before reserving for it.
-        hello = await worker.next_frame(HELLO_SECONDS, ack=0)
+        try:
+            hello = await worker.next_frame(HELLO_SECONDS, ack=0)
+        except EOFError:
+            # If systemd-run exited before execing Python because the user manager disappeared
+            # after preflight, reap the wrapper and fall back once to direct spawn (honoring Stop).
+            if getattr(worker, 'systemd_unit', None) is None or worker.stop.is_set():
+                raise
+            if not await asyncio.to_thread(_scoped_wrapper_lost_manager):
+                raise
+            _mark_spawning(authority, ref, row)
+            workers.pop(ref.session_id, None)
+            await asyncio.to_thread(worker.close)
+            _warn_managed_scope_degraded('systemd-run --user --scope exited before worker hello')
+            if _stopped_before_spawn(authority, ref, row):
+                return ''
+            retry = await _spawn_registered_worker(authority, ref, row, policy, allow_scope=False)
+            if retry is None:
+                return ''
+            worker, process = retry
+            authority.adopt_agent(ref.session_id, row['generation'], worker)
+            hello = await worker.next_frame(HELLO_SECONDS, ack=0)
         if worker.stop.is_set():
             # Stopped before the child could receive controls: hello raced the latch; never bootstrap.
             raise AuthorityRefusal('managed_worker_stopped')
@@ -793,10 +999,9 @@ async def execute_managed(authority, ref, row, policy):
                 return accepted['final_response']
             raise AuthorityRefusal('invalid_worker_frame')
     except (Exception, asyncio.CancelledError) as exc:
-        import logging
         from storage_user_copy import error_type_name
         reason = exc.reason if isinstance(exc, AuthorityRefusal) else error_type_name(exc)
-        logging.getLogger(__name__).warning('Managed worker lost: %s', reason)
+        logger.warning('Managed worker lost: %s', reason)
         if scope is None:
             if isinstance(exc, asyncio.CancelledError) or (
                     isinstance(exc, AuthorityRefusal) and exc.reason == 'managed_worker_stopped'):
