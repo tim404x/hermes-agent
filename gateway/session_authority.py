@@ -666,6 +666,8 @@ class SessionAuthority:
                     if end_reason:
                         from gateway.session_viewer_close import close_viewer_session
                         await close_viewer_session(self, session_id, end_reason)
+                        from gateway.session_retirement import retire_idle_cron
+                        retire_idle_cron(self, session_id, self.sessions.get(session_id))
                         return
                     from gateway.session_acp_lifecycle import end_idle_acp_session, reopen_if_reattached
                     from gateway.session_runtime_workers import tracked_write
@@ -675,6 +677,8 @@ class SessionAuthority:
                     if orphaned:  # a plain session.detach is a live client handing the session back
                         from gateway.session_viewer_close import arm_detached_orphan_close
                         await arm_detached_orphan_close(self, session_id)
+                    from gateway.session_retirement import retire_idle_cron
+                    retire_idle_cron(self, session_id, self.sessions.get(session_id))
                 return
         raise AuthorityRefusal('not_found')
 

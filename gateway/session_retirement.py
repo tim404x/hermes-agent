@@ -42,6 +42,17 @@ def _reviewing(live):
     return run is not None and not run.request_done.is_set()
 
 
+def _is_cron_local(live) -> bool:
+    """True when *live* is a gateway-owned cron session (never viewer-closed, retires at idle)."""
+    from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
+    return (
+        live is not None
+        and live.source is not None
+        and live.source.platform == Platform.LOCAL
+        and live.source.user_id == CRON_PRINCIPAL_ID
+    )
+
+
 def retire_idle(authority, session_id, live, target):
     """Drop *live* when nothing pins it. Called with no await since the last check before it, and
     with none inside: the FIFO read below and the removal are one step on the loop. Input committed
@@ -53,6 +64,10 @@ def retire_idle(authority, session_id, live, target):
     from gateway.session_viewer_close import _busy
     if _busy(authority, session_id, target):
         return False
+    timer = getattr(live, 'retire_timer', None)
+    if timer is not None:
+        timer.cancel()
+        live.retire_timer = None
     del authority.sessions[session_id]
     authority.launch_sources.pop(session_id, None)  # a cache: re-read from the row on demand
     authority.retired_routes[session_id] = live.route
@@ -73,16 +88,33 @@ def retire_closed(authority, session_id, live, target, idle_stamp):
     return retire_idle(authority, session_id, live, target)
 
 
+def retire_idle_cron(authority, session_id, live):
+    """Retire an unwatched cron session whose FIFO is idle (drain exit, viewer detach, or
+    terminal status/recover read)."""
+    if not _is_cron_local(live) or authority.sessions.get(session_id) is not live:
+        return False
+    if _pinned(authority, session_id, live):
+        return False
+    from gateway.session_viewer_close import _physical_target
+    retired = retire_idle(authority, session_id, live, _physical_target(authority, session_id))
+    if retired:
+        live.event_stream.release()
+    return retired
+
+
 def retire_at_idle(authority, ref, live):
-    """The drain's idle exit: an API conversation between requests, or a closed local one whose
-    close ran while this drain was alive."""
+    """The drain's idle exit: an API conversation between requests, a closed local one whose
+    close ran while this drain was alive, or an unwatched cron session whose turn finished."""
     platform = live.source.platform if live.source is not None else None
     if platform == Platform.API_SERVER:
         return retire_idle(authority, ref.session_id, live, authority.physical_target(ref))
-    stamp = live.closed_stamp
-    if platform == Platform.LOCAL and stamp is not None and stamp[0] is live.event_stream.execution:
-        from gateway.session_viewer_close import _physical_target
-        return retire_idle(authority, ref.session_id, live, _physical_target(authority, ref.session_id))
+    if platform == Platform.LOCAL:
+        if _is_cron_local(live):
+            return retire_idle_cron(authority, ref.session_id, live)
+        stamp = live.closed_stamp
+        if stamp is not None and stamp[0] is live.event_stream.execution:
+            from gateway.session_viewer_close import _physical_target
+            return retire_idle(authority, ref.session_id, live, _physical_target(authority, ref.session_id))
     return False
 
 

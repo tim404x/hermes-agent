@@ -78,6 +78,36 @@ def _parse_local_dm_owner_id(session_key: Optional[str]) -> Optional[str]:
     return parts[4]
 
 
+def compression_ancestor_chain(
+    owner_store: Any,
+    tip_id: str,
+    lineage: Collection[str],
+) -> frozenset[str]:
+    """Return validated compression-only ancestors of *tip_id* within *lineage*.
+
+    Walks ``parent_session_id`` backwards from *tip_id* strictly across ``is_compression_child``
+    edges, stopping at any ``session_reset`` boundary. Does not include *tip_id* itself.
+    """
+    if not tip_id or not lineage:
+        return frozenset()
+    allowed = {str(sid) for sid in lineage if sid}
+    if tip_id not in allowed:
+        return frozenset()
+    ancestors: set[str] = set()
+    cur = tip_id
+    for _ in range(len(allowed)):
+        row = owner_store.sessions.get(cur)
+        if row is None or not owner_store.lineage.is_compression_child(row):
+            break
+        parent = getattr(row, "parent_session_id", None)
+        parent_id = str(parent) if parent else ""
+        if not parent_id or parent_id not in allowed or parent_id in ancestors or parent_id == tip_id:
+            break
+        ancestors.add(parent_id)
+        cur = parent_id
+    return frozenset(ancestors)
+
+
 def hydrate_entry_from_cold(target_entry: SessionEntry, cold_entry: SessionEntry) -> None:
     """Copy preserved mutable route fields from *cold_entry* onto *target_entry* in place.
 
@@ -611,15 +641,195 @@ class SessionColdRoutesMixin:
             or entry.updated_at.timestamp() > cutoff_epoch
         )
 
+    def repoint_local_lineage_target(
+        self,
+        session_key: str,
+        expected_session_id: str,
+        new_session_id: str,
+        *,
+        lineage: Optional[Collection[str]] = None,
+        expected_epoch: Optional[int] = None,
+        only_if_idle: bool = False,
+        inflight_lock: Optional[threading.Lock] = None,
+        refresh_mirror: bool = True,
+    ) -> Optional[tuple[Any, int, dict[str, Any]]]:
+        """CAS-repoint a hot local DM route from a stale compression ancestor to its validated tip.
+
+        Idempotent across split RAM-vs-persisted state: if RAM already names ``new_session_id``
+        while the persisted baseline still names a validated ancestor (or is absent), persists the
+        reconciled target. Preserves ``updated_at`` and all mutable route fields. Never holds
+        ``_lock`` across SQLite I/O. When ``refresh_mirror`` is True and ``sessions.json`` is
+        enabled, uses the structural save path so the fallback mirror reflects the identity change.
+        """
+        owner_sid = _parse_local_dm_owner_id(session_key)
+        if (
+            owner_sid is None
+            or not expected_session_id
+            or not new_session_id
+            or expected_session_id == new_session_id
+        ):
+            return None
+        self._ensure_loaded()
+        inflight: set[str] = set()
+        if only_if_idle:
+            lock = inflight_lock or self._lazy("_inflight_lock", threading.Lock)
+            with lock:
+                inflight = set(self._lazy("_inflight_sessions", dict).keys())
+            if session_key in inflight:
+                return None
+        allowed_from = {str(sid) for sid in lineage if sid} if lineage is not None else {expected_session_id}
+        allowed_from.add(expected_session_id)
+        with self._lock:
+            self._ensure_loaded_locked()
+            if only_if_idle and (
+                getattr(self, "_routing_db_loaded", None) is False
+                or getattr(self, "_pending_routing_edits", {})
+            ):
+                return None
+            current = self._entries.get(session_key)
+            if current is None:
+                return None
+            epochs = self._lazy("_route_epochs", dict)
+            if expected_epoch is not None and epochs.get(session_key, 0) != expected_epoch:
+                return None
+            if only_if_idle:
+                rows_pending = getattr(self, "_rows_pending", ())
+                if (
+                    current.active_turn_token
+                    or current.suspended
+                    or current.resume_pending
+                    or current.session_id in rows_pending
+                    or new_session_id in rows_pending
+                    or owner_sid in rows_pending
+                ):
+                    return None
+            if current.session_id == new_session_id:
+                baseline = getattr(self, "_routing_baseline", None) or {}
+                base_entry = baseline.get(session_key)
+                base_sid = base_entry.get("session_id") if isinstance(base_entry, dict) else None
+                if base_sid == new_session_id:
+                    return None
+                if base_sid is not None and base_sid not in allowed_from:
+                    return None
+            elif current.session_id in allowed_from:
+                current.session_id = new_session_id
+            else:
+                return None
+            new_epoch = self._bump_route_epoch_locked(session_key)
+            new_dict = current.to_dict()
+        if refresh_mirror and getattr(self, "_write_sessions_json", True):
+            self._save_entries()
+        else:
+            self._save_entry(session_key)
+        return current, new_epoch, new_dict
+
+    def _reset_stale_route_from_binding(
+        self,
+        session_key: str,
+        expected_session_id: str,
+        status: Any,
+        *,
+        expected_epoch: int,
+        inflight_lock: threading.Lock,
+    ) -> Optional[tuple[Any, int, dict[str, Any]]]:
+        """Replace a stale pre-reset hot entry with the fresh post-reset receipt entry.
+
+        Unlike compression repointing, a ``session_reset`` edge must NOT carry pre-reset
+        overrides, prompt pins, metadata, or counters onto the reset child.
+        """
+        owner_sid = _parse_local_dm_owner_id(session_key)
+        raw_entry = getattr(status, "entry", None)
+        tip = str(getattr(status, "target_id", "") or "")
+        if owner_sid is None or not tip or not isinstance(raw_entry, dict):
+            return None
+        from gateway.session import SessionEntry
+        fresh_dict = dict(raw_entry)
+        fresh_dict["session_id"] = tip
+        fresh_dict["session_key"] = session_key
+        fresh_entry = SessionEntry.from_dict(fresh_dict)
+        with inflight_lock:
+            if session_key in self._lazy("_inflight_sessions", dict):
+                return None
+        with self._lock:
+            self._ensure_loaded_locked()
+            if getattr(self, "_routing_db_loaded", None) is False or getattr(self, "_pending_routing_edits", {}):
+                return None
+            current = self._entries.get(session_key)
+            if current is None or current.session_id != expected_session_id:
+                return None
+            epochs = self._lazy("_route_epochs", dict)
+            if epochs.get(session_key, 0) != expected_epoch:
+                return None
+            rows_pending = getattr(self, "_rows_pending", ())
+            if (
+                current.active_turn_token
+                or current.suspended
+                or current.resume_pending
+                or current.session_id in rows_pending
+                or tip in rows_pending
+                or owner_sid in rows_pending
+            ):
+                return None
+            if fresh_entry.origin is None:
+                fresh_entry.origin = current.origin
+            self._entries[session_key] = fresh_entry
+            new_epoch = self._bump_route_epoch_locked(session_key)
+            new_dict = fresh_entry.to_dict()
+        self._save_entry(session_key)
+        return fresh_entry, new_epoch, new_dict
+
+    def _sync_hot_entry_for_demotion(
+        self,
+        session_key: str,
+        entry_obj: Any,
+        owner_sid: str,
+        *,
+        expected_epoch: int,
+        inflight_lock: threading.Lock,
+    ) -> Optional[tuple[Any, int, dict[str, Any]]]:
+        """Persist an untouched eligible RAM-only or split-state entry to hot SQLite before CAS demotion."""
+        with inflight_lock:
+            if session_key in self._lazy("_inflight_sessions", dict):
+                return None
+        with self._lock:
+            self._ensure_loaded_locked()
+            if getattr(self, "_routing_db_loaded", None) is False or getattr(self, "_pending_routing_edits", {}):
+                return None
+            current = self._entries.get(session_key)
+            if current is not entry_obj:
+                return None
+            epochs = self._lazy("_route_epochs", dict)
+            if epochs.get(session_key, 0) != expected_epoch:
+                return None
+            rows_pending = getattr(self, "_rows_pending", ())
+            if (
+                current.active_turn_token
+                or current.suspended
+                or current.resume_pending
+                or current.session_id in rows_pending
+                or owner_sid in rows_pending
+            ):
+                return None
+            new_epoch = self._bump_route_epoch_locked(session_key)
+            new_dict = current.to_dict()
+        self._save_entry(session_key)
+        return current, new_epoch, new_dict
+
     def _filter_cold_demotion_eligible(
         self,
         candidates: list[tuple[str, Any, str, str, int, dict[str, Any]]],
         cutoff_epoch: float,
         sources: frozenset[str],
         inflight_lock: threading.Lock,
+        *,
+        routing_store: Any = None,
+        hot_scope: Optional[str] = None,
+        repaired_out: Optional[list[bool]] = None,
     ) -> list[tuple[str, Any, str, int, dict[str, Any], str]]:
         """Step 2 (no locks held): verify runtime callbacks and owning profile DB eligibility."""
         eligible: list[tuple[str, Any, str, int, dict[str, Any], str]] = []
+        rstore = routing_store if routing_store is not None else self._routing_persistence
+        hscope = hot_scope if hot_scope is not None else self._routing_scope()
         for key, entry_obj, owner_sid, target_sid, epoch_0, expected_dict in candidates:
             if self._has_active_processes_safe(key, context="cold_demote"):
                 continue
@@ -631,6 +841,10 @@ class SessionColdRoutesMixin:
             owner_store = self._persistence_for_key(key)
             if owner_store is None:
                 continue
+            repoint_mode: Optional[str] = None
+            repointed_tip: Optional[str] = None
+            repointed_lineage: Optional[tuple[str, ...]] = None
+            reset_status: Any = None
             try:
                 ok = owner_store.bindings.local_demotion_eligible(
                     owner_sid,
@@ -639,13 +853,120 @@ class SessionColdRoutesMixin:
                     ended_before=cutoff_epoch,
                     allowed_sources=sources,
                 )
+                if not ok:
+                    status = owner_store.bindings.local_binding_status(owner_sid, route=key)
+                    if (
+                        status.kind == "valid"
+                        and status.target_id
+                        and str(status.target_id) != target_sid
+                        and target_sid in (status.lineage or ())
+                    ):
+                        tip = str(status.target_id)
+                        lineage = tuple(str(sid) for sid in (status.lineage or ()))
+                        if owner_store.bindings.local_demotion_eligible(
+                            owner_sid,
+                            route=key,
+                            expected_target_id=tip,
+                            ended_before=cutoff_epoch,
+                            allowed_sources=sources,
+                        ):
+                            comp_ancestors = compression_ancestor_chain(owner_store, tip, lineage)
+                            ok = True
+                            repointed_tip = tip
+                            if target_sid in comp_ancestors:
+                                repoint_mode = "compress"
+                                repointed_lineage = tuple(comp_ancestors)
+                            else:
+                                repoint_mode = "reset"
+                                reset_status = status
             except (*STORE_FAILURES, sqlite3.Error, OSError) as exc:
                 logger.debug("gateway.session: cold demotion check failed for %s: %s", key, exc)
                 ok = False
-            if ok:
-                eligible.append((
-                    key, entry_obj, owner_sid, epoch_0, expected_dict, json.dumps(expected_dict),
-                ))
+            if not ok:
+                continue
+            if repoint_mode == "compress" and repointed_tip is not None:
+                try:
+                    repointed = self.repoint_local_lineage_target(
+                        key,
+                        target_sid,
+                        repointed_tip,
+                        lineage=repointed_lineage,
+                        expected_epoch=epoch_0,
+                        only_if_idle=True,
+                        inflight_lock=inflight_lock,
+                        refresh_mirror=False,
+                    )
+                except (*STORE_FAILURES, sqlite3.Error, OSError) as exc:
+                    logger.debug("gateway.session: stale-ancestor repoint failed for %s: %s", key, exc)
+                    repointed = None
+                if repointed is None:
+                    continue
+                entry_obj, epoch_0, expected_dict = repointed
+                if repaired_out is not None:
+                    repaired_out.append(True)
+            elif repoint_mode == "reset" and reset_status is not None:
+                try:
+                    repointed = self._reset_stale_route_from_binding(
+                        key,
+                        target_sid,
+                        reset_status,
+                        expected_epoch=epoch_0,
+                        inflight_lock=inflight_lock,
+                    )
+                except (*STORE_FAILURES, sqlite3.Error, OSError) as exc:
+                    logger.debug("gateway.session: stale-reset rebuild failed for %s: %s", key, exc)
+                    repointed = None
+                if repointed is None:
+                    continue
+                entry_obj, epoch_0, expected_dict = repointed
+                if repaired_out is not None:
+                    repaired_out.append(True)
+            elif rstore is not None:
+                # Reconcile RAM-only eligible routes (e.g. fresh cron / post-demotion recover)
+                # and split state (RAM already names validated tip, hot SQLite still names ancestor).
+                try:
+                    persisted_raw = rstore.routing.load_routing_entry(key, routing_scope=hscope)
+                except (*STORE_FAILURES, sqlite3.Error, OSError) as exc:
+                    logger.debug("gateway.session: hot routing read failed for %s: %s", key, exc)
+                    continue
+                needs_sync = persisted_raw is None
+                if not needs_sync and persisted_raw is not None:
+                    try:
+                        persisted_dict = json.loads(persisted_raw)
+                    except (TypeError, ValueError):
+                        persisted_dict = None
+                    persisted_sid = persisted_dict.get("session_id") if isinstance(persisted_dict, dict) else None
+                    if persisted_sid and persisted_sid != target_sid:
+                        try:
+                            status = owner_store.bindings.local_binding_status(owner_sid, route=key)
+                            if (
+                                status.kind == "valid"
+                                and str(status.target_id or "") == target_sid
+                                and persisted_sid in (status.lineage or ())
+                            ):
+                                needs_sync = True
+                        except (*STORE_FAILURES, sqlite3.Error, OSError):
+                            needs_sync = False
+                if needs_sync:
+                    try:
+                        synced = self._sync_hot_entry_for_demotion(
+                            key,
+                            entry_obj,
+                            owner_sid,
+                            expected_epoch=epoch_0,
+                            inflight_lock=inflight_lock,
+                        )
+                    except (*STORE_FAILURES, sqlite3.Error, OSError) as exc:
+                        logger.debug("gateway.session: hot entry sync failed for %s: %s", key, exc)
+                        synced = None
+                    if synced is None:
+                        continue
+                    entry_obj, epoch_0, expected_dict = synced
+                    if repaired_out is not None:
+                        repaired_out.append(True)
+            eligible.append((
+                key, entry_obj, owner_sid, epoch_0, expected_dict, json.dumps(expected_dict),
+            ))
         return eligible
 
     def _commit_cold_demotion_batch(
@@ -798,6 +1119,7 @@ class SessionColdRoutesMixin:
         checked_keys: set[str] = set()
         cursor: Optional[str] = getattr(self, "_cold_demote_cursor", None)
         total_demoted = 0
+        repaired_out: list[bool] = []
         write_batches = 0
         inspected = 0
         max_inspected = max(batch_size * max_batches * 4, 256)
@@ -819,7 +1141,15 @@ class SessionColdRoutesMixin:
                 break
             inspected += len(candidates)
 
-            eligible = self._filter_cold_demotion_eligible(candidates, cutoff_epoch, sources, inflight_lock)
+            eligible = self._filter_cold_demotion_eligible(
+                candidates,
+                cutoff_epoch,
+                sources,
+                inflight_lock,
+                routing_store=routing_store,
+                hot_scope=hot_scope,
+                repaired_out=repaired_out,
+            )
             if not eligible:
                 if not more_unchecked:
                     cursor = None
@@ -835,7 +1165,7 @@ class SessionColdRoutesMixin:
                 break
 
         self._cold_demote_cursor = cursor if more_unchecked else None
-        if total_demoted > 0 and getattr(self, "_write_sessions_json", True):
+        if (total_demoted > 0 or repaired_out) and getattr(self, "_write_sessions_json", True):
             self._save_entries()
         if total_demoted > 0:
             logger.info(

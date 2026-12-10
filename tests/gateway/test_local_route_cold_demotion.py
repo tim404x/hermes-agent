@@ -1492,3 +1492,755 @@ async def test_housekeeping_drains_cold_backlog_then_settles_hourly(tmp_path, mo
         assert calls == [2, 2, 1]
     finally:
         close_stores_under(home)
+
+
+@pytest.mark.asyncio
+async def test_cron_session_retires_at_drain_idle_and_unpins_for_cold_demotion(tmp_path, monkeypatch):
+    """Finished cron runs have no viewer close; they must retire from authority.sessions at
+    drain idle, stay retired after terminal status/recover/conflicting-submit polls, demote
+    directly from their RAM-only published route without an unrelated save, and re-demote
+    after a post-demotion terminal recover."""
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_authority import AuthorityRefusal
+    from gateway import session_cron
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.waiting import async_wait_until
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_BASE_HOME", str(tmp_path))
+    import gateway.run as gw
+    monkeypatch.setattr(gw, "_hermes_home", tmp_path)
+
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    runner._init_session_store()
+    db = open_persistence(profile_scope(home=tmp_path))
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="owner", persistence=db)
+
+    fake_job = {
+        "id": "job-retire-1",
+        "name": "Retire Test Cron",
+        "prompt": "ping",
+        "model": "fixture-model",
+        "enabled": True,
+        "no_agent": False,
+    }
+    monkeypatch.setattr("cron.jobs.get_job", lambda jid: fake_job if jid == "job-retire-1" else None)
+
+    def _fake_run_job(job, *, execution_id=None, extra_prompt=None, cancel_event=None):
+        exec_ctx = session_cron.current_execution()
+        assert exec_ctx is not None
+        _, sid, _, _ = exec_ctx
+        db.sessions.end(SessionId(sid), reason="cron_complete")
+        return (True, "[SILENT]", "[SILENT]", None)
+
+    monkeypatch.setattr("cron.scheduler.run_job", _fake_run_job)
+
+    try:
+        sub = await session_cron.operation(
+            authority, "submit",
+            {"job_id": "job-retire-1", "request_id": "exec-retire-1", "extra_prompt": None},
+        )
+        sid = sub["session_id"]
+        aid = sub["admission_id"]
+        route = f"agent:main:local:dm:{sid}"
+
+        await async_wait_until(
+            lambda: sid not in authority.sessions and sid in authority.retired_local,
+            timeout=10,
+            what="finished cron session to retire from authority.sessions",
+        )
+        assert route in runner.session_store._entries
+        # Cron creation wrote only scope=''; hot scope has no row yet.
+        assert db.routing.load_routing_entry(route, routing_scope=runner.session_store._routing_scope()) is None
+
+        # Terminal status poll must answer cleanly and leave the cron session retired.
+        st = await session_cron.operation(authority, "status", {"session_id": sid, "admission_id": aid})
+        assert st["status"] == "terminal"
+        assert sid not in authority.sessions
+
+        # Conflicting retry submit restores the session before raising admission_conflict;
+        # rollback must immediately re-retire it so it does not stay pinned.
+        with pytest.raises(AuthorityRefusal) as exc_info:
+            await session_cron.operation(
+                authority, "submit",
+                {"job_id": "job-retire-1", "request_id": "exec-retire-1", "extra_prompt": "different"},
+            )
+        assert exc_info.value.reason == "admission_conflict"
+        assert sid not in authority.sessions
+
+        # Terminal recover poll must also answer cleanly and leave the cron session retired.
+        rec = await session_cron.operation(
+            authority, "recover",
+            {"job_id": "job-retire-1", "request_id": "exec-retire-1", "extra_prompt": None},
+        )
+        assert rec["status"] == "terminal"
+        assert rec["session_id"] == sid
+        assert sid not in authority.sessions
+
+        # Age ended_at and RAM updated_at past 24h WITHOUT calling _save_entry:
+        # demotion must handle the validated RAM-only cron route directly.
+        old_ts = time.time() - 90000
+        old_dt = datetime.fromtimestamp(old_ts)
+        raw_holder(db)._write_sql("UPDATE sessions SET ended_at=? WHERE id=?", (old_ts, sid))
+        with runner.session_store._lock:
+            entry = runner.session_store._entries[route]
+            entry.updated_at = old_dt
+            source = entry.origin
+        assert source is not None
+
+        assert runner.session_store.demote_cold_local_routes(86400) == 1
+        assert route not in runner.session_store._entries
+
+        # Post-demotion terminal recover republishes a RAM-only entry and retires authority.sessions;
+        # the next cold sweep must demote that rehydrated RAM-only entry back to cold cleanly.
+        rec2 = await session_cron.operation(
+            authority, "recover",
+            {"job_id": "job-retire-1", "request_id": "exec-retire-1", "extra_prompt": None},
+        )
+        assert rec2["status"] == "terminal"
+        assert sid not in authority.sessions
+        with runner.session_store._lock:
+            runner.session_store._entries[route].updated_at = old_dt
+        assert runner.session_store.demote_cold_local_routes(86400) == 1
+        assert route not in runner.session_store._entries
+
+        # First-touch resume promotes the exact same session_id with zero admission_conflict.
+        promoted = runner.session_store.get_or_create_session(source)
+        assert promoted.session_id == sid
+    finally:
+        runner.session_store.close_all_db_handles()
+        db.close()
+        close_stores_under(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_cron_refused_first_admission_ends_session_and_retires(tmp_path, monkeypatch):
+    """If the admission gate refuses a freshly created cron session after creation commits,
+    rollback must end the unadmitted row (cron_suppressed) and retire authority.sessions so it
+    can age into cold storage."""
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_authority import AuthorityRefusal
+    from gateway import session_cron
+    from persistence_assembly import open_persistence, profile_scope
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_BASE_HOME", str(tmp_path))
+    import gateway.run as gw
+    monkeypatch.setattr(gw, "_hermes_home", tmp_path)
+
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    runner._init_session_store()
+    db = open_persistence(profile_scope(home=tmp_path))
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="owner", persistence=db)
+
+    fake_job = {
+        "id": "job-refuse-1",
+        "name": "Refused Cron",
+        "prompt": "ping",
+        "model": "fixture-model",
+        "enabled": True,
+        "no_agent": False,
+    }
+    from gateway.session_authority import GateRefusal
+    monkeypatch.setattr("cron.jobs.get_job", lambda jid: fake_job if jid == "job-refuse-1" else None)
+    monkeypatch.setattr(authority, "gate_refusal", lambda: GateRefusal("runtime_draining"))
+
+    try:
+        with pytest.raises(AuthorityRefusal) as exc_info:
+            await session_cron.operation(
+                authority, "submit",
+                {"job_id": "job-refuse-1", "request_id": "exec-refuse-1", "extra_prompt": None},
+            )
+        assert exc_info.value.reason == "runtime_draining"
+        assert not authority.sessions
+
+        # Exactly one local cron route was created; its session row must be ended cron_suppressed.
+        assert len(runner.session_store._entries) == 1
+        route, entry = next(iter(runner.session_store._entries.items()))
+        row = db.sessions.get(entry.session_id)
+        assert row is not None
+        assert row.ended_at is not None
+        assert row.end_reason == "cron_suppressed"
+
+        old_ts = time.time() - 90000
+        raw_holder(db)._write_sql("UPDATE sessions SET ended_at=? WHERE id=?", (old_ts, entry.session_id))
+        with runner.session_store._lock:
+            entry.updated_at = datetime.fromtimestamp(old_ts)
+        assert runner.session_store.demote_cold_local_routes(86400) == 1
+        assert route not in runner.session_store._entries
+    finally:
+        runner.session_store.close_all_db_handles()
+        db.close()
+        close_stores_under(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_cron_compression_live_sync_and_failed_sync_recovery(tmp_path, monkeypatch):
+    """(a) When a cron job compresses mid-run, RAM, hot SQLite, and sessions.json mirror name
+    the child immediately after drain retirement. (b) If the live sync fails transiently once,
+    subsequent cron.status and viewer attach still succeed (no admission_conflict)."""
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_contract import SessionActor, SessionRef
+    from gateway import session_cron
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.waiting import async_wait_until
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_BASE_HOME", str(tmp_path))
+    import gateway.run as gw
+    monkeypatch.setattr(gw, "_hermes_home", tmp_path)
+
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    runner._init_session_store()
+    db = open_persistence(profile_scope(home=tmp_path))
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="owner", persistence=db)
+
+    fake_job = {
+        "id": "job-comp-1",
+        "name": "Compressing Cron",
+        "prompt": "ping",
+        "model": "fixture-model",
+        "enabled": True,
+        "no_agent": False,
+    }
+    monkeypatch.setattr("cron.jobs.get_job", lambda jid: fake_job if jid == "job-comp-1" else None)
+
+    children: dict[str, str] = {}
+
+    def _compressing_run_job(job, *, execution_id=None, extra_prompt=None, cancel_event=None):
+        exec_ctx = session_cron.current_execution()
+        assert exec_ctx is not None
+        _, sid, _, _ = exec_ctx
+        child_id = f"20261210_030000_c{len(children) + 1}"
+        children[sid] = child_id
+        assert db.coordination.try_acquire_compression_lock(session_id=sid, holder=f"h-{child_id}", ttl_seconds=60)
+        db.lineage.publish_compression_child(
+            SessionId(sid),
+            CompressionChild(session_id=SessionId(child_id), source="cron", system_prompt="p"),
+            [NewMessage.from_live({"role": "user", "content": "summary"})],
+            compression_lock_holder=f"h-{child_id}",
+        )
+        db.sessions.end(SessionId(child_id), reason="cron_complete")
+        return (True, "compressed-ok", "compressed-ok", None)
+
+    monkeypatch.setattr("cron.scheduler.run_job", _compressing_run_job)
+
+    try:
+        # (a) Normal live sync: RAM + hot SQLite + sessions.json mirror name child immediately.
+        sub1 = await session_cron.operation(
+            authority, "submit",
+            {"job_id": "job-comp-1", "request_id": "exec-comp-1", "extra_prompt": None},
+        )
+        sid1 = sub1["session_id"]
+        route1 = f"agent:main:local:dm:{sid1}"
+        await async_wait_until(
+            lambda: sid1 not in authority.sessions and sid1 in authority.retired_local,
+            timeout=10,
+            what="compressed cron 1 to retire",
+        )
+        child1 = children[sid1]
+        assert runner.session_store._entries[route1].session_id == child1
+        raw1 = db.routing.load_routing_entry(route1, routing_scope=runner.session_store._routing_scope())
+        assert raw1 is not None and json.loads(raw1)["session_id"] == child1
+        mirror1 = json.loads((tmp_path / "sessions" / "sessions.json").read_text())
+        assert mirror1[route1]["session_id"] == child1
+
+        # (b) Transient sync failure: hot entry stays on parent when drain retires;
+        # status and attach must reconcile the compression ancestor cleanly (0 admission_conflict).
+        orig_repoint = runner.session_store.repoint_local_lineage_target
+        failed_once = {"done": False}
+
+        def _fail_once(*args, **kwargs):
+            if not failed_once["done"]:
+                failed_once["done"] = True
+                raise RuntimeError("transient route sync failure")
+            return orig_repoint(*args, **kwargs)
+
+        monkeypatch.setattr(runner.session_store, "repoint_local_lineage_target", _fail_once)
+        sub2 = await session_cron.operation(
+            authority, "submit",
+            {"job_id": "job-comp-1", "request_id": "exec-comp-2", "extra_prompt": None},
+        )
+        sid2, aid2 = sub2["session_id"], sub2["admission_id"]
+        route2 = f"agent:main:local:dm:{sid2}"
+        await async_wait_until(
+            lambda: sid2 not in authority.sessions and sid2 in authority.retired_local,
+            timeout=10,
+            what="compressed cron 2 to retire after failed sync",
+        )
+        child2 = children[sid2]
+        assert failed_once["done"] is True
+        assert runner.session_store._entries[route2].session_id == sid2  # still stale parent!
+
+        # Set a hot override before status/attach to prove restore preserves route overrides.
+        with runner.session_store._lock:
+            runner.session_store._entries[route2].yolo = True
+
+        st2 = await session_cron.operation(authority, "status", {"session_id": sid2, "admission_id": aid2})
+        assert st2["status"] == "terminal"
+        assert sid2 not in authority.sessions
+        assert runner.session_store._entries[route2].session_id == child2
+        assert runner.session_store._entries[route2].yolo is True
+
+        viewer = SessionActor("operator", "default", frozenset({"session:read", "session:operator"}), "viewer-comp")
+        snap = await authority.attach(viewer, SessionRef("default", sid2))
+        assert runner.session_store._entries[route2].session_id == child2
+        await authority.detach(viewer, snap.subscription_id)
+        assert sid2 not in authority.sessions
+    finally:
+        runner.session_store.close_all_db_handles()
+        db.close()
+        close_stores_under(tmp_path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leave_mode", ["plain", "explicit_close", "dropped_socket"])
+async def test_watched_cron_session_stays_until_viewer_detaches_then_retires(tmp_path, monkeypatch, leave_mode):
+    """A viewer attached to a cron session pins it in authority.sessions after the drain exits;
+    all three last-viewer leave paths (plain detach, explicit close with end_reason, and dropped
+    socket orphaned=True) must retire the finished unwatched cron session."""
+    import asyncio
+    import threading
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_contract import SessionActor, SessionRef
+    from gateway import session_cron
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.waiting import async_wait_until
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_BASE_HOME", str(tmp_path))
+    import gateway.run as gw
+    monkeypatch.setattr(gw, "_hermes_home", tmp_path)
+
+    runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    runner._init_session_store()
+    db = open_persistence(profile_scope(home=tmp_path))
+    authority = await initialize_session_authority(runner, profile_id="default", instance_id="owner", persistence=db)
+
+    fake_job = {
+        "id": "job-watch-1",
+        "name": "Watch Test Cron",
+        "prompt": "ping",
+        "model": "fixture-model",
+        "enabled": True,
+        "no_agent": False,
+    }
+    monkeypatch.setattr("cron.jobs.get_job", lambda jid: fake_job if jid == "job-watch-1" else None)
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocking_run_job(job, *, execution_id=None, extra_prompt=None, cancel_event=None):
+        exec_ctx = session_cron.current_execution()
+        assert exec_ctx is not None
+        _, sid, _, _ = exec_ctx
+        started.set()
+        release.wait(timeout=10)
+        db.sessions.end(SessionId(sid), reason="cron_complete")
+        return (True, "done", "done", None)
+
+    monkeypatch.setattr("cron.scheduler.run_job", _blocking_run_job)
+
+    try:
+        sub = await session_cron.operation(
+            authority, "submit",
+            {"job_id": "job-watch-1", "request_id": f"exec-watch-{leave_mode}", "extra_prompt": None},
+        )
+        sid = sub["session_id"]
+        aid = sub["admission_id"]
+        await async_wait_until(started.is_set, timeout=10, what="cron run to start")
+
+        drain_task = authority.sessions[sid].task
+        assert drain_task is not None
+
+        viewer = SessionActor(
+            "operator", "default",
+            frozenset({"session:read", "session:operator"}), "viewer-1",
+        )
+        snap = await authority.attach(viewer, SessionRef("default", sid))
+        release.set()
+
+        # Wait for the drain task itself to exit before asserting viewer pinning.
+        await asyncio.wait_for(drain_task, timeout=10)
+        assert db.admissions.get(admission_id=aid).status == "terminal"
+        assert sid in authority.sessions
+
+        if leave_mode == "plain":
+            await authority.detach(viewer, snap.subscription_id)
+        elif leave_mode == "explicit_close":
+            await authority.detach(viewer, snap.subscription_id, end_reason="tui_shutdown")
+        else:
+            await authority.detach(viewer, snap.subscription_id, orphaned=True)
+
+        assert sid not in authority.sessions
+        assert sid in authority.retired_local
+    finally:
+        release.set()
+        runner.session_store.close_all_db_handles()
+        db.close()
+        close_stores_under(tmp_path)
+
+
+def test_compressed_local_automation_route_repoints_and_demotes_cold(tmp_path, monkeypatch):
+    """Managed kanban/cron workers advance the local receipt + scope='' on compression without
+    repointing hot SessionStore._entries[route]. Cold demotion must reconcile a stale lineage
+    ancestor to its validated ended tip, preserve distinct post-seed mutable overrides, and store
+    the tip in cold."""
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+
+    store, home = _make_store(tmp_path, monkeypatch)
+    try:
+        db = store.persistence
+        assert db is not None
+        route, source, entry, _ = _seed_local_automation_route(
+            store, db,
+            owner_sid="loc-comp-1",
+            source_kind="kanban",
+            ended_ago_s=90000.0,
+        )
+        owner_sid = entry.session_id
+        # Apply distinct hot overrides AFTER seeding (different from creation receipt defaults!).
+        with store._lock:
+            entry.yolo = True
+            entry.model_override = {"model": "gemini-4-neon", "provider": "vertex"}
+            entry.prompt_pin = dict(_SAMPLE_PIN)
+            entry.metadata = {"terminal_cwd": "/tmp/kanban-hot-override"}
+        store._save_entry(route)
+
+        # Reopen root so publish_compression_child can rotate a 2-hop lineage: root -> mid -> tip
+        raw_holder(db)._write_sql("UPDATE sessions SET ended_at=NULL, end_reason=NULL WHERE id=?", (owner_sid,))
+        mid = "20261208_100000_mid001"
+        tip = "20261208_110000_tip002"
+        assert db.coordination.try_acquire_compression_lock(session_id=owner_sid, holder="h1", ttl_seconds=60)
+        db.lineage.publish_compression_child(
+            SessionId(owner_sid),
+            CompressionChild(session_id=SessionId(mid), source="kanban", system_prompt="p"),
+            [NewMessage.from_live({"role": "user", "content": "summary 1"})],
+            compression_lock_holder="h1",
+        )
+        assert db.coordination.try_acquire_compression_lock(session_id=mid, holder="h2", ttl_seconds=60)
+        db.lineage.publish_compression_child(
+            SessionId(mid),
+            CompressionChild(session_id=SessionId(tip), source="kanban", system_prompt="p"),
+            [NewMessage.from_live({"role": "user", "content": "summary 2"})],
+            compression_lock_holder="h2",
+        )
+        # End the tip >24h ago while hot SessionStore._entries still points at stale owner_sid!
+        db.sessions.end(SessionId(tip), reason="ws_orphan_reap")
+        old_end = time.time() - 90000
+        raw_holder(db)._write_sql("UPDATE sessions SET ended_at=? WHERE id=?", (old_end, tip))
+
+        assert store._entries[route].session_id == owner_sid  # stale pre-compression ancestor
+
+        # Cold demotion reconciles owner_sid -> tip and demotes in the same pass!
+        assert store.demote_cold_local_routes(86400) == 1
+        assert route not in store._entries
+
+        # Cold row must store the rotated tip (so O(1) lookup by tip hits) and all hot overrides.
+        assert store._cold_owner_key_for_session_id(tip) == route
+        cold_entry = store.peek_cold_local_entry(route, expected_session_id=tip, fail_closed=True)
+        assert cold_entry is not None
+        assert cold_entry.session_id == tip
+        assert cold_entry.yolo is True
+        assert cold_entry.model_override == {"model": "gemini-4-neon", "provider": "vertex"}
+        assert cold_entry.prompt_pin == _SAMPLE_PIN
+        assert cold_entry.metadata == {"terminal_cwd": "/tmp/kanban-hot-override"}
+
+        # First-touch promotion restores tip + all hot overrides cleanly.
+        promoted = store.get_or_create_session(source)
+        assert promoted.session_id == tip
+        assert promoted.yolo is True
+        assert promoted.model_override == {"model": "gemini-4-neon", "provider": "vertex"}
+        assert promoted.prompt_pin == _SAMPLE_PIN
+        assert promoted.metadata == {"terminal_cwd": "/tmp/kanban-hot-override"}
+    finally:
+        store.close_all_db_handles()
+        close_stores_under(home)
+
+
+def test_compressed_split_state_ram_tip_stale_sql_demotes_cold(tmp_path, monkeypatch):
+    """If RAM already names the validated compression tip (e.g., from restore or failed save)
+    while hot SQLite + baseline still name the parent, both repoint_local_lineage_target and
+    demote_cold_local_routes must reconcile and demote without an intervening full save."""
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+
+    store, home = _make_store(tmp_path, monkeypatch)
+    try:
+        db = store.persistence
+        assert db is not None
+        route, _, entry, _ = _seed_local_automation_route(
+            store, db,
+            owner_sid="loc-split-1",
+            source_kind="kanban",
+            ended_ago_s=90000.0,
+        )
+        owner_sid = entry.session_id
+        raw_holder(db)._write_sql("UPDATE sessions SET ended_at=NULL, end_reason=NULL WHERE id=?", (owner_sid,))
+        tip = "20261209_150000_splittip"
+        assert db.coordination.try_acquire_compression_lock(session_id=owner_sid, holder="h1", ttl_seconds=60)
+        db.lineage.publish_compression_child(
+            SessionId(owner_sid),
+            CompressionChild(session_id=SessionId(tip), source="kanban", system_prompt="p"),
+            [NewMessage.from_live({"role": "user", "content": "summary"})],
+            compression_lock_holder="h1",
+        )
+        db.sessions.end(SessionId(tip), reason="ws_orphan_reap")
+        raw_holder(db)._write_sql("UPDATE sessions SET ended_at=? WHERE id=?", (time.time() - 90000, tip))
+
+        # Mutate ONLY RAM to tip (simulating publish_local_session:323 or failed save),
+        # leaving hot SQLite & _routing_baseline naming stale owner_sid.
+        with store._lock:
+            store._entries[route].session_id = tip
+        raw_before = db.routing.load_routing_entry(route, routing_scope=store._routing_scope())
+        assert raw_before is not None and json.loads(raw_before)["session_id"] == owner_sid
+
+        assert store.demote_cold_local_routes(86400) == 1
+        assert route not in store._entries
+        assert store._cold_owner_key_for_session_id(tip) == route
+    finally:
+        store.close_all_db_handles()
+        close_stores_under(home)
+
+
+def test_session_reset_edge_does_not_leak_prereset_overrides_to_cold(tmp_path, monkeypatch):
+    """When a lineage advances across a session_reset edge (not compression), reconciling a stale
+    pre-reset hot entry during cold demotion must NOT carry pre-reset yolo, prompt_pin, metadata,
+    or counters onto the reset child's cold row."""
+    from persistence.sqlite.conversation._store.local_lineage import advance_local_target
+
+    store, home = _make_store(tmp_path, monkeypatch)
+    try:
+        db = store.persistence
+        assert db is not None
+        route, _, entry, _ = _seed_local_automation_route(
+            store, db,
+            owner_sid="loc-reset-1",
+            source_kind="kanban",
+            ended_ago_s=90000.0,
+        )
+        owner_sid = entry.session_id
+        # Give stale pre-reset hot entry distinct overrides and counters.
+        with store._lock:
+            entry.yolo = True
+            entry.prompt_pin = dict(_SAMPLE_PIN)
+            entry.metadata = {"terminal_cwd": "/tmp/prereset-secret"}
+            entry.input_tokens = 1700
+        store._save_entry(route)
+
+        # Create a session_reset child (root ended with session_reset, NOT compression).
+        raw_holder(db)._write_sql(
+            "UPDATE sessions SET ended_at=?, end_reason='session_reset' WHERE id=?",
+            (time.time() - 100000, owner_sid),
+        )
+        reset_tip = "20261209_160000_resettip"
+        now_old = time.time() - 95000
+        assert entry.origin is not None
+        raw_holder(db)._write_sql(
+            "INSERT INTO sessions(id, source, user_id, chat_id, session_key, parent_session_id, "
+            "model_config, started_at, ended_at, end_reason) VALUES(?, 'kanban', ?, ?, ?, ?, ?, ?, ?, 'ws_orphan_reap')",
+            (
+                reset_tip, entry.origin.user_id, owner_sid, route, owner_sid,
+                json.dumps({"_reset_from": owner_sid}), now_old, time.time() - 90000,
+            ),
+        )
+        # Advance local receipt & scope='' via the real local_lineage helper (producing a reset edge).
+        raw_holder(db)._execute_write(lambda conn: advance_local_target(conn, owner_sid, reset_tip))
+
+        assert store._entries[route].session_id == owner_sid  # stale pre-reset hot entry
+
+        assert store.demote_cold_local_routes(86400) == 1
+        assert route not in store._entries
+
+        cold_entry = store.peek_cold_local_entry(route, expected_session_id=reset_tip, fail_closed=True)
+        assert cold_entry is not None
+        assert cold_entry.session_id == reset_tip
+        assert not cold_entry.yolo
+        assert cold_entry.prompt_pin is None
+        assert cold_entry.metadata == {}
+        assert cold_entry.input_tokens == 0
+    finally:
+        store.close_all_db_handles()
+        close_stores_under(home)
+
+
+def test_compressed_route_with_open_or_recent_tip_stays_hot(tmp_path, monkeypatch):
+    """A stale-ancestor route whose rotated compression tip is still open or ended <24h ago
+    must NOT be demoted early based on the compressed ancestor's older ended_at."""
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+
+    store, home = _make_store(tmp_path, monkeypatch)
+    try:
+        db = store.persistence
+        assert db is not None
+        route, _, entry, _ = _seed_local_automation_route(
+            store, db,
+            owner_sid="loc-comp-open",
+            source_kind="kanban",
+            ended_ago_s=90000.0,
+        )
+        owner_sid = entry.session_id
+        raw_holder(db)._write_sql("UPDATE sessions SET ended_at=NULL, end_reason=NULL WHERE id=?", (owner_sid,))
+        tip = "20261209_120000_tipopen"
+        assert db.coordination.try_acquire_compression_lock(session_id=owner_sid, holder="h1", ttl_seconds=60)
+        db.lineage.publish_compression_child(
+            SessionId(owner_sid),
+            CompressionChild(session_id=SessionId(tip), source="kanban", system_prompt="p"),
+            [NewMessage.from_live({"role": "user", "content": "summary"})],
+            compression_lock_holder="h1",
+        )
+        # Age compressed parent to 48h ago while tip is still OPEN.
+        raw_holder(db)._write_sql("UPDATE sessions SET ended_at=? WHERE id=?", (time.time() - 172800, owner_sid))
+        assert store.demote_cold_local_routes(86400) == 0
+        assert route in store._entries
+
+        # Now end tip 1 hour ago (<24h): must STILL stay hot.
+        db.sessions.end(SessionId(tip), reason="ws_orphan_reap")
+        raw_holder(db)._write_sql("UPDATE sessions SET ended_at=? WHERE id=?", (time.time() - 3600, tip))
+        assert store.demote_cold_local_routes(86400) == 0
+        assert route in store._entries
+    finally:
+        store.close_all_db_handles()
+        close_stores_under(home)
+
+
+def test_repoint_local_lineage_target_preserves_updated_at_and_overrides(tmp_path, monkeypatch):
+    """repoint_local_lineage_target updates RAM, hot SQLite, and sessions.json mirror to a real
+    compression tip without bumping updated_at or clobbering overrides, and enforces expected_epoch."""
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+
+    store, home = _make_store(tmp_path, monkeypatch)
+    try:
+        db = store.persistence
+        assert db is not None
+        route, _, entry, _ = _seed_local_automation_route(
+            store, db,
+            owner_sid="loc-repoint-1",
+            source_kind="kanban",
+            ended_ago_s=90000.0,
+            yolo=True,
+            metadata={"terminal_cwd": "/tmp/repoint"},
+        )
+        owner_sid = entry.session_id
+        orig_updated_at = entry.updated_at
+        raw_holder(db)._write_sql("UPDATE sessions SET ended_at=NULL, end_reason=NULL WHERE id=?", (owner_sid,))
+        tip = "20261210_010000_tiprep"
+        assert db.coordination.try_acquire_compression_lock(session_id=owner_sid, holder="h1", ttl_seconds=60)
+        db.lineage.publish_compression_child(
+            SessionId(owner_sid),
+            CompressionChild(session_id=SessionId(tip), source="kanban", system_prompt="p"),
+            [NewMessage.from_live({"role": "user", "content": "summary"})],
+            compression_lock_holder="h1",
+        )
+        status = db.bindings.local_binding_status(owner_sid, route=route)
+        assert status.kind == "valid" and status.target_id == tip
+
+        # Mismatched expected_session_id -> CAS no-op
+        assert store.repoint_local_lineage_target(route, "wrong-sid", tip) is None
+        assert store._entries[route].session_id == owner_sid
+
+        # Stale expected_epoch after concurrent route mutation -> CAS no-op
+        with store._lock:
+            stale_epoch = store._lazy("_route_epochs", dict).get(route, 0)
+            store._bump_route_epoch_locked(route)
+        assert store.repoint_local_lineage_target(
+            route, owner_sid, tip, lineage=status.lineage, expected_epoch=stale_epoch,
+        ) is None
+        assert store._entries[route].session_id == owner_sid
+
+        # Valid repoint -> updates RAM + hot SQLite + sessions.json mirror, preserves updated_at & overrides
+        res = store.repoint_local_lineage_target(route, owner_sid, tip, lineage=status.lineage)
+        assert res is not None
+        repointed_entry, _, repointed_dict = res
+        assert repointed_entry.session_id == tip
+        assert repointed_entry.updated_at == orig_updated_at
+        assert repointed_entry.yolo is True
+        assert repointed_entry.metadata == {"terminal_cwd": "/tmp/repoint"}
+        assert repointed_dict["session_id"] == tip
+
+        raw_hot = db.routing.load_routing_entry(route, routing_scope=store._routing_scope())
+        assert raw_hot is not None and json.loads(raw_hot)["session_id"] == tip
+        mirror = json.loads((home / "sessions" / "sessions.json").read_text())
+        assert mirror[route]["session_id"] == tip
+    finally:
+        store.close_all_db_handles()
+        close_stores_under(home)
+
+
+def test_settled_managed_worker_compression_repoints_hot_route_and_isolates_failures(tmp_path, monkeypatch):
+    """When a managed worker compresses mid-turn, _settled_session_usage repoints RAM, hot SQLite,
+    and sessions.json mirror immediately; a route-save error must NEVER drop the accepted result."""
+    from types import SimpleNamespace
+    from gateway.session_managed_worker import _settled_session_usage
+    from gateway.session_persistence import _RoutingJournalError
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+
+    store, home = _make_store(tmp_path, monkeypatch)
+    try:
+        db = store.persistence
+        assert db is not None
+        route, _, entry, _ = _seed_local_automation_route(
+            store, db,
+            owner_sid="loc-mw-comp",
+            source_kind="kanban",
+            ended_ago_s=90000.0,
+            yolo=True,
+        )
+        owner_sid = entry.session_id
+        orig_updated_at = entry.updated_at
+        raw_holder(db)._write_sql("UPDATE sessions SET ended_at=NULL, end_reason=NULL WHERE id=?", (owner_sid,))
+        tip = "20261210_020000_mwtip"
+        assert db.coordination.try_acquire_compression_lock(session_id=owner_sid, holder="h1", ttl_seconds=60)
+        db.lineage.publish_compression_child(
+            SessionId(owner_sid),
+            CompressionChild(session_id=SessionId(tip), source="kanban", system_prompt="p"),
+            [NewMessage.from_live({"role": "user", "content": "summary"})],
+            compression_lock_holder="h1",
+        )
+        raw_holder(db)._write_sql(
+            "INSERT INTO worker_executions(execution_id, session_id, kind, owner_epoch, generation, "
+            "status, adoption_digest, last_sequence) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            ("exec-mw-1", tip, "kanban", 1, 1, "terminal", "digest-1", 1),
+        )
+        fake_auth = SimpleNamespace(
+            persistence=db,
+            runner=SimpleNamespace(session_store=store),
+        )
+
+        # (a) Route save error (_RoutingJournalError) must NOT fail settlement!
+        orig_repoint = store.repoint_local_lineage_target
+        monkeypatch.setattr(
+            store, "repoint_local_lineage_target",
+            lambda *a, **kw: (_ for _ in ()).throw(_RoutingJournalError("journal changed")),
+        )
+        usage_err = _settled_session_usage(
+            fake_auth, owner_sid, {"model": "test-model"}, execution_id="exec-mw-1", route=route,
+        )
+        assert "session_usage" in usage_err
+
+        # (b) Normal settlement repoints RAM + hot SQLite + sessions.json mirror immediately.
+        monkeypatch.setattr(store, "repoint_local_lineage_target", orig_repoint)
+        usage = _settled_session_usage(
+            fake_auth, owner_sid, {"model": "test-model"}, execution_id="exec-mw-1", route=route,
+        )
+        assert "session_usage" in usage
+        assert store._entries[route].session_id == tip
+        assert store._entries[route].updated_at == orig_updated_at
+        assert store._entries[route].yolo is True
+        raw_hot = db.routing.load_routing_entry(route, routing_scope=store._routing_scope())
+        assert raw_hot is not None and json.loads(raw_hot)["session_id"] == tip
+        mirror = json.loads((home / "sessions" / "sessions.json").read_text())
+        assert mirror[route]["session_id"] == tip
+    finally:
+        store.close_all_db_handles()
+        close_stores_under(home)
