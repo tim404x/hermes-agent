@@ -235,16 +235,21 @@ async def operation(authority, name, params, actor=None):
         state = await operation(authority, 'status', {'session_id': sid, 'admission_id': row.admission_id}, actor)
         from gateway.session_local_recovery import restore_local_session
         restore_local_session(authority, sid)
-        from gateway.config import Platform
-        from gateway.session_local_recovery import local_adapter_map
-        policy = local_adapter_map(authority)[Platform.LOCAL].policies[sid]
-        frozen = json.loads(policy.request_json)
-        if frozen['extra_prompt'] != params['extra_prompt']:
-            raise AuthorityRefusal('admission_conflict')
-        state['job'] = frozen['cron_job']
-        # The receipt a firer whose submit answer was lost polls, exactly as if it had arrived.
-        state.update(session_id=sid, admission_id=row.admission_id)
-        return state
+        try:
+            from gateway.config import Platform
+            from gateway.session_local_recovery import local_adapter_map
+            policy = local_adapter_map(authority)[Platform.LOCAL].policies[sid]
+            frozen = json.loads(policy.request_json)
+            if frozen['extra_prompt'] != params['extra_prompt']:
+                raise AuthorityRefusal('admission_conflict')
+            state['job'] = frozen['cron_job']
+            # The receipt a firer whose submit answer was lost polls, exactly as if it had arrived.
+            state.update(session_id=sid, admission_id=row.admission_id)
+            return state
+        finally:
+            if state.get('status') == 'terminal':
+                from gateway.session_retirement import retire_idle_cron
+                retire_idle_cron(authority, sid, authority.sessions.get(sid))
     if name == 'submit':
         authority._require_admission_open()
         from gateway.session_authorities import owner_scope
@@ -262,10 +267,15 @@ async def operation(authority, name, params, actor=None):
             ref = restore_local_session(authority, ref['session_id'])
         from gateway.session_authority import admission_row
         store = authority_persistence(authority)
-        receipt = await tracked_write(authority, lambda: admission_row(store.admissions.admit(
-            epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id, request_id=request_id,
-            payload={'text': params['extra_prompt'] or ''}, gate=authority.gate_refusal())[0]),
-            then=partial(authority._admitted, ref, None), ordered=True, after=partial(authority._schedule_admitted, ref))
+        try:
+            receipt = await tracked_write(authority, lambda: admission_row(store.admissions.admit(
+                epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id, request_id=request_id,
+                payload={'text': params['extra_prompt'] or ''}, gate=authority.gate_refusal())[0]),
+                then=partial(authority._admitted, ref, None), ordered=True, after=partial(authority._schedule_admitted, ref))
+        except BaseException:
+            from gateway.session_retirement import retire_idle_cron
+            retire_idle_cron(authority, ref.session_id, authority.sessions.get(ref.session_id))
+            raise
         return {'session_id': ref.session_id, 'admission_id': receipt.admission_id}
     if set(params) != {'session_id', 'admission_id'} or name not in {'status', 'cancel'}:
         raise AuthorityRefusal('invalid_params')
@@ -290,6 +300,8 @@ async def operation(authority, name, params, actor=None):
     if row['status'] == 'terminal':
         # The firer is answered with the outcome: its turn stops holding a restart once it has left.
         _note_terminal_read(authority, row['admission_id'])
+        from gateway.session_retirement import retire_idle_cron
+        retire_idle_cron(authority, ref.session_id, authority.sessions.get(ref.session_id))
         result = saved['result'].get('cron_result') if saved else None
         flags = (saved['result'].get('cron_job_flags') or {}) if saved else {}
         if result is None:
@@ -342,6 +354,21 @@ def _run_identified(run_job, job, execution_id, **kwargs):
         exit_cron_execution(token)
 
 
+def _sync_cron_lineage_target(authority, owner_session_id, route):
+    """Repoint a hot local cron route to its rotated compression tip if ``run_job`` compressed."""
+    from persistence.core.errors import STORE_FAILURES
+    session_store = getattr(getattr(authority, 'runner', None), 'session_store', None)
+    repoint = getattr(session_store, 'repoint_local_lineage_target', None)
+    if not route or not callable(repoint):
+        return
+    try:
+        status = authority_persistence(authority).bindings.local_binding_status(owner_session_id, route=route)
+        if status.kind == 'valid' and status.target_id and str(status.target_id) != owner_session_id:
+            repoint(route, owner_session_id, str(status.target_id), lineage=status.lineage)
+    except (*STORE_FAILURES, OSError):
+        pass
+
+
 async def execute(authority, ref, row, policy):
     from cron.scheduler import run_job
     from gateway.run import _profile_runtime_scope
@@ -363,18 +390,27 @@ async def execute(authority, ref, row, policy):
     execution_id = scheduler_execution_id(data['cron_job']['id'], row['request_id'])
     # The frozen snapshot predates the fire's ledger row; the run's progress stamps need its id.
     job = dict(data['cron_job'], execution_id=execution_id)
+    live = authority.sessions.get(ref.session_id)
+    route = live.route if live is not None else None
     token = bind_execution(authority, ref.session_id, job['id'], execution_id)
     try:
         from cron.cancellation import CancelRequest, _CombinedCancelEvent
 
         from agent.runtime_scope import bind_turn, claim_fence
+
+        def _run_and_sync():
+            try:
+                return _run_identified(run_job, job, execution_id,
+                                       extra_prompt=data['extra_prompt'], cancel_event=stop)
+            finally:
+                _sync_cron_lineage_target(authority, ref.session_id, route)
+
         with (_profile_runtime_scope(authority_persistence(authority).scope.profile_dir),
               bind_turn(ref.session_id, row['admission_id'], claim_fence(row))):
             # The forwarded ``cron.cancel`` carries no reason, so the operator's marker is read here
             # first: a stopped agent run reports "cancelled on request", not a lost fire claim.
             stop = _CombinedCancelEvent(CancelRequest(execution_id), cancel)
-            result = await asyncio.to_thread(_run_identified, run_job, job, execution_id,
-                                             extra_prompt=data['extra_prompt'], cancel_event=stop)
+            result = await asyncio.to_thread(_run_and_sync)
         # run_job stamps run-side verdicts on ITS job copy (quota hold, unreachable model); the
         # firing scheduler's bookkeeping reads them off its own dict, so they ride the result.
         flags = {key: job[key] for key in RUN_JOB_FLAGS if key in job}

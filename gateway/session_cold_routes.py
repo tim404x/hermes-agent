@@ -599,6 +599,73 @@ class SessionColdRoutesMixin:
             or entry.updated_at.timestamp() > cutoff_epoch
         )
 
+    def repoint_local_lineage_target(
+        self,
+        session_key: str,
+        expected_session_id: str,
+        new_session_id: str,
+        *,
+        lineage: Optional[Collection[str]] = None,
+        expected_epoch: Optional[int] = None,
+        only_if_idle: bool = False,
+        inflight_lock: Optional[threading.Lock] = None,
+    ) -> Optional[tuple[Any, int, dict[str, Any]]]:
+        """CAS-repoint a hot local DM route from a stale lineage ancestor to its validated tip.
+
+        Preserves ``updated_at`` and all mutable route fields (``yolo``, ``model_override``,
+        ``prompt_pin``, ``metadata``, ``display_name``, counters). Never holds ``_lock`` across
+        SQLite I/O. Returns ``(entry_obj, new_epoch, entry_dict)`` when repointed, else ``None``.
+        """
+        owner_sid = _parse_local_dm_owner_id(session_key)
+        if (
+            owner_sid is None
+            or not expected_session_id
+            or not new_session_id
+            or expected_session_id == new_session_id
+        ):
+            return None
+        self._ensure_loaded()
+        inflight: set[str] = set()
+        if only_if_idle:
+            lock = inflight_lock or self._lazy("_inflight_lock", threading.Lock)
+            with lock:
+                inflight = set(self._lazy("_inflight_sessions", dict).keys())
+            if session_key in inflight:
+                return None
+        with self._lock:
+            self._ensure_loaded_locked()
+            if only_if_idle and (
+                getattr(self, "_routing_db_loaded", None) is False
+                or getattr(self, "_pending_routing_edits", {})
+            ):
+                return None
+            current = self._entries.get(session_key)
+            if current is None or current.session_id == new_session_id:
+                return None
+            allowed_from = set(lineage) if lineage is not None else {expected_session_id}
+            allowed_from.add(expected_session_id)
+            if current.session_id not in allowed_from:
+                return None
+            epochs = self._lazy("_route_epochs", dict)
+            if expected_epoch is not None and epochs.get(session_key, 0) != expected_epoch:
+                return None
+            if only_if_idle:
+                rows_pending = getattr(self, "_rows_pending", ())
+                if (
+                    current.active_turn_token
+                    or current.suspended
+                    or current.resume_pending
+                    or current.session_id in rows_pending
+                    or new_session_id in rows_pending
+                    or owner_sid in rows_pending
+                ):
+                    return None
+            current.session_id = new_session_id
+            new_epoch = self._bump_route_epoch_locked(session_key)
+            new_dict = current.to_dict()
+        self._save_entry(session_key)
+        return current, new_epoch, new_dict
+
     def _filter_cold_demotion_eligible(
         self,
         candidates: list[tuple[str, Any, str, str, int, dict[str, Any]]],
@@ -619,6 +686,8 @@ class SessionColdRoutesMixin:
             owner_store = self._persistence_for_key(key)
             if owner_store is None:
                 continue
+            repointed_tip: Optional[str] = None
+            repointed_lineage: Optional[tuple[str, ...]] = None
             try:
                 ok = owner_store.bindings.local_demotion_eligible(
                     owner_sid,
@@ -627,9 +696,45 @@ class SessionColdRoutesMixin:
                     ended_before=cutoff_epoch,
                     allowed_sources=sources,
                 )
+                if not ok:
+                    status = owner_store.bindings.local_binding_status(owner_sid, route=key)
+                    if (
+                        status.kind == "valid"
+                        and status.target_id
+                        and str(status.target_id) != target_sid
+                        and target_sid in (status.lineage or ())
+                    ):
+                        tip = str(status.target_id)
+                        if owner_store.bindings.local_demotion_eligible(
+                            owner_sid,
+                            route=key,
+                            expected_target_id=tip,
+                            ended_before=cutoff_epoch,
+                            allowed_sources=sources,
+                        ):
+                            ok = True
+                            repointed_tip = tip
+                            repointed_lineage = tuple(str(sid) for sid in (status.lineage or ()))
             except (*STORE_FAILURES, sqlite3.Error, OSError) as exc:
                 logger.debug("gateway.session: cold demotion check failed for %s: %s", key, exc)
                 ok = False
+            if ok and repointed_tip is not None:
+                try:
+                    repointed = self.repoint_local_lineage_target(
+                        key,
+                        target_sid,
+                        repointed_tip,
+                        lineage=repointed_lineage,
+                        expected_epoch=epoch_0,
+                        only_if_idle=True,
+                        inflight_lock=inflight_lock,
+                    )
+                except (*STORE_FAILURES, sqlite3.Error, OSError) as exc:
+                    logger.debug("gateway.session: stale-ancestor repoint failed for %s: %s", key, exc)
+                    repointed = None
+                if repointed is None:
+                    continue
+                entry_obj, epoch_0, expected_dict = repointed
             if ok:
                 eligible.append((
                     key, entry_obj, owner_sid, epoch_0, expected_dict, json.dumps(expected_dict),

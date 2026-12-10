@@ -668,6 +668,9 @@ class SessionAuthority:
                     if orphaned:  # a plain session.detach is a live client handing the session back
                         from gateway.session_viewer_close import arm_detached_orphan_close
                         await arm_detached_orphan_close(self, session_id)
+                    else:
+                        from gateway.session_retirement import retire_idle_cron
+                        retire_idle_cron(self, session_id, live)
                 return
         raise AuthorityRefusal('not_found')
 
