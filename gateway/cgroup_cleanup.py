@@ -138,6 +138,14 @@ def reap_foreground_scopes() -> bool:
     return sweep_dead_foreground_scopes() > 0
 
 
+def reap_managed_scopes() -> bool:
+    """Stop the transient ``hermes-managed-<gateway pid>-*.scope`` units of every gateway PID
+    that is no longer alive (same PID-encoded enumeration as :func:`reap_foreground_scopes`)."""
+    from gateway.session_managed_worker import sweep_dead_managed_scopes
+
+    return sweep_dead_managed_scopes() > 0
+
+
 def main() -> int:
     if not _parent_is_systemd():
         print(
@@ -150,9 +158,10 @@ def main() -> int:
         return 1
     killed = reap_cgroup()
     # Only after a permitted reap: the one refusal above means a live gateway is in
-    # this cgroup, and its foreground scopes must not be stopped.
+    # this cgroup, and its foreground/managed scopes must not be stopped.
     if killed is not None:
         reap_foreground_scopes()
+        reap_managed_scopes()
     return 1 if killed is None else 0
 
 
