@@ -89,9 +89,11 @@ def retire_closed(authority, session_id, live, target, idle_stamp):
 
 
 def retire_idle_cron(authority, session_id, live):
-    """Retire an unwatched cron session whose FIFO is idle (drain exit, plain viewer detach, or
+    """Retire an unwatched cron session whose FIFO is idle (drain exit, viewer detach, or
     terminal status/recover read)."""
     if not _is_cron_local(live) or authority.sessions.get(session_id) is not live:
+        return False
+    if _pinned(authority, session_id, live):
         return False
     from gateway.session_viewer_close import _physical_target
     retired = retire_idle(authority, session_id, live, _physical_target(authority, session_id))

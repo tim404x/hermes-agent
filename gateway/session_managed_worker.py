@@ -558,10 +558,16 @@ def _settled_session_usage(authority, session_id, accepted, execution_id=None, *
         session_store = getattr(getattr(authority, 'runner', None), 'session_store', None)
         repoint = getattr(session_store, 'repoint_local_lineage_target', None)
         if callable(repoint):
+            from gateway.session_persistence import StorageIOUnderMemoryLock
             try:
-                repoint(route, session_id, tip, lineage=ids)
-            except (*STORE_FAILURES, OSError):
-                pass
+                repoint(route, session_id, tip, lineage=path)
+            except StorageIOUnderMemoryLock:
+                raise
+            except Exception as exc:  # route maintenance must never drop an accepted worker result
+                logger.warning(
+                    'gateway.session: failed to repoint compressed managed route %s -> %s: %s',
+                    route, tip, exc,
+                )
     counts = {key: sum(int(getattr(row, key, None) or 0) for row in rows) for key in (
         'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'reasoning_tokens')}
     prompt = counts['input_tokens'] + counts['cache_read_tokens'] + counts['cache_write_tokens']

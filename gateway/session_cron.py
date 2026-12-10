@@ -258,7 +258,8 @@ async def operation(authority, name, params, actor=None):
             ref, request_id = _create(authority, actor, params)
         from functools import partial
         from gateway.session_runtime_workers import tracked_write
-        if isinstance(ref, dict):
+        created_fresh = isinstance(ref, dict)
+        if created_fresh:
             # The creation commit waits on the writer off the owner loop, like session.create (N50).
             from gateway.session_local import commit_local_session
             from gateway.session_local_recovery import restore_local_session
@@ -272,6 +273,12 @@ async def operation(authority, name, params, actor=None):
                 epoch=authority.epoch, principal_id=actor.subject, session_id=ref.session_id, request_id=request_id,
                 payload={'text': params['extra_prompt'] or ''}, gate=authority.gate_refusal())[0]),
                 then=partial(authority._admitted, ref, None), ordered=True, after=partial(authority._schedule_admitted, ref))
+        except AuthorityRefusal:
+            if created_fresh:
+                await asyncio.to_thread(_end_unadmitted_cron_session, store, ref.session_id)
+            from gateway.session_retirement import retire_idle_cron
+            retire_idle_cron(authority, ref.session_id, authority.sessions.get(ref.session_id))
+            raise
         except BaseException:
             from gateway.session_retirement import retire_idle_cron
             retire_idle_cron(authority, ref.session_id, authority.sessions.get(ref.session_id))
@@ -354,19 +361,42 @@ def _run_identified(run_job, job, execution_id, **kwargs):
         exit_cron_execution(token)
 
 
+def _end_unadmitted_cron_session(store, session_id):
+    """End a freshly committed cron session whose first admission was definitely refused,
+    so the row does not remain open (``ended_at=NULL``) and permanently block cold demotion."""
+    from persistence.core.errors import STORE_FAILURES
+    from persistence.core.identity import SessionId
+    try:
+        if not store.admissions.list(session_id=session_id, pending_only=False):
+            store.sessions.end(SessionId(session_id), reason='cron_suppressed')
+    except (*STORE_FAILURES, OSError):
+        pass
+
+
 def _sync_cron_lineage_target(authority, owner_session_id, route):
     """Repoint a hot local cron route to its rotated compression tip if ``run_job`` compressed."""
-    from persistence.core.errors import STORE_FAILURES
+    import logging
+    from gateway.session_cold_routes import compression_ancestor_chain
+    from gateway.session_persistence import StorageIOUnderMemoryLock
     session_store = getattr(getattr(authority, 'runner', None), 'session_store', None)
     repoint = getattr(session_store, 'repoint_local_lineage_target', None)
     if not route or not callable(repoint):
         return
     try:
-        status = authority_persistence(authority).bindings.local_binding_status(owner_session_id, route=route)
+        owner_store = authority_persistence(authority)
+        status = owner_store.bindings.local_binding_status(owner_session_id, route=route)
         if status.kind == 'valid' and status.target_id and str(status.target_id) != owner_session_id:
-            repoint(route, owner_session_id, str(status.target_id), lineage=status.lineage)
-    except (*STORE_FAILURES, OSError):
-        pass
+            tip = str(status.target_id)
+            comp_ancestors = compression_ancestor_chain(owner_store, tip, status.lineage or ())
+            if comp_ancestors:
+                repoint(route, owner_session_id, tip, lineage=comp_ancestors)
+    except StorageIOUnderMemoryLock:
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            'gateway.session_cron: failed to sync compressed lineage target for %s: %s',
+            route, exc,
+        )
 
 
 async def execute(authority, ref, row, policy):
