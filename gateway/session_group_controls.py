@@ -471,7 +471,9 @@ def _profiles(authority, actor, home, params, siblings=()):
         raise AuthorityRefusal('invalid_params')
     from gateway.session_authorities import served_profile_name
     name = served_profile_name(home)
-    profile = _profile_info(name, home, is_default=name == 'default')
+    # Roster polls profiles.list every 5 s: serve the cached skill count off-request so
+    # cold/TTL-expired calls never walk the skills tree synchronously on the request thread.
+    profile = _profile_info(name, home, is_default=name == 'default', lazy_skill_count=True)
     row = {'name': name, 'path': str(home), 'is_default': profile.is_default,
            'model': profile.model, 'provider': profile.provider,
            'description': profile.description or '', 'display_name': profile.display_name or '',
