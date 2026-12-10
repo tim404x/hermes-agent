@@ -336,3 +336,37 @@ it('omits canonical_session when exact targetProfile or connectionId ownership c
   const passedLocal = vi.mocked(openRosterBot).mock.calls[0]?.[0]
   expect(passedLocal?.canonical_session).toBeUndefined()
 })
+
+it('shows bare count over matched exact-owner description and preserves card description when count is absent', () => {
+  $lastRoster.set([
+    {
+      name: 'alpha',
+      connectionId: 'remote',
+      targetProfile: 'actual-alpha',
+      sourceScoped: true,
+      description: 'Writes the docs',
+      canonical_session: { id: 'alpha-root', resolved_id: 'alpha-tip' }
+    } as RosterRow
+  ])
+
+  render(<SimplifiedBotChatRow agent={agent} count="3" fallbackSummary="3 chats" />)
+  const slim = screen.getByRole('button', { name: 'Alpha' })
+  expect(slim.querySelector('.portal-agent-subtitle [aria-hidden]')?.textContent).toBe('3')
+  expect(slim.textContent).not.toContain('Writes the docs')
+  expect(screen.getByRole('button', { description: '3 chats' })).toBe(slim)
+  fireEvent.click(slim)
+  expect(openRosterBot).toHaveBeenCalledWith(
+    expect.objectContaining({
+      canonical_session: { id: 'alpha-root', resolved_id: 'alpha-tip' }
+    }),
+    { label: 'Alpha' }
+  )
+
+  cleanup()
+  render(<SimplifiedBotChatRow agent={agent} fallbackSummary="3 chats" />)
+  expect(screen.getByRole('button', { name: 'Alpha' }).textContent).toContain('Writes the docs')
+
+  cleanup()
+  render(<SimplifiedBotChatRow agent={agent} appearance="hidden" fallbackSummary="3 chats" />)
+  expect(screen.getByRole('button', { name: 'Alpha' }).querySelector('.portal-agent-subtitle')).toBeNull()
+})
