@@ -543,7 +543,7 @@ def _with_stop_cause(accepted, worker):
     return accepted
 
 
-def _settled_session_usage(authority, session_id, accepted, execution_id=None):
+def _settled_session_usage(authority, session_id, accepted, execution_id=None, *, route=None):
     """A managed turn's ``message.complete.usage``: the worker exits with its turn, so the session-cumulative counters come from the rows its usage writes committed. A worker that compresses mid-turn ends on a child of this reservation's session; the owner's execution row records that tip (compression moves it in the same transaction), so the path from the tip back to the reservation plus the reservation's own compression ancestors is summed, and stale siblings or the conversation a branch came from never count."""
     from gateway.session_persistence import authority_persistence
     from persistence.core.errors import STORE_FAILURES
@@ -555,6 +555,20 @@ def _settled_session_usage(authority, session_id, accepted, execution_id=None):
         rows = [store.sessions.get(sid) for sid in ids]
     except STORE_FAILURES:  # usage is display-only; settlement never waits on it
         return {}
+    if path and route:
+        session_store = getattr(getattr(authority, 'runner', None), 'session_store', None)
+        repoint = getattr(session_store, 'repoint_local_lineage_target', None)
+        if callable(repoint):
+            from gateway.session_persistence import StorageIOUnderMemoryLock
+            try:
+                repoint(route, session_id, tip, lineage=path)
+            except StorageIOUnderMemoryLock:
+                raise
+            except Exception as exc:  # route maintenance must never drop an accepted worker result
+                logger.warning(
+                    'gateway.session: failed to repoint compressed managed route %s -> %s: %s',
+                    route, tip, exc,
+                )
     counts = {key: sum(int(getattr(row, key, None) or 0) for row in rows) for key in (
         'input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'reasoning_tokens')}
     prompt = counts['input_tokens'] + counts['cache_read_tokens'] + counts['cache_write_tokens']
@@ -993,9 +1007,13 @@ async def execute_managed(authority, ref, row, policy):
                 accepted = _with_stop_cause(accepted, worker)
                 await _finalize_managed_refusal(authority, scope['session_id'], accepted)
                 # Like in-process execution, settlement belongs to the drain's stream lock.
+                live = authority.sessions.get(ref.session_id)
+                route = live.route if live is not None else None
                 authority.pending_results[row['admission_id']] = {
                     'result': {**accepted, 'local_viewer': True}, 'usage': usage,
-                    **await asyncio.to_thread(_settled_session_usage, authority, scope['session_id'], accepted, scope['execution_id'])}
+                    **await asyncio.to_thread(
+                        _settled_session_usage, authority, scope['session_id'], accepted,
+                        scope['execution_id'], route=route)}
                 return accepted['final_response']
             raise AuthorityRefusal('invalid_worker_frame')
     except (Exception, asyncio.CancelledError) as exc:
