@@ -8,8 +8,6 @@ import contextlib
 import logging
 from typing import TYPE_CHECKING, Any
 
-from utils import is_truthy_value
-
 from .method_ctx import bind_module
 
 if TYPE_CHECKING:
@@ -176,12 +174,20 @@ def _sync_plugin_engine_live_config(agent: Any, cfg: dict, engine: Any, threshol
     agent._config_context_length = new_ctx
 
 
-def _apply_live_prepare_ahead(cc: ContextCompressor, compression: dict) -> None:
-    """Keep prepared work while enabled; discard it when the setting is disabled or removed."""
-    want = is_truthy_value(compression.get("prepare_ahead"), default=False)
+def _apply_live_prepare_ahead(cc: Any, compression: dict) -> None:
+    """apexfix: prepare_ahead applies live. ``compression.prepare_ahead`` is installed on the compressor at agent
+    construction only (agent_init), so a Desktop/TUI session kept its initial setting until its agent was rebuilt.
+    Turning it on (or removing the key: upstream default on) installs the prepared-compaction state on the live
+    compressor; turning it off discards any candidate and running pass and restores inline compaction."""
+    from agent.compaction.context_compressor import ContextCompressor
+    from utils import is_truthy_value
+
+    if not isinstance(cc, ContextCompressor):
+        return
+    want = is_truthy_value(compression.get("prepare_ahead"), default=True)
     current = getattr(cc, "prepared_compaction", None)
     if want and current is None:
-        from agent.prepared_compaction import PreparedCompaction
+        from agent.compaction.modes.prepared import PreparedCompaction
         cc.prepared_compaction = PreparedCompaction()
     elif not want and current is not None:
         current.discard("prepare_ahead turned off")
@@ -224,9 +230,9 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
         # hand-written knob update; the next agent build applies the edit.
         _log.info("Live compression config skipped: the running compressor predates apply_config")
         return
+    _apply_live_prepare_ahead(cc, compression)
     cc.apply_config(**_live_compressor_knobs(agent, compression, thresholds))
     _sync_live_context_length_pin(agent, cfg, cc)
-    _apply_live_prepare_ahead(cc, compression)
 
 
 def _live_compressor_knobs(agent: Any, compression: dict, thresholds: dict[str, float]) -> dict[str, Any]:
