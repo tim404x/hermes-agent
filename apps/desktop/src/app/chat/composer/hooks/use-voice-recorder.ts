@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { hermesApiAs } from '@/api/client'
 import { type ResolvedOwner, resolveOwnerNow } from '@/hermes'
@@ -27,6 +27,11 @@ interface VoiceRecorderOptions {
   owner?: { connectionId: null | string; profile: null | string }
 }
 
+interface ScopeOwner {
+  connectionId?: null | string
+  profile?: null | string
+}
+
 /**
  * One dictation, from mic-open to the settled transcript. Its owner is
  * resolved once at mic-open and used for the warm-up, the transcription and
@@ -34,20 +39,54 @@ interface VoiceRecorderOptions {
  * across backends. `warmup` settles when that mic-open warm-up settled.
  */
 interface Dictation {
+  /** Whether an STT warm-up lease was acquired for this take and has not yet been released. */
+  leaseAcquired?: boolean
+  /** Latched once ownership turns ambiguous or mismatches so A -> B -> A cannot revive this take. */
+  revoked?: boolean
   /** stop() has begun for this take. */
   stopping?: boolean
   owner: ResolvedOwner
-  scopeOwner: { connectionId?: null | string; profile?: null | string }
+  /** Explicit scope fields observed at or since mic-open; once observed explicitly (including
+   *  `connectionId: null`), disappearing or changing them invalidates the take permanently. */
+  scopeOwner: ScopeOwner
   warmup: Promise<void>
   /** Live STT session (stt.streaming): resolves to null when the host has no live wire. */
   live?: () => Promise<DictationStreamSession | null>
 }
 
-function sameDictationOwner(
-  a: { connectionId?: null | string; profile?: null | string },
-  b: { connectionId?: null | string; profile?: null | string }
-): boolean {
-  return a.connectionId === b.connectionId && a.profile === b.profile
+function confirmDictationOwner(current: ScopeOwner, ownerUnresolved: boolean, dictation: Dictation): boolean {
+  if (dictation.revoked || ownerUnresolved) {
+    dictation.revoked = true
+
+    return false
+  }
+
+  const connectionOk =
+    dictation.scopeOwner.connectionId !== undefined
+      ? current.connectionId === dictation.scopeOwner.connectionId
+      : current.connectionId === undefined || current.connectionId === dictation.owner.connectionId
+
+  const profileOk =
+    dictation.scopeOwner.profile !== undefined
+      ? current.profile === dictation.scopeOwner.profile
+      : current.profile === undefined || current.profile === dictation.owner.profile
+
+  if (!connectionOk || !profileOk) {
+    dictation.revoked = true
+
+    return false
+  }
+
+  // Latch any newly narrowed explicit scope field once both halves match the opening owner.
+  if (dictation.scopeOwner.connectionId === undefined && current.connectionId !== undefined) {
+    dictation.scopeOwner.connectionId = current.connectionId
+  }
+
+  if (dictation.scopeOwner.profile === undefined && current.profile !== undefined) {
+    dictation.scopeOwner.profile = current.profile
+  }
+
+  return true
 }
 
 export function useVoiceRecorder({
@@ -107,6 +146,15 @@ export function useVoiceRecorder({
     }
   }
 
+  const releaseLeaseOnce = (dictation: Dictation) => {
+    if (!dictation.leaseAcquired) {
+      return
+    }
+
+    dictation.leaseAcquired = false
+    void syncSttLease(VOICE_INPUT_LEASE, false, dictation.owner)
+  }
+
   useEffect(
     () => () => {
       clearTimers()
@@ -114,16 +162,13 @@ export function useVoiceRecorder({
       dictationRef.current = null
 
       if (dictation) {
-        void syncSttLease(VOICE_INPUT_LEASE, false, dictation.owner)
+        dictation.revoked = true
+        releaseLeaseOnce(dictation)
         void dictation.live?.().then(session => session?.cancel())
       }
     },
     []
   )
-
-  function confirmDictationOwner(scopeOwner: Dictation['scopeOwner']): boolean {
-    return !ownerUnresolvedRef.current && sameDictationOwner(ownerRef.current, scopeOwner)
-  }
 
   const stop = (andSend = false, quiet = false): Promise<void> => {
     const settling = stopTake(andSend, quiet)
@@ -150,9 +195,14 @@ export function useVoiceRecorder({
     dictation.stopping = true
     const result = await handle.stop()
     const live = () =>
-      dictation !== null &&
       dictationRef.current === dictation &&
-      confirmDictationOwner(dictation.scopeOwner)
+      confirmDictationOwner(ownerRef.current, ownerUnresolvedRef.current, dictation)
+    const teardownIfCurrent = () => {
+      if (dictationRef.current === dictation) {
+        finish(dictation)
+        setVoiceStatus('idle')
+      }
+    }
     // An empty take never reaches the draft: `insertText('')` appends a stray newline in BOTH
     // composers. Stop-and-send is the one path that still acts on an empty transcript (it sends
     // whatever the person already typed); plain stop just closes silently.
@@ -168,8 +218,10 @@ export function useVoiceRecorder({
       }
     }
 
-    if (!dictation || !live()) {
-      return // unmounted (or never started) while the recorder stopped
+    if (!live()) {
+      teardownIfCurrent()
+
+      return // unmounted, cancelled, or lost ownership while the recorder stopped
     }
 
     if (!result || !onTranscribeAudio) {
@@ -193,8 +245,15 @@ export function useVoiceRecorder({
         return
       }
 
-      const transcript =
-        (await liveTranscript(dictation)) ?? (await onTranscribeAudio(result.audio, dictation.owner)).trim()
+      let transcript = await liveTranscript(dictation, live)
+
+      if (!live()) {
+        return
+      }
+
+      if (transcript === null) {
+        transcript = (await onTranscribeAudio(result.audio, dictation.owner)).trim()
+      }
 
       if (!live()) {
         return
@@ -214,16 +273,20 @@ export function useVoiceRecorder({
         finish(dictation)
         setVoiceStatus('idle')
         focusInput()
+      } else {
+        teardownIfCurrent()
       }
     }
   }
 
   // The live session's final text, or null to transcribe the recorded blob instead (no session,
   // socket failure, or an empty result over a take the recorder kept).
-  const liveTranscript = async (dictation: Dictation): Promise<null | string> => {
+  const liveTranscript = async (dictation: Dictation, isLive: () => boolean): Promise<null | string> => {
     const session = await dictation.live?.()
 
-    if (!session) {
+    if (!session || !isLive()) {
+      session?.cancel()
+
       return null
     }
 
@@ -238,10 +301,13 @@ export function useVoiceRecorder({
   // engine held. Released to the owner that acquired it. The backend keeps the
   // shared model resident regardless.
   const finish = (dictation: Dictation) => {
-    dictationRef.current = null
-    setPartial('')
+    if (dictationRef.current === dictation) {
+      dictationRef.current = null
+      setPartial('')
+    }
+
     void dictation.live?.().then(session => session?.cancel())
-    void syncSttLease(VOICE_INPUT_LEASE, false, dictation.owner)
+    releaseLeaseOnce(dictation)
   }
 
   const start = async () => {
@@ -259,14 +325,14 @@ export function useVoiceRecorder({
       return
     }
 
-    const startScopeOwner = {
+    const startScopeOwner: ScopeOwner = {
       connectionId: ownerRef.current.connectionId,
       profile: ownerRef.current.profile
     }
     const owner = resolveOwnerNow(startScopeOwner)
-    const ownerConfirmed = () => confirmDictationOwner(startScopeOwner)
 
     let dictation: Dictation
+    const ownerConfirmed = () => confirmDictationOwner(ownerRef.current, ownerUnresolvedRef.current, dictation)
     const stream = liveStream(owner, ownerConfirmed, () => dictationRef.current === dictation)
     dictation = { live: stream.session, owner, scopeOwner: startScopeOwner, warmup: Promise.resolve() }
     dictationRef.current = dictation
@@ -293,9 +359,21 @@ export function useVoiceRecorder({
       })
 
       if (dictationRef.current !== dictation || !ownerConfirmed()) {
-        handle.cancel()
-        finish(dictation)
-        setVoiceStatus('idle')
+        dictation.revoked = true
+
+        if (dictationRef.current === dictation) {
+          handle.cancel()
+          finish(dictation)
+          setVoiceStatus('idle')
+        } else {
+          // Only tear down the shared mic handle when no replacement take owns it.
+          if (!dictationRef.current) {
+            handle.cancel()
+          }
+
+          void dictation.live?.().then(session => session?.cancel())
+          releaseLeaseOnce(dictation)
+        }
 
         return
       }
@@ -305,6 +383,7 @@ export function useVoiceRecorder({
       // speaking instead of inside the transcription timeout (#105955).
       // Fire-and-forget for the MIC UX — but keep the promise: stop() awaits
       // it as the readiness barrier before transcription (see above).
+      dictation.leaseAcquired = true
       dictation.warmup = syncSttLease(VOICE_INPUT_LEASE, true, owner)
       startedAtRef.current = performance.now()
       setPartial('')
@@ -319,11 +398,11 @@ export function useVoiceRecorder({
 
       // The owner's last known cap until its config answers; the cap still
       // counts from mic-open, and stop() clears the tick, so a late answer
-      // only retargets a take that is still running.
+      // only retargets a take that is still running for its confirmed owner.
       applyCap(knownVoiceMaxRecordingSeconds(owner))
       intervalRef.current = window.setInterval(tick, 250)
       void ownerCap.then(seconds => {
-        if (seconds !== null && dictationRef.current === dictation && intervalRef.current) {
+        if (seconds !== null && dictationRef.current === dictation && intervalRef.current && ownerConfirmed()) {
           applyCap(seconds)
         }
       })
@@ -342,7 +421,7 @@ export function useVoiceRecorder({
   // (bounded) and flushed, so the first words reach the provider too. `session()` is null when the
   // host has no live wire, or when the meter never reported a rate (no PCM tap this take).
   const liveStream = (owner: ResolvedOwner, ownerConfirmed: () => boolean, isCurrent: () => boolean) => {
-    const isActive = () => ownerConfirmed() && isCurrent()
+    const isActive = () => isCurrent() && ownerConfirmed()
     let session: DictationStreamSession | null = null
     let settled = false
     let buffered: ArrayBuffer[] = []
@@ -355,7 +434,7 @@ export function useVoiceRecorder({
     }
 
     const open = (sampleRate: number) => {
-      if (!ownerConfirmed()) {
+      if (!isActive()) {
         return
       }
 
@@ -363,6 +442,9 @@ export function useVoiceRecorder({
         const config = await fetchVoiceClientConfigFor(owner).catch(() => null)
 
         if (!isActive()) {
+          buffered = []
+          settled = true
+
           return null
         }
 
@@ -394,6 +476,18 @@ export function useVoiceRecorder({
     }
 
     const push = (chunk: ArrayBuffer) => {
+      if (!isActive()) {
+        if (session) {
+          session.cancel()
+          session = null
+        }
+
+        buffered = []
+        settled = true
+
+        return
+      }
+
       if (session) {
         session.pushAudio(chunk)
       } else if (!settled && buffered.length < 64) {
@@ -417,15 +511,18 @@ export function useVoiceRecorder({
     handle.cancel()
 
     if (dictation) {
+      dictation.revoked = true
       void dictation.live?.().then(session => session?.cancel())
-      void syncSttLease(VOICE_INPUT_LEASE, false, dictation.owner)
+      releaseLeaseOnce(dictation)
     }
   }
 
-  // Cancel an active dictation immediately if ownership becomes uncertain or changes.
+  // Cancel an active dictation synchronously on commit if ownership becomes uncertain or changes
+  // to a different owner. Same-owner narrowing (e.g. fresh-draft -> created-session handoff) and
+  // irrelevant/ambient rerenders keep the take bound to its opening owner and cap.
   const cancelRef = useRef(cancel)
   cancelRef.current = cancel
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dictation = dictationRef.current
 
     if (!dictation) {
@@ -433,8 +530,11 @@ export function useVoiceRecorder({
     }
 
     if (
-      ownerUnresolved ||
-      !sameDictationOwner({ connectionId: ownerConnectionId, profile: ownerProfile }, dictation.scopeOwner)
+      !confirmDictationOwner(
+        { connectionId: ownerConnectionId, profile: ownerProfile },
+        Boolean(ownerUnresolved),
+        dictation
+      )
     ) {
       cancelRef.current()
     }

@@ -568,11 +568,18 @@ export function useComposerVoice({
     if (!voiceConversationActive) {
       // After the conversation hooks filed what the call was saying (their effects run first).
       endSpokenLines()
-      // Prefetch so the first press picks the right engine without a round trip.
-      void refreshVoiceLiveStatus().catch(() => undefined)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs on the call's on/off edge only
   }, [voiceConversationActive])
+
+  useEffect(() => {
+    if (!voiceConversationActive && !ownerUnresolved) {
+      // Prefetch so the first press picks the right engine without a round trip.
+      // Defer while the composer's owner is unresolved so an ambiguous tile/chat
+      // never fires an ambient foreground probe; retry once ownership resolves.
+      void refreshVoiceLiveStatus().catch(() => undefined)
+    }
+  }, [ownerUnresolved, voiceConversationActive])
 
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- ownership token used only by unmount cleanup
   useEffect(() => {
@@ -766,8 +773,8 @@ export function useComposerVoice({
   const voiceActiveRef = useRef(voiceConversationActive)
   voiceActiveRef.current = voiceConversationActive
 
-  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- previous-scope token for one-shot switch teardown, not an atom mirror
-  useEffect(() => {
+  // previous-scope token for one-shot switch teardown, not an atom mirror
+  useLayoutEffect(() => {
     const previous = previousSessionKeyRef.current
     previousSessionKeyRef.current = sessionKey
 
