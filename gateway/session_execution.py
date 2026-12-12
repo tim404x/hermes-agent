@@ -262,8 +262,10 @@ class GatewaySessionAgentMixin:
         # The delegate schema is frozen at build time. Key on what the chat resolves to,
         # not the mode spelling or whether this particular turn muted interim messages.
         inline = gateway_delegation_inline(
-            ctx.user_config, platform_key, interim_enabled=ctx.interim_assistant_messages_enabled)
-        cache_keys["delegation.gateway_inline"] = inline
+            ctx.user_config, platform_key, interim_enabled=getattr(ctx, "interim_assistant_messages_enabled", False))
+        if inline:
+            cache_keys = dict(cache_keys)
+            cache_keys["delegation.gateway_inline"] = inline
         sig = runner._agent_config_signature(
             turn_route["model"], turn_route["runtime"], ctx.enabled_toolsets, combined_ephemeral,
             cache_keys=cache_keys,
