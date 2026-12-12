@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import contextlib
 
-from utils import is_truthy_value
-
 from .method_ctx import bind_module
 
 
@@ -89,6 +87,8 @@ def _apply_live_prepare_ahead(cc: Any, compression: dict) -> None:
     its agent was rebuilt. Turning it on installs the prepared-compaction state on the live compressor; turning it off
     (or removing the key: default off) discards any candidate and running pass and restores inline compaction."""
     from agent.context_compressor import ContextCompressor
+    from utils import is_truthy_value
+
     if not isinstance(cc, ContextCompressor):
         return
     want = is_truthy_value(compression.get("prepare_ahead"), default=False)

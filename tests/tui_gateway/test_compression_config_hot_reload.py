@@ -437,3 +437,17 @@ def test_prepare_ahead_is_a_cache_busting_key():
     on = GatewayRunner._extract_cache_busting_config({"compression": {"prepare_ahead": True}})
     off = GatewayRunner._extract_cache_busting_config({"compression": {"prepare_ahead": False}})
     assert on != off
+
+
+def test_direct_prepare_ahead_with_real_compressor():
+    from agent.prepared_compaction import PreparedCompaction
+    from tui_gateway.session_compression import _apply_live_prepare_ahead
+
+    _, cc = _neutral_session()
+    _apply_live_prepare_ahead(cc, {"prepare_ahead": "true"})
+    first = cc.prepared_compaction
+    assert isinstance(first, PreparedCompaction)
+    _apply_live_prepare_ahead(cc, {"prepare_ahead": True})
+    assert cc.prepared_compaction is first
+    _apply_live_prepare_ahead(cc, {"prepare_ahead": "false"})
+    assert cc.prepared_compaction is None
