@@ -385,7 +385,7 @@ def test_resolve_turn_agent_reuses_cached_vertex_agent_and_adopts_rotated_token(
     rt1 = {"provider": "vertex", "base_url": VERTEX_GLOBAL, "api_key": tok1, "api_mode": "chat_completions"}
     rt2 = {"provider": "vertex", "base_url": VERTEX_GLOBAL, "api_key": tok2, "api_mode": "chat_completions"}
 
-    sig1 = GatewayRunner._agent_config_signature("google/gemini-4-neon", rt1, ["terminal"], "", cache_keys={"delegation.gateway_inline": False})
+    sig1 = GatewayRunner._agent_config_signature("google/gemini-4-neon", rt1, ["terminal"], "", cache_keys={})
 
     runner = SimpleNamespace(
         _agent_cache={"skey": (cached_agent, sig1, 4, "sid-1")},
@@ -549,7 +549,7 @@ def test_cache_hit_refuses_mismatched_live_base_url_and_rebuilds_cleanly(monkeyp
     assert cached_agent._anthropic_api_key == "key-B"
     assert cached_agent._anthropic_base_url == "https://endpoint-b.example/v1"
 
-    sig_a = GatewayRunner._agent_config_signature("claude-opus-4-6", rt_a, [], "", cache_keys={"delegation.gateway_inline": False})
+    sig_a = GatewayRunner._agent_config_signature("claude-opus-4-6", rt_a, [], "", cache_keys={})
     rebuilt_agent = SimpleNamespace(provider="anthropic", api_mode="anthropic_messages", api_key="key-A", base_url="https://endpoint-a.example/v1")
     evicted_list = []
 
@@ -621,7 +621,7 @@ def test_cache_hit_refuses_non_managed_oauth_same_url_pool_rotation_and_rebuilds
     assert codex_agent.api_key == jwt_ws2
 
     # End-to-end _resolve_turn_agent triggers rebuild when openrouter key drifted.
-    sig = GatewayRunner._agent_config_signature("anthropic/claude-sonnet-4", rt_a, [], "", cache_keys={"delegation.gateway_inline": False})
+    sig = GatewayRunner._agent_config_signature("anthropic/claude-sonnet-4", rt_a, [], "", cache_keys={})
     rebuilt_agent = SimpleNamespace(provider="openrouter", api_key="sk-or-key-A")
     runner = SimpleNamespace(
         _agent_cache={"skey": (cached_agent, sig, 1, "sid-1")},
