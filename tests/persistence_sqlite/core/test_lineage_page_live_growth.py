@@ -849,8 +849,11 @@ def test_projection_column_guard_covers_all_read_columns(tmp_path):
         lineage_page._identities(merged)
 
         # Confirm the fixture actually exercised the subtle branches (slots, summary carrier, tool calls, uids).
+        # Upstream #168423 keyed later_tool_copy_ids across the whole lineage by (message_uid, timestamp)
+        # rather than per session_id, so session_id is still covered in _DIGEST_COLUMNS (for _REMOVED_IDENTITY_COLUMNS)
+        # without being read by _dedupe_display_generations.
         expected_exercised = {
-            "id", "session_id", "role", "content", "timestamp", "tool_call_id", "tool_calls", "tool_name",
+            "id", "role", "content", "timestamp", "tool_call_id", "tool_calls", "tool_name",
             "display_kind", "display_metadata", "display_identity", "display_order", "message_uid",
             "absorbed_message_uids", "_compressed_summary", "active", "compacted",
         }
