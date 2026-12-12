@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import contextlib
 
-from utils import is_truthy_value
-
 from .method_ctx import bind_module
 
 
@@ -85,13 +83,15 @@ _COMPRESSION_INT_KEYS = (
 
 def _apply_live_prepare_ahead(cc: Any, compression: dict) -> None:
     """apexfix: prepare_ahead applies live. ``compression.prepare_ahead`` is installed on the compressor at agent
-    construction only (agent_init), so a Desktop/TUI session kept compacting inline after the key was turned on until
-    its agent was rebuilt. Turning it on installs the prepared-compaction state on the live compressor; turning it off
-    (or removing the key: default off) discards any candidate and running pass and restores inline compaction."""
+    construction only (agent_init), so a Desktop/TUI session kept its initial setting until its agent was rebuilt.
+    Turning it on (or removing the key: upstream default on) installs the prepared-compaction state on the live
+    compressor; turning it off discards any candidate and running pass and restores inline compaction."""
     from agent.context_compressor import ContextCompressor
+    from utils import is_truthy_value
+
     if not isinstance(cc, ContextCompressor):
         return
-    want = is_truthy_value(compression.get("prepare_ahead"), default=False)
+    want = is_truthy_value(compression.get("prepare_ahead"), default=True)
     current = getattr(cc, "prepared_compaction", None)
     if want and current is None:
         from agent.prepared_compaction import PreparedCompaction
