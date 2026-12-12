@@ -701,13 +701,14 @@ export function useComposerVoice({
   }, [voiceConversationActive])
 
   useEffect(() => {
-    if (!voiceConversationActive) {
+    if (!voiceConversationActive && !ownerUnresolved) {
       // Prefetch so the first press picks the right engine without a round trip, from the
       // settings of the agent this chat belongs to (a Bot chat keeps the launch profile active).
+      // Defer while the composer's owner is unresolved so an ambiguous tile/chat
+      // never fires an ambient foreground probe; retry once ownership resolves.
       void refreshVoiceLiveStatus(voiceOwner).catch(() => undefined)
     }
-  }, [voiceConversationActive, voiceOwner])
-
+  }, [ownerUnresolved, voiceConversationActive, voiceOwner])
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- ownership token used only by unmount cleanup
   useEffect(() => {
     if (target !== 'main') {
@@ -948,6 +949,7 @@ export function useComposerVoice({
   const voiceActiveRef = useRef(voiceConversationActive)
   voiceActiveRef.current = voiceConversationActive
 
+  // previous-scope token for one-shot switch teardown, not an atom mirror
   useLayoutEffect(() => {
     const previous = previousSessionKeyRef.current
     previousSessionKeyRef.current = sessionKey
