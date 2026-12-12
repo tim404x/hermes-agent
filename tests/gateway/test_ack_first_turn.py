@@ -36,6 +36,7 @@ def _turn_runner(*, platform=Platform.TELEGRAM, display_kind=None, reply_expecte
     ctx.stream_consumer_holder = [None]
     runner = SimpleNamespace(
         _consume_pending_turn_sidecar_notes=lambda _key: (),
+        _reply_will_be_spoken=lambda _source, _kind: False,
         _load_daybreak=lambda _source: False,
         _daybreak_surface=lambda _source: False,
     )
