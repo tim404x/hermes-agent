@@ -912,6 +912,8 @@ function traceRosterSnapshot(
   )
 }
 
+const inflightRosterSnapshots = new Map<string, Promise<RosterSnapshot>>()
+
 /** Read rich profiles only through the captured connection's verified routes. */
 async function readActiveRoster(
   activeConnectionId: null | string | undefined,
@@ -995,7 +997,7 @@ async function readActiveRoster(
   return local
 }
 
-async function fetchRosterSnapshot(
+async function fetchRosterSnapshotUncached(
   activeConnectionId: null | string | undefined,
   publish?: (snapshot: RosterSnapshot) => void,
   signal?: AbortSignal
@@ -1014,26 +1016,31 @@ async function fetchRosterSnapshot(
 
   checkOwner()
 
-  // Discover the wider fleet alongside the active source. A dead remote may
-  // delay enrichment, but cannot hold the active source's rows off screen.
+  // Discover the wider fleet alongside the active source on the SAME tick so
+  // Electron main's single-flight roster enumeration cache serves both IPCs
+  // together. A dead remote may delay enrichment, but cannot hold the active
+  // source's rows off screen.
   let unionSettled = typeof host.agents !== 'function'
 
   const unionRead =
     typeof host.agents === 'function'
-      ? Promise.resolve()
-          .then(() => host.agents())
-          .then(
-            union => {
-              unionSettled = true
-
-              return union as UnionRoster
-            },
-            () => {
-              unionSettled = true
-
-              return null
-            }
-          )
+      ? new Promise<UnionRoster | null>(resolve => {
+          try {
+            Promise.resolve(host.agents()).then(
+              union => {
+                unionSettled = true
+                resolve(union as UnionRoster)
+              },
+              () => {
+                unionSettled = true
+                resolve(null)
+              }
+            )
+          } catch {
+            unionSettled = true
+            resolve(null)
+          }
+        })
       : null
 
   const local = await readActiveRoster(activeConnectionId, checkOwner)
@@ -1115,6 +1122,33 @@ async function fetchRosterSnapshot(
   }
 }
 
+function fetchRosterSnapshot(
+  activeConnectionId: null | string | undefined,
+  publish?: (snapshot: RosterSnapshot) => void,
+  signal?: AbortSignal
+): Promise<RosterSnapshot> {
+  if (publish || signal) {
+    return fetchRosterSnapshotUncached(activeConnectionId, publish, signal)
+  }
+
+  const inflightKey = String(activeConnectionId || '')
+  const existing = inflightRosterSnapshots.get(inflightKey)
+
+  if (existing) {
+    return existing
+  }
+
+  const flight = fetchRosterSnapshotUncached(activeConnectionId).finally(() => {
+    if (inflightRosterSnapshots.get(inflightKey) === flight) {
+      inflightRosterSnapshots.delete(inflightKey)
+    }
+  })
+
+  inflightRosterSnapshots.set(inflightKey, flight)
+
+  return flight
+}
+
 /** Reconcile server names before query publication, including cold composer
  *  reads. Recheck ownership after the late import, which avoids a module cycle. */
 async function reconcileBotMeta(rows: RosterRow[], fetchedAt: number, checkOwner: () => void): Promise<void> {
@@ -1132,20 +1166,22 @@ async function reconcileBotMeta(rows: RosterRow[], fetchedAt: number, checkOwner
 export function rosterQueryOptions(activeConnectionId: null | string | undefined) {
   return {
     queryKey: [...ROSTER_KEY, activeConnectionId],
-    queryFn: ({ client, queryKey, signal }: QueryFunctionContext) =>
+    queryFn: (ctx?: QueryFunctionContext) =>
       fetchRosterSnapshot(
         activeConnectionId,
-        snapshot => {
-          if (!signal.aborted && !client.getQueryData<RosterSnapshot>(queryKey)?.profiles?.length) {
-            client.setQueryData(queryKey, snapshot)
-            host.traceIdentityChange?.(
-              'bot-roster',
-              'active-ready',
-              `connection=${activeConnectionId || 'local'} rows=${snapshot.profiles?.length || 0} duration_ms=${Date.now() - (snapshot.fetchedAt || Date.now())}`
-            )
-          }
-        },
-        signal
+        ctx
+          ? snapshot => {
+              if (!ctx.signal.aborted && !ctx.client.getQueryData<RosterSnapshot>(ctx.queryKey)?.profiles?.length) {
+                ctx.client.setQueryData(ctx.queryKey, snapshot)
+                host.traceIdentityChange?.(
+                  'bot-roster',
+                  'active-ready',
+                  `connection=${activeConnectionId || 'local'} rows=${snapshot.profiles?.length || 0} duration_ms=${Date.now() - (snapshot.fetchedAt || Date.now())}`
+                )
+              }
+            }
+          : undefined,
+        ctx?.signal
       ),
     refetchInterval: ROSTER_POLL_INTERVAL_MS,
     staleTime: ROSTER_POLL_INTERVAL_MS,
