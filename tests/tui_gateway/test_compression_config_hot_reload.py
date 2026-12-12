@@ -425,9 +425,12 @@ def test_live_prepare_ahead_installs_and_removes_prepared_compaction(monkeypatch
     # unchanged config: same object kept (no churn, a running pass is not dropped)
     _sync_with_cfg(monkeypatch, session, {"compression": {"prepare_ahead": True}})
     assert compressor.prepared_compaction is installed
-    # removing the key restores the shipped default (off): inline compaction again
-    _sync_with_cfg(monkeypatch, session, {"compression": {}})
+    # explicit false discards and restores inline compaction
+    _sync_with_cfg(monkeypatch, session, {"compression": {"prepare_ahead": False}})
     assert compressor.prepared_compaction is None
+    # removing the key restores the shipped upstream default (on): prepared compaction again
+    _sync_with_cfg(monkeypatch, session, {"compression": {}})
+    assert isinstance(compressor.prepared_compaction, PreparedCompaction)
 
 
 def test_prepare_ahead_is_a_cache_busting_key():
@@ -437,3 +440,17 @@ def test_prepare_ahead_is_a_cache_busting_key():
     on = GatewayRunner._extract_cache_busting_config({"compression": {"prepare_ahead": True}})
     off = GatewayRunner._extract_cache_busting_config({"compression": {"prepare_ahead": False}})
     assert on != off
+
+
+def test_direct_prepare_ahead_with_real_compressor():
+    from agent.prepared_compaction import PreparedCompaction
+    from tui_gateway.session_compression import _apply_live_prepare_ahead
+
+    _, cc = _neutral_session()
+    _apply_live_prepare_ahead(cc, {"prepare_ahead": "true"})
+    first = cc.prepared_compaction
+    assert isinstance(first, PreparedCompaction)
+    _apply_live_prepare_ahead(cc, {"prepare_ahead": True})
+    assert cc.prepared_compaction is first
+    _apply_live_prepare_ahead(cc, {"prepare_ahead": "false"})
+    assert cc.prepared_compaction is None
