@@ -907,7 +907,7 @@ def test_cached_agent_follows_resolved_delegation_mode(monkeypatch, first, secon
     from gateway.run_turn_runner import TurnRunner
     from gateway.session import SessionSource
     from gateway.turn_context import TurnContext
-    from tools.delegate_tool_config import agent_joins_delegation
+    from agent.subagents.config import agent_joins_delegation
 
     runner = _make_runner()
     runner._session_db_pinned = None
