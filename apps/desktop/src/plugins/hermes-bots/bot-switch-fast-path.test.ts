@@ -964,12 +964,12 @@ describe('paint-first in-place bot switch fast-path', () => {
 })
 
 describe('5s roster poll deduplication', () => {
-  it('passes reuseCachedProfiles to profileRoutes and fires host.agents in parallel on the same tick', async () => {
+  it('passes activeConnectionId to profileRoutes and fires host.agents in parallel on the same tick', async () => {
     const routesGate = deferred<Array<{ connectionId: string; mode: 'remote'; profile: string; targetProfile: string }>>()
     const agentsGate = deferred<{ agents: []; primaryConnectionId: string; sources: [] }>()
     const callOrder: string[] = []
 
-    const profileRoutesMock = vi.fn(async (_opts?: { reuseCachedProfiles?: boolean }) => {
+    const profileRoutesMock = vi.fn(async (_connectionId?: string) => {
       callOrder.push('profileRoutes:start')
 
       return routesGate.promise
@@ -986,13 +986,14 @@ describe('5s roster poll deduplication', () => {
     host.request = vi.fn(async () => ({ profiles: [{ name: 'default' }] })) as never
     host.requestProfile = vi.fn(async () => ({ profiles: [{ name: 'default' }] })) as never
 
-    const options = rosterQueryOptions(host.state.connectionId.get())
+    const activeConnectionId = host.state.connectionId.get()
+    const options = rosterQueryOptions(activeConnectionId)
     const run = options.queryFn()
 
     // Both profileRoutes and agents are kicked off before either resolves so
     // Electron main's single-flight enumeration cache serves both with 1 GET /api/profiles.
     expect(callOrder).toEqual(['agents:start', 'profileRoutes:start'])
-    expect(profileRoutesMock).toHaveBeenCalledWith({ reuseCachedProfiles: true })
+    expect(profileRoutesMock).toHaveBeenCalledWith(activeConnectionId || undefined)
 
     const connId = host.state.connectionId.get() || 'local'
     routesGate.resolve([{ connectionId: connId, mode: 'remote', profile: 'default', targetProfile: 'default' }])
