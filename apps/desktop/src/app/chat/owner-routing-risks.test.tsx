@@ -13,6 +13,7 @@ import {
   setSessionOwnerResolver
 } from '@/api/client'
 import { speakText } from '@/api/system'
+import { useComposerVoice } from '@/app/chat/composer/hooks/use-composer-voice'
 import { useVoiceConversation } from '@/app/chat/composer/hooks/use-voice-conversation'
 import { useVoiceLiveConversation } from '@/app/chat/composer/hooks/use-voice-live-conversation'
 import { useVoiceRecorder } from '@/app/chat/composer/hooks/use-voice-recorder'
@@ -681,6 +682,69 @@ describe('Desktop ownership risks — defensive regressions (synthetic local own
       expect(recResult.current.voiceStatus).toBe('idle')
       unmountConv()
       unmountRec()
+    })
+
+    it('defers useComposerVoice live-status prefetch while ownerUnresolved is true and prefetches once resolved', async () => {
+      const api = installSyntheticApi(async () => ({
+        available: false,
+        engines: {},
+        greeting: false,
+        mode: 'chained',
+        model: null,
+        reason: null,
+        selected: 'chained',
+        voice: null
+      }))
+      setApiRequestConnection('local')
+      setApiRequestProfile('alpha')
+
+      let currentScope: ComposerScope = { ...MAIN_COMPOSER_SCOPE, ownerUnresolved: true, target: 'tile:ambig-prefetch' }
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <ComposerScopeProvider value={currentScope}>{children}</ComposerScopeProvider>
+      )
+
+      const { rerender, result, unmount } = renderHook(
+        () =>
+          useComposerVoice({
+            busy: false,
+            clearDraft: vi.fn(),
+            disabled: false,
+            focusInput: vi.fn(),
+            insertText: vi.fn(),
+            onSubmit: vi.fn(async () => true),
+            onTranscribeAudio: vi.fn(async () => 'hello'),
+            sessionId: 'sess-ambig-prefetch',
+            sessionKey: 'sess-ambig-prefetch',
+            target: 'tile:ambig-prefetch'
+          }),
+        { wrapper }
+      )
+
+      await act(async () => {
+        result.current.startConversation()
+        result.current.dictate()
+        await Promise.resolve()
+      })
+
+      // Mounting and triggering under ownerUnresolved emits zero ambient voice-live status or audio calls.
+      expect(api).not.toHaveBeenCalled()
+      expect(result.current.voiceConversationActive).toBe(false)
+      expect(result.current.voiceStatus).toBe('idle')
+
+      // Once ownership resolves, live-status prefetch runs cleanly.
+      currentScope = {
+        ...MAIN_COMPOSER_SCOPE,
+        connectionId: 'local',
+        ownerUnresolved: false,
+        profile: 'alpha',
+        target: 'tile:ambig-prefetch'
+      }
+      rerender()
+
+      await waitFor(() =>
+        expect(api).toHaveBeenCalledWith(expect.objectContaining({ path: '/api/audio/voice-live/status' }))
+      )
+      unmount()
     })
 
     it('strips cleared connectionId directly in hermesApi without letting connectionScoped override', async () => {
