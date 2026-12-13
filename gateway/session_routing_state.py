@@ -179,6 +179,7 @@ class SessionStoreHost:
     _loaded = _StateField[bool]()
     _routing_db_loaded = _StateField[bool | None]()
     _persisted_routing_generation = _StateField[int]()
+    _routing_original = _StateField[dict[str, str]]()
     _route_epochs = _StateField[dict[str, int]]()
     _rows_pending = _StateField[set[str]]()
     _session_owner_hints = _StateField[dict[str, str]]()
