@@ -29,7 +29,6 @@ logger = logging.getLogger("gateway.session")
 # "Nothing pinned" sentinel: lets the resolvers tell "resolve from the active scope" from a deliberate
 # ``store._db = x`` (a store handle the readers use as is, or None for the JSONL fallback).
 _DB_UNPINNED = object()
-_LAZY_LOCK_INIT = threading.Lock()
 
 # Turn state a delegate route drops when it is handed back to its chat session (``_owner_route_entry``),
 # and every field that hand-back rewrites.
@@ -452,18 +451,6 @@ class SessionPersistenceMixin(SessionStoreHost):
                 logger.debug("Storage handle close error during handle sweep: %s", exc)
 
         self._db_handle_cache.close_all(_close)
-
-    def _get_lock_attr(self, name: str) -> threading.Lock:
-        """Return ``self.<name>``, initializing it race-free even on bare ``object.__new__`` stores."""
-        lock = getattr(self, name, None)
-        if lock is not None:
-            return lock
-        with _LAZY_LOCK_INIT:
-            lock = getattr(self, name, None)
-            if lock is None:
-                lock = threading.Lock()
-                setattr(self, name, lock)
-            return lock
 
     def _without_lock(self):
         """Release ``self._lock`` around storage I/O when this thread holds it."""
@@ -1628,7 +1615,7 @@ class SessionPersistenceMixin(SessionStoreHost):
 
     def _save_entries(self) -> None:
         """Snapshot latest state under ``_lock`` and persist after releasing it."""
-        if getattr(self, '_routing_db_loaded', None) is False:
+        if self._state.routing_db_loaded is False:
             self._reconcile_recovered_routing()
         with self._lock:
             data, generation = self._snapshot_routing_locked(reconcile=False)
@@ -1672,11 +1659,11 @@ class SessionPersistenceMixin(SessionStoreHost):
                         return False
                     if state.pending_routing_edits or state.routing_db_loaded is False:
                         raise OSError('gateway routing reconciliation pending')
-                    recovery = getattr(self, '_recovered_fallback', None)
+                    recovery = state.recovered_fallback
                     if recovery and revision <= recovery[0]:
                         raise OSError('gateway routing reconciliation superseded fast save')
-                    cold_demoted = getattr(self, '_cold_demoted_entries', None)
-                    if cold_demoted and session_key in cold_demoted:
+                    cold_demoted = state.cold_demoted_entries
+                    if session_key in cold_demoted:
                         popped_gen = cold_demoted[session_key]
                         if popped_gen is None or revision <= popped_gen:
                             return False
