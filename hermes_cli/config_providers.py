@@ -122,7 +122,7 @@ _KNOWN_PROVIDER_KEYS = {
     "name", "api", "url", "base_url", "api_key", "key_env", "api_key_env", "key_cmd",
     "api_mode", "transport", "model", "default_model", "models", "models_discovered",
     "context_length", "rate_limit_delay", "request_timeout_seconds", "stale_timeout_seconds",
-    "discover_models", "extra_body", "extra_headers", "capabilities", "ssl_ca_cert", "ssl_verify",
+    "discover_models", "extra_body", "default_headers", "extra_headers", "capabilities", "ssl_ca_cert", "ssl_verify",
     "catalog_provider", "session_affinity_header",
     "gemini_api"}  # read by the gemini provider plugin (which Gemini API a model's calls use)
 
@@ -273,8 +273,19 @@ def _normalize_custom_provider_entry(
     if isinstance(entry.get("extra_body"), dict):
         normalized["extra_body"] = dict(entry["extra_body"])
 
-    # Per-provider extra HTTP headers may carry credentials — never log them downstream.
-    _put("extra_headers", normalize_extra_headers(entry.get("extra_headers")))
+    # Per-provider extra HTTP headers (and default_headers alias) may carry credentials — never log downstream.
+    raw_default_headers = normalize_extra_headers(entry.get("default_headers"))
+    raw_extra_headers = normalize_extra_headers(entry.get("extra_headers"))
+    if raw_default_headers or raw_extra_headers:
+        merged_headers: dict[str, str] = {}
+        for block in (raw_default_headers, raw_extra_headers):
+            if not block:
+                continue
+            for hk, hv in block.items():
+                for existing_k in [k for k in merged_headers if k.lower() == hk.lower()]:
+                    del merged_headers[existing_k]
+                merged_headers[hk] = hv
+        _put("extra_headers", merged_headers or None)
     _put("session_affinity_header", _stripped("session_affinity_header"))
     _put("ssl_ca_cert", _stripped("ssl_ca_cert"))
 

@@ -51,6 +51,20 @@ def gemini_uses_thinking_level(model: str) -> bool:
     return (bare.startswith("gemini-") and bare.endswith("-latest")) or gemini_version(bare) >= (3, 0)
 
 
+def vertex_supports_stream_function_call_arguments(model: str | None) -> bool:
+    """Whether Vertex AI's OpenAI-compatible streaming endpoint accepts
+    ``extra_body.google.stream_function_call_arguments``.
+
+    Supported on streaming Gemini 3+ models (excluding ``gemini-3.1-flash-lite``
+    and non-Gemini / Gemini 2.x models). Vertex rejects this flag with HTTP 400
+    on unary (non-streaming) calls, so callers must gate on ``stream=True``.
+    """
+    bare = bare_gemini_model_id(model or "").lower()
+    if not bare.startswith("gemini-") or bare.startswith("gemini-3.1-flash-lite"):
+        return False
+    return gemini_uses_thinking_level(bare)
+
+
 def gemini_sampling_deprecated(model: str) -> bool:
     """Gemini 3.6+ (Gemini 4 Argon included) ignores ``temperature``/``top_p``/``top_k`` and Google
     slated them for removal; older families (2.x, 3.0-3.5) keep them."""

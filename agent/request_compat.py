@@ -74,12 +74,68 @@ def stream_usage_policy(agent: Any) -> tuple[bool, bool]:
     return add, remove
 
 
+def _is_vertex_stream_route(agent: Any) -> bool:
+    from agent.vertex_adapter import is_vertex_base_url
+
+    base_url = str(getattr(agent, "base_url", "") or "").strip()
+    if base_url:
+        # When an explicit base_url is present, honor it (including regional
+        # <region>-aiplatform.googleapis.com hosts) rather than a stale provider label.
+        if is_vertex_base_url(base_url):
+            return True
+        return False
+    provider = str(getattr(agent, "provider", "") or "").strip().lower()
+    return provider in {"vertex", "google-vertex", "vertex-ai", "gcp-vertex", "vertexai"}
+
+
+def strip_vertex_stream_function_call_arguments(kwargs: dict) -> dict:
+    """Return a copy of ``kwargs`` without ``extra_body.extra_body.google.stream_function_call_arguments``
+    (Vertex unary/non-streaming requests reject that flag with HTTP 400)."""
+    outer_eb = kwargs.get("extra_body")
+    if not isinstance(outer_eb, dict):
+        return kwargs
+    inner_eb = outer_eb.get("extra_body")
+    if not isinstance(inner_eb, dict):
+        return kwargs
+    google = inner_eb.get("google")
+    if not isinstance(google, dict) or "stream_function_call_arguments" not in google:
+        return kwargs
+    new_google = {k: v for k, v in google.items() if k != "stream_function_call_arguments"}
+    new_inner = dict(inner_eb)
+    if new_google:
+        new_inner["google"] = new_google
+    else:
+        new_inner.pop("google", None)
+    new_outer = dict(outer_eb)
+    if new_inner:
+        new_outer["extra_body"] = new_inner
+    else:
+        new_outer.pop("extra_body", None)
+    out = dict(kwargs)
+    if new_outer:
+        out["extra_body"] = new_outer
+    else:
+        out.pop("extra_body", None)
+    return out
+
+
 def apply_stream_policy(kwargs: dict, agent: Any) -> None:
     add, remove = stream_usage_policy(agent)
     if add:
         kwargs["stream_options"] = {"include_usage": True}
     elif remove:
         kwargs.pop("stream_options", None)
+    if kwargs.get("stream") and _is_vertex_stream_route(agent):
+        from agent.gemini_model_family import vertex_supports_stream_function_call_arguments
+        model = str(getattr(agent, "model", "") or kwargs.get("model") or "")
+        if vertex_supports_stream_function_call_arguments(model):
+            outer_eb = dict(kwargs.get("extra_body") or {}) if isinstance(kwargs.get("extra_body"), dict) else {}
+            inner_eb = dict(outer_eb.get("extra_body") or {}) if isinstance(outer_eb.get("extra_body"), dict) else {}
+            google = dict(inner_eb.get("google") or {}) if isinstance(inner_eb.get("google"), dict) else {}
+            google["stream_function_call_arguments"] = True
+            inner_eb["google"] = google
+            outer_eb["extra_body"] = inner_eb
+            kwargs["extra_body"] = outer_eb
 
 
 def resolve_request_compat(*, model: str, provider: str = "", base_url: str = "", profile: Any = None,
