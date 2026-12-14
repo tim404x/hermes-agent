@@ -210,12 +210,17 @@ async def standalone_lifespan(app: "FastAPI"):
             _terminate_desktop_managed_gateway()
 
 
+def _list_cloud_machines_at_boot() -> None:
+    from hermes_cli.cloud_agents import machines
+
+    machines.start_discovery("cloud-list-at-boot")
+
+
 @asynccontextmanager
 async def http_lifespan(app: FastAPI):
     """The gateway already owns schema, rooms, scheduler and model services."""
     from contextlib import AsyncExitStack
 
-    from hermes_cli.cloud_agents import machines
     from hermes_cli.pool_claim import is_pool_unclaimed
     from hermes_cli.web_server import _dashboard_selftest_loop
     from hermes_cli.web_server_chat import PTY_REGISTRY
@@ -232,7 +237,7 @@ async def http_lifespan(app: FastAPI):
     ]
     # A warm slot mounts this listener before sign-in. apply_claim must start owner services too.
     if not is_pool_unclaimed():
-        machines.start_discovery("cloud-list-at-boot")
+        _list_cloud_machines_at_boot()
     try:
         async with AsyncExitStack() as surface:
             await surface.enter_async_context(_host_terminals(app))
@@ -269,8 +274,15 @@ async def _host_terminals(app: FastAPI):
 @asynccontextmanager
 async def app_lifespan(app: FastAPI):
     if getattr(app.state, "gateway_runner", None) is not None:
+        # The gateway mounts the app directly, never through standalone start_server().
+        from hermes_cli.web_routers.status_snapshot import STATUS_SNAPSHOT
+
         async with http_lifespan(app):
-            yield
+            STATUS_SNAPSHOT.arm()
+            try:
+                yield
+            finally:
+                STATUS_SNAPSHOT.disarm()
         return
     async with standalone_lifespan(app), _host_terminals(app):
         yield

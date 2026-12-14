@@ -12,9 +12,9 @@ healthy. The serving process therefore answers from the last body:
   many callers are waiting); while a refresh is already running, the last body answers instead, up
   to ``max_stale_s + compute_timeout_s`` old.
 
-Only the real server arms it (``web_server._start_server_runtime``); unarmed (tests, in-process and
-embedded callers) every call computes, exactly as before. Each caller gets its own deep copy, so the
-per-caller redaction in ``get_status`` never touches the shared body.
+Both the standalone server and gateway Webapp arm it for their serving lifetime; unarmed callers
+compute every time. ``?fresh=1`` joins or starts a refresh, never answering from a prior body.
+Each caller gets its own deep copy, so per-caller redaction never touches the shared body.
 
 The refresh runs in a fresh ``contextvars.Context``: the body describes the launch profile whichever
 request happened to start it (``get_status`` keeps requests scoped to another home off the snapshot).
@@ -34,11 +34,12 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import copy
-import itertools
 import logging
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable
+from concurrent.futures import Future
 from typing import Any, Optional
 
 from hermes_cli.dashboard_auth.public_paths import PUBLIC_API_PATHS
@@ -55,45 +56,58 @@ class StatusSnapshot:
         self.armed = False
         self._body: Optional[dict[str, Any]] = None
         self._at = 0.0
-        self._refresh: Optional[asyncio.Future] = None
-        # Generations: a body or refresh from an older one never answers a later caller. ``next()`` on a count is one
-        # atomic step, so ``invalidate`` is safe from a worker thread or the WS gateway's thread.
-        self._generations = itertools.count(1)
+        self._refresh: Optional[Future[dict[str, Any]]] = None
+        # One slot, shared by polling loops and invalidating worker threads. Never hold the
+        # lock across an await, a probe, or copying a response for per-caller redaction.
+        self._lock = threading.Lock()
         self._generation = 0
         self._body_generation = 0
         self._refresh_generation = 0
 
     def arm(self) -> None:
-        self.armed = True
+        with self._lock:
+            self.armed = True
 
     def disarm(self) -> None:
         """Back to compute-every-call; a refresh still in flight can no longer store its body."""
-        self._generation = next(self._generations)
-        self.armed, self._body, self._at, self._refresh = False, None, 0.0, None
+        with self._lock:
+            self._generation += 1
+            self.armed, self._body, self._at, self._refresh = False, None, 0.0, None
 
     def invalidate(self) -> None:
-        """This process just wrote something the body reports: the body and any refresh already running are
-        retired; the next caller waits (bounded) for a compute that starts after this call."""
-        self._generation = next(self._generations)
+        """Retire both the body and any in-flight read that may predate a write."""
+        with self._lock:
+            self._generation += 1
 
-    async def get(self, compute: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
-        if not self.armed:
+    async def get(self, compute: Callable[[], Awaitable[dict[str, Any]]], *, fresh: bool = False) -> dict[str, Any]:
+        with self._lock:
+            armed = self.armed
+            body, age = self._body, self._clock() - self._at
+            written = body is not None and self._body_generation != self._generation
+            limit = self.max_stale_s + self.compute_timeout_s
+            flight = self._refresh
+            if flight is not None and (flight.done() or self._refresh_generation != self._generation):
+                flight = None
+            # Beyond max_stale_s only an already running refresh may buy one more timeout
+            # of grace. A probe that keeps wedging must surface, not freeze a healthy body.
+            serve = not fresh and body is not None and not written and (
+                age < self.max_stale_s or (flight is not None and age < limit))
+            if armed and flight is None and (not serve or age >= self.fresh_s):
+                # A concurrent Future can be wrapped independently on each caller's loop;
+                # never await another thread's asyncio.Task. Schedule in the launch context.
+                self._refresh_generation = self._generation
+                flight = self._refresh = contextvars.Context().run(
+                    asyncio.run_coroutine_threadsafe, self._run(compute, self._generation), asyncio.get_running_loop())
+                flight.add_done_callback(_log_refresh_failure)
+
+        if not armed:
             return await compute()
-        body, age = self._body, self._clock() - self._at
-        written = body is not None and self._body_generation != self._generation
-        if body is not None and not written and (
-                age < self.max_stale_s
-                or (self._in_flight() and age < self.max_stale_s + self.compute_timeout_s)):
-            # Just past max_stale_s with a refresh already running (a slow probe), the last body still
-            # answers rather than holding the poll. Never older than one refresh's timeout beyond that:
-            # a probe that keeps wedging must surface as a failing status, not as a frozen healthy one.
-            if age >= self.fresh_s:
-                self._start(compute)
+        if serve and body is not None:
             return copy.deepcopy(body)
         # Shielded: a caller that disconnects must not cancel the refresh other callers await.
-        task = asyncio.shield(self._start(compute))
-        if not written or age >= self.max_stale_s + self.compute_timeout_s:
-            # (A body that old never answers in place of a refresh: a wedging probe surfaces, as above.)
+        assert flight is not None
+        task = asyncio.shield(asyncio.wrap_future(flight))
+        if fresh or body is None or not written or age >= limit:
             return copy.deepcopy(await task)
         # Written since the body: read-your-writes, but never held past invalidate_wait_s (the Desktop's short
         # status timeout is 2 s), and a failed compute answers with the last body as a background one would.
@@ -104,29 +118,15 @@ class StatusSnapshot:
         except Exception:  # health: allow BLE001 -- timeout or a failed compute: the last body answers, the refresh logs its own failure
             return copy.deepcopy(body)
 
-    def _in_flight(self) -> bool:
-        task = self._refresh
-        return task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop()
-
-    def _start(self, compute: Callable[[], Awaitable[dict[str, Any]]]) -> asyncio.Future:
-        task = self._refresh
-        loop = asyncio.get_running_loop()
-        generation = self._generation
-        # A refresh started before the last invalidate() may have read the old state: start a new one.
-        if task is None or task.done() or task.get_loop() is not loop or self._refresh_generation != generation:
-            self._refresh_generation = generation
-            task = self._refresh = loop.create_task(self._run(compute, generation), context=contextvars.Context())
-            task.add_done_callback(_log_refresh_failure)
-        return task
-
     async def _run(self, compute: Callable[[], Awaitable[dict[str, Any]]], generation: int) -> dict[str, Any]:
         body = await asyncio.wait_for(compute(), self.compute_timeout_s)
-        if generation == self._generation:
-            self._body, self._at, self._body_generation = body, self._clock(), generation
+        with self._lock:
+            if generation == self._generation:
+                self._body, self._at, self._body_generation = body, self._clock(), generation
         return body
 
 
-def _log_refresh_failure(task: asyncio.Future) -> None:
+def _log_refresh_failure(task: Future) -> None:
     # A failed background refresh keeps serving the last body until it is max_stale_s old; a
     # caller awaiting a cold refresh gets the exception itself (the route's 500, as before).
     if not task.cancelled() and task.exception() is not None:
