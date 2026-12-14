@@ -122,13 +122,11 @@ def fast_forward_missed_recurring(d: Any, grace: int, *, worker_books: bool = Fa
 
 
 def book_catch_up(job, report) -> None:
-    from cron.jobs import _jobs_lock
     from cron.occurrences import record_catch_up_occurrence
     missed, first, capped = report
-    with _jobs_lock():
-        record_catch_up_occurrence()
-        if missed > 1:
-            _book_missed(job, missed - 1, first, "collapsed into one catch-up run", capped=capped)
+    record_catch_up_occurrence()
+    if missed > 1:
+        _book_missed(job, missed - 1, first, "collapsed into one catch-up run", capped=capped)
 
 
 def retire_expired_oneshot(d: Any) -> bool:
