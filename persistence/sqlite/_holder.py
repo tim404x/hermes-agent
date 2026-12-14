@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Generator, Literal, Optional, Protocol, TypeVar, overload
@@ -51,7 +51,9 @@ from persistence.sqlite._state.readpool import (
 from persistence.sqlite._state import holders as _state_holders
 from persistence.sqlite._state import lockguard as _lockguard
 from persistence.sqlite._state.lockowners import log_write_lock_holders
-from persistence.sqlite._state.write import WriterMutexTimeout, read_site, write_site, writer_mutex_until
+from persistence.sqlite._state.write import (
+    WriterMutexTimeout, read_site, track_writer_mutex, write_site, writer_mutex_until,
+)
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
     _read_sqlite_application_id, _stat_sqlite_sidecar_identity,
@@ -458,6 +460,16 @@ class StoreHolder:
         finally:
             del caller
         self._lock = threading.Lock()
+        self._writer_owner: Any = None
+        self._last_writer_owner: Any = None
+        # Activity heartbeat coalescing (group-commit + monotonic skip): distinct from self._lock.
+        self._activity_coalesce_lock = threading.Lock()
+        self._activity_coalesce_cond = threading.Condition(self._activity_coalesce_lock)
+        self._activity_touch_state: OrderedDict[str, tuple[float, str, str, int]] = OrderedDict()
+        self._pending_activity_touches: dict[str, tuple[float, str, str, int, object, float]] = {}
+        self._activity_in_flight_sids: set[str] = set()
+        self._activity_flush_in_flight = False
+        self._activity_pending_batch: Any = None
         # Read-path split (WAL only): reads borrow from a BOUNDED read-only pool so they
         # never queue behind writer flushes on self._lock (see _read_ctx); unbounded
         # per-thread connections pinned fds for the process lifetime and hit EMFILE.
@@ -994,6 +1006,7 @@ class StoreHolder:
                 with suppress(sqlite3.Error):
                     conn.execute(f"PRAGMA busy_timeout={int(previous_ms)}")
         finally:
+            self._last_writer_owner = (*self._writer_owner, time.monotonic())
             self._writer_owner = None
             self._lock.release()
 
@@ -1322,7 +1335,7 @@ class StoreHolder:
             return
         token = uuid.uuid4().hex
         try:
-            with self._lock:
+            with track_writer_mutex(self._lock, db=self, label="_holder:_ensure_db_file_generation"):
                 # Read first: the stamp is minted once per file, and a no-op INSERT OR IGNORE
                 # still takes the write lock — under a sibling's transaction it blocked for the
                 # busy timeout and the except below then dropped the token entirely. First
@@ -1697,7 +1710,7 @@ class StoreHolder:
             return
         try:
             deadline = time.monotonic() + _CHECKPOINT_LOCK_TIMEOUT_S
-            with writer_mutex_until(self._lock, deadline):
+            with writer_mutex_until(self._lock, deadline, db=self, site="_holder:_try_wal_checkpoint"):
                 if self._maintenance_unsafe_reason_locked() is not None:
                     return  # closed, quarantined, replaced, or lost WAL generation
                 conn = self._conn
@@ -1719,7 +1732,7 @@ class StoreHolder:
             # Keep the helper's open, checkpoint I/O and close off the writer mutex.
             ckpt_conn = self._open_checkpoint_conn()
             try:
-                with writer_mutex_until(self._lock, deadline):
+                with writer_mutex_until(self._lock, deadline, db=self, site="_holder:_try_wal_checkpoint"):
                     if self._conn is not conn or self._maintenance_unsafe_reason_locked() is not None:
                         return
                     if self._wal_lock_guard:
@@ -1730,7 +1743,7 @@ class StoreHolder:
             finally:
                 self._close_connection_quietly(ckpt_conn)
                 # A busy writer may defer re-guarding; never mask a checkpoint error.
-                with suppress(WriterMutexTimeout), writer_mutex_until(self._lock, deadline):
+                with suppress(WriterMutexTimeout), writer_mutex_until(self._lock, deadline, db=self, site="_holder:_try_wal_checkpoint"):
                     if self._conn is conn and self._wal_lock_guard and self._quarantine_reason() is None:
                         _lockguard.hold(self.db_path, self._wal_lock_guard)
         except WriterMutexTimeout:
@@ -1880,7 +1893,7 @@ class StoreHolder:
         self._read_budget.notify_slot_returned()
         while self._evict_one_idle_read_conn():
             pass
-        with self._maintenance_conn_lock, self._lock:
+        with self._maintenance_conn_lock, track_writer_mutex(self._lock, db=self, label="_holder:close"):
             if self._conn:
                 generation_lost = not self.read_only and (
                     self._db_wal_generation_lost
@@ -1950,7 +1963,7 @@ class StoreHolder:
     def get_meta(self, key: str) -> Optional[str]:
         """Read state_meta[key] on self._lock (not _read_ctx): fts_rebuild_step reads progress before its
         write transaction and a WAL reader would not see it."""
-        with self._lock:
+        with track_writer_mutex(self._lock, db=self, label="_holder:get_meta"):
             conn = self._conn if self._conn is not None else self._reopen_after_close_locked(context="meta read")
             row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
         return None if row is None else row[0]
