@@ -54,7 +54,8 @@ async def record_final_obligation(adapter: Any, event: Any, session_key: str, te
     try:
         from gateway.delivery_ledger import (
             compute_obligation_id, ledger_enabled, mark_attempting, record_obligation)
-        if not await asyncio.to_thread(ledger_enabled):
+        from gateway.multiplex_executors import run_in_delivery_ledger_executor
+        if not await run_in_delivery_ledger_executor(ledger_enabled):
             return None
         source = event.source
         # ``ledger_message_id`` wins when set: a queued chain's final answers the last message
@@ -64,13 +65,13 @@ async def record_final_obligation(adapter: Any, event: Any, session_key: str, te
             _ledger_id = getattr(event, "message_id", "")
         obligation_id = compute_obligation_id(
             session_key, str(_ledger_id or ""), text_content)
-        await asyncio.to_thread(
+        await run_in_delivery_ledger_executor(
             record_obligation, obligation_id=obligation_id, session_key=session_key,
             platform=str(getattr(source.platform, "value", source.platform)),
             chat_id=source.chat_id, thread_id=getattr(source, "thread_id", None),
             content=text_content,
             adapter_profile=getattr(delivery_adapter, "_owner_profile", None))
-        await asyncio.to_thread(mark_attempting, obligation_id)
+        await run_in_delivery_ledger_executor(mark_attempting, obligation_id)
         return obligation_id
     except Exception:
         logger.debug("delivery ledger record failed", exc_info=True)
@@ -87,11 +88,12 @@ async def finalize_final_obligation(adapter: Any, obligation_id: str, result: An
     try:
         from gateway.dead_targets import classify_dead_error
         from gateway.delivery_ledger import is_reconnect_only, mark_delivered, mark_failed
+        from gateway.multiplex_executors import run_in_delivery_ledger_executor
         if getattr(result, "success", False):
-            await asyncio.to_thread(mark_delivered, obligation_id)
+            await run_in_delivery_ledger_executor(mark_delivered, obligation_id)
             return
         error = str(getattr(result, "error", "") or "")
-        await asyncio.to_thread(mark_failed, obligation_id, error)
+        await run_in_delivery_ledger_executor(mark_failed, obligation_id, error)
         if is_reconnect_only(error):
             redeliver = getattr(
                 adapter.gateway_runner, "_redeliver_failed_obligations_for_platform", None)

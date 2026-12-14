@@ -202,6 +202,19 @@ class SQLiteProfileIdentityRepository:
 
         with translated():
             self._store.holder()._execute_write(_do)
+        db_path = getattr(self._store.holder(), "db_path", None)
+        if db_path is not None and str(db_path) != ":memory:":
+            from pathlib import Path
+            from ..gateway._dedicated_ledger import rekey_delivery_ledger_profile
+            ledger_res = rekey_delivery_ledger_profile(Path(db_path).parent, old, new)
+            if ledger_res is not None:
+                ap_cnt, sk_cnt = ledger_res
+                counts["delivery_obligations_adapter_profile"] = (
+                    (counts.get("delivery_obligations_adapter_profile") or 0) + ap_cnt
+                )
+                counts["delivery_obligations_session_key"] = (
+                    (counts.get("delivery_obligations_session_key") or 0) + sk_cnt
+                )
         return ProfileRekeyCounts(**counts)
 
     def purge_profile(self, profile: str) -> ProfilePurgeCounts:
@@ -252,6 +265,13 @@ class SQLiteProfileIdentityRepository:
 
         with translated():
             self._store.holder()._execute_write(_do)
+        db_path = getattr(self._store.holder(), "db_path", None)
+        if db_path is not None and str(db_path) != ":memory:":
+            from pathlib import Path
+            from ..gateway._dedicated_ledger import purge_delivery_ledger_profile
+            ledger_purged = purge_delivery_ledger_profile(Path(db_path).parent, name)
+            if ledger_purged is not None:
+                counts["delivery_obligations"] = (counts.get("delivery_obligations") or 0) + ledger_purged
         return ProfilePurgeCounts(**counts)
 
 

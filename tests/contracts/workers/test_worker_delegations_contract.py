@@ -310,10 +310,17 @@ def _completed(backend, scope):
 
 
 def test_only_a_running_delegation_refuses_the_claim(backend, scope_a):
+    from persistence.core.errors import AuthorityRefusal
     worker = LedgerWorker(backend, scope_a, seed_delegations(backend, scope_a))
     worker.dispatch()
-    worker.store.coordination.record_delegation_completion(delegation_id=DELEGATION, state="finalizing", completed_at=1700000100.25,
-                                                           event=event(status="finalizing"), result={})
+    # Non-terminal state ('finalizing') must be rejected; only committed terminal completions are claimable.
+    with pytest.raises(AuthorityRefusal):
+        worker.store.coordination.record_delegation_completion(
+            delegation_id=DELEGATION, state="finalizing", completed_at=1700000100.25,
+            event=event(status="finalizing"), result={},
+        )
+    assert worker.deliver("claim", "t") is False
+    worker.complete()
     assert worker.deliver("claim", "t") is True
 
 

@@ -399,6 +399,11 @@ class _SessionDB:
         return self._store.sessions.next_title_in_lineage(base_title)
 
     @_held
+    def set_auto_title_deduped(self, session_id: "str", title: "str", *, source: "str") -> "Optional[str]":
+        from persistence.conversation.sessions import TitleSource
+        return self._store.sessions.set_auto_title_deduped(session_id, title, source=TitleSource(source))
+
+    @_held
     def delete_session(
         self, session_id: "str", sessions_dir: "Optional[Path]" = None,
         expected_delete_ids: "Optional[list[str]]" = None,

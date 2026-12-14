@@ -69,4 +69,5 @@ async def worker_child_request(connection, ref, params):
             return {'refused': reservation.refused}
         return {'child': {'session_id': child.session_id, 'execution_id': child.execution_id,
                           'generation': child.generation}}
-    return await asyncio.to_thread(reserve)
+    from gateway.multiplex_executors import run_in_profile_write_executor
+    return await run_in_profile_write_executor(authority, reserve)

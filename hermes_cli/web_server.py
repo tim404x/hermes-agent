@@ -400,7 +400,24 @@ def should_require_dashboard_auth(
     return should_require_auth(host) or public_hosts_engage_gate(trusted_public_hosts)
 
 
-@app.middleware("http")
+def _replay_receive(request: Request, receive):
+    """If middleware buffered ``request``'s body (e.g. ``request.json()`` in native_http),
+    replay that exact body once to the downstream ASGI app before forwarding live events."""
+    if not hasattr(request, "_body"):
+        return receive
+    body = request._body
+    sent = False
+
+    async def _receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return await receive()
+
+    return _receive
+
+
 async def host_header_middleware(request: Request, call_next):
     """Reject requests whose Host header doesn't match the bound interface (DNS rebinding, GHSA-ppp5-vxwm-4cf7)."""
     # app.state.bound_host is set by start_server() at listen time.
@@ -421,6 +438,42 @@ async def host_header_middleware(request: Request, call_next):
     return await call_next(request)
 
 
+class _HostHeaderMiddleware:
+    """Pure-ASGI Host-header validation (no BaseHTTPMiddleware body re-chunking)."""
+
+    def __init__(self, asgi_app) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        bound_host = getattr(app.state, "bound_host", None)
+        if bound_host:
+            request = Request(scope)
+            if not _is_accepted_host(
+                request.headers.get("host", ""),
+                bound_host,
+                getattr(app.state, "trusted_public_hosts", frozenset()),
+                bool(getattr(app.state, "loopback_companion", None)),
+            ):
+                response = JSONResponse(
+                    status_code=400,
+                    content={
+                        "detail": (
+                            "Invalid Host header. Dashboard requests must use the "
+                            "bound hostname or the configured public hostname."
+                        ),
+                    },
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_HostHeaderMiddleware)
+
+
 # Imported here, beside the plugin gates that use it, like the other mid-module web_server_*
 # groups. Not an import cycle: web_server_dashboard reaches back into this module only inside
 # functions, so the position is not load-bearing. What is load-bearing is the middleware
@@ -431,7 +484,6 @@ from hermes_cli.web_server_dashboard import (
 from hermes_cli.web_server_plugin_profiles import forward_secondary_plugin_request, plugin_request_scope
 
 
-@app.middleware("http")
 async def _plugin_api_runtime_gate(request: Request, call_next):
     """Block requests to disabled plugin API routes at request time
     (:func:`_plugin_api_request_refused`).
@@ -461,11 +513,48 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
     return await call_next(request)
 
 
-# The same gate for WebSocket upgrades: ``@app.middleware("http")`` passes those through untouched.
+class _PluginApiRuntimeGateMiddleware:
+    """Pure-ASGI plugin API runtime gate (no BaseHTTPMiddleware body re-chunking)."""
+
+    def __init__(self, asgi_app) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        plugin_name = _plugin_api_name(scope)
+        if plugin_name:
+            request = Request(scope, receive)
+            path = request.url.path
+            if (
+                getattr(request.state, "token_authenticated", False)
+                or getattr(request.state, "native_http_principal", None)
+                or getattr(request.app.state, "auth_required", False)
+                or _has_valid_session_token(request)
+                or _has_valid_query_token(request, path)
+            ):
+                with plugin_request_scope(scope):
+                    if await _plugin_api_request_refused(plugin_name):
+                        resp = JSONResponse(status_code=404, content={"detail": "Plugin not found"})
+                        await resp(scope, receive, send)
+                        return
+                    hosted = await forward_secondary_plugin_request(request, plugin_name)
+                if hosted is not None:
+                    await hosted(scope, _replay_receive(request, receive), send)
+                    return
+                await self.app(scope, _replay_receive(request, receive), send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_PluginApiRuntimeGateMiddleware)
+
+
+# The same gate for WebSocket upgrades: HTTP middlewares pass those through untouched.
 app.add_middleware(PluginApiWebSocketGate)
 
 
-@app.middleware("http")
 async def _dashboard_auth_gate(request: Request, call_next):
     """OAuth gate — active only when start_server flags ``auth_required``; pass-through on loopback.
 
@@ -475,7 +564,23 @@ async def _dashboard_auth_gate(request: Request, call_next):
     return await gated_auth_middleware(request, call_next)
 
 
-@app.middleware("http")
+class _DashboardAuthGateMiddleware:
+    """Pure-ASGI OAuth/cookie auth gate (no BaseHTTPMiddleware body re-chunking)."""
+
+    def __init__(self, asgi_app) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        from hermes_cli.dashboard_auth.middleware import gated_auth_asgi
+        await gated_auth_asgi(self.app, scope, receive, send)
+
+
+app.add_middleware(_DashboardAuthGateMiddleware)
+
+
 async def auth_middleware(request: Request, call_next):
     """Require the session token on all /api/ routes except the public list.
 
@@ -498,7 +603,37 @@ async def auth_middleware(request: Request, call_next):
     return await call_next(request)
 
 
-@app.middleware("http")
+class _SessionTokenAuthMiddleware:
+    """Pure-ASGI session-token gate for ``/api/`` routes."""
+
+    def __init__(self, asgi_app) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        path = request.url.path
+        if (
+            not getattr(request.state, "token_authenticated", False)
+            and not getattr(request.state, "native_http_principal", None)
+            and not getattr(request.app.state, "auth_required", False)
+            and path.startswith("/api/")
+            and path not in _PUBLIC_API_PATHS
+            and not path.startswith("/api/mcp/oauth/callback/")
+            and not _has_valid_session_token(request)
+            and not _has_valid_query_token(request, path)
+        ):
+            resp = JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+            await resp(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_SessionTokenAuthMiddleware)
+
+
 async def _token_auth_seam(request: Request, call_next):
     """Outermost auth seam: bearer-token auth for opted-in routes (registered LAST = runs FIRST).
 
@@ -516,6 +651,61 @@ async def _token_auth_seam(request: Request, call_next):
         return rejection
     with native_profile_scope(request):
         return await token_auth_middleware(request, call_next)
+
+
+class _TokenAuthSeamMiddleware:
+    """Pure-ASGI outermost auth seam (peer pass, native ticket, registered token routes).
+
+    Replaces Starlette ``BaseHTTPMiddleware`` so streaming/aborted responses never suffer
+    stacked body re-chunking and ``Response content shorter than Content-Length`` crashes.
+    """
+
+    def __init__(self, asgi_app) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope, receive)
+        path = request.url.path
+        from hermes_cli.dashboard_auth.peer_pass import is_peer_path, peer_pass_middleware
+        if is_peer_path(path):
+            passed = False
+
+            async def _peer_pass_next(_req: Request):
+                nonlocal passed
+                passed = True
+
+            resp = await peer_pass_middleware(request, _peer_pass_next)
+            if passed:
+                await self.app(scope, receive, send)
+            elif resp is not None:
+                await resp(scope, receive, send)
+            return
+
+        from hermes_cli.dashboard_auth.native_http import authenticate_native_http, native_profile_scope
+        from hermes_cli.dashboard_auth.token_auth import token_auth_middleware
+        rejection = await authenticate_native_http(request)
+        if rejection is not None:
+            await rejection(scope, receive, send)
+            return
+        downstream_receive = _replay_receive(request, receive)
+        with native_profile_scope(request):
+            passed = False
+
+            async def _token_auth_next(_req: Request):
+                nonlocal passed
+                passed = True
+
+            resp = await token_auth_middleware(request, _token_auth_next)
+            if passed:
+                await self.app(scope, downstream_receive, send)
+            elif resp is not None:
+                await resp(scope, downstream_receive, send)
+
+
+app.add_middleware(_TokenAuthSeamMiddleware)
 
 
 _DASHBOARD_HEALTH_WINDOW_SECONDS = 300.0
@@ -571,7 +761,6 @@ class DashboardHealth:
 DASHBOARD_HEALTH = DashboardHealth()
 
 
-@app.middleware("http")
 async def _dashboard_health_middleware(request: Request, call_next):
     """Outermost non-CORS middleware: count unhandled exceptions and 5xx; re-raises, never alters."""
     try:
@@ -586,6 +775,47 @@ async def _dashboard_health_middleware(request: Request, call_next):
     if response.status_code >= 500 and not is_peer_path(request.url.path):
         DASHBOARD_HEALTH.record_error(f"http_{response.status_code}", request.url.path)
     return response
+
+
+class _DashboardHealthMiddleware:
+    """Pure-ASGI dashboard health observer: counts unhandled exceptions and 5xx without re-chunking."""
+
+    def __init__(self, asgi_app) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        recorded = False
+
+        async def _send_observer(message) -> None:
+            nonlocal recorded
+            if message["type"] == "http.response.start":
+                status_code = int(message.get("status", 200))
+                if status_code >= 500 and not recorded:
+                    from hermes_cli.dashboard_auth.peer_pass import is_peer_path
+                    if not is_peer_path(path):
+                        DASHBOARD_HEALTH.record_error(f"http_{status_code}", path)
+                        recorded = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send_observer)
+        except Exception as exc:
+            name = type(exc).__name__
+            is_disconnect = name in {"ClientDisconnected", "BrokenResourceError", "ClosedResourceError"} or isinstance(
+                exc, (BrokenPipeError, ConnectionResetError)
+            )
+            if not recorded and not is_disconnect:
+                from storage_user_copy import error_type_name
+                DASHBOARD_HEALTH.record_error(error_type_name(exc), path)
+                recorded = True
+            raise
+
+
+app.add_middleware(_DashboardHealthMiddleware)
 
 
 from hermes_cli.web_server_gzip import DashboardGZipMiddleware

@@ -78,16 +78,39 @@ _NUMBERED_TITLE_RE = re.compile(r'^(.*?) #(\d+)$')
 
 def next_title_in_lineage(conn, base_title: str) -> str:
     """Next title in a lineage ("my session" -> "my session #2") as seen by *conn*: strip any
-    " #N" suffix, then increment the highest existing number."""
+    " #N" suffix, then increment the highest existing number.
+
+    Uses a case-sensitive BINARY prefix range (``title >= '<base> #' AND title < '<base> $'``)
+    with ``title IS NOT NULL`` so SQLite answers exclusively from the partial covering index
+    ``idx_sessions_title_unique`` instead of running a case-insensitive ``LIKE`` full-table scan.
+    """
     match = _NUMBERED_TITLE_RE.match(base_title)
     base = match.group(1) if match else base_title
+    prefix = f"{base} #"
+    # ASCII '#' is 0x23 and '$' is 0x24: under SQLite BINARY collation every string starting
+    # with "<base> #" is strictly in [prefix, upper).
+    upper = f"{base} $"
     rows = conn.execute(
-        "SELECT title FROM sessions WHERE title = ? OR title LIKE ? ESCAPE '\\'",
-        (base, f"{_escape_like(base)} #%")).fetchall()
+        "SELECT title FROM sessions WHERE title = ? AND title IS NOT NULL "
+        "UNION ALL "
+        "SELECT title FROM sessions WHERE title >= ? AND title < ? AND title IS NOT NULL",
+        (base, prefix, upper),
+    ).fetchall()
     if not rows:
         return base
     # The unnumbered original counts as #1.
-    numbers = [int(m.group(2)) for m in (_NUMBERED_TITLE_RE.match(row[0]) for row in rows) if m]
+    has_base = False
+    numbers = []
+    for row in rows:
+        existing = row[0]
+        if existing == base:
+            has_base = True
+        else:
+            m = _NUMBERED_TITLE_RE.match(existing)
+            if m and m.group(1) == base:
+                numbers.append(int(m.group(2)))
+    if not has_base and not numbers:
+        return base
     return f"{base} #{max([1, *numbers]) + 1}"
 
 

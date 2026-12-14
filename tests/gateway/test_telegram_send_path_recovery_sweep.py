@@ -187,7 +187,7 @@ async def test_stopping_a_profile_mid_recovery_leaves_no_reply_stranded(tmp_path
 
     # The profile starts again and its next sweep runs.
     assert await runner._redeliver_failed_obligations_for_platform(Platform.TELEGRAM, profile="work") == 3
-    with raw_holder(storage_handle(ledger._scope().profile_dir))._read_ctx() as conn:
+    with ledger._ledger_store()._read_ctx() as conn:
         states = {oid: conn.execute(
             "SELECT state FROM delivery_obligations WHERE obligation_id=?", (oid,)).fetchone()[0]
             for oid in ("ob-1", "ob-2", "ob-3")}
