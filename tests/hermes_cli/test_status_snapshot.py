@@ -2,7 +2,7 @@
 
 One computed body costs ~10 worker-thread hops; under GIL contention that took seconds and the
 Desktop's 2 s / 8 s status probes timed out while the backend was healthy. The serving process
-(armed by ``_start_server_runtime``) returns the last body at once and refreshes it in the
+(standalone or mounted on the gateway) returns the last body at once and refreshes it in the
 background at most once per window; unarmed callers (tests, in-process awaits) compute every time.
 """
 
@@ -242,6 +242,41 @@ async def test_a_refresh_in_flight_at_disarm_never_stores_its_body(clock):
     assert snap._body is None
 
 
+@pytest.mark.asyncio
+async def test_gateway_webapp_polls_share_status_until_expiry_and_reset_on_remount(monkeypatch, clock):
+    import httpx
+    from hermes_cli import web_server as web
+    from hermes_cli import web_server_app
+
+    snap = snapshot_mod.STATUS_SNAPSHOT
+    monkeypatch.setattr(snap, "_clock", clock)
+    monkeypatch.setattr(web.app.state, "gateway_runner", object(), raising=False)
+    monkeypatch.setattr(web_server_app, "_list_cloud_machines_at_boot", lambda: None)
+    compute, calls = _counting_compute({})
+
+    async def probe(profile, home):
+        return {"version": str((await compute())["n"]), "gateway_platforms": {}}
+
+    monkeypatch.setattr(status_router, "_compute_status", probe)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.app),
+                                 base_url="http://127.0.0.1") as client:
+        async def poll():
+            response = await client.get("/api/status")
+            assert response.status_code == 200
+            return response.json()["version"]
+
+        async with web.app.router.lifespan_context(web.app):
+            assert await asyncio.gather(*(poll() for _ in range(8))) == ["1"] * 8
+            assert await poll() == "1"
+            clock.now += snap.fresh_s
+            assert await poll() == "1"  # stale while the next snapshot is built
+            await async_wait_until(lambda: len(calls) == 2 and snap._refresh is not None and snap._refresh.done())
+            assert await poll() == "2"
+        assert not snap.armed
+        async with web.app.router.lifespan_context(web.app):
+            assert await poll() == "3"
+
+
 @pytest.fixture
 def armed_route(monkeypatch):
     calls = []
@@ -259,6 +294,68 @@ def armed_route(monkeypatch):
     snapshot_mod.STATUS_SNAPSHOT.arm()
     yield calls
     snapshot_mod.STATUS_SNAPSHOT.disarm()
+
+
+def test_fresh_poll_bypasses_and_replaces_the_snapshot(armed_route, monkeypatch):
+    from hermes_cli import web_server
+
+    async def probe(profile, home):
+        armed_route.append(profile)
+        return {"version": str(len(armed_route))}
+
+    monkeypatch.setattr(status_router, "_compute_status", probe)
+    client = TestClient(web_server.app)
+    assert client.get("/api/status").json()["version"] == "1"
+    assert client.get("/api/status?fresh=0").json()["version"] == "1"
+    assert client.get("/api/status?fresh=1").json()["version"] == "2"
+    assert client.get("/api/status").json()["version"] == "2"
+
+
+@pytest.mark.parametrize("code", [401, 503])
+def test_failed_refresh_never_replaces_a_good_snapshot(armed_route, monkeypatch, code):
+    from fastapi import HTTPException
+    from hermes_cli import web_server
+
+    client = TestClient(web_server.app)
+    first = client.get("/api/status")
+    assert first.status_code == 200
+
+    async def fail(profile, home):
+        raise HTTPException(status_code=code)
+
+    monkeypatch.setattr(status_router, "_compute_status", fail)
+    assert client.get("/api/status?fresh=1").status_code == code
+    assert client.get("/api/status").json() == first.json()
+
+
+@pytest.mark.asyncio
+async def test_poll_on_another_thread_joins_the_running_refresh():
+    snap = StatusSnapshot()
+    snap.arm()
+    loop = asyncio.get_running_loop()
+    started, joined, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def slow():
+        started.set()
+        await release.wait()
+        return {"source": "leader"}
+
+    async def redundant():
+        return {"source": "duplicate"}
+
+    async def other_loop():
+        # Report once get() has either joined the flight or launched a duplicate.
+        asyncio.get_running_loop().call_soon(loop.call_soon_threadsafe, joined.set)
+        return await snap.get(redundant)
+
+    leader = asyncio.create_task(snap.get(slow))
+    await asyncio.wait_for(started.wait(), 5)
+    follower = asyncio.create_task(asyncio.to_thread(asyncio.run, other_loop()))
+    try:
+        await asyncio.wait_for(joined.wait(), 5)
+    finally:
+        release.set()
+    assert await leader == await follower == {"source": "leader"}
 
 
 def test_route_serves_every_caller_class_from_one_compute(armed_route):
