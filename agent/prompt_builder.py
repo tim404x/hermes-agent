@@ -1084,9 +1084,29 @@ def drain_truncation_warnings() -> list:
 # Sized for multi-profile processes: since #86313 the cache key carries a per-profile skills_dir (one entry
 # per profile × platform), so the old cap of 8 could thrash on a gateway multiplexing default + several bots
 # (each miss = full os.walk manifest rebuild). ~32 costs low single-digit MB worst case.
+class _SkillsManifestCacheEntry:
+    """Validated file-signature manifest for one physical skills root."""
+
+    __slots__ = ("files", "generation", "manifest", "root_index", "validated_at")
+
+    def __init__(
+        self, *, generation: int, root_index: Any, validated_at: int,
+        manifest: dict[str, list[Any]], files: frozenset,
+    ) -> None:
+        self.generation = generation
+        self.root_index = root_index
+        self.validated_at = validated_at
+        self.manifest = manifest
+        self.files = files
+
+
 _SKILLS_PROMPT_CACHE_MAX = 32
 _SKILLS_PROMPT_CACHE: OrderedDict[tuple, tuple[str, bool]] = OrderedDict()
 _SKILLS_PROMPT_CACHE_LOCK = threading.Lock()
+_SKILLS_MANIFEST_CACHE_MAX = 64
+_SKILLS_MANIFEST_CACHE: OrderedDict[str, _SkillsManifestCacheEntry] = OrderedDict()
+_SKILLS_MANIFEST_CACHE_LOCK = threading.Lock()
+_SKILLS_MANIFEST_ROOT_LOCKS: dict[str, threading.Lock] = {}
 _SOUL_MD_CACHE_MAX = 32
 # Keyed by (resolved_soul_path, soul_file_sig, dist_manifest_sig, max_chars) -> (rendered_or_none, trunc_warning_or_none)
 _SOUL_MD_CACHE: OrderedDict[tuple, tuple[Optional[str], Optional[str]]] = OrderedDict()
@@ -1113,6 +1133,8 @@ def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:
     bumps the shared skills-tree index generation (``agent.skill_index``)."""
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE.clear()
+    with _SKILLS_MANIFEST_CACHE_LOCK:
+        _SKILLS_MANIFEST_CACHE.clear()
     from agent.skill_index import bump_generation
     bump_generation()
     try:
@@ -1122,23 +1144,69 @@ def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:
         logger.debug("Could not remove skills prompt snapshot: %s", e)
 
 
+def _build_skills_manifest_entry(skills_dir: Path) -> _SkillsManifestCacheEntry:
+    """Validated file-signature manifest of every SKILL.md and DESCRIPTION.md under ``skills_dir``.
+
+    Keyed by ``os.path.realpath(skills_dir)`` so symlinked multi-profile roots (e.g. six bot
+    profiles pointing at one shared skills tree) share a single validated manifest and single-flight
+    coalesce concurrent checks (``validated_at > arrived``) with zero TTL staleness. Uses a
+    per-physical-root lock for filesystem validation so one slow mount never blocks unrelated
+    physical roots. Directory additions/removals/renames are validated via
+    ``agent.skill_index.root_index`` (no full ``os.walk`` when unchanged); in-place out-of-process
+    edits to existing SKILL.md/DESCRIPTION.md files are detected by stat-only ``file_cache_version``
+    checks over the known manifest entries."""
+    import time
+    from agent import skill_index
+
+    physical_root = os.path.realpath(os.fspath(skills_dir))
+    arrived = time.monotonic_ns()
+    with _SKILLS_MANIFEST_CACHE_LOCK:
+        root_lock = _SKILLS_MANIFEST_ROOT_LOCKS.get(physical_root)
+        if root_lock is None:
+            root_lock = _SKILLS_MANIFEST_ROOT_LOCKS[physical_root] = threading.Lock()
+    with root_lock:
+        gen = skill_index.current_generation()
+        with _SKILLS_MANIFEST_CACHE_LOCK:
+            cached = _SKILLS_MANIFEST_CACHE.get(physical_root)
+            if cached is not None and cached.generation == gen and cached.validated_at > arrived:
+                _SKILLS_MANIFEST_CACHE.move_to_end(physical_root)
+                return cached
+        started = time.monotonic_ns()
+        idx = skill_index.root_index(physical_root)
+        manifest: dict[str, list[Any]] = {}
+        for rel, path in idx.manifest_entries():
+            try:
+                st = os.stat(path)
+                manifest[rel] = list(file_cache_version(path, st, always_digest=False))
+            except OSError:
+                pass
+        with _SKILLS_MANIFEST_CACHE_LOCK:
+            cached = _SKILLS_MANIFEST_CACHE.get(physical_root)
+            if cached is not None and cached.root_index is idx and manifest == cached.manifest:
+                cached.generation = idx.generation
+                cached.validated_at = started
+                _SKILLS_MANIFEST_CACHE.move_to_end(physical_root)
+                return cached
+            files = frozenset((rel, *sig) for rel, sig in manifest.items())
+            entry = _SkillsManifestCacheEntry(
+                generation=idx.generation,
+                root_index=idx,
+                validated_at=started,
+                manifest=manifest,
+                files=files,
+            )
+            _SKILLS_MANIFEST_CACHE[physical_root] = entry
+            _SKILLS_MANIFEST_CACHE.move_to_end(physical_root)
+            while len(_SKILLS_MANIFEST_CACHE) > _SKILLS_MANIFEST_CACHE_MAX:
+                evicted_root, _ = _SKILLS_MANIFEST_CACHE.popitem(last=False)
+                if evicted_root != physical_root:
+                    _SKILLS_MANIFEST_ROOT_LOCKS.pop(evicted_root, None)
+            return entry
+
+
 def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
     """File-signature manifest of every SKILL.md and DESCRIPTION.md (stat-only for settled files)."""
-    manifest: dict[str, list[int]] = {}
-    skills_dir_str = str(skills_dir)
-    prefix_len = len(os.path.join(skills_dir_str, ""))
-    for root, dirs, files in os.walk(skills_dir_str, followlinks=True):
-        has_skill_md = "SKILL.md" in files
-        dirs[:] = [d for d in dirs if d not in EXCLUDED_SKILL_DIRS and not (has_skill_md and d in SKILL_SUPPORT_DIRS)]
-        for filename in ("SKILL.md", "DESCRIPTION.md"):
-            if filename in files:
-                path = os.path.join(root, filename)
-                try:
-                    st = os.stat(path)
-                    manifest[path[prefix_len:]] = list(file_cache_version(path, st, always_digest=False))
-                except OSError:
-                    pass
-    return manifest
+    return dict(_build_skills_manifest_entry(skills_dir).manifest)
 
 
 def _load_skills_snapshot(skills_dir: Path, manifest: Optional[dict] = None) -> Optional[dict]:
@@ -1417,9 +1485,15 @@ def _build_skills_system_prompt_inner(
     # Skill files are part of the key: another process (a hub install in a second terminal, the curator
     # inside the gateway, a git pull of an external dir) never clears this process's LRU, so a key of
     # config alone served the pre-change index to every running session until restart (#92313).
-    manifest = _build_skills_manifest(skills_dir)
-    files = frozenset((rel, *sig) for rel, sig in manifest.items())
-    files |= {(str(d), rel, *sig) for _, d in extra_roots for rel, sig in _build_skills_manifest(d).items()}
+    manifest_entry = _build_skills_manifest_entry(skills_dir)
+    manifest = manifest_entry.manifest
+    files = manifest_entry.files
+    if extra_roots:
+        files = files | {
+            (str(d), rel, *sig)
+            for _, d in extra_roots
+            for rel, sig in _build_skills_manifest_entry(d).manifest.items()
+        }
     cache_key = (
         str(skills_dir), tuple((t, str(d)) for t, d in extra_roots), files,
         tuple(sorted(str(t) for t in (available_tools or set()))),

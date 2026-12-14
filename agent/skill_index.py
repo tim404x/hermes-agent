@@ -46,7 +46,13 @@ _MAX_ROOTS = 64
 
 _lock = threading.Lock()
 _roots: OrderedDict[str, _RootIndex] = OrderedDict()
+_root_locks: dict[str, threading.Lock] = {}
 _generation = 0
+
+
+def current_generation() -> int:
+    """Monotonic counter bumped on every in-process skills tree mutation."""
+    return _generation
 
 
 def bump_generation() -> None:
@@ -92,7 +98,7 @@ class _Listing:
     """One directory as the walk sees it. ``relevant`` is everything the index depends on: a change
     to anything else in the directory (a sidecar file rewrite) leaves the index valid."""
 
-    __slots__ = ("key", "links", "marker", "mds", "read_at", "relevant", "subdirs")
+    __slots__ = ("has_description_md", "key", "links", "marker", "mds", "read_at", "relevant", "subdirs")
 
     def __init__(self, path: str) -> None:
         self.read_at = time.time_ns()
@@ -100,6 +106,7 @@ class _Listing:
         with os.scandir(path) as listing:
             entries = list(listing)
         self.marker: Optional[tuple[bool, bool, bool]] = None  # SKILL.md: (is_dir, is_link, exists)
+        self.has_description_md = False
         subdirs, links, mds = [], [], []
         for entry in entries:
             name = entry.name
@@ -115,13 +122,15 @@ class _Listing:
                 self.marker = (is_dir, is_link, is_dir or not is_link or os.path.exists(entry.path))
             elif name.endswith(".md"):
                 mds.append(name)
+                if name == "DESCRIPTION.md" and not is_dir:
+                    self.has_description_md = True
             if is_dir:
                 if name not in EXCLUDED_SKILL_DIRS:
                     subdirs.append((name, is_link))
             elif is_link:
                 links.append(name)  # dangling, or naming a file: watched through its target
         self.subdirs, self.links, self.mds = sorted(subdirs), sorted(links), sorted(mds)
-        self.relevant = (self.marker, tuple(self.subdirs), tuple(self.links), tuple(self.mds))
+        self.relevant = (self.marker, self.has_description_md, tuple(self.subdirs), tuple(self.links), tuple(self.mds))
 
 
 def _list(path: str) -> Optional[_Listing]:
@@ -144,6 +153,7 @@ class _RootIndex:
         self.links: dict[str, Optional[tuple]] = {}
         lock_mds: list[str] = []
         index_mds: list[str] = []
+        index_descriptions: list[str] = []
         flat: dict[str, list[str]] = {}
         # (path, lock view walks it, index view walks it, ancestors' (dev, inode))
         pending: list[tuple[str, bool, bool, frozenset]] = [(root, True, True, frozenset())]
@@ -170,6 +180,8 @@ class _RootIndex:
             index_marker = marker is not None and not marker[0]
             if index_marker and index_ok:
                 index_mds.append(os.path.join(path, "SKILL.md"))
+            if listing.has_description_md and index_ok:
+                index_descriptions.append(os.path.join(path, "DESCRIPTION.md"))
             if lock_ok:  # legacy flat <name>.md: the rglob view (no symlinked dir entered)
                 for name in listing.mds:
                     flat.setdefault(name, []).append(os.path.join(path, name))
@@ -183,6 +195,10 @@ class _RootIndex:
                     pending.append((os.path.join(path, name), child_lock, child_index, below))
         self._lock_mds = tuple(lock_mds)
         self._index_mds = tuple(sorted(index_mds))
+        prefix_len = len(os.path.join(root, ""))
+        self._manifest_entries = tuple(
+            (p[prefix_len:], p) for p in sorted((*index_mds, *index_descriptions))
+        )
         self._flat = {name: tuple(sorted(paths)) for name, paths in flat.items()}
         self._lock_dirs: Optional[dict[str, tuple[str, ...]]] = None
 
@@ -190,6 +206,10 @@ class _RootIndex:
     def skill_index_files(self) -> list[Path]:
         """``agent.skill_utils.iter_skill_index_files(root, "SKILL.md")`` as a sorted list."""
         return list(map(Path, self._index_mds))
+
+    def manifest_entries(self) -> tuple[tuple[str, str], ...]:
+        """``(rel_path, abs_path)`` for every ``SKILL.md`` and ``DESCRIPTION.md`` in the index walk."""
+        return self._manifest_entries
 
     def flat_markdown(self, relative: str) -> list[Path]:
         """Every ``<...>/<relative>`` file the legacy flat lookup can see (``root.rglob(relative)``
@@ -237,25 +257,43 @@ class _RootIndex:
 
 
 def root_index(root) -> _RootIndex:
-    """The current index of *root* (any path; a missing root indexes as empty)."""
+    """The current index of *root* (any path; a missing root indexes as empty).
+
+    Directory validation and reconstruction hold only the per-root lock so one slow or
+    unresponsive mount never blocks independent physical roots; the module ``_lock`` is held
+    strictly for O(1) cache table lookup and publication."""
     key = os.fspath(root)
     arrived = time.monotonic_ns()
     with _lock:
-        index = _roots.get(key)
-        if index is not None and index.generation == _generation:
-            if index.validated_at > arrived:  # a check that started after we arrived answers for us
+        root_lock = _root_locks.get(key)
+        if root_lock is None:
+            root_lock = _root_locks[key] = threading.Lock()
+    with root_lock:
+        with _lock:
+            index = _roots.get(key)
+            gen = _generation
+            if index is not None and index.generation == gen and index.validated_at > arrived:
                 _roots.move_to_end(key)
                 return index
+        if index is not None and index.generation == gen:
             started = time.monotonic_ns()
             if index.still_valid():
-                index.validated_at = started
-                _roots.move_to_end(key)
-                return index
+                with _lock:
+                    if _generation == gen:
+                        index.validated_at = started
+                        _roots[key] = index
+                        _roots.move_to_end(key)
+                        return index
         started = time.monotonic_ns()
-        index = _RootIndex(key, _generation)
+        with _lock:
+            gen = _generation
+        index = _RootIndex(key, gen)
         index.validated_at = started
-        _roots[key] = index
-        _roots.move_to_end(key)
-        while len(_roots) > _MAX_ROOTS:
-            _roots.popitem(last=False)
+        with _lock:
+            _roots[key] = index
+            _roots.move_to_end(key)
+            while len(_roots) > _MAX_ROOTS:
+                evicted_key, _ = _roots.popitem(last=False)
+                if evicted_key != key:
+                    _root_locks.pop(evicted_key, None)
         return index

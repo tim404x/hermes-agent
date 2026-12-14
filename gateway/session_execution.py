@@ -147,6 +147,13 @@ class GatewaySessionAgentMixin:
                 self._runner._init_cached_agent_for_turn(out.agent, ctx._interrupt_depth)
                 # Cached agent may have been created with old config.
                 out.agent.max_iterations = max_iterations
+                # Reserve the checked-out agent under cache_lock BEFORE releasing it so a concurrent
+                # background eviction (e.g. deferred hygiene commit) sees it as active immediately
+                # rather than racing the 50ms running-agent tracker poll.
+                checked_out = getattr(self._runner, "_checked_out_agents", None)
+                if checked_out is None:
+                    checked_out = self._runner._checked_out_agents = {}
+                checked_out[id(out.agent)] = (ctx.session_key, out.agent)
                 logger.debug("Reusing cached agent for session %s", ctx.session_key)
                 out.reused = True
                 return out
@@ -284,6 +291,9 @@ class GatewaySessionAgentMixin:
                         cur_entry = cache.get(ctx.session_key)
                         if cur_entry and cur_entry[0] is found.evicted:
                             cache.pop(ctx.session_key, None)
+                        checked_out = getattr(self._runner, "_checked_out_agents", None)
+                        if checked_out:
+                            checked_out.pop(id(found.evicted), None)
             if found.reused and agent is not None:
                 self._runner._apply_fallback_chain_to_agent(agent, None if locked else runner._refresh_fallback_model())
         if found.evicted is not None:
@@ -299,6 +309,13 @@ class GatewaySessionAgentMixin:
                     # Record the snapshot's session_id with message_count so the cross-process guard
                     # can skip the meaningless count comparison if the active session_id switches.
                     cache[ctx.session_key] = (agent, sig, msg_count, ctx.session_id)
+                    # Reserve the freshly built agent under cache_lock BEFORE releasing it so a
+                    # concurrent background eviction (e.g. deferred hygiene commit) cannot tear
+                    # down its clients during the 50ms running-agent tracker window.
+                    checked_out = getattr(self._runner, "_checked_out_agents", None)
+                    if checked_out is None:
+                        checked_out = self._runner._checked_out_agents = {}
+                    checked_out[id(agent)] = (ctx.session_key, agent)
                     runner._enforce_agent_cache_cap()
             logger.debug("Created new agent for session %s (sig=%s)", ctx.session_key, sig)
         # The chat's idle policy (a channel override, else the global key), read every turn: a cached

@@ -120,6 +120,33 @@ def _agent_plugins_discovered(agent: Any) -> bool:
         return True
 
 
+def _skills_visibility_fingerprint(agent: Any) -> tuple:
+    """Immutable fingerprint of the agent's skill-visibility inputs (tools, resolved toolsets,
+    platform, and resolved profile skills directory). If tool rebuild, ``message_agent`` injection,
+    or profile-root binding changes between prompt build and ``stage_skills_index_note``, the
+    same-turn snapshot is invalidated."""
+    import sys
+    from agent.system_prompt import _agent_skills_dir
+
+    valid_tools = frozenset(getattr(agent, "valid_tool_names", None) or ())
+    enabled_toolsets = frozenset(getattr(agent, "enabled_toolsets", None) or ())
+    schemas_mod = sys.modules.get("tools.schemas")
+    get_ts = getattr(schemas_mod, "get_toolset_for_tool", None)
+    resolved_toolsets = (
+        frozenset(ts for t in valid_tools if (ts := get_ts(t)))
+        if callable(get_ts) else frozenset()
+    )
+    platform = getattr(agent, "platform", None)
+    skills_dir = _agent_skills_dir(agent)
+    return (
+        valid_tools,
+        enabled_toolsets,
+        resolved_toolsets,
+        platform,
+        None if skills_dir is None else str(skills_dir),
+    )
+
+
 def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) -> bool:
     """Stage a one-shot note when the skills this session can load differ from ``prompt``'s index
     by something the model has not been told yet. Returns whether it staged.
@@ -135,12 +162,26 @@ def stage_skills_index_note(agent: Any, prompt: Any, conversation_history: Any) 
         return False
     plugins_ready = _agent_plugins_discovered(agent)
     try:
-        from agent.system_prompt import _skills_prompt
-        # Never block a resumed turn for ~2.6s on cold synchronous plugin discovery just to
-        # diff the skills index; if the profile's plugin manager has not finished discovery yet,
-        # _plugin_skill_prompt_rows starts background discovery and we defer plugin-qualified
-        # comparisons until completion.
-        rendered = _skills_prompt(agent, allow_plugin_discovery=False)
+        from agent.skill_index import current_generation as _skills_index_generation
+        snap = getattr(agent, "_turn_skills_prompt_snapshot", None)
+        if snap is not None:
+            agent._turn_skills_prompt_snapshot = None
+        rendered = None
+        if (
+            isinstance(snap, tuple)
+            and len(snap) == 4
+            and snap[1] == _skills_index_generation()
+            and bool(snap[2]) == bool(plugins_ready)
+            and snap[3] == _skills_visibility_fingerprint(agent)
+        ):
+            rendered = snap[0]
+        if rendered is None:
+            from agent.system_prompt import _skills_prompt
+            # Never block a resumed turn for ~2.6s on cold synchronous plugin discovery just to
+            # diff the skills index; if the profile's plugin manager has not finished discovery yet,
+            # _plugin_skill_prompt_rows starts background discovery and we defer plugin-qualified
+            # comparisons until completion.
+            rendered = _skills_prompt(agent, allow_plugin_discovery=False)
         if not rendered:
             return False
         current = index_entries(rendered)
