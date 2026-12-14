@@ -2057,7 +2057,8 @@ def purge_stale_tool_call_markers(holder: StoreHolder, *, dry_run: bool = False,
         import datetime
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_path = str(holder.db_path.with_name(f"{holder.db_path.name}.pre-clean-markers-backup-{stamp}"))
-        with holder._lock:
+        from persistence.sqlite._state.write import track_writer_mutex
+        with track_writer_mutex(holder._lock, db=holder, label="messages:clean_markers_backup"):
             conn = holder._conn
             if conn is None:
                 raise sqlite3.ProgrammingError(f"SessionDB for {holder.db_path} is closed")

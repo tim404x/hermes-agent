@@ -422,6 +422,61 @@ class PreparedCompaction:
         _record("discarded", reason=miss.code, origin="restored")
         logger.info("prepared compaction: splice miss session=%s reason=%s (restored)", entry.session_id, miss)
 
+    def validate_or_discard(self, messages: list[dict[str, Any]], session_id: str) -> bool:
+        """Retain any completed summary or running pass whose window still matches ``(session_id, messages)``;
+        discard anything stale so it can never be spliced against mutated or truncated history.
+        Returns True if a valid completed summary or matching running pass remains."""
+        self._count_unspliced()
+        while True:
+            with self._lock:
+                entry, pending = self._entry, self._pending
+            if entry is None and pending is None:
+                return False
+            entry_miss = _mismatch(entry, messages, session_id, entry.compress_start) if entry is not None else None
+            pending_miss = (
+                _mismatch(pending.window, messages, session_id, pending.window.compress_start)
+                if pending is not None else None
+            )
+            dropped_entry = dropped_pending = None
+            kept = False
+            retry = False
+            with self._lock:
+                # A running pending pass may have published into self._entry between our two lock
+                # acquisitions; if self._entry changed to a new object, re-validate it immediately.
+                if self._entry is not entry and self._entry is not None:
+                    retry = True
+                else:
+                    if entry is not None and self._entry is entry:
+                        if entry_miss is not None:
+                            self._entry = None
+                            self._boundaries += 1
+                            dropped_entry = entry
+                        else:
+                            kept = True
+                    if pending is not None and self._pending is pending:
+                        if pending_miss is not None:
+                            self._pending = None
+                            pending.cancel(pending_miss.code)
+                            self._boundaries += 1
+                            dropped_pending = pending
+                        else:
+                            kept = True
+            if dropped_entry is not None and entry_miss is not None:
+                _record("discarded", reason=entry_miss.code)
+                logger.info(
+                    "prepared compaction: dropped session=%s window=%d-%d reason=%s",
+                    dropped_entry.session_id, dropped_entry.compress_start, dropped_entry.compress_end, entry_miss,
+                )
+            if dropped_pending is not None and pending_miss is not None:
+                _record("discarded", reason=pending_miss.code)
+                logger.info(
+                    "prepared compaction: dropped session=%s window=%d-%d reason=%s (pass running)",
+                    dropped_pending.window.session_id, dropped_pending.window.compress_start,
+                    dropped_pending.window.compress_end, pending_miss,
+                )
+            if not retry:
+                return kept
+
     def stop_for_provider_context(self) -> None:
         """A memory provider supplied summary context: stop preparing summaries that would be discarded."""
         if not self._needs_provider_context:

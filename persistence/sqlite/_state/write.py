@@ -76,12 +76,34 @@ def _describe_code(code) -> str:
 
 
 def describe_site(site) -> str:
-    """``module:qualname`` of the recorded caller (and callback): code locations, never arguments."""
+    """``module:qualname`` of the recorded caller (and callback), or an explicit operation label:
+    code locations only, never arguments."""
+    if isinstance(site, str):
+        return site or "?"
     if not isinstance(site, tuple):
         return "?"
     caller, callback = site
     parts = [_describe_code(code) for code in (caller, callback) if code is not None]
     return " -> ".join(parts) or "?"
+
+
+@contextmanager
+def track_writer_mutex(lock, *, db=None, label=None, site=None):
+    """Acquire ``lock`` and attribute the hold on ``db._writer_owner`` / ``db._last_writer_owner``
+    so a waiter timing out on the writer mutex can name non-``_execute_write`` holders
+    (checkpoints, FTS maintenance, VACUUM, close, meta reads) with their hold duration."""
+    owner_site = label if label is not None else site
+    with lock:
+        acquired_at = time.monotonic()
+        thread_name = threading.current_thread().name
+        if db is not None:
+            db._writer_owner = (thread_name, owner_site, acquired_at)
+        try:
+            yield
+        finally:
+            if db is not None:
+                db._last_writer_owner = (thread_name, owner_site, acquired_at, time.monotonic())
+                db._writer_owner = None
 
 
 @contextmanager
@@ -91,23 +113,27 @@ def writer_mutex_until(lock, deadline, *, db=None, site=None):
     With ``db``, the holder (thread name, write callback, acquire time) is recorded on
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
     recorded: no SQL, parameters or frame locals."""
-    if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+    wait_started = time.monotonic()
+    if not lock.acquire(timeout=max(0.0, deadline - wait_started)):
         if db is not None:
-            _log_writer_owner(db, site)
+            _log_writer_owner(db, site, waited_s=time.monotonic() - wait_started, wait_started=wait_started)
         raise WriterMutexTimeout(
             "database is locked (in-process state.db writer mutex exceeded write patience)"
         )
+    acquired_at = time.monotonic()
+    thread_name = threading.current_thread().name
     if db is not None:
-        db._writer_owner = (threading.current_thread().name, site, time.monotonic())
+        db._writer_owner = (thread_name, site, acquired_at)
     try:
         yield
     finally:
         if db is not None:
+            db._last_writer_owner = (thread_name, site, acquired_at, time.monotonic())
             db._writer_owner = None
         lock.release()
 
 
-def _log_writer_owner(db, waiter_site) -> None:
+def _log_writer_owner(db, waiter_site, *, waited_s=None, wait_started=None) -> None:
     """One rate-limited WARNING naming who holds the writer mutex a waiter just gave up on."""
     key = str(getattr(db, "db_path", "?"))
     now = time.monotonic()
@@ -116,16 +142,40 @@ def _log_writer_owner(db, waiter_site) -> None:
             return
         _owner_logged_at[key] = now
     owner = getattr(db, "_writer_owner", None)
-    if owner is None:
-        holder = "an untracked holder (a read served on the writer connection, a checkpoint or maintenance)"
-    else:
+    if owner is not None:
         name, site, since = owner
-        holder = f"thread {name!r} in {describe_site(site)} (held for {now - since:.1f}s)"
+        holder = f"thread {name!r} in {describe_site(site)} (held for {max(0.0, now - since):.2f}s)"
+    else:
+        last = getattr(db, "_last_writer_owner", None)
+        if isinstance(last, tuple) and len(last) == 4:
+            name, site, since, released_at = last
+            overlapped = (
+                released_at >= wait_started
+                if wait_started is not None
+                else (now - released_at) <= 2.0
+            )
+            if overlapped:
+                holder = (
+                    f"thread {name!r} in {describe_site(site)} "
+                    f"(held for {max(0.0, released_at - since):.2f}s, released {max(0.0, now - released_at):.2f}s ago)"
+                )
+            else:
+                if wait_started is not None:
+                    delta_note = f"released {max(0.0, wait_started - released_at):.2f}s before wait started"
+                else:
+                    delta_note = f"released {max(0.0, now - released_at):.2f}s ago"
+                holder = (
+                    "an untracked holder (a read served on the writer connection, a checkpoint or maintenance; "
+                    f"last tracked holder was thread {name!r} in {describe_site(site)}, {delta_note})"
+                )
+        else:
+            holder = "an untracked holder (a read served on the writer connection, a checkpoint or maintenance)"
+    wait_note = f" (waited {max(0.0, waited_s):.2f}s)" if waited_s is not None else ""
     logger.warning(
-        "%s: in-process writer mutex unavailable within write patience for %s on thread %r; held by %s. "
+        "%s: in-process writer mutex unavailable within write patience%s for %s on thread %r; held by %s. "
         "Not a foreign SQLite writer; the refused write is retried or deferred by its caller. "
         "Logged at most once per %.0fs per database.",
-        getattr(getattr(db, "db_path", None), "name", key), describe_site(waiter_site),
+        getattr(getattr(db, "db_path", None), "name", key), wait_note, describe_site(waiter_site),
         threading.current_thread().name, holder, _OWNER_LOG_INTERVAL_S,
     )
 
