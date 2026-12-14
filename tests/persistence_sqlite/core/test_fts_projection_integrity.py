@@ -129,11 +129,11 @@ def test_index_reading_raw_messages_realigns_once_on_open(tmp_path):
         ).fetchone()[0]
         assert "messages_fts_src" in index_sql
         # The realigned index answers the prefix; the tail comes from the
-        # explicit tool path, which reads stored content rather than the index.
+        # explicit session-scoped tool path (PR-C restricts full-body LIKE strictly to explicit session_ids).
         assert search_messages(migrated, "prefix", role_filter=["tool"])
         assert [
             row["id"]
-            for row in search_messages(migrated, "tailtoken", role_filter=["tool"])
+            for row in search_messages(migrated, "tailtoken", role_filter=["tool"], session_ids=["session"])
         ] == [row_id]
     finally:
         migrated.close()
