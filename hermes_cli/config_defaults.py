@@ -271,7 +271,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "enabled": False,
             "min_effort": "medium",
             "readonly_hop_effort": "medium",
-            "max_complex_read_hops": 4,
+            "max_complex_read_hops": None,
         },
         # Stored reasoning is replayed to every provider that can read it by default. This flag
         # only adds the must-echo " " pad on reasoning-less tool-call turns, which DeepSeek,

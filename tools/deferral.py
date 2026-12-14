@@ -485,9 +485,13 @@ def classify_tools(tool_defs: list[dict[str, Any]], defer_tools: Optional[frozen
     return visible, deferrable
 
 
-def _deferrable_in(tool_defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deferrable subset of pre-assembly ``tool_defs`` under the read-only user config."""
-    return classify_tools(tool_defs, load_config_readonly().effective_defer_tools)[1]
+def _deferrable_in(
+    tool_defs: list[dict[str, Any]],
+    config: Optional[ToolSearchConfig] = None,
+) -> list[dict[str, Any]]:
+    """Deferrable subset of pre-assembly ``tool_defs`` under the effective config."""
+    cfg = config or load_config_readonly()
+    return classify_tools(tool_defs, cfg.effective_defer_tools)[1]
 
 
 def estimate_tokens_from_schemas(tool_defs: Iterable[dict[str, Any]]) -> int:
@@ -585,6 +589,10 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
                 "limit": {
                     "type": "integer",
                     "description": "Max matches per query (default 5).",
+                },
+                "include_schemas": {
+                    "type": "boolean",
+                    "description": "When true, inline full parameter schemas for the top 3 matched tools (bounded byte cap) so you can call tool_call directly without a separate tool_describe hop.",
                 },
             },
             ["queries"],
@@ -790,6 +798,18 @@ def _search_group(query: str, result: Resolution, degraded: tuple[str, ...],
     return group
 
 
+_SEARCH_INLINE_SCHEMA_TOP_K = 3
+_SEARCH_INLINE_SCHEMA_MAX_BYTES = 4096
+
+
+def _parse_bool_arg(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"true", "1"}
+    return False
+
+
 def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[str, Any]],
                          config: Optional[ToolSearchConfig] = None,
                          connector_search: Optional[Any] = None, call: Optional[Any] = None) -> str:
@@ -802,10 +822,11 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
     raw_limit = args.get("limit")
     limit = (config.search_default_limit if raw_limit is None
              else _clamped_int(raw_limit, config.search_default_limit, 1, config.max_search_limit))
+    include_schemas = _parse_bool_arg(args.get("include_schemas"))
     visible, deferred = classify_tools(current_tool_defs, config.effective_defer_tools)
     ledger = _turn_ledger(call.task_id, call.turn_id) if call and call.turn_id else None
     if ledger and ledger.refused():
-        _record_search_metric(current_tool_defs, hits=0, outcome="no_hits")
+        _record_search_metric(current_tool_defs, hits=0, outcome="no_hits", config=config)
         return json.dumps({"queries": queries, "total_available": len(deferred), "tools": {}, "results": [
             {"query": q, "outcome": "none", "matches": [], "refused": True,
              "notice": "Search stopped for this turn. Use another approach."} for q in queries]})
@@ -817,6 +838,7 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
         remote, hosted_failure = search_connectors(queries, connector_search, call)
     results = []
     tools_map: dict[str, dict[str, Any]] = {}
+    hit_entries: dict[str, CatalogEntry] = {}
     available_sources = _available_source_summary(catalog)
     for query, group in zip(queries, remote):
         degraded = ("connectors",) if hosted_failure else group.degraded
@@ -827,23 +849,65 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
             ledger.observe(record)
         for hit in result.hits:
             tools_map.setdefault(hit.entry.name, _shared_tool_record(hit.entry))
+            hit_entries.setdefault(hit.entry.name, hit.entry)
         results.append(record)
+    schemas_truncated = False
+    if include_schemas and tools_map:
+        # Select top-K distinct tools round-robin across query groups so multi-query calls
+        # don't starve later queries when Query 1 has 3+ matches.
+        ordered_candidates: list[str] = []
+        seen_candidates: set[str] = set()
+        max_rank = max((len(g.get("matches") or ()) for g in results), default=0)
+        for rank in range(max_rank):
+            for group in results:
+                g_matches = group.get("matches") or ()
+                if rank < len(g_matches):
+                    cname = g_matches[rank]
+                    if cname not in seen_candidates:
+                        seen_candidates.add(cname)
+                        ordered_candidates.append(cname)
+                if len(ordered_candidates) >= _SEARCH_INLINE_SCHEMA_TOP_K:
+                    break
+            if len(ordered_candidates) >= _SEARCH_INLINE_SCHEMA_TOP_K:
+                break
+        inline_bytes = 0
+        for name in ordered_candidates:
+            entry = hit_entries.get(name)
+            if entry is None:
+                continue
+            fn = entry.schema.get("function") if isinstance(entry.schema.get("function"), dict) else entry.schema
+            params = fn.get("parameters") if isinstance(fn, dict) else None
+            # Skip empty `{}` placeholder schemas (e.g. undescribed remote connectors) so the model
+            # doesn't mistake an empty dict for a zero-argument parameter schema.
+            if not isinstance(params, dict) or not params:
+                continue
+            # Measure using the exact same json.dumps formatting emitted in the response payload.
+            encoded_len = len(json.dumps(params, ensure_ascii=False).encode("utf-8"))
+            if inline_bytes + encoded_len > _SEARCH_INLINE_SCHEMA_MAX_BYTES:
+                schemas_truncated = True
+                continue
+            tools_map[name]["parameters"] = copy.deepcopy(params)
+            inline_bytes += encoded_len
     remote_count = sum(1 for name in tools_map if is_connector_name(name))
     payload: dict[str, Any] = {"queries": queries, "total_available": len(catalog) + remote_count,
                                "results": results, "tools": tools_map}
+    if schemas_truncated:
+        payload["schemas_truncated"] = True
     if hosted_failure:
         payload["connectors"] = connectors_unavailable(hosted_failure, verb="searched")
     _record_search_metric(current_tool_defs, catalog=catalog, hits=len(tools_map),
-                          outcome="connector_unavailable" if hosted_failure else "hits" if tools_map else "no_hits")
+                          outcome="connector_unavailable" if hosted_failure else "hits" if tools_map else "no_hits",
+                          config=config)
     return json.dumps(payload, ensure_ascii=False)
 
 
 def _record_search_metric(current_tool_defs: list[dict[str, Any]], *, hits: int, outcome: str,
-                          catalog: Optional[list[CatalogEntry]] = None) -> None:
+                          catalog: Optional[list[CatalogEntry]] = None,
+                          config: Optional[ToolSearchConfig] = None) -> None:
     """One ``hermes.tool_search.count`` row: which corpora the search read, never the query."""
     from hermes_cli.observability.shared_metrics_events import record_tool_search
 
-    local = bool(catalog if catalog is not None else _deferrable_in(current_tool_defs))
+    local = bool(catalog if catalog is not None else _deferrable_in(current_tool_defs, config=config))
     hosted = connections_in_scope(current_tool_defs)
     scope = "both" if local and hosted else "connector" if hosted else "local"
     record_tool_search(scope=scope, hits=hits, outcome=outcome)
@@ -858,7 +922,7 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
         retry_hint="Retry with fewer names per call.")
     if err or names is None:
         return err or tool_error("names must be a non-empty list of strings")
-    deferrable = _deferrable_in(current_tool_defs)
+    deferrable = _deferrable_in(current_tool_defs, config=config)
     by_name = {name: _fn(td) for td, name in zip(deferrable, _tool_def_names(deferrable)) if name}
     remote_schemas, hosted_failure = remote_schemas_for(names, current_tool_defs, connector_describe, call=call)
 

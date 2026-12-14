@@ -827,10 +827,13 @@ class PluginLoaderMixin:
         from hermes_cli.plugins import PluginContext
         from tools.registry import registry as _registry
         scope = self.scope_key
+        declares_override = "tools.override" in (getattr(manifest, "capabilities", None) or ())
         with replacement_coordinator.transaction():
             previous_policy = _registry.snapshot_plugin_override_policy(module_name, scope=scope)
             current_policy = _registry.register_plugin_override_policy(
-                module_name, PluginContext(manifest, self)._tool_override_allowed(""), scope=scope,
+                module_name,
+                PluginContext(manifest, self)._tool_override_allowed("", audit=declares_override),
+                scope=scope,
             )
             policy_lease = replacement_coordinator.acquire(
                 ("tool_override_policy", scope, module_name), current=current_policy,
