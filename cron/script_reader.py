@@ -9,6 +9,7 @@ kanban dispatcher's zombie reaper) can collect the child first, and then the sta
 Output is one tag byte, then a payload:
 
 - ``T`` + script bytes: text to scan.
+- ``N`` + NUL-stripped bytes: binary-looking header; the parent still checks lifecycle commands.
 - ``S``: nothing to scan (missing, unreadable, a directory, a compiled binary).
 - ``U`` + a reason code: refuse. ``size`` is over the byte limit, ``special`` is a device, FIFO or
   socket, ``cloud`` is a FileProvider path.
@@ -23,21 +24,43 @@ import stat
 import sys
 
 TEXT, SKIP, UNSAFE, END = b"T", b"S", b"U", b"\0"
+NUL_HEADER = b"N"
 REASON_SIZE, REASON_SPECIAL, REASON_CLOUD = b"size", b"special", b"cloud"
 
 # Bytes sniffed before reading a file in full.
 BINARY_SNIFF_BYTES = 4096
 BINARY_MAGICS = (
-    b"\x7fELF",              # ELF: Linux/BSD executables and shared objects
+    b"\x7fELF",              # ELF — Linux/BSD executables and shared objects
     b"\xfe\xed\xfa\xce",     # Mach-O 32-bit
     b"\xfe\xed\xfa\xcf",     # Mach-O 64-bit
     b"\xce\xfa\xed\xfe",     # Mach-O 32-bit, byte-swapped
     b"\xcf\xfa\xed\xfe",     # Mach-O 64-bit, byte-swapped
     b"\xca\xfe\xba\xbe",     # Mach-O universal ("fat") binary
-    b"MZ",                   # PE/COFF: Windows .exe/.dll
-    b"!<arch>",              # static archive (.a)
+    b"\xbe\xba\xfe\xca",     # Mach-O universal, byte-swapped
     b"\x1f\x8b",             # gzip
     b"PK\x03\x04",           # zip (also .jar/.whl/.egg)
+    b"SQLite format 3\x00",  # SQLite database
+    b"\x00\x01\x00\x00",     # TrueType font (.ttf)
+    b"\x89PNG\r\n\x1a\n",    # PNG image
+    b"\xff\xd8\xff",         # JPEG image
+    b"\xfd7zXZ\x00",         # xz archive
+    b"\x28\xb5\x2f\xfd",     # zstd archive
+)
+
+# Container magics whose prefix bytes are printable ASCII: a shell script starting with
+# `%PDF-1.4\nhermes gateway restart` would execute line 2 in bash, so only treat these as
+# binary when the sniffed header also carries NUL or non-text control bytes.
+ASCII_CONTAINER_MAGICS = (
+    b"MZ",                   # PE/COFF — Windows .exe/.dll
+    b"!<arch>",              # static archive (.a)
+    b"OTTO",                 # OpenType font (.otf)
+    b"wOFF",                 # WOFF font
+    b"wOF2",                 # WOFF2 font
+    b"%PDF-",                # PDF document
+    b"GIF87a",               # GIF image
+    b"GIF89a",               # GIF image
+    b"BZh",                  # bzip2 archive
+    b"RIFF",                 # WebP / WAV / AVI container
 )
 # Directory names directly under `Library` that mark a FileProvider-backed subtree: `Mobile
 # Documents` is iCloud Drive; `CloudStorage` hosts third-party providers (Dropbox, OneDrive, Google
@@ -46,10 +69,21 @@ CLOUD_PLACEHOLDER_MARKERS = frozenset({"Mobile Documents", "CloudStorage"})
 
 
 def has_binary_magic(data: bytes) -> bool:
-    """A compiled binary is never a shell script; a shebang always is."""
+    """True when *data* starts with a known binary file signature. A shebang always wins
+    (interpreted, never binary). Pure non-ASCII/control headers match directly; ASCII-prefixed
+    container magics (``%PDF-``, ``MZ``, ``RIFF``, ``GIF89a``, etc.) require NUL or non-text
+    control bytes in the sniffed header so a shell script starting with ``%PDF-1.4`` on line 1
+    and ``hermes gateway restart`` on line 2 cannot bypass scanning."""
     if data.startswith(b"#!"):
         return False
-    return data.startswith(BINARY_MAGICS)
+    if data.startswith(BINARY_MAGICS):
+        return True
+    if data.startswith(ASCII_CONTAINER_MAGICS):
+        sample = data[:512]
+        if b"\x00" in sample:
+            return True
+        return any((b < 9) or (14 <= b < 32) for b in sample)
+    return False
 
 
 def _cloud_parts(path: str) -> bool:
@@ -107,7 +141,9 @@ def read_script(path: str, byte_limit: int) -> bytes:
     # slip under the limit.
     if len(data) > byte_limit:
         return UNSAFE + REASON_SIZE
-    return TEXT + data.replace(b"\x00", b"")
+    # A NUL later than the header must not suppress a full scan of the leading script.
+    tag = NUL_HEADER if b"\x00" in data[:80] else TEXT
+    return tag + data.replace(b"\x00", b"")
 
 
 if __name__ == "__main__":

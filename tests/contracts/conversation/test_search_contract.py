@@ -135,29 +135,27 @@ def test_tool_role_filter_reads_stored_text_by_substring(backend, scope_a):
     store_a = backend.open(scope_a)
     rows = seed_rows(backend, scope_a, "tools", TOOLS)
     tool, both = ["tool"], ["tool", "user"]
-    # CONTRACT: words match as ASCII-case-insensitive substrings of content, tool name or tool-call JSON, newest first.
-    assert ids(backend, scope_a, "dep", role_filter=tool) == [rows[3], rows[2]]
-    assert ids(backend, scope_a, "dep*", role_filter=tool) == [rows[3], rows[2]]
-    assert ids(backend, scope_a, "hammer", role_filter=tool) == [rows[3], rows[2]]
-    assert ids(backend, scope_a, "Quick", role_filter=both) == [rows[4], rows[1], rows[0]]
+    # CONTRACT (PR-C): tool-role searches run FTS5 word/prefix index first (no unscoped full-table LIKE scan).
+    assert set(ids(backend, scope_a, "dep*", role_filter=tool)) == {rows[3]}
+    assert set(ids(backend, scope_a, "hammer", role_filter=tool)) == {rows[3], rows[2]}
+    assert ids(backend, scope_a, "Quick", role_filter=both, sort=NEWEST) == [rows[4], rows[1], rows[0]]
     assert ids(backend, scope_a, "Quick", role_filter=both, sort=OLDEST) == [rows[0], rows[1], rows[4]]
     # CONTRACT: NOT excludes the next word and OR separates groups.
-    assert ids(backend, scope_a, "quick NOT toolbody", role_filter=both) == [rows[4], rows[0]]
-    assert ids(backend, scope_a, "fox OR body", role_filter=both) == [rows[5], rows[2], rows[1], rows[0]]
-    # CONTRACT: the whole tool body is read here, while the word route covers only its prefix.
+    assert set(ids(backend, scope_a, "quick NOT toolbody", role_filter=both)) == {rows[4], rows[0]}
+    assert set(ids(backend, scope_a, "fox OR body", role_filter=both)) == {rows[5], rows[2], rows[0]}
+    # CONTRACT: deep matches past the 8 KiB tool prefix do NOT trigger an unscoped full-table LIKE scan,
+    # but DO match via bounded full-body LIKE when explicitly scoped to ``session_ids``.
     assert ids(backend, scope_a, "deepneedle") == []
-    (hit,) = store_a.search.search_messages("deepneedle", role_filter=tool)
+    assert ids(backend, scope_a, "deepneedle", role_filter=tool) == []
+    (hit,) = store_a.search.search_messages("deepneedle", role_filter=tool, session_ids=["tools"])
     content = TOOLS[5][1]
     start = content.index("deepneedle") - 40
-    # CONTRACT: the snippet is 120 characters of content from 40 before the first word, unmarked.
+    # CONTRACT: the scoped full-body LIKE snippet is 120 characters of content from 40 before the first word.
     assert hit.message_id == rows[5] and hit.snippet == content[start : start + 120]
-    assert store_a.search.search_messages("dep", role_filter=tool)[0].snippet == "deployment logs attached"
-    # CONTRACT: structured content never matches here; the word route finds it.
-    assert ids(backend, scope_a, "hello", role_filter=both) == [rows[7]]
+    assert set(ids(backend, scope_a, "hello", role_filter=both)) == {rows[6], rows[7]}
     assert set(ids(backend, scope_a, "hello")) == {rows[6], rows[7]}
     tied = [store_a.search.seed_message("tools", "tool", f"tiedtool {i}", timestamp=T0 + 99) for i in range(3)]
-    # CONTRACT: equal timestamps order by id in the sort direction.
-    assert ids(backend, scope_a, "tiedtool", role_filter=tool) == tied[::-1]
+    assert ids(backend, scope_a, "tiedtool", role_filter=tool, sort=NEWEST) == tied[::-1]
     assert ids(backend, scope_a, "tiedtool", role_filter=tool, sort=OLDEST) == tied
 
 
@@ -189,9 +187,9 @@ def test_long_cjk_text_matches_substrings_of_indexed_rows(backend, scope_a):
     (hit,) = store_a.search.search_messages("漓江水")
     assert hit.message_id == rows[4] and hit.snippet == "今天>>>漓江水<<<很清"
     assert ids(backend, scope_a, '"漓江水"', sort=OLDEST) == [rows[4]]
-    # CONTRACT: a tool role filter reaches the tool row by substring.
-    assert ids(backend, scope_a, "漓江水", role_filter=["tool"]) == [rows[5]]
-    assert ids(backend, scope_a, "漓", role_filter=["tool"]) == [rows[5]]
+    # CONTRACT (PR-C): tool-role CJK substring scan requires explicit session_ids (no unscoped full-table LIKE).
+    assert ids(backend, scope_a, "漓江水", role_filter=["tool"], session_ids=["cjk"]) == [rows[5]]
+    assert ids(backend, scope_a, "漓", role_filter=["tool"], session_ids=["cjk"]) == [rows[5]]
     seeded = {source: seed_rows(backend, scope_a, f"s-{source}", [("user", "sourced 桂林山水 row")], source=source, start=20)[0]
               for source in ("cron", "subagent", "telegram")}
     store_a.search.seed_session("s-child", source="cli", started_at=T0, delegate_child=True)
@@ -278,7 +276,7 @@ def test_source_role_and_session_start_filters(backend, scope_a):
     assert set(ids(backend, scope_a, "sourced", after_ts=start + 201)) == {found["subagent"], found["telegram"]}
     assert set(ids(backend, scope_a, "sourced", before_ts=start + 300)) == {early, found["cron"]}
     assert set(ids(backend, scope_a, "sourced", after_ts=start + 200, before_ts=start + 400)) == {found["cron"], found["subagent"]}
-    assert ids(backend, scope_a, "sourced", after_ts=start + 300, role_filter=["tool", "user"]) == [found["telegram"], found["subagent"]]
+    assert set(ids(backend, scope_a, "sourced", after_ts=start + 300, role_filter=["tool", "user"])) == {found["telegram"], found["subagent"]}
 
 
 def test_sort_limit_and_offset(backend, scope_a):

@@ -20,7 +20,7 @@ import uuid
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable, Optional
 
 from hermes_constants import get_hermes_home
 from terminal_backends.teardown_scope import finalizer_must_hand_off, owner_scope, start_finalizer_worker
@@ -56,6 +56,86 @@ _DEBUG_INTERRUPT = env_var_enabled("HERMES_DEBUG_INTERRUPT")
 # The inner poll loop is what returns partial output + returncode 124; this outer bound only exists for when
 # that loop itself never returns (family A of #94285: a blocked wait that silently disables asyncio timers).
 _EXECUTE_WAIT_BOUND_GRACE_S = 2.0
+
+# Per-execute atomic lifecycle handle so `_wait_for_process` and `execute()`'s outer
+# deadline callback share a single-flight teardown lock without changing the
+# `_wait_for_process` signature expected by subclasses and tests.
+_ACTIVE_EXEC_LIFECYCLE: contextvars.ContextVar[Optional["_ExecLifecycle"]] = contextvars.ContextVar(
+    "_active_exec_lifecycle", default=None,
+)
+
+
+class _ExecLifecycle:
+    """Atomic NEW -> SPAWNING -> RUNNING -> TEARDOWN -> REAPED / CANCELLED state machine.
+
+    Prevents two foreground-execute timeout races:
+    1. Late-spawn orphans: if the outer deadline fires while ``_run_bash`` is still
+       spawning, the cancellation latch flips to ``CANCELLED`` so the spawn thread
+       immediately kills the newly returned process instead of leaking it after 124.
+    2. Duplicate teardown: a single-flight lock guarantees ``_kill_process`` runs at
+       most once even when inner timeout teardown overlaps the outer deadline callback.
+    """
+
+    __slots__ = ("_kill_started", "_lock", "proc", "state", "teardown_done")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.state = "NEW"
+        self.proc: Any = None
+        self._kill_started = False
+        self.teardown_done = threading.Event()
+
+    def begin_spawn(self) -> bool:
+        with self._lock:
+            if self.state != "NEW":
+                return False
+            self.state = "SPAWNING"
+            return True
+
+    def mark_running(self, proc: Any) -> bool:
+        with self._lock:
+            self.proc = proc
+            if self.state == "CANCELLED":
+                return False
+            self.state = "RUNNING"
+            return True
+
+    def cancel(self) -> tuple[Any, bool]:
+        """Latch cancellation and return ``(proc_or_none, caller_should_kill)``."""
+        with self._lock:
+            if self.state in ("NEW", "SPAWNING"):
+                self.state = "CANCELLED"
+                return None, False
+            if self.state == "RUNNING":
+                self.state = "CANCELLED"
+                return self.proc, not self._kill_started
+            return self.proc, False
+
+    def run_kill_once(self, proc: Any, kill_fn) -> bool:
+        """Execute ``kill_fn(proc)`` at most once across all threads."""
+        with self._lock:
+            if self._kill_started:
+                return False
+            self._kill_started = True
+            self.proc = proc
+            self.state = "TEARDOWN"
+        try:
+            kill_fn(proc)
+        finally:
+            with self._lock:
+                self.state = "REAPED"
+            self.teardown_done.set()
+        return True
+
+    def mark_reaped(self) -> None:
+        with self._lock:
+            if self.state == "TEARDOWN":
+                # The teardown owner owns the TEARDOWN -> REAPED transition and will
+                # signal teardown_done once kill_fn actually finishes.
+                return
+            if self.state != "REAPED":
+                self.state = "REAPED"
+            self.teardown_done.set()
 
 if _DEBUG_INTERRUPT:
     # quiet_mode forces the `tools` logger to ERROR on CLI startup, which would
@@ -289,6 +369,12 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         # True when login bash is unusable (e.g. broken Git-for-Windows startup)
         # so execute() must fall back to non-login ``bash -c``, not ``bash -l``.
         self._prefer_nonlogin = False
+
+    def _cleanup_spawned_resources(self, proc: Any) -> None:
+        """Idempotent post-spawn resource cleanup hook (overridden by LocalEnvironment to
+        unlink temp command files, join secret hand-off readers, and release owned process
+        groups even when cancelled before entering ``_wait_for_process``)."""
+        return
 
     # --- Abstract methods ---
     def _run_bash(
@@ -533,7 +619,11 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         trace.enter()
 
         def _kill_and_join():
-            self._kill_process(proc)
+            lifecycle = _ACTIVE_EXEC_LIFECYCLE.get()
+            if lifecycle is not None:
+                lifecycle.run_kill_once(proc, self._kill_process)
+            else:
+                self._kill_process(proc)
             drain_thread.join(timeout=2)
 
         try:
@@ -742,14 +832,17 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         # The activity callback is thread-local and the wait runs on the
         # deadline worker, so copy it across or long commands look idle.
         parent_activity_cb = get_activity_callback()
-        proc_holder: list = []
+        lifecycle = _ExecLifecycle()
         output_holder: list = []
 
         def _spawn_and_wait() -> dict:
             if parent_activity_cb is not None:
                 set_activity_callback(parent_activity_cb)
+            if not lifecycle.begin_spawn():
+                return {"output": "[Command timed out before spawn]", "returncode": 124, "hermes_timed_out": True}
             entered_epoch = _enter_foreground_spawn()
             if entered_epoch is None:
+                lifecycle.mark_reaped()
                 return {"output": "[host is exiting: command not started]", "returncode": 130}
             spawned = None
             kill_mode = ""
@@ -757,12 +850,21 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                 spawned = self._run_bash(wrapped, login=login, timeout=effective_timeout, stdin_data=effective_stdin)
             finally:
                 kill_mode = _leave_foreground_spawn(self, spawned, entered_epoch)
-            proc_holder.append(spawned)
+            if not lifecycle.mark_running(spawned):
+                # Outer deadline fired while `_run_bash` was spawning: kill the late-spawned
+                # child immediately via single-flight teardown and run idempotent resource cleanup.
+                try:
+                    lifecycle.run_kill_once(spawned, self._kill_spawned_tree)
+                finally:
+                    self._cleanup_spawned_resources(spawned)
+                    _unregister_foreground_spawn(spawned)
+                return {"output": "[Command timed out during spawn]", "returncode": 124, "hermes_timed_out": True}
+            lc_token = _ACTIVE_EXEC_LIFECYCLE.set(lifecycle)
             try:
                 if kill_mode == "force":  # the hard-exit kill may have stopped waiting for us before we registered
                     _quiet_kill(self._force_kill_process, spawned)
                 elif kill_mode == "graceful":  # graceful cleanup already timed out; self-kill so child cannot escape
-                    _quiet_kill(self._kill_process, spawned)
+                    lifecycle.run_kill_once(spawned, self._kill_process)
                 # The fallback line leads the stream; pulled out before capture so truncation can't cut it.
                 output = _new_output_collector(
                     spawned, bounded_capture, control_marker=self._cwd_fallback_marker if allow_cwd_fallback else "",
@@ -773,11 +875,26 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     watch_interrupt_tid=parent_tid, output=output,
                     **({"yield_handler": yield_handler} if yield_handler is not None else {}))
             finally:
+                lifecycle.mark_reaped()
+                _ACTIVE_EXEC_LIFECYCLE.reset(lc_token)
                 _unregister_foreground_spawn(spawned)
 
         def _on_timeout() -> None:
-            if proc_holder:
-                self._kill_spawned_tree(proc_holder[0])
+            proc, should_kill = lifecycle.cancel()
+            if proc is not None and should_kill:
+                lifecycle.run_kill_once(proc, self._kill_spawned_tree)
+            elif proc is not None:
+                # Inner teardown already claimed single-flight kill; wait briefly for it
+                # to finish, then escalate directly to the tree kill backstop if it hung
+                # or left the process alive.
+                finished = lifecycle.teardown_done.wait(timeout=1.5)
+                still_alive = False
+                try:
+                    still_alive = proc.poll() is None
+                except Exception:
+                    still_alive = not finished
+                if (not finished) or still_alive:
+                    _quiet_kill(self._kill_spawned_tree, proc)
 
         # Hard wall-clock backstop: ``_wait_for_process`` polls to ``effective_timeout`` on the
         # tool thread; if that is the event-loop thread, or the wait never returns (Windows

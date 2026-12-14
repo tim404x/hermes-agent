@@ -727,9 +727,20 @@ def _spawn(kernel: SessionKernel, *, child_python: str, child_cwd: str,
     # and hands that group to the owner-death supervisor: the whole group dies the moment this
     # process dies, by any cause. A kernel-only death pipe let a cell's subprocesses outlive the host.
     from hermes_cli.process_identity import spawn_owned
+    from gateway.systemd_scope import restart_safe_gateway_child_argv, systemd_user_bus_env
+    kernel_cmd = [child_python, os.path.join(kernel.tmpdir, "hermes_kernel_runner.py")]
+    dispatch = restart_safe_gateway_child_argv(
+        kernel_cmd,
+        unit_suffix=f"code-kernel-{uuid.uuid4().hex[:8]}",
+        require_restart_safe_scope=False,
+        outlives_parent=False,
+        batch=True,
+    )
+    if dispatch.mode == "scoped":
+        child_env = systemd_user_bus_env(child_env)
     try:
         kernel.proc = spawn_owned(
-            [child_python, os.path.join(kernel.tmpdir, "hermes_kernel_runner.py")], purpose="code-kernel",
+            dispatch.argv, purpose="code-kernel",
             # Strict mode passes an empty cwd: the kernel's staging dir plays the per-call tmpdir's role.
             cwd=child_cwd or kernel.tmpdir, env=child_env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.PIPE,

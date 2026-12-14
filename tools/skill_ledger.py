@@ -203,9 +203,28 @@ def package_prefixes(
     return list(dict.fromkeys(p for p in ((c or "").strip("/") for c in candidates) if p))
 
 
-def _read_package_files_from_latest_backup(prefixes: list[str]) -> dict[str, bytes]:
-    """``{posix-relpath: bytes}`` under *prefixes* in the newest ``skills/.curator_backups/*/
-    skills.tar.gz``; malicious member names (absolute, ``..`` traversal) are rejected."""
+def _latest_curator_backup_id() -> Optional[str]:
+    """O(1) directory scan returning the newest ``.curator_backups/<id>`` name (zero gunzip)."""
+    backups = _skills_dir() / ".curator_backups"
+    try:
+        children = list(backups.iterdir()) if backups.is_dir() else []
+    except OSError:
+        return None
+    ids = [
+        child.name for child in children
+        if child.is_dir() and _BACKUP_ID_RE.match(child.name) and (child / "skills.tar.gz").is_file()
+    ]
+    return max(ids) if ids else None
+
+
+def _read_package_files_from_latest_backup(
+    prefixes: list[str], *, preferred_backup_id: Optional[str] = None,
+) -> dict[str, bytes]:
+    """``{posix-relpath: bytes}`` under *prefixes* from ``skills/.curator_backups/*/skills.tar.gz``.
+
+    Checks *preferred_backup_id* first (if recorded at delete time), then walks remaining
+    backups newest-to-oldest until a match is found — so rotating a newer backup after a
+    deletion never loses re-homed support files (#96962). Malicious member names are rejected."""
     backups = _skills_dir() / ".curator_backups"
     try:
         children = list(backups.iterdir()) if prefixes and backups.is_dir() else []
@@ -216,31 +235,36 @@ def _read_package_files_from_latest_backup(prefixes: list[str]) -> dict[str, byt
         if child.is_dir() and _BACKUP_ID_RE.match(child.name) and (child / "skills.tar.gz").is_file()]
     if not candidates:
         return {}
-    # Parent dirs sort lexicographically == chronologically for the id shape.
-    archive = max(candidates, key=lambda p: p.parent.name)
+    # Order newest-first, prioritizing the backup_id recorded when the deletion happened.
+    ordered = sorted(candidates, key=lambda p: p.parent.name, reverse=True)
+    if preferred_backup_id:
+        ordered.sort(key=lambda p: p.parent.name != preferred_backup_id)
     prefixed = tuple(p if p.endswith("/") else p + "/" for p in prefixes)
     exact = set(prefixes)
-    out: dict[str, bytes] = {}
-    try:
-        with tarfile.open(archive, "r:gz") as tf:
-            for member in tf.getmembers():
-                name = member.name.replace("\\", "/").lstrip("./")
-                if (not member.isfile() or not name or name.startswith("/")
-                        or ".." in Path(name).parts
-                        or (name not in exact and not name.startswith(prefixed))):
-                    continue
-                extracted = tf.extractfile(member)
-                if extracted is not None:
-                    out[name] = extracted.read()
-    except (OSError, tarfile.TarError) as exc:
-        logger.debug("skill_ledger: could not read curator backup package: %s", exc)
-        return {}
-    return out
+    for archive in ordered:
+        out: dict[str, bytes] = {}
+        try:
+            with tarfile.open(archive, "r:gz") as tf:
+                for member in tf.getmembers():
+                    name = member.name.replace("\\", "/").lstrip("./")
+                    if (not member.isfile() or not name or name.startswith("/")
+                            or ".." in Path(name).parts
+                            or (name not in exact and not name.startswith(prefixed))):
+                        continue
+                    extracted = tf.extractfile(member)
+                    if extracted is not None:
+                        out[name] = extracted.read()
+        except (OSError, tarfile.TarError) as exc:
+            logger.debug("skill_ledger: could not read curator backup package %s: %s", archive, exc)
+            continue
+        if out:
+            return out
+    return {}
 
 
 def fill_snapshot_from_curator_backup(
     root: Optional[Path], existing: Optional[list[dict[str, str]]] = None, *,
-    skill: Optional[str] = None) -> list[dict[str, str]]:
+    skill: Optional[str] = None, preferred_backup_id: Optional[str] = None) -> list[dict[str, str]]:
     """Union missing skill-package files from the newest curator snapshot. Completeness fill, not
     a gate: failures return *existing* unchanged, and only ABSENT paths are filled. Fill targets go
     where rollback must restore them: under *root* when known (for purge that is
@@ -252,7 +276,9 @@ def fill_snapshot_from_curator_backup(
     if not prefixes:
         return out
     try:
-        extra = _read_package_files_from_latest_backup(prefixes)
+        extra = _read_package_files_from_latest_backup(
+            prefixes, preferred_backup_id=preferred_backup_id,
+        )
     except Exception as exc:
         logger.debug("skill_ledger: backup package fill failed: %s", exc)
         return out
@@ -503,18 +529,23 @@ def record_mutation(
     before: Optional[list[dict[str, str]]] = None, after_root: Optional[Path] = None,
     actor: Optional[str] = None, evidence: Optional[dict[str, Any]] = None) -> Optional[str]:
     """Mutation hook: after-state from *after_root* (before = pre-captured list or captured from
-    *before_root*), then append. NEVER raises. delete/archive/purge capture a COMPLETE package
-    (filled from the newest curator backup) so rollback never restores a shell."""
+    *before_root*), then append. NEVER raises. When *before* was already pre-captured from live
+    disk, never re-gunzip ``.curator_backups`` tarballs; ``rollback_entry`` fills from backups on demand."""
     if not ledger_enabled():
         return None
     try:
-        _complete = action in _PACKAGE_RESTORE_ACTIONS
         if before is None:
-            before = snapshot_paths(before_root, complete_package=_complete)
-        elif _complete:
-            before = fill_snapshot_from_curator_backup(before_root, before, skill=skill)
+            before = snapshot_paths(before_root, complete_package=False)
+        ev = dict(evidence) if evidence else {}
+        # Record the newest curator backup ID at delete/archive/purge time (O(1) iterdir,
+        # zero tarball gunzip on the hot path) so rollback_entry still finds the exact archive
+        # even after later curator backups rotate (#96962).
+        if action in _PACKAGE_RESTORE_ACTIONS and "curator_backup_id" not in ev:
+            bid = _latest_curator_backup_id()
+            if bid:
+                ev["curator_backup_id"] = bid
         return append_entry(action, skill, before=before, after=snapshot_paths(after_root),
-                            actor=actor, evidence=evidence)
+                            actor=actor, evidence=ev or None)
     except Exception as e:
         logger.warning("skill_ledger: record_mutation failed (%s) — mutation unaffected", e)
         return None
@@ -584,9 +615,12 @@ def rollback_entry(entry_id: str) -> tuple[bool, str]:
     # newest curator backup so the complete package is restored. Entry hashes win;
     # only missing paths are added, and the filled set is re-validated.
     if entry.get("action") in _PACKAGE_RESTORE_ACTIONS:
+        ev = entry.get("evidence") or {}
+        preferred_bid = str(ev.get("curator_backup_id") or "") or None if isinstance(ev, dict) else None
         before = fill_snapshot_from_curator_backup(
             next(iter(_skill_md_parents(before)), None), before,
-            skill=str(entry.get("skill") or "") or None)
+            skill=str(entry.get("skill") or "") or None,
+            preferred_backup_id=preferred_bid)
         if path_err := _validate_entry_paths({**entry, "before": before, "after": after}):
             return False, f"refusing rollback: {path_err}"
     # Pre-check every blob we need so we never fail mid-restore.
