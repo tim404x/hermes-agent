@@ -164,6 +164,11 @@ def handle_api_error(
     )
     if (classified.error_context or {}).get("model_credits"):
         error_context = _pool_error_context(agent, classified, error_context)  # its reset also times the fallback
+    from agent.error_classifier import is_account_disabled_error
+    _err_provider = str(getattr(agent, "provider", "") or "").strip()
+    if _err_provider and classified.reason == FailoverReason.provider_policy_blocked and is_account_disabled_error(api_error):
+        from agent.provider_quarantine import quarantine_provider
+        quarantine_provider(_err_provider, reason=str(api_error))
     # The provider's own words for the switch notice, should this error end in a fallback.
     summarize = getattr(agent, "_summarize_api_error", None)
     from agent.fallback_notice import record_fallback_trigger

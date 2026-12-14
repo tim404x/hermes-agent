@@ -139,8 +139,15 @@ def gw(tmp_path_factory, llm):
     proc.stop()
 
 
+def _ledger_path(db_path: Path) -> Path:
+    return db_path.parent / "delivery_ledger.db" if db_path.name == "state.db" else db_path
+
+
 def ledger_rows(db_path: Path, chat: str) -> list[tuple]:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    target = _ledger_path(db_path)
+    if not target.exists():
+        return []
+    conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True, timeout=30)
     try:
         return conn.execute("SELECT state, attempts, content FROM delivery_obligations WHERE chat_id=?",
                             (chat,)).fetchall()
@@ -630,7 +637,10 @@ def test_zzz_unclean_restart_reruns_nothing(gw, director):
 
 
 def all_ledger_rows(db_path: Path) -> list[tuple]:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    target = _ledger_path(db_path)
+    if not target.exists():
+        return []
+    conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True, timeout=30)
     try:
         return conn.execute("SELECT state, attempts, chat_id FROM delivery_obligations").fetchall()
     except sqlite3.OperationalError:

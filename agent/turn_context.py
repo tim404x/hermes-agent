@@ -283,7 +283,7 @@ def _maybe_title_session_at_turn_start(
         from agent.compaction.media import _content_has_images
         from session_rules.turns import flatten_message_text
         from agent.title_generator import (
-            TitleFollowup, apply_oneshot_title, apply_subagent_title, maybe_auto_title, title_runtime,
+            TitleFollowup, apply_oneshot_title, maybe_auto_title, schedule_subagent_title, title_runtime,
         )
 
         # Turn's user message as text; turns with only an image or a clip yield "" and are named from the reply.
@@ -313,7 +313,7 @@ def _maybe_title_session_at_turn_start(
                 return
         persistence = agent_interface(agent)
         if platform == "subagent":
-            apply_subagent_title(session_db, session_id, user_text, persistence=persistence)
+            schedule_subagent_title(session_db, session_id, user_text, persistence=persistence)
             return
         if oneshot:
             apply_oneshot_title(session_db, session_id, user_text, persistence=persistence)
