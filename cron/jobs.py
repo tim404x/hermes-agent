@@ -274,8 +274,16 @@ def _acquire_flock(lock_fd, timeout: float) -> Optional[bool]:
 
         return poll_until(_try_flock, timeout, 0.1)
     if msvcrt is not None:
-        msvcrt.locking(lock_fd.fileno(), msvcrt.LK_LOCK, 1)
-        return True
+        msvcrt_mod = msvcrt
+
+        def _try_msvcrt() -> bool:
+            try:
+                msvcrt_mod.locking(lock_fd.fileno(), msvcrt_mod.LK_NBLCK, 1)
+                return True
+            except OSError:
+                return False
+
+        return poll_until(_try_msvcrt, timeout, 0.1)
     return None
 
 
@@ -292,14 +300,59 @@ def _release_flock(lock_fd) -> None:
         lock_fd.close()
 
 
+class JobsLockTimeoutError(TimeoutError):
+    """Raised when ``_jobs_lock`` cannot acquire the cross-process ``.jobs.lock`` within its timeout."""
+
+
+def _caller_op_label() -> str:
+    """Best-effort caller function name for the ``.jobs.lock`` holder stamp."""
+    try:
+        frame = sys._getframe(2)
+        while frame is not None and frame.f_code.co_name in {"_jobs_lock", "__enter__", "helper"}:
+            frame = frame.f_back
+        return frame.f_code.co_name if frame is not None else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _write_lock_holder_stamp(lock_fd, op: str) -> None:
+    """Stamp ``pid:thread:op:since`` into the held ``.jobs.lock`` fd (never unlinks the inode)."""
+    try:
+        stamp = f"{os.getpid()}:{threading.get_ident()}:{op}:{time.time():.3f}\n"
+        lock_fd.seek(0)
+        lock_fd.truncate(0)
+        lock_fd.write(stamp)
+        lock_fd.flush()
+    except OSError:
+        pass
+
+
+def _clear_lock_holder_stamp(lock_fd) -> None:
+    try:
+        lock_fd.seek(0)
+        lock_fd.truncate(0)
+        lock_fd.flush()
+    except OSError:
+        pass
+
+
+def _read_lock_holder_stamp(lock_fd) -> str:
+    try:
+        lock_fd.seek(0)
+        raw = lock_fd.read(256).strip()
+        return raw or "unknown"
+    except OSError:
+        return "unknown"
+
+
 @contextlib.contextmanager
-def _jobs_lock():
+def _jobs_lock(op: str = ""):
     """Serialize a load_jobs→modify→save_jobs critical section: in-process RLock (parallel tick
     threads) plus a cross-process flock on ``<cron dir>/.jobs.lock`` (gateway vs. CLI writes —
     otherwise a `cron pause` could be clobbered and keep firing). Nested calls in one thread
-    reuse the held lock. Without a flock backend, or on flock timeout (logged loudly), it
-    degrades to in-process-only locking: a briefly torn cross-process write beats a dead
-    scheduler."""
+    reuse the held lock. On flock timeout, fails CLOSED with ``JobsLockTimeoutError`` naming the
+    ``pid:thread:op:since`` holder stamp rather than degrading to an unlocked ``jobs.json``
+    overwrite."""
     depth = getattr(_jobs_lock_state, "depth", 0)
     if depth:
         _jobs_lock_state.depth = depth + 1
@@ -309,6 +362,7 @@ def _jobs_lock():
             _jobs_lock_state.depth -= 1
         return
 
+    op_label = op or _caller_op_label()
     with _jobs_file_lock:
         _jobs_lock_state.depth = 1
         # jobs.json stamp as of this section's load_jobs(): lets _save_jobs_unlocked skip the
@@ -317,30 +371,51 @@ def _jobs_lock():
         # See #80703.
         _jobs_lock_state.load_stamp = None
         lock_fd = None
+        acquired: Optional[bool] = None
         try:
             try:
                 ensure_dirs()
-                lock_fd = open(_jobs_lock_file(), "a+", encoding="utf-8-sig")
-                lock_fd.seek(0)
-                if _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS) is False:
+                lock_path = _jobs_lock_file()
+                raw_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    lock_fd = os.fdopen(raw_fd, "r+", encoding="utf-8", errors="replace")
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(raw_fd)
+                    raise
+                acquired = _acquire_flock(lock_fd, _JOBS_LOCK_TIMEOUT_SECONDS)
+                if acquired is False:
+                    holder = _read_lock_holder_stamp(lock_fd)
                     logger.error(
-                        "Timed out after %.0fs waiting for the cron "
-                        "jobs lock (%s) — another process is holding "
-                        "it. Proceeding with in-process locking only "
-                        "so the scheduler stays alive (#60703).",
-                        _JOBS_LOCK_TIMEOUT_SECONDS, _jobs_lock_file())
+                        "Timed out after %.0fs waiting for the cron jobs lock (%s; holder=%s) — "
+                        "failing closed to avoid unlocked jobs.json clobbering.",
+                        _JOBS_LOCK_TIMEOUT_SECONDS, lock_path, holder,
+                    )
                     with contextlib.suppress(OSError):
                         lock_fd.close()
                     lock_fd = None
+                    raise JobsLockTimeoutError(
+                        f"Timed out after {_JOBS_LOCK_TIMEOUT_SECONDS:.0f}s waiting for "
+                        f"cron jobs lock {lock_path} (holder={holder})"
+                    )
+                if acquired is True:
+                    _write_lock_holder_stamp(lock_fd, op_label)
+            except JobsLockTimeoutError:
+                raise
             except OSError as e:
-                # A locking failure must never take down cron writes — in-process lock still held.
+                # A locking backend error (e.g. unsupported FS) must never hang cron writes.
                 logger.warning("jobs.json cross-process lock unavailable (%s); "
                                "proceeding with in-process lock only", e)
             try:
                 yield
             finally:
                 if lock_fd is not None:
-                    _release_flock(lock_fd)
+                    if acquired is True:
+                        _clear_lock_holder_stamp(lock_fd)
+                        _release_flock(lock_fd)
+                    else:
+                        with contextlib.suppress(OSError):
+                            lock_fd.close()
         finally:
             _jobs_lock_state.depth = 0
             _jobs_lock_state.load_stamp = None
@@ -2399,7 +2474,14 @@ def remove_job(job_id: str) -> bool:
     if not job:
         return False
     canonical_id = job["id"]
-    with _jobs_lock():
+    # Signal cancellation BEFORE deleting from jobs.json (still OUTSIDE _jobs_lock()) so a live
+    # run observes the .cancel marker before the job vanishes from the store and records
+    # status="cancelled" instead of racing into a missing-job state.
+    marker = _self_removal_delivery.get()
+    is_self_removal = marker is not None and marker.job_id == canonical_id
+    if not is_self_removal:
+        cancel_job_run(canonical_id, reason="job removed while running")
+    with _jobs_lock(op="remove_job"):
         jobs = load_jobs()
         original_len = len(jobs)
         jobs = [j for j in jobs if j["id"] != canonical_id]
@@ -2407,24 +2489,25 @@ def remove_job(job_id: str) -> bool:
             return False
         # Resolve BEFORE saving so a legacy unsafe ID fails closed without a half-applied removal.
         job_output_dir = _job_output_dir(canonical_id)
+        cron_dir_resolved = _current_cron_store().cron_dir.resolve()
         save_jobs(jobs, removed_ids={canonical_id})
-        marker = _self_removal_delivery.get()
-        if marker is not None and marker.job_id == canonical_id:
-            marker.removed = True
-        else:  # someone else removed it: its live run must stop, not burn tokens to a discard
-            cancel_job_run(canonical_id, reason="job removed while running")
-        if job_output_dir.exists():
-            shutil.rmtree(job_output_dir)
-        try:
-            from cron.notepad import clear_notepad
-            clear_notepad(canonical_id)
-        except Exception:
-            logger.debug("Failed to clear notepad for removed job %s", canonical_id, exc_info=True)
-        # Prune the fire-fence lock entry so the registry doesn't grow monotonically.
-        _fence_key = f"{_current_cron_store().cron_dir.resolve()}::{canonical_id}"
-        with _fire_fence_locks_guard:
-            _fire_fence_locks.pop(_fence_key, None)
-        return True
+
+    # Post-delete cleanup runs OUTSIDE _jobs_lock() so recursive rmtree and notepad cleanup
+    # never hold .jobs.lock.
+    if is_self_removal and marker is not None:
+        marker.removed = True
+    if job_output_dir.exists():
+        shutil.rmtree(job_output_dir)
+    try:
+        from cron.notepad import clear_notepad
+        clear_notepad(canonical_id)
+    except Exception:
+        logger.debug("Failed to clear notepad for removed job %s", canonical_id, exc_info=True)
+    # Prune the fire-fence lock entry so the registry doesn't grow monotonically.
+    _fence_key = f"{cron_dir_resolved}::{canonical_id}"
+    with _fire_fence_locks_guard:
+        _fire_fence_locks.pop(_fence_key, None)
+    return True
 
 
 def cancel_job_run(job_id: str, reason: Optional[str] = None) -> dict[str, Any]:
@@ -2757,6 +2840,24 @@ def claim_dispatch(job_id: str, *, expected_fire_owner: Optional[str] = None) ->
     lost. This converts finite one-shot jobs from *at-least-once* to *at-most-times* semantics — a job that
     self-destructs fires at most ``repeat.times`` times instead of infinitely (issue #38758).
     """
+    # Fast-return OUTSIDE _jobs_lock() when the job is not a finite scheduled one-shot:
+    # use the strictly lock-free _peek_jobs_unlocked() snapshot (never load_jobs(), which can
+    # trigger an auto-repair _jobs_lock()!) so recurring fires never contend on .jobs.lock.
+    try:
+        peek_jobs = _peek_jobs_unlocked()
+        if peek_jobs is not None:
+            for peek_job in peek_jobs:
+                if peek_job.get("id") == job_id:
+                    peek_sched = peek_job.get("schedule")
+                    peek_kind = peek_sched.get("kind") if isinstance(peek_sched, dict) else None
+                    peek_repeat = peek_job.get("repeat") or {}
+                    peek_times = peek_repeat.get("times") if isinstance(peek_repeat, dict) else None
+                    if peek_kind != "once" or peek_times is None or peek_times <= 0 or extra_fire.is_extra(peek_job):
+                        return True
+                    break
+    except Exception:
+        pass
+
     def apply(jobs, i, job):
         repeat = job.get("repeat") or {}
         times = repeat.get("times")
@@ -3065,6 +3166,50 @@ def _sweep_completed_oneshots(
 
 # --- Due scan ---
 
+def _precheck_due_completed_occurrences(now: datetime):
+    """Batch-query completed occurrences for candidate due jobs OUTSIDE ``_jobs_lock()``.
+
+    Returns ``(prechecked_map, db_generation)``. Uses the strictly lock-free
+    ``_peek_jobs_unlocked()`` snapshot (never triggering a repair ``_jobs_lock()``), and only
+    queries enabled non-terminal jobs whose stored ``next_run_at`` (or unclaimed
+    ``pending_slot``) is already due; future jobs do zero SQLite work.
+    """
+    from cron.executions import executions_db_generation
+    from cron.occurrences import completed_occurrences_batch, unclaimed_pending_slot
+
+    candidates: list[tuple[dict[str, Any], str]] = []
+    try:
+        raw_jobs = _peek_jobs_unlocked()
+        if raw_jobs is None:
+            return None, None
+    except Exception:
+        return None, None
+    for job in raw_jobs:
+        try:
+            if not isinstance(job, dict) or not job.get("id"):
+                continue
+            if not job.get("enabled", True) or _has_pause_marker(job):
+                continue
+            if is_terminal_job(job) and not _is_recoverable_error_job(job):
+                continue
+            next_run = unclaimed_pending_slot(job, now) or job.get("next_run_at")
+            if not isinstance(next_run, str) or not next_run:
+                continue
+            if job.get("manual_run_at") == next_run:
+                continue
+            zone = jobs_time.zone_for_job(job)
+            dt = _ensure_aware(datetime.fromisoformat(next_run), zone)
+            if _instant_after(dt, now):
+                continue
+            candidates.append((job, next_run))
+        except Exception:
+            continue
+    if not candidates:
+        return {}, None
+    db_gen = executions_db_generation()
+    return completed_occurrences_batch(candidates), db_gen
+
+
 def get_due_jobs() -> list[dict[str, Any]]:
     """Return all jobs due now. A recurring job more than one period stale (gateway down, or a run
     overran the interval) has its backlog collapsed — next_run_at fast-forwards so nothing
@@ -3074,8 +3219,22 @@ def get_due_jobs() -> list[dict[str, Any]]:
     This prevents the perpetual-defer loop (#33315) where a job whose runtime exceeds ``interval + grace``
     would be skipped forever.
     """
-    with _jobs_lock():
-        return _get_due_jobs_locked()
+    prechecked, db_gen = _precheck_due_completed_occurrences(_hermes_now())
+    deferred_on_saved: list[Callable[[], None]] = []
+    with _jobs_lock(op="get_due_jobs"):
+        due = _get_due_jobs_locked(
+            prechecked_completed=prechecked,
+            precheck_db_stamp=db_gen,
+            defer_on_saved=deferred_on_saved,
+        )
+    # Run post-save callbacks (e.g. missed-occurrence SQLite booking) OUTSIDE _jobs_lock(),
+    # isolated so a telemetry/booking failure never drops already-claimed due jobs.
+    for emit in deferred_on_saved:
+        try:
+            emit()
+        except Exception:
+            logger.warning("Post-save due-scan callback failed", exc_info=True)
+    return due
 
 
 @dataclass
@@ -3089,6 +3248,9 @@ class _DueScan:
     # Miss/catch-up metrics, emitted once the save that persists the scan's repairs lands: an
     # unwritable store re-finds the same miss every tick, so counting before the save over-counts.
     on_saved: list[Callable[[], None]] = field(default_factory=list)
+    prechecked_completed: Optional[dict[tuple[str, str], Optional[tuple[str, str]]]] = None
+    precheck_db_stamp: Any = None
+    precheck_stamp_valid: Optional[bool] = None
 
     def find(self, job_id: Any) -> Optional[dict[str, Any]]:
         return next((rj for rj in self.raw_jobs if rj["id"] == job_id), None)
@@ -3419,21 +3581,49 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     # into both fields, and any rewrite of next_run_at (edit, re-anchor, fire-claim advance) must
     # invalidate the marker. Do not "fix" this with _ensure_aware normalization.
     manual_run = job.get("manual_run_at") == next_run
-    from cron.occurrences import completed_occurrence, scheduled_instant
-
-    if not manual_run and completed_occurrence(job, next_run):
-        new_next = d.recompute_next() if recurring else None
-        if new_next:
-            scan.persist(job["id"], next_run_at=new_next)
-        return False
     # The offset-repair path exists to rescue jobs that FOLLOW the profile zone across a zone
     # change. A pinned job's instant legitimately carries its own offset, so repair can only
     # misfire on it — skip it entirely.
     if kind == "cron" and not manual_run and zone is None and _repair_timezone_shifted_cron(d):
         return False
     d.next_run_dt = _rearm_stale_error_recurring(d)
+    # Check due-ness BEFORE touching executions.db so future jobs do zero SQLite work under .jobs.lock.
     if _instant_after(d.next_run_dt, now):
         return False
+
+    from cron.occurrences import completed_occurrence, log_completed_occurrence_skip, scheduled_instant
+
+    if not manual_run:
+        already_completed = False
+        canon_inst = scheduled_instant(next_run)
+        prechecked = scan.prechecked_completed
+        key = (str(job["id"]), canon_inst) if canon_inst is not None else None
+        if prechecked is not None and key is not None and key in prechecked:
+            # Verify transactional generation token (dev/ino + in-process write_seq + SQLite
+            # PRAGMA data_version) before trusting ANY pre-lock result (True or False) so a
+            # cross-process WAL commit or DB replacement is never missed.
+            if scan.precheck_stamp_valid is None:
+                from cron.executions import executions_db_generation
+                cur_gen = executions_db_generation()
+                scan.precheck_stamp_valid = (
+                    scan.precheck_db_stamp is not None
+                    and cur_gen is not None
+                    and cur_gen == scan.precheck_db_stamp
+                )
+            if scan.precheck_stamp_valid:
+                hit = prechecked[key]
+                if hit is not None:
+                    log_completed_occurrence_skip(job, canon_inst, hit[0], hit[1])
+                    already_completed = True
+            else:
+                already_completed = completed_occurrence(job, next_run)
+        else:
+            already_completed = completed_occurrence(job, next_run)
+        if already_completed:
+            new_next = d.recompute_next() if recurring else None
+            if new_next:
+                scan.persist(job["id"], next_run_at=new_next)
+            return False
 
     # Only the dispatch snapshot carries this field; never infer it from a later stamp.
     job["_scheduled_instant"] = None if manual_run else scheduled_instant(job.get("next_run_at"))
@@ -3490,10 +3680,20 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     return True
 
 
-def _get_due_jobs_locked() -> list[dict[str, Any]]:
+def _get_due_jobs_locked(
+    *,
+    prechecked_completed: Optional[dict[tuple[str, str], Optional[tuple[str, str]]]] = None,
+    precheck_db_stamp: Any = None,
+    defer_on_saved: Optional[list[Callable[[], None]]] = None,
+) -> list[dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     raw_jobs = load_jobs()
-    scan = _DueScan(raw_jobs, _hermes_now())
+    scan = _DueScan(
+        raw_jobs,
+        _hermes_now(),
+        prechecked_completed=prechecked_completed,
+        precheck_db_stamp=precheck_db_stamp,
+    )
     scan.needs_save = _normalize_due_scan_records(raw_jobs)
     jobs = [_apply_skill_fields(j) for j in copy.deepcopy(raw_jobs)]
     # One-shot run-claim TTL, resolved once per scan (see _oneshot_run_claim_ttl_seconds).
@@ -3527,13 +3727,18 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
     if scan.needs_save:
         try:
             save_jobs(raw_jobs, removed_ids=scan.removed or None)
+        except JobsLockTimeoutError:
+            raise
         except OSError as exc:  # repairs live in memory; the next tick retries the persist
             store_health.note_unwritable(exc, "due-scan repairs not persisted", "scan")
             return due
     # Only now is a skipped one-shot claimed or durably due on disk: normal grace applies again.
     store_health.end_recovery_window(_current_cron_store().cron_dir)
-    for emit in scan.on_saved:
-        emit()
+    if defer_on_saved is not None:
+        defer_on_saved.extend(scan.on_saved)
+    else:
+        for emit in scan.on_saved:
+            emit()
     return due
 
 
