@@ -7,12 +7,14 @@ Known gap: language write APIs (open(..., 'w'), Path.write_text, shutil.copy*, f
 agent-config files surface only the low *_ref finding — static regexes cannot tie the call to a dynamic
 destination; future coverage belongs as a fourth "mechanical" tier next to agent_config_mod_shell."""
 
-import re
 import codecs
 import hashlib
 import io
 import json
+import re
+import threading
 import tokenize
+from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone, UTC
@@ -942,7 +944,8 @@ def _decoded_views(raw: bytes, rel_path: str, suffix: str) -> tuple[list[str], l
 def _scan_text(text: str, rel_path: str, suffix: str, skill: bool) -> list[Finding]:
     lines = text.replace('\r\n', '\n').replace('\r', '\n').split('\n')  # read_bytes skips newline translation
     findings: list[Finding] = []
-    docstring_lines = _compute_docstring_lines(lines)  # so code patterns don't fire on prose
+    # Skip Python tokenize on non-Python files: docstring exemptions only apply to Python docstrings.
+    docstring_lines = _compute_docstring_lines(lines) if suffix in (".py", ".pyi", ".pyw") else set()
     prose_views = {}  # pid -> per-line view with inert Markdown prose shapes masked
     if suffix == ".md":
         traversal_lines = _mask_prose_link_destinations(lines)
@@ -1023,6 +1026,23 @@ def _unscanned_text_padded_code(file_path: Path, rel_path: str) -> list[Finding]
         return []
 
 
+# Thread-safe LRU cache keyed by (sha256(raw), SCANNER_VERSION, suffix, skill) -> immutable Finding field tuples.
+# Every finding from _decoded_views / _scan_text depends purely on (raw, suffix, skill) except `file=rel_path`,
+# so caching avoids re-running 100+ regexes + tokenize on unchanged files across repeated skill_manage ops.
+_SCAN_FILE_CACHE_MAX = 4096
+_SCAN_FILE_CACHE_LOCK = threading.Lock()
+_SCAN_FILE_CACHE: OrderedDict[
+    tuple[str, str, str, bool, int, int, int],
+    tuple[tuple[str, str, str, int, str, str], ...],
+] = OrderedDict()
+
+
+def clear_scan_file_cache() -> None:
+    """Clear the in-process ``scan_file`` content cache (test/diagnostic hook)."""
+    with _SCAN_FILE_CACHE_LOCK:
+        _SCAN_FILE_CACHE.clear()
+
+
 def scan_file(file_path: Path, rel_path: str = "", *, skill: bool = False) -> list[Finding]:
     """Threat-pattern + invisible-unicode scan of one file; *rel_path* is the display path (default: file
     name). Regex findings dedupe per pattern per line; invisible chars yield one per line. *skill* adds the
@@ -1035,6 +1055,20 @@ def scan_file(file_path: Path, rel_path: str = "", *, skill: bool = False) -> li
     except OSError:
         return []
     suffix = file_path.suffix.lower()
+    cache_key = (
+        hashlib.sha256(raw).hexdigest(),
+        SCANNER_VERSION,
+        suffix,
+        bool(skill),
+        id(_CONTINUED_ARGUMENT_PATTERNS),
+        id(_COMPILED_THREAT_PATTERNS),
+        id(SKILL_ONLY_PATTERNS),
+    )
+    with _SCAN_FILE_CACHE_LOCK:
+        cached = _SCAN_FILE_CACHE.get(cache_key)
+        if cached is not None:
+            _SCAN_FILE_CACHE.move_to_end(cache_key)
+            return [Finding(pid, sev, cat, rel_path, ln, match, desc) for pid, sev, cat, ln, match, desc in cached]
     texts, findings = _decoded_views(raw, rel_path, suffix)
     merged = _scan_text(texts[0], rel_path, suffix, skill)
     at: dict = {}
@@ -1049,7 +1083,14 @@ def scan_file(file_path: Path, rel_path: str = "", *, skill: bool = False) -> li
             merged.append(f)
         elif _SEVERITY_ORDER.get(f.severity, 4) < _SEVERITY_ORDER.get(merged[at[key]].severity, 4):
             merged[at[key]] = f
-    return findings + merged
+    result = findings + merged
+    packed = tuple((f.pattern_id, f.severity, f.category, f.line, f.match, f.description) for f in result)
+    with _SCAN_FILE_CACHE_LOCK:
+        _SCAN_FILE_CACHE[cache_key] = packed
+        _SCAN_FILE_CACHE.move_to_end(cache_key)
+        while len(_SCAN_FILE_CACHE) > _SCAN_FILE_CACHE_MAX:
+            _SCAN_FILE_CACHE.popitem(last=False)
+    return result
 
 
 # Findings that only inform on a COMMUNITY skill install, where the matched text cannot act:

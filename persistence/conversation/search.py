@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Collection, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Collection, Optional, Protocol, Sequence, runtime_checkable
 
 from ..core.identity import MessageId, SessionId
 
@@ -106,7 +106,7 @@ class SessionSearch(Protocol):
         """One non-blocking attempt to finish the index recovery this handle deferred at open; True only when the index was rebuilt and serves again. False when nothing was deferred, inside the backoff window (restarted when the set of other processes holding the store changes), when admission is denied, on a read-only or quarantined store, or when the attempt fails. Never raises."""
         ...
 
-    def search_messages(self, query: str, *, source_filter: Optional[Sequence[str]] = None, exclude_sources: Optional[Sequence[str]] = None, role_filter: Optional[Sequence[str]] = None, limit: int = 20, offset: int = 0, sort: SearchSort = SearchSort.RELEVANCE, include_inactive: bool = False, fields: Optional[Collection[str]] = None, after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[Sequence[str]] = None, compacted_in_session: Optional[str] = None) -> tuple[SearchHit, ...]:
+    def search_messages(self, query: str, *, source_filter: Optional[Sequence[str]] = None, exclude_sources: Optional[Sequence[str]] = None, role_filter: Optional[Sequence[str]] = None, limit: int = 20, offset: int = 0, sort: SearchSort = SearchSort.RELEVANCE, include_inactive: bool = False, fields: Optional[Collection[str]] = None, after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[Sequence[str]] = None, compacted_in_session: Optional[str] = None, allow_or_relax: bool = True, deadline_monotonic: Optional[float] = None, search_meta: Optional[dict[str, Any]] = None) -> tuple[SearchHit, ...]:
         """The hits of ``query`` under the filters, ordered by ``sort`` and paged by ``limit`` / ``offset`` (module docstring). ``fields`` given as a string raises ``TypeError`` and naming an unknown field ``ValueError``, both before the query is read; a query matching nothing returns ``()``."""
         ...
 

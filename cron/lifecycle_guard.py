@@ -16,6 +16,7 @@ import shlex
 import signal
 import stat
 import sys
+import threading
 from itertools import pairwise
 from pathlib import Path
 from typing import Callable, Iterator, Optional
@@ -357,6 +358,37 @@ _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 # Bound the walk: a pathological token run must not spin here.
 _MAX_PREFIX_PEELS = 8
+
+# Lightweight URL stripper + path/script extractor for masked heredoc bodies.
+_URL_STRIP_RE = re.compile(r"""[A-Za-z][A-Za-z0-9+.-]*://\S+""")
+_BARE_SCRIPT_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:sh|bash|zsh|ksh|dash|py|pl|rb)(?![A-Za-z0-9_])"""
+)
+
+# Extensions of non-executable data/media/archive files. When a path with one
+# of these extensions is only *mentioned* inside a masked heredoc body (e.g. a
+# Python heredoc reading JSON/CSV/SQLite/fonts), skip opening or shell-tokenizing
+# it as a script. Directly executed paths (`bash data.json`) are NOT skipped.
+_NON_SCRIPT_DATA_EXTENSIONS = frozenset({
+    ".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".yaml", ".yml", ".toml",
+    ".xml", ".html", ".htm", ".css", ".svg",
+    ".ttf", ".otf", ".woff", ".woff2",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
+    ".pdf", ".db", ".sqlite", ".sqlite3", ".wal", ".shm",
+    ".parquet", ".arrow", ".feather", ".npy", ".npz", ".pt", ".pth",
+    ".ckpt", ".safetensors", ".onnx", ".bin", ".dat",
+    ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".zip", ".whl", ".jar",
+    ".pyc", ".pyo", ".so", ".dylib", ".dll", ".o", ".a",
+    ".mp4", ".mov", ".mkv", ".mp3", ".wav", ".flac", ".ogg", ".log",
+})
+
+# Lightweight path extractor for masked heredoc bodies (Python/data literals).
+# Finds quoted or bare path tokens containing a path separator without feeding
+# multi-KB Python/data heredoc bodies through shell `shlex`.
+_MENTIONED_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:~|(?:\.\.?))?/[A-Za-z0-9_.@+~/-]+"""
+    r"""|(?<![A-Za-z0-9_/])[A-Za-z0-9_.-]+/[A-Za-z0-9_.@+~/-]+"""
+)
 
 
 # --- profile identity -------------------------------------------------------------------------
@@ -1326,6 +1358,54 @@ def _collect_heredoc_written_scripts(
     return written
 
 
+def _extract_mentioned_paths(command: str, *, cwd: Optional[str]) -> list[Path]:
+    """Extract candidate script paths from masked heredoc bodies without shlex.
+
+    Strips ``scheme://...`` URLs first so they never match as UNC-like ``//host/...``
+    paths, skips non-script data/media extensions (``.json``, ``.ttf``, ``.db``, etc.),
+    and also extracts bare script filenames (``restart.sh``, ``ops.py``) referenced
+    inside interpreter heredocs.
+    """
+    scrubbed = _URL_STRIP_RE.sub(" ", command)
+    seen: set[Path] = set()
+    found: list[Path] = []
+    tokens = [m.group(0) for m in _MENTIONED_PATH_RE.finditer(scrubbed)]
+    tokens.extend(m.group(0) for m in _BARE_SCRIPT_RE.finditer(scrubbed))
+    for raw_token in tokens:
+        token = raw_token.rstrip(".,;:)'\"`]}!?")
+        if not token or token.startswith("//"):
+            continue
+        candidate = _expand_candidate_path(token)
+        if candidate is None:
+            continue
+        if not candidate.is_absolute():
+            try:
+                candidate = Path(cwd or Path.cwd()) / candidate
+            except OSError:
+                continue
+        if candidate.suffix.lower() in _NON_SCRIPT_DATA_EXTENSIONS:
+            continue
+        if candidate not in seen:
+            seen.add(candidate)
+            found.append(candidate)
+    return found
+
+
+def _masked_heredoc_body_text(command: str, walk_command: str) -> str:
+    """Return only the text of heredoc bodies that ``strip_inert_heredoc_bodies`` masked.
+
+    ``strip_inert_heredoc_bodies`` preserves line count, so lines where ``walk_command``
+    differs from ``command`` are exclusively the masked heredoc bodies — never outer
+    shell lines like ``cat > /tmp/runbook.txt <<'EOF'``.
+    """
+    raw_lines = command.split("\n")
+    walk_lines = walk_command.split("\n")
+    if len(raw_lines) == len(walk_lines):
+        masked = [raw for raw, walk in zip(raw_lines, walk_lines) if raw != walk]
+        return "\n".join(masked)
+    return ""
+
+
 def _walk_candidates(
     command: str, walk_command: str, cwd: Optional[str], executed: bool, soft: bool,
 ) -> list[tuple[Path, bool, bool, bool]]:
@@ -1336,9 +1416,12 @@ def _walk_candidates(
         (path, executed, by_shell, soft) for path, by_shell in _iter_referenced_shell_scripts(walk_command, cwd=cwd)
     ]
     if walk_command != command:
-        candidates += [
-            (path, False, by_shell, False) for path, by_shell in _iter_referenced_shell_scripts(command, cwd=cwd)
-        ]
+        seen = {item[0] for item in candidates}
+        body_text = _masked_heredoc_body_text(command, walk_command)
+        for path in _extract_mentioned_paths(body_text, cwd=cwd):
+            if path not in seen:
+                seen.add(path)
+                candidates.append((path, False, False, False))
     return candidates
 
 
@@ -1383,14 +1466,15 @@ def _read_referenced_script(
 ) -> tuple[Optional[str], bool]:
     """``(text, unsafe)`` for *path*; see :func:`_read_referenced_script_checked`."""
     text, unsafe, _reason = _read_referenced_script_checked(path, max_bytes=max_bytes)
-    return text, unsafe
+    return text or None, unsafe
 
 
 def _read_referenced_script_checked(
     path: Path, *, max_bytes: Optional[int] = None, budget: Optional[_LifecycleScanBudget] = None,
 ) -> tuple[Optional[str], bool, Optional[str]]:
     """``(text, unsafe, reason)``. Cloud paths and live SQLite paths are refused without being
-    opened; missing paths and directories are nothing to scan; anything else is read by a reader
+    opened; missing paths yield None, skipped local paths yield empty text so only a missing path
+    falls back to a remote read. Other files are read by a reader
     process under a per-read time limit. *reason* names why an unsafe read was refused."""
     from hermes_cli.sqlite_safe_read import has_live_connection
 
@@ -1408,9 +1492,9 @@ def _read_referenced_script_checked(
         except OSError:
             metadata = None  # Let the reader try; a metadata lookup and an open can differ.
     except ValueError:
-        return None, False, None  # Invalid paths (including embedded NULs) are not scripts.
+        return "", False, None  # Invalid paths (including embedded NULs) are not scripts.
     if metadata is not None and stat.S_ISDIR(metadata.st_mode):
-        return None, False, None
+        return "", False, None
     return _read_referenced_script_isolated(path, max_bytes=max_bytes, budget=budget)
 
 
@@ -1449,8 +1533,11 @@ def _read_referenced_script_isolated(
     tag, payload = output[:1], output[1:-1]
     if tag == script_reader.TEXT:
         return payload.decode("utf-8", errors="replace"), False, None
+    if tag == script_reader.NUL_HEADER:
+        text = payload.decode("utf-8", errors="replace")
+        return (text if _direct_lifecycle_scan(text) else ""), False, None
     if tag == script_reader.SKIP and not payload:
-        return None, False, None
+        return "", False, None
     if tag == script_reader.UNSAFE and payload in _READER_REASONS:
         return None, True, f"`{path}` {_READER_REASONS[payload]}"
     return _reader_failed(budget, f"`{path}` could not be checked: the guard's reader process failed")
@@ -1495,6 +1582,7 @@ def _read_script_for_scanning(script_path: str) -> tuple[str, Optional[str]]:
 def _read_walk_candidate(
     script_path: Path, candidate_executed: bool, budget: _LifecycleScanBudget,
     read_remote_script: Optional[_ReadRemoteScriptFn], depth: int,
+    cancel_event: Optional[threading.Event] = None,
 ) -> tuple[Optional[str], Optional[bool]]:
     """``(text, stop)`` for one walk candidate. *stop* None: use *text* (None = nothing to scan);
     True/False: the walk's verdict on a refusal or exhausted budget (False ends the mention walk)."""
@@ -1512,6 +1600,9 @@ def _read_walk_candidate(
             return None, _refuse_unreadable(budget, script_path, reason or f"`{script_path}` could not be read")
         return None, None
     if script_text is None and read_remote_script is not None:
+        if cancel_event is not None and cancel_event.is_set():
+            budget.refusal = "gateway lifecycle scan cancelled after pre-exec timeout"
+            return None, True
         # Local path missing; the remote backend's output crosses the same trust boundary as a
         # local read — sanitize identically (binary skip + size fail-closed).
         if not budget.charge_remote_read():
@@ -1562,6 +1653,7 @@ def _contains_unsafe_gateway_action(
     read_remote_script: Optional[_ReadRemoteScriptFn] = None, executed: bool = True,
     written: Optional[dict[Path, list[str]]] = None, charge: bool = True,
     gateway_pid: Optional[int] = None, soft_refs: bool = False, rescan: bool = False,
+    cancel_event: Optional[threading.Event] = None,
 ) -> bool:
     """``executed=False`` means *command* is the content of a file that is only MENTIONED in inert
     (masked) text: it is still scanned for a literal lifecycle command, but "could not scan" (budget,
@@ -1575,6 +1667,9 @@ def _contains_unsafe_gateway_action(
     ``soft_refs=True`` marks *command* as non-shell code (a node/python script): the paths it names
     are soft references. A soft reference that cannot be read (size, device, budget) is nothing to
     scan, but a readable one that is shell text is checked as a run, PID check included."""
+    if cancel_event is not None and cancel_event.is_set():
+        budget.refusal = "gateway lifecycle scan cancelled after pre-exec timeout"
+        return True
     # Charge BEFORE _direct_lifecycle_scan: every scan in it tokenizes with shlex.
     if not budget.charge_text(command, written_body=not charge, rescan=rescan):
         return _budget_exhausted(budget, "text", depth) if executed else False
@@ -1589,6 +1684,7 @@ def _contains_unsafe_gateway_action(
             text, cwd=cwd, depth=depth + 1, visited=visited, budget=budget,
             read_remote_script=read_remote_script, executed=executed, written=written,
             charge=charge, gateway_pid=gateway_pid, soft_refs=soft_refs, rescan=rescan,
+            cancel_event=cancel_event,
         )
 
     if _direct_lifecycle_scan(command) or (
@@ -1611,6 +1707,9 @@ def _contains_unsafe_gateway_action(
     walk_command = strip_inert_heredoc_bodies(command)
 
     for payload in _iter_shell_command_payloads(walk_command):
+        if cancel_event is not None and cancel_event.is_set():
+            budget.refusal = "gateway lifecycle scan cancelled after pre-exec timeout"
+            return True
         if recurse(payload, cwd, executed):
             return True
 
@@ -1621,6 +1720,9 @@ def _contains_unsafe_gateway_action(
     for script_path, candidate_executed, by_shell, soft in _walk_candidates(
         command, walk_command, cwd, executed and not soft_refs, soft_refs,
     ):
+        if cancel_event is not None and cancel_event.is_set():
+            budget.refusal = "gateway lifecycle scan cancelled after pre-exec timeout"
+            return True
         resolved = _resolve_lenient(script_path)
         # A soft reference runs written bodies when any version looks like a script (see above): an
         # overwrite can turn a python-shebang file into shell text before the code runs it.
@@ -1647,7 +1749,7 @@ def _contains_unsafe_gateway_action(
         rescan = script_text is not None
         if not rescan:
             script_text, stop = _read_walk_candidate(
-                script_path, candidate_executed, budget, read_remote_script, depth)
+                script_path, candidate_executed, budget, read_remote_script, depth, cancel_event)
             if stop is not None:
                 if stop:
                     return True
@@ -1678,6 +1780,7 @@ def scan_gateway_lifecycle(
     command: str, *, cwd: Optional[str] = None,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
     gateway_pid: Optional[int] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> tuple[bool, Optional[str]]:
     """``(unsafe, refusal)``: *refusal* names a non-lifecycle reason the walk failed closed (budget,
     size, device, live SQLite, cloud, read time limit) so callers can tell the model; ``None`` when the verdict is a
@@ -1698,6 +1801,7 @@ def scan_gateway_lifecycle(
         unsafe = _contains_unsafe_gateway_action(
             command, cwd=cwd, depth=0, visited={}, budget=budget,
             read_remote_script=read_remote_script, gateway_pid=gateway_pid,
+            cancel_event=cancel_event,
         )
         return unsafe, budget.refusal if unsafe else None
     except Exception:
@@ -1719,10 +1823,13 @@ def scan_gateway_lifecycle(
 def contains_gateway_lifecycle_command_or_referenced_script(
     command: str, *, cwd: Optional[str] = None,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> bool:
     """Detect lifecycle/submit commands, including bounded nested scripts (see
     ``scan_gateway_lifecycle`` for the contract)."""
-    return scan_gateway_lifecycle(command, cwd=cwd, read_remote_script=read_remote_script)[0]
+    return scan_gateway_lifecycle(
+        command, cwd=cwd, read_remote_script=read_remote_script, cancel_event=cancel_event,
+    )[0]
 
 
 def check_gateway_lifecycle(prompt: Optional[str], script: Optional[str] = None) -> None:

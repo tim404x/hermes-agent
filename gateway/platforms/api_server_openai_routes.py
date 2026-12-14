@@ -248,9 +248,13 @@ def _turn_reasoning_text(
         return ""
     start = OpenAICompatRoutesMixin._response_messages_turn_start_index(
         conversation_history, user_message, result)
-    parts = [m["reasoning"] for m in messages[start:]
-             if isinstance(m, dict) and m.get("role") == "assistant"
-             and isinstance(m.get("reasoning"), str) and m["reasoning"].strip()]
+    parts = [
+        text
+        for m in messages[start:]
+        if isinstance(m, dict) and m.get("role") == "assistant"
+        for text in (m.get("reasoning") or m.get("reasoning_content"),)
+        if isinstance(text, str) and text.strip()
+    ]
     return "\n\n".join(parts)
 
 

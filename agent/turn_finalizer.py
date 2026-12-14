@@ -498,8 +498,10 @@ def _last_turn_reasoning(messages) -> Optional[Any]:
     for msg in reversed(messages):
         if msg.get("role") == "user":
             return None  # turn boundary — don't cross into prior turns
-        if msg.get("role") == "assistant" and msg.get("reasoning"):
-            return msg["reasoning"]
+        if msg.get("role") == "assistant":
+            text = msg.get("reasoning") or msg.get("reasoning_content")
+            if text:
+                return text
     return None
 
 

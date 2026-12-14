@@ -1142,7 +1142,11 @@ def _wait_for_group_exit(proc, pgid: int, timeout: float) -> bool:
 
 def _stop_foreground_scope_unit(proc) -> None:
     unit = getattr(proc, "_hermes_scope_unit", None)
-    if unit and not systemd_scope._stop_systemd_unit(unit):
+    # Non-blocking stop after SIGKILL: the process group and escaped descendants
+    # have already been killed, so enqueueing `systemctl --user --no-block stop`
+    # reaps the transient scope asynchronously without wedging teardown for up to
+    # 15s (which previously raced the outer execute() deadline).
+    if unit and not systemd_scope._stop_systemd_unit(unit, no_block=True):
         logger.debug(
             "foreground scope %s could not be reaped; the unit may "
             "outlive the command (its cgroup still holds survivors)", unit)
@@ -1719,6 +1723,21 @@ class LocalEnvironment(BaseEnvironment):
             _pipe_stdin(proc, stdin_data)
         return proc
 
+    def _cleanup_spawned_resources(self, proc) -> None:
+        """Idempotently unlink temp command file, join secret hand-off reader, and release
+        the owned process group so neither normal exit nor late-spawn cancellation leaks."""
+        command_file = getattr(proc, "_hermes_command_file", None)
+        if command_file is not None and proc.poll() is not None:
+            proc._hermes_command_file = None
+            with contextlib.suppress(OSError):
+                os.unlink(command_file)
+        if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
+            proc._hermes_secret_reader = None
+            reader.join(timeout=2)
+        if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
+            proc._hermes_owned_pgid = None
+            release_process_groups([owned_pgid])
+
     def _wait_for_process(self, proc, *args, **kwargs) -> dict:
         """Base wait, then hand the command's group back from the owner-death supervisor: once the
         command returned, what it left running in the background (`server &`) is not ours to kill,
@@ -1728,16 +1747,7 @@ class LocalEnvironment(BaseEnvironment):
         try:
             return super()._wait_for_process(proc, *args, **kwargs)
         finally:
-            # A failed shell startup may never have evaluated its unlink prefix.
-            command_file = getattr(proc, "_hermes_command_file", None)
-            if command_file is not None and proc.poll() is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(command_file)
-            if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
-                reader.join(timeout=2)
-            if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
-                proc._hermes_owned_pgid = None
-                release_process_groups([owned_pgid])
+            self._cleanup_spawned_resources(proc)
 
     def _spawn_long_lived(self, argv: list[str], child_env: dict | None) -> subprocess.Popen:
         """A long-lived process on this host: the same run environment as a command, owned so it and
