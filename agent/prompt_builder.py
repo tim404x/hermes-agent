@@ -1212,24 +1212,13 @@ def _build_skills_manifest_entry(skills_dir: Path) -> _SkillsManifestCacheEntry:
                 return cached
         started = time.monotonic_ns()
         idx = skill_index.root_index(physical_root)
-        with _MANIFEST_DIGESTS_LOCK:
-            known: dict = _MANIFEST_DIGESTS.get(physical_root, {})
-        seen: dict = {}
         manifest: dict[str, list[Any]] = {}
         for rel, path in idx.manifest_entries():
             try:
                 st = os.stat(path)
-                manifest[rel] = _manifest_file_version(path, st, known, seen)
+                manifest[rel] = list(file_cache_version(path, st, always_digest=False))
             except OSError:
                 pass
-        with _MANIFEST_DIGESTS_LOCK:  # only files that still exist: no growth across deletes; no entry for an empty root
-            if seen:
-                _MANIFEST_DIGESTS[physical_root] = seen
-                _MANIFEST_DIGESTS.move_to_end(physical_root)
-                while len(_MANIFEST_DIGESTS) > _MANIFEST_DIGESTS_MAX:
-                    _MANIFEST_DIGESTS.popitem(last=False)
-            else:
-                _MANIFEST_DIGESTS.pop(physical_root, None)
         with _SKILLS_MANIFEST_CACHE_LOCK:
             cached = _SKILLS_MANIFEST_CACHE.get(physical_root)
             if cached is not None and cached.root_index is idx and manifest == cached.manifest:
