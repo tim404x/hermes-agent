@@ -40,7 +40,7 @@ async def test_rich_send_without_message_id_stays_recoverable_and_is_sent_once(t
     result, _ = await adapter.send_final_ledgered(event, "agent:main:telegram:dm:111", TABLE_REPLY, {}, reply_to=None)
 
     assert result.success is False, "a send with no message id is no proof of delivery"
-    with raw_holder(storage_handle(dl._scope().profile_dir))._read_ctx() as conn:
+    with dl._ledger_store()._read_ctx() as conn:
         states = [row[0] for row in conn.execute("SELECT state FROM delivery_obligations")]
     assert states == ["failed"], "the row must stay for redelivery, not be finalized as delivered and pruned"
     assert bot.do_api_request.await_count == 1 and bot.send_message.await_count == 0, (

@@ -1,5 +1,7 @@
 """Compress finite dashboard reads without changing streams or downloads."""
 
+import re
+
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware, GZipResponder
 from starlette.types import Message, Receive, Scope, Send
@@ -18,6 +20,7 @@ def _compressible(message: Message, minimum_size: int) -> bool:
     return (
         (media_type == "application/json" or media_type.startswith("text/"))
         and length >= minimum_size
+        and media_type != "text/event-stream"
         and message["status"] != 206
         and not any(name in headers for name in (
             "content-range", "content-disposition", "accept-ranges", "content-encoding",
@@ -44,20 +47,16 @@ class _DashboardGZipResponder(GZipResponder):
         await super().send_with_compression(message)
 
 
+
+_GZIP_CODING_RE = re.compile(r"^(?:x-)?gzip(?:\s*;\s*q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$", re.IGNORECASE)
+
+
 def _accepts_gzip(accept_encoding: str) -> bool:
-    """True when the request lists gzip with a non-zero q-value (RFC 9110 12.5.3)."""
-    for item in accept_encoding.lower().split(","):
-        coding, *params = (part.strip() for part in item.split(";"))
-        if coding != "gzip":
-            continue
-        for param in params:
-            name, _, value = param.partition("=")
-            if name.strip() == "q":
-                try:
-                    return float(value) > 0
-                except ValueError:
-                    return False
-        return True
+    """True iff Accept-Encoding explicitly permits gzip/x-gzip with q > 0 (RFC 9110 §12.5.3)."""
+    for item in accept_encoding.split(","):
+        match = _GZIP_CODING_RE.fullmatch(item.strip())
+        if match and float(match.group(1) or 1) > 0:
+            return True
     return False
 
 
@@ -67,6 +66,7 @@ class DashboardGZipMiddleware(GZipMiddleware):
             await self.app(scope, receive, send)
             return
         if _accepts_gzip(headers.get("accept-encoding", "")):
+            scope["hermes.gzip_minimum"] = self.minimum_size
             # Starlette >= 1.9 compresses big bodies in a worker thread, off the event loop.
             extra = {"thread_minimum_size": self.thread_minimum_size} if hasattr(self, "thread_minimum_size") else {}
             responder = _DashboardGZipResponder(self.app, self.minimum_size, self.compresslevel, **extra)

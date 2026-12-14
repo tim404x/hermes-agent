@@ -33,7 +33,7 @@ def _ledger_db(tmp_path, monkeypatch):
 
 
 def _rows():
-    with raw_holder(storage_handle(dl._scope().profile_dir))._read_ctx() as conn:
+    with dl._ledger_store()._read_ctx() as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'delivery_obligations'").fetchone() is None:
             return []  # the ledger creates its table on its first use of the store
         return [dict(zip(("state", "content", "last_error"), r)) for r in conn.execute(
