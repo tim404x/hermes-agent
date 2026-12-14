@@ -161,7 +161,13 @@ def _legacy_gate_set(entry: Mapping[str, Any], spec: CapabilitySpec) -> bool:
     return bool(node)
 
 
-def plugin_capability_granted(plugin_id: str, capability: str, config: Optional[Mapping[str, Any]] = None) -> bool:
+def plugin_capability_granted(
+    plugin_id: str,
+    capability: str,
+    config: Optional[Mapping[str, Any]] = None,
+    *,
+    audit: bool = True,
+) -> bool:
     """Canonical check: is *capability* live for *plugin_id*? True via ``granted_capabilities`` OR
     the deprecated-but-honored legacy ``allow_*`` key. Unknown ids / unreadable state -> False."""
     spec = CAPABILITY_REGISTRY.get(capability)
@@ -175,9 +181,10 @@ def plugin_capability_granted(plugin_id: str, capability: str, config: Optional[
         allowed, evidence = True, f"legacy key plugins.entries.{plugin_id}.{'.'.join(spec.legacy_path)} (deprecated)"
     else:
         allowed, evidence = False, "not granted"
-    logger.info(  # audit trail for capability gate decisions
-        "capability_check plugin=%s capability=%s decision=%s checked_by=plugin_capability_granted evidence=%s",
-        plugin_id, capability, "allow" if allowed else "deny", evidence)
+    if audit or allowed:
+        logger.info(  # audit trail for capability gate decisions
+            "capability_check plugin=%s capability=%s decision=%s checked_by=plugin_capability_granted evidence=%s",
+            plugin_id, capability, "allow" if allowed else "deny", evidence)
     return allowed
 
 
