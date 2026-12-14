@@ -586,10 +586,12 @@ def _webapp_caller_signed_out(request: Request, verified: bool) -> bool:
 
 @router.get("/api/status")
 async def get_status(profile: Optional[str] = None,
-                     request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
+                     request: Request = None,  # type: ignore[assignment]  # None when awaited in-process
+                     fresh: bool = False):
     """Public machine-level liveness probe (``PUBLIC_API_PATHS``): version, gateway state,
     active session count and the auth-gate shape — no bodies, no session content, no secrets.
 
+    ``?fresh=1`` waits for a new or already running status computation rather than a cached body.
     ``?profile=`` (dashboard management switcher) uses the config-only contextvar scope, NOT
     _profile_scope: this handler awaits the remote health probe, and _profile_scope holds a
     process-wide lock that must never be held across an await.
@@ -612,7 +614,7 @@ async def get_status(profile: Optional[str] = None,
         if requested_profile or request is None or _status_scoped_elsewhere(request):
             status = await _compute_status(requested_profile, profile_dir)
         else:
-            status = dict(await STATUS_SNAPSHOT.get(lambda: _compute_status("", None)))
+            status = dict(await STATUS_SNAPSHOT.get(lambda: _compute_status("", None), fresh=fresh))
 
         # One import at a time, action ids with request keys, per-import status and undo
         # ordering (web_routers/import_ops.py).
@@ -715,6 +717,8 @@ async def _compute_status(requested_profile: str, profile_dir: Optional[Path]) -
     # Off-loop: on a cold Windows install the first import of hermes_cli.gateway blocks
     # 15-30s (.pyc compilation + Defender), exceeding the desktop handshake's 15s timeout.
     restart_drain_timeout = await run_in_threadpool(_resolve_restart_drain_timeout)
+    auth_registrations = _auth_registrations()
+    auth = _auth_gate_status(auth_registrations)
 
     status = {
         "version": local["version"], "release_date": release_date_text(),
@@ -738,7 +742,7 @@ async def _compute_status(requested_profile: str, profile_dir: Optional[Path]) -
         "gateway_drainable": derive_gateway_drainable(
             gateway_running=gateway_running, gateway_state=gateway_state),
         "restart_drain_timeout": restart_drain_timeout, "active_sessions": active_sessions,
-        "nous_session_valid": local["nous_session_valid"]}
+        **auth, "nous_session_valid": local["nous_session_valid"]}
 
     # Stable per-install identity (first call may touch disk). Omitted (not null) when
     # unpersistable so older-client behavior and the no-identity fallback stay identical.
@@ -771,7 +775,7 @@ async def _compute_status(requested_profile: str, profile_dir: Optional[Path]) -
     # Host paths, gateway PID, internal health URL and per-gateway ports are deployment
     # recon a liveness probe never needs, and on a gated bind *any* unauthenticated caller
     # reaches this endpoint — surface them only on a loopback / ``--insecure`` bind.
-    if not getattr(app.state, "auth_required", False):
+    if not auth["auth_required"]:
         status.update({
             "hermes_home": str(get_hermes_home()), "config_path": str(get_config_path()),
             "env_path": str(get_env_path()), "gateway_pid": gateway["gateway_pid"],
