@@ -1,7 +1,7 @@
 """effort-router delegation backend: per-task reasoning effort, tiered by how hard the task is.
 
 The parent may set ``effort`` per task; when it does not, only a deterministic read runs at medium. Reviews,
-plans, debugging and synthesis run at xhigh; anything touching money, legal, sends, code changes or writes never
+plans, debugging and synthesis have a high floor; anything touching money, legal, sends, code changes or writes never
 runs below high; low is only for deterministic reads. The same schema, guidance and heuristic apply at every depth
 (an orchestrator child's own delegate_task) and on every model option (``option``).
 """
@@ -16,7 +16,7 @@ import pytest
 from hermes_cli import plugins as plugins_mod
 from hermes_cli.plugins import PluginManager
 from agent.subagents.child_run import _route_report
-import tools.delegate_task_tool  # noqa: F401 - registers delegate_task in tool registry
+import tools.delegate_task_tool  # registers delegate_task in the tool registry
 
 REPO_PLUGINS = Path(__file__).resolve().parents[2] / "plugins"
 
@@ -128,7 +128,7 @@ RUN_READ_ONLY = ["Run `git log -5 --oneline` in /tmp/run-1119/checkout", "Run `d
 # Commands that change state, chain, or read secrets are not.
 RUN_NOT_READ_ONLY = ["Run `git push origin main`", "Run `ls /tmp/x; rm -rf /tmp/x`", "Run `cat secrets.yaml`",
                      "Run `find /tmp/run-1119 -delete`", "Run `sed -i s/a/b/ /tmp/run-1119/a.txt`"]
-# Deep work runs at xhigh whoever asked less: reviews, audits, QA, fact-checks, plans, debugging, synthesis.
+# Deep work never runs below high: reviews, audits, QA, fact-checks, plans, debugging, synthesis.
 DEEP = [
     ("Write an independent adversarial review of the Series A deck outline", "review"),
     ("Audit the money figures in /tmp/run-1119/plan.md", "review"),
@@ -250,8 +250,10 @@ def test_every_level_gets_the_effort_param_the_guidance_and_the_heuristic(home, 
     definition = registry.get_definitions({"delegate_task"})[0]["function"]
     effort = definition["parameters"]["properties"]["tasks"]["items"]["properties"]["effort"]
     assert effort["enum"] == ["low", "medium", "high", "xhigh"]
-    assert "medium" in effort["description"] and "never below high" in effort["description"]
-    assert "never below high" in definition["description"]  # the backend's guidance rides the tool description
+    for guidance in (effort["description"], definition["description"]):
+        assert "medium" in guidance and "never below high" in guidance
+        assert "synthesis run at high" in guidance
+        assert "xhigh" in guidance and "ML" in guidance
     # An orchestrator child (depth 1) delegating its own sub-subtasks: same routing, same heuristic.
     out = json.loads(delegate_task(tasks=[{"goal": EASY[0]}, {"goal": SENSITIVE[1]}, {"goal": EASY[1], "effort": "low"}],
                                    parent_agent=_parent(depth=1)))
@@ -264,17 +266,30 @@ def test_every_level_gets_the_effort_param_the_guidance_and_the_heuristic(home, 
 
 
 @pytest.mark.parametrize("goal,kind", DEEP)
-def test_reviews_plans_debugging_and_synthesis_run_at_xhigh_whoever_asked_less(home, goal, kind):
+def test_reviews_plans_debugging_and_synthesis_have_a_high_floor(home, goal, kind):
     home({"backend": "effort-router", "reasoning_effort": "high"})
-    assert _routes([{"goal": goal}]) == [("xhigh", f"effort xhigh (deep: default high, {kind})")]
-    for asked in ("low", "medium", "high"):
-        assert _routes([{"goal": goal, "effort": asked}]) == [("xhigh", f"effort xhigh (deep: asked {asked}, {kind})")]
+    assert _routes([{"goal": goal}, {"goal": goal, "effort": "high"}, {"goal": goal, "effort": "xhigh"}]) == [
+        ("high", "effort high (default)"), ("high", "effort high"), ("xhigh", "effort xhigh")]
+    for asked in ("low", "medium"):
+        assert _routes([{"goal": goal, "effort": asked}]) == [("high", f"effort high (deep: asked {asked}, {kind})")]
+
+
+@pytest.mark.parametrize("default, expected", [
+    ("medium", ("high", "effort high (deep: default medium, review)")),
+    ("xhigh", ("xhigh", "effort xhigh (default)")),
+])
+def test_ml_review_floor_only_raises_defaults_and_respects_explicit_high_or_xhigh(home, default, expected):
+    home({"backend": "effort-router", "reasoning_effort": default})
+    goal = "Review the loss design for a large-scale ML training run"
+    assert _routes([{"goal": goal}, {"goal": goal, "effort": "high"}, {"goal": goal, "effort": "xhigh"}]) == [
+        expected, ("high", "effort high"), ("xhigh", "effort xhigh")]
 
 
 @pytest.mark.parametrize("goal", NOT_DEEP)
 def test_a_read_a_description_or_a_late_topic_is_not_deep_work(home, goal):
     home({"backend": "effort-router", "reasoning_effort": "high"})
-    assert _routes([{"goal": goal}])[0][0] == "high"
+    [(effort, label)] = _routes([{"goal": goal, "effort": "low"}])
+    assert effort == "high" and "deep:" not in label
 
 
 def test_low_is_only_for_deterministic_steps_and_medium_only_for_bounded_ones(home):
@@ -332,21 +347,21 @@ def test_an_option_routes_its_own_model_with_the_same_effort_tiers(home):
     config, provider = _load_config(), get_active_provider(_load_config())
     review = "Write an independent adversarial review of the Series A deck outline"
     route = provider.route_task({"goal": review, "option": "astra", "inherited_effort": "high"}, config)
-    assert (route["provider"], route["model"], route["reasoning_effort"]) == ("openai-api", "gpt-6.2-astra", "xhigh")
+    assert (route["provider"], route["model"], route["reasoning_effort"]) == ("openai-api", "gpt-6.2-astra", "high")
     assert "request_overrides" not in route and "base_url" not in route  # the default model's knobs stay behind
-    assert route["label"] == "astra · effort xhigh (deep: default high, review)"
+    assert route["label"] == "astra · effort high (default)"
     # The option's own default level stands for neutral work, under the same tiers.
     neutral = provider.route_task({"goal": "Think through the onboarding options", "option": "gemini"}, config)
     assert (neutral["model"], neutral["reasoning_effort"], neutral["fallback_providers"]) == (
         "google/gemini-4-neon", "medium", [])
     # No option: the default route, untouched.
     plain = provider.route_task({"goal": review}, config)
-    assert (plain["provider"], plain["model"], plain["reasoning_effort"]) == ("anthropic", "claude-opus-5-5", "xhigh")
+    assert (plain["provider"], plain["model"], plain["reasoning_effort"]) == ("anthropic", "claude-opus-5-5", "high")
 
 
 def test_an_adversarial_review_fans_one_brief_out_to_three_models_through_delegate_task(home, recorded):
     """The multi-model recipe end to end through core: one brief, three options, each child built on its own
-    model and endpoint with no fallback, every reviewer at xhigh, and each result names the model it ran on."""
+    model and endpoint with no fallback, every reviewer at high, and each result names the model it ran on."""
     home({"backend": "effort-router", "reasoning_effort": "high",
           "backends": {"effort-router": {"options": OPTIONS[:2]}}})
     from agent.subagents.spawn import delegate_task
@@ -357,11 +372,11 @@ def test_an_adversarial_review_fans_one_brief_out_to_three_models_through_delega
     assert [r["status"] for r in out["results"]] == ["completed"] * 3
     # The plain task inherits the parent's model (no pin); the options pin theirs.
     assert [(b["model"], b["override_base_url"], b["override_reasoning_effort"]) for b in recorded] == [
-        (None, None, "xhigh"), ("gpt-6.2-astra", "https://api.openai.com/v1", "xhigh"),
-        ("google/gemini-4-neon", "https://vertex.example/v1", "xhigh")]
+        (None, None, "high"), ("gpt-6.2-astra", "https://api.openai.com/v1", "high"),
+        ("google/gemini-4-neon", "https://vertex.example/v1", "high")]
     assert [b["routing_cfg"].get("fallback_providers") for b in recorded[1:]] == [[], []]
     assert [r["route"]["label"] for r in out["results"]] == [
-        "effort xhigh (deep: default high, review)", "gpt · effort xhigh (deep: default high, review)",
-        "gemini · effort xhigh (deep: default medium, review)"]  # its own medium default, raised like any other
+        "effort high (default)", "gpt · effort high (default)",
+        "gemini · effort high (deep: default medium, review)"]  # its own medium default, raised like any other
     assert [r["route"]["model"] for r in out["results"]][1:] == ["gpt-6.2-astra", "google/gemini-4-neon"]
-    assert out["effort_mix"] == {"xhigh": 3}
+    assert out["effort_mix"] == {"high": 3}
