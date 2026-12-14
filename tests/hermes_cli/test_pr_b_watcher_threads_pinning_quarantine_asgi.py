@@ -168,7 +168,11 @@ def test_antigravity_disabled_account_classified_terminal_quarantined_and_auto_r
     assert seen_providers == ["vertex"]
     assert resolved_model == "google/gemini-4-neon"
     assert kwargs["provider"] == "vertex"
-    assert getattr(runner, "_pre_agent_fallback_notice", None)
+    from agent.primary_auth_fallback import take_pending_fallback
+    notice, primary_route = take_pending_fallback()
+    assert notice
+    assert primary_route == {"provider": "antigravity", "model": "claude-opus-4-6-thinking"}
+    assert not hasattr(runner, "_pre_agent_fallback_notice")
 
     assert clear_provider_quarantine("antigravity", home=tmp_path) is True
     assert is_provider_quarantined("antigravity", home=tmp_path) is False
