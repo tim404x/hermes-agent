@@ -368,3 +368,54 @@ def test_adversarial_v35_to_v36_migration_or_wildcards_scoped_tool_pagination_an
         assert payload_to.get("timed_out") is True
     finally:
         reopened.close()
+
+
+def test_legacy_v35_worker_executions_without_terminal_at_column_upgrades_cleanly(tmp_path):
+    """Regression: pre-v36 DBs whose worker_executions table lacks `terminal_at` must open and
+    migrate cleanly without failing `SCHEMA_SQL` on `idx_worker_executions_terminal_at`."""
+    pdir = tmp_path / "legacy_no_terminal_at"
+    pdir.mkdir(parents=True)
+    handle = open_persistence(ProfileScope(profile_dir=pdir, name="legacy_no_terminal_at"))
+    _seed_session(handle, "legacy_sess", source="kanban", model="m")
+    holder = handle.search._store.holder()
+
+    def _strip_terminal_at_column(conn):
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute("DROP INDEX IF EXISTS idx_worker_executions_terminal_at")
+        conn.execute("DROP TABLE worker_executions")
+        conn.execute(
+            """CREATE TABLE worker_executions (
+                execution_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+                kind TEXT NOT NULL CHECK (kind IN ('cron','child','compute','kanban')),
+                owner_epoch INTEGER NOT NULL,
+                generation INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('registered','running','unknown','terminal')),
+                adoption_digest TEXT NOT NULL,
+                last_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_sequence >= 0)
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO worker_executions(execution_id, session_id, kind, owner_epoch, generation, status, adoption_digest, last_sequence) "
+            "VALUES ('we_pre_v36', 'legacy_sess', 'kanban', 1, 1, 'terminal', 'dig', 1)"
+        )
+        conn.execute("UPDATE schema_version SET version = 35")
+        conn.execute("PRAGMA foreign_keys = ON")
+
+    holder._execute_write(_strip_terminal_at_column)
+    handle.close()
+
+    reopened = open_persistence(ProfileScope(profile_dir=pdir, name="legacy_no_terminal_at"))
+    try:
+        rholder = reopened.search._store.holder()
+        with rholder._read_ctx() as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(worker_executions)").fetchall()}
+            assert "terminal_at" in cols
+            idxs = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+            assert "idx_worker_executions_terminal_at" in idxs
+            val = conn.execute(
+                "SELECT terminal_at FROM worker_executions WHERE execution_id = 'we_pre_v36'"
+            ).fetchone()[0]
+            assert val is not None
+    finally:
+        reopened.close()
