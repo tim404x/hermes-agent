@@ -14,6 +14,7 @@ import posixpath
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Any, Optional
 
 from agent.skill_utils import DIST_SWAP_DIR
 from tools.builtin.files.fuzzy import (
