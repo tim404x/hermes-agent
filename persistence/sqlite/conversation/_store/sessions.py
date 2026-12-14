@@ -42,8 +42,15 @@ from persistence.sqlite.conversation._store.write_guards import _guarded_ids
 logger = logging.getLogger("hermes_state")
 
 
+def _fast_json_extract(col: str, path: str) -> str:
+    """``_sql_json_extract`` guarded by ``instr()`` on the leaf key name (falling back whenever
+    JSON unicode escapes ``\\u`` appear) so rows lacking the marker skip ``json_valid`` + JSON parsing."""
+    leaf = path.rsplit(".", 1)[-1]
+    return f"(CASE WHEN instr({col}, '{leaf}') OR instr({col}, '\\u') THEN {_sql_json_extract(col, path)} END)"
+
+
 def _delegate_from_json(col: str = "model_config") -> str:
-    return _sql_json_extract(col, "$._delegate_from")
+    return _fast_json_extract(col, "$._delegate_from")
 
 
 _MODEL_CONFIG_ROW_MISSING = object()
@@ -118,7 +125,7 @@ def _where_sql(clauses: list[str], lead: str = "") -> str:
 def _voice_chat_sql(model_config: str) -> str:
     """A voice-only chat's row (``_voice_chat``: a Desktop call the live voice answered itself, whose spoken lines
     are client display rows, never messages): a chat the user had, though it holds no message."""
-    return f"({_sql_json_extract(model_config, '$._voice_chat')} IS 1)"
+    return f"({_fast_json_extract(model_config, '$._voice_chat')} IS 1)"
 
 
 # The message floor counts the whole compression lineage: a root that rotated before its first
@@ -134,8 +141,8 @@ _LINEAGE_MESSAGE_FLOOR_SQL = f"""(s.message_count >= ? OR (? <= 1 AND {_voice_ch
         JOIN sessions parent ON parent.id = _lin.id
         JOIN sessions child ON child.parent_session_id = parent.id
         WHERE parent.end_reason = 'compression'
-          AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL
-          AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL
+          AND {_fast_json_extract('child.model_config', '$._branched_from')} IS NULL
+          AND {_fast_json_extract('child.model_config', '$._delegate_from')} IS NULL
           AND NOT ({_RESET_CHILD_SQL.format(a='child')})
           AND COALESCE(child.source, '') != 'tool'
     )
@@ -1753,20 +1760,30 @@ def list_sessions_rich(
         # a child, at LIMIT 1 or 200.
         id_needle = (id_query or "").strip().lower()
         search_needle = (search_query or "").strip().lower()
-        seed_where = where_sql if (id_needle or search_needle) else _where_sql(clauses + [
-            "EXISTS (SELECT 1 FROM sessions _seed_c WHERE _seed_c.parent_session_id = s.id)"])
+        if id_needle or search_needle:
+            chain_seed_sql = f"SELECT s.id, s.id FROM sessions s {where_sql}"
+        else:
+            # Drive the compression-chain seed from idx_sessions_parent (distinct parents only)
+            # and s.end_reason = 'compression': non-compression parents never advance in the
+            # recursive step, so a childless/non-compression row's chain_max equals its own last_active.
+            seed_where = _where_sql(clauses + ["s.end_reason = 'compression'"])
+            chain_seed_sql = (
+                "SELECT s.id, s.id FROM "
+                "(SELECT DISTINCT parent_session_id AS pid FROM sessions WHERE parent_session_id IS NOT NULL) _seed_p "
+                f"JOIN sessions s ON s.id = _seed_p.pid {seed_where}"
+            )
         outer_where, id_params = _chain_search_where(where_sql, id_needle, search_needle)
         query = f"""
                 WITH RECURSIVE chain(root_id, cur_id) AS (
-                    SELECT s.id, s.id FROM sessions s {seed_where}
+                    {chain_seed_sql}
                     UNION ALL
                     SELECT c.root_id, child.id
                     FROM chain c
                     JOIN sessions parent ON parent.id = c.cur_id
                     JOIN sessions child ON child.parent_session_id = c.cur_id
                     WHERE parent.end_reason = 'compression'
-                      AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL
-                      AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL
+                      AND {_fast_json_extract('child.model_config', '$._branched_from')} IS NULL
+                      AND {_fast_json_extract('child.model_config', '$._delegate_from')} IS NULL
                       AND NOT ({_RESET_CHILD_SQL.format(a='child')})
                       AND COALESCE(child.source, '') != 'tool'
                 ),

@@ -374,51 +374,51 @@ def _profile_db(params: dict | None = None, *, writer: bool = False, read_only: 
     profile = (params.get("profile") or "").strip() or None if isinstance(params, dict) else None
     # Launch/own profile → the shared _get_db() handle (left open) or a read-only browse handle
     # when read_only=True; another profile → a dedicated handle closed below (app-global remote mode).
-    if (profile_home := _profile_home(profile)) is None:
-        launch_db = _get_db()
-        if read_only and not writer and launch_db is not None and not getattr(launch_db, "read_only", False):
-            launch_path = None
-            scope = getattr(launch_db, "scope", None)
-            if scope is not None:
-                with contextlib.suppress(Exception):
-                    from persistence_assembly import store_location
-                    launch_path = store_location(scope)
-            if launch_path is None:
-                launch_path = getattr(launch_db, "db_path", None)
-            if launch_path is not None and os.path.isfile(str(launch_path)):
-                try:
-                    from hermes_cli.web_server_sessions import _open_session_db_at_path
-                    db, owns = _open_session_db_at_path(Path(launch_path), read_only=True), True
-                except Exception:
+    with contextlib.ExitStack() as stack:
+        if (profile_home := _profile_home(profile)) is None:
+            launch_db = _get_db()
+            if read_only and not writer and launch_db is not None and not getattr(launch_db, "read_only", False):
+                launch_path = None
+                scope = getattr(launch_db, "scope", None)
+                if scope is not None:
+                    with contextlib.suppress(Exception):
+                        from persistence_assembly import store_location
+                        launch_path = store_location(scope)
+                if launch_path is None:
+                    launch_path = getattr(launch_db, "db_path", None)
+                if launch_path is not None and os.path.isfile(str(launch_path)):
+                    try:
+                        from hermes_cli.web_server_sessions import _borrow_ro_session_db
+                        db, owns = stack.enter_context(_borrow_ro_session_db(Path(launch_path))), False
+                    except Exception:
+                        db, owns = launch_db, False
+                else:
                     db, owns = launch_db, False
             else:
                 db, owns = launch_db, False
         else:
-            db, owns = launch_db, False
-    else:
+            try:
+                if writer:
+                    from persistence_assembly import open_persistence, profile_scope
+                    db, owns = open_persistence(profile_scope(home=Path(profile_home)), eager=True), True
+                else:
+                    from hermes_cli.web_server_sessions import _borrow_ro_session_db
+                    from persistence_assembly import profile_scope, store_location
+                    scope = profile_scope(home=Path(profile_home))
+                    if (db_path := store_location(scope)) is None:
+                        raise RuntimeError("Browsing a profile's sessions needs a file-backed session store; "
+                                           "this profile's store has no file.")
+                    _bootstrap_served_profile_store(scope.profile_dir)
+                    db, owns = stack.enter_context(_borrow_ro_session_db(db_path)), False
+            except Exception as exc:
+                logger.warning("TUI profile session store unavailable for %s: %s", profile, exc)
+                db, owns = None, False
         try:
-            if writer:
-                from persistence_assembly import open_persistence, profile_scope
-                db = open_persistence(profile_scope(home=Path(profile_home)), eager=True)
-            else:
-                from hermes_cli.web_server_sessions import _open_session_db_at_path
-                from persistence_assembly import profile_scope, store_location
-                scope = profile_scope(home=Path(profile_home))
-                if (db_path := store_location(scope)) is None:
-                    raise RuntimeError("Browsing a profile's sessions needs a file-backed session store; "
-                                       "this profile's store has no file.")
-                _bootstrap_served_profile_store(scope.profile_dir)
-                db = _open_session_db_at_path(db_path, read_only=True)
-            owns = True
-        except Exception as exc:
-            logger.warning("TUI profile session store unavailable for %s: %s", profile, exc)
-            db, owns = None, False
-    try:
-        yield db
-    finally:
-        if owns and db is not None:
-            with contextlib.suppress(Exception):
-                db.close()
+            yield db
+        finally:
+            if owns and db is not None:
+                with contextlib.suppress(Exception):
+                    db.close()
 
 
 def _canonical_profile_request(name: str) -> str:

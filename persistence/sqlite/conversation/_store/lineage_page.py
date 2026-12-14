@@ -34,6 +34,7 @@ import concurrent.futures
 import hashlib
 import logging
 import os
+import sqlite3
 import threading
 from array import array
 from bisect import bisect_left, insort
@@ -45,6 +46,7 @@ from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store import messages as _messages
 from persistence.sqlite.conversation._store.core import CANONICAL_BOT_CHAT_TITLE
 from persistence.sqlite.conversation._store.identity import _uid_list
+from persistence.sqlite.conversation._store.lineage_revision import lineage_revision_token
 from persistence.sqlite.conversation._store.list_revision import _internal_core, visible_list_revision
 from persistence.sqlite.conversation._store.tool_preview import (
     _quote_ident,
@@ -103,6 +105,7 @@ class _Projection(NamedTuple):
     sort_positions: array         # lineage sort position per shown row, aligned with order
     visible_rev: Optional[tuple[int, int]] = None  # visible_list_revision when every lineage segment is non-internal
     pinned: bool = False          # Bot Chat projections stay protected from routine LRU eviction
+    lineage_rev: Optional[tuple] = None  # per-lineage (schema_ver, ((sid, tr_rev, meta_rev), ...)) fast-path token
 
 
 # (store file identity, lineage ids) -> _Projection
@@ -139,6 +142,7 @@ class _RebuildInput(NamedTuple):
     visible_rev: Optional[tuple[int, int]] = None
     publishable: bool = True
     pinned: bool = False
+    lineage_rev: Optional[tuple] = None
 
 
 class _WaitFlight(NamedTuple):
@@ -175,7 +179,60 @@ _STAMP_SQL = (
     " (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions WHERE id IN ({ids}))"
     " FROM messages WHERE session_id IN ({ids})")
 _STAMP_PARTS = _STAMP_SQL.count("{ids}")
+# Split covering-index equivalent of _STAMP_SQL: avoids heap table fetches over 20k+ message rows
+# by evaluating active/compacted, display_order, MAX(id), and message_uid on their dedicated indexes.
+_COVERING_STAMP_SQL = (
+    "SELECT"
+    " (SELECT COALESCE(MAX(id), 0) FROM messages WHERE session_id IN ({ids})),"
+    " a.c1, a.s1, a.c0, a.s0, a.ca, a.sa,"
+    " d.dc, d.ds,"
+    " (SELECT COUNT(*) FROM messages WHERE session_id IN ({ids}) AND active = 1 AND message_uid IS NOT NULL),"
+    " (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions WHERE id IN ({ids}))"
+    " FROM ("
+    "  SELECT"
+    "   COALESCE(SUM(CASE WHEN active = 1 THEN 1 ELSE 0 END), 0) AS c1,"
+    "   COALESCE(SUM(CASE WHEN active = 1 THEN id ELSE 0 END), 0) AS s1,"
+    "   COALESCE(SUM(CASE WHEN active = 0 THEN 1 ELSE 0 END), 0) AS c0,"
+    "   COALESCE(SUM(CASE WHEN active = 0 THEN id ELSE 0 END), 0) AS s0,"
+    "   COALESCE(SUM(CASE WHEN active = 1 OR compacted = 1 THEN 1 ELSE 0 END), 0) AS ca,"
+    "   COALESCE(SUM(CASE WHEN active = 1 OR compacted = 1 THEN id ELSE 0 END), 0) AS sa"
+    "  FROM messages WHERE session_id IN ({ids})"
+    " ) a, ("
+    "  SELECT COUNT(*) AS dc, COALESCE(SUM(display_order), 0) AS ds"
+    "  FROM messages INDEXED BY idx_messages_display_page"
+    "  WHERE session_id IN ({ids}) AND (active = 1 OR compacted = 1) AND display_order IS NOT NULL"
+    " ) d"
+)
+_COVERING_STAMP_PARTS = _COVERING_STAMP_SQL.count("{ids}")
+_COVERING_STAMP_INDEXES = frozenset({
+    "idx_messages_session_id",
+    "idx_messages_session_active_compacted",
+    "idx_messages_display_page",
+    "idx_messages_session_uid",
+})
 _TOP, _INACTIVE, _REVISION = 0, slice(3, 5), 10
+
+
+def _covering_stamp_available(holder: StoreHolder, conn) -> bool:
+    """True when the store carries all four covering indexes required by ``_COVERING_STAMP_SQL``."""
+    try:
+        schema_ver = int(conn.execute("PRAGMA main.schema_version").fetchone()[0])
+    except sqlite3.Error:
+        return False
+    cached = holder.__dict__.get("_lineage_page_covering_stamp")
+    if cached is not None and cached[0] == schema_ver:
+        return bool(cached[1])
+    try:
+        names = {
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'messages'"
+            ).fetchall()
+        }
+        ok = _COVERING_STAMP_INDEXES <= names
+    except sqlite3.Error:
+        ok = False
+    holder.__dict__["_lineage_page_covering_stamp"] = (schema_ver, ok)
+    return ok
 
 
 def _lineage_visible_rev(conn, ids: tuple[str, ...]) -> Optional[tuple[int, int]]:
@@ -644,18 +701,27 @@ def _try_fast_page(
         kept = grown = _extended(holder, conn, kept, stamp, ids)
         if grown is not None:
             # Always re-verify trigger coverage on grow: a lineage reclassified to internal must drop visible_rev.
-            grown = kept = grown._replace(visible_rev=_lineage_visible_rev(conn, ids))
-    elif (
-        kept is not None
-        and kept.visible_rev is not None
-        and current_visible_rev is not None
-        and kept.visible_rev != current_visible_rev
-    ):
-        # Some other visible session moved the store counter (or a segment was reclassified to internal):
-        # re-verify trigger coverage before refreshing the marker.
-        refreshed_vis = _lineage_visible_rev(conn, ids)
-        if refreshed_vis != kept.visible_rev:
-            kept = grown = kept._replace(visible_rev=refreshed_vis)
+            grown = kept = grown._replace(
+                visible_rev=_lineage_visible_rev(conn, ids),
+                lineage_rev=lineage_revision_token(conn, ids, holder=holder),
+            )
+    elif kept is not None:
+        # Stamp matched, but verify lineage_rev if we had one: if lineage_rev moved while the
+        # coarser stamp collided (e.g. an archived tool message_uid rewrite), rebuild instead of
+        # blessing the old projection with the new token.
+        refreshed_lin = lineage_revision_token(conn, ids, holder=holder)
+        if kept.lineage_rev is not None and refreshed_lin is not None and refreshed_lin != kept.lineage_rev:
+            return initial_kept, None, None, False, None
+        if (
+            kept.visible_rev is not None
+            and current_visible_rev is not None
+            and kept.visible_rev != current_visible_rev
+        ):
+            refreshed_vis = _lineage_visible_rev(conn, ids)
+            if refreshed_vis != kept.visible_rev or refreshed_lin != kept.lineage_rev:
+                kept = grown = kept._replace(visible_rev=refreshed_vis, lineage_rev=refreshed_lin)
+        elif refreshed_lin != kept.lineage_rev:
+            kept = grown = kept._replace(lineage_rev=refreshed_lin)
     if kept is None:
         return initial_kept, None, None, False, None
     # Refresh Bot Chat pin state whenever the fast visible_rev path was bypassed (rename/archive/grow/no triggers).
@@ -858,8 +924,12 @@ def lineage_display_page_with_cursor(
     if store is None:
         return None
     ids = tuple(session_ids)
+    if not ids:
+        return None
     key = (store, ids)
-    stamp_sql = _STAMP_SQL.format(ids=_marks(ids))
+    marks = _marks(ids)
+    stamp_sql = _STAMP_SQL.format(ids=marks)
+    covering_stamp_sql = _COVERING_STAMP_SQL.format(ids=marks)
 
     own_flight: Optional[threading.Event] = None
     has_slot = False
@@ -875,9 +945,9 @@ def lineage_display_page_with_cursor(
         if began:
             conn.execute("BEGIN")
         try:
-            # Fast path: when every segment in the lineage is trigger-covered and the store's visible
+            # Fast path Tier 1A: when every segment in the lineage is trigger-covered and the store's visible
             # revision has not moved since the projection was validated, no row in the lineage changed —
-            # skip the full-lineage _STAMP_SQL scan completely (~0.03 ms vs ~55-70 ms).
+            # skip the full-lineage _STAMP_SQL scan completely (~0.03 ms vs ~55-90 ms).
             with _lock:
                 kept_fast = _projections.get(key)
                 if kept_fast is not None:
@@ -887,7 +957,21 @@ def lineage_display_page_with_cursor(
                 if publishable and kept_fast is not None and kept_fast.visible_rev is not None
                 else None
             )
+            fast_valid = False
+            fast_grown: Optional[_Projection] = None
             if publishable and kept_fast is not None and kept_fast.visible_rev is not None and cur_vis == kept_fast.visible_rev:
+                fast_valid = True
+            elif publishable and kept_fast is not None and kept_fast.lineage_rev is not None:
+                # Fast path Tier 1B: unrelated visible sessions moved store-wide visible_list_revision,
+                # so verify ONLY this lineage's own per-session mutation token + transcript_revision (~0.3 ms).
+                cur_lin = lineage_revision_token(conn, ids, holder=holder)
+                if cur_lin is not None and cur_lin == kept_fast.lineage_rev:
+                    fast_valid = True
+                    refreshed_vis = _lineage_visible_rev(conn, ids) if cur_vis != kept_fast.visible_rev else kept_fast.visible_rev
+                    refreshed_pinned = _is_bot_chat_lineage_conn(holder, conn, ids)
+                    if refreshed_vis != kept_fast.visible_rev or refreshed_pinned != kept_fast.pinned:
+                        fast_grown = kept_fast._replace(visible_rev=refreshed_vis, pinned=refreshed_pinned)
+            if fast_valid and kept_fast is not None:
                 sel, has_more, oldest_meta = _slice_indices(
                     kept_fast.order, kept_fast.first_ids, kept_fast.sort_positions,
                     limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
@@ -901,9 +985,12 @@ def lineage_display_page_with_cursor(
                     extra_whole_tool_names=extra_whole_tool_names,
                 )
                 if fast_page is not None:
-                    return _PageHit(kept_fast, None, fast_page, has_more, oldest_meta, publishable=True)
+                    return _PageHit(kept_fast, fast_grown, fast_page, has_more, oldest_meta, publishable=True)
             # The stamp and the rows below are one snapshot: the stamp names exactly these rows.
-            stamp = tuple(conn.execute(stamp_sql, ids * _STAMP_PARTS).fetchone())
+            if _covering_stamp_available(holder, conn):
+                stamp = tuple(conn.execute(covering_stamp_sql, ids * _COVERING_STAMP_PARTS).fetchone())
+            else:
+                stamp = tuple(conn.execute(stamp_sql, ids * _STAMP_PARTS).fetchone())
             initial_kept, grown, page, has_more, oldest_meta = _try_fast_page(
                 holder, conn, key, stamp, ids,
                 limit=limit, offset=offset, latest=latest, before_cursor=before_cursor,
@@ -932,9 +1019,10 @@ def lineage_display_page_with_cursor(
             digest_cols = _digest_columns(holder, conn)
             digest = _tip_digest(conn, ids[-1], stamp[_TOP], digest_cols)
             vis_rev = _lineage_visible_rev(conn, ids) if publishable else None
+            lin_rev = lineage_revision_token(conn, ids, holder=holder) if publishable else None
             pinned = _is_bot_chat_lineage_conn(holder, conn, ids) if publishable else False
             rows = _messages._with_removed_identities(holder, conn.execute(sql, ids).fetchall(), list(ids), conn)
-            return _RebuildInput(initial_kept, stamp, revisions, digest_cols, digest, rows, vis_rev, publishable, pinned)
+            return _RebuildInput(initial_kept, stamp, revisions, digest_cols, digest, rows, vis_rev, publishable, pinned, lin_rev)
         finally:
             if began and conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -961,7 +1049,7 @@ def lineage_display_page_with_cursor(
                     projection = _Projection(
                         result.stamp, order, *_identities(result.rows),
                         ids[-1], result.revisions, result.digest_cols, result.digest,
-                        first_arr, sort_arr, result.visible_rev, result.pinned,
+                        first_arr, sort_arr, result.visible_rev, result.pinned, result.lineage_rev,
                     )
                     if own_flight is not None:
                         _publish_for_flight(key, projection, own_flight)
