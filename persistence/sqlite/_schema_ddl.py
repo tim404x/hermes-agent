@@ -126,7 +126,8 @@ def _first_segments_not_marked_with_their_parent(cursor: sqlite3.Cursor) -> list
 # v33: data-only — re-tag delegate subagent rows that lost ``_delegate_from`` (see _run_data_migrations).
 # v34: data-only — adopt markerless subagent rows a user asked to hand off (same place).
 # v35: data-only — re-bind a continued subagent's ``_delegate_from`` to the row's own parent (same place).
-SCHEMA_VERSION = 35
+# v36: trigram v4 (`kanban` excluded from `messages_fts_trigram`) + backfill `worker_executions.terminal_at`.
+SCHEMA_VERSION = 36
 
 # FTS storage-layout version, tracked INDEPENDENTLY of SCHEMA_VERSION in the
 # state_meta key ``fts_storage_version``. The main schema version advances
@@ -142,7 +143,10 @@ SCHEMA_VERSION = 35
 #       back EXACTLY what the triggers indexed, so the rank=1
 #       'integrity-check' probe cannot drift from the stored index (the
 #       recurring fts5 "checksum mismatch" / leaked-token failures).
-FTS_STORAGE_VERSION = 3
+#   4 = messages_fts_trigram also excludes source='kanban' sessions (alongside
+#       'cron', 'subagent', and role='tool'), eliminating kanban worker bloat
+#       from the trigram index.
+FTS_STORAGE_VERSION = 4
 
 # Tool results are often multi-megabyte machine payloads. The base FTS index
 # stores only a bounded prefix of every tool row; tool rows are skipped by
@@ -374,12 +378,15 @@ CREATE TABLE IF NOT EXISTS worker_executions (
     generation INTEGER NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('registered','running','unknown','terminal')),
     adoption_digest TEXT NOT NULL,
-    last_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_sequence >= 0)
+    last_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_sequence >= 0),
+    terminal_at REAL
 );
 -- Lineage-wide worker exclusion (claim/register/reset) probes every row of a conversation's lineage
 -- inside the write transaction; without this each probe scanned the whole (only-growing) table.
 CREATE INDEX IF NOT EXISTS idx_worker_executions_session_status
     ON worker_executions(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_worker_executions_terminal_at
+    ON worker_executions(terminal_at) WHERE status = 'terminal';
 CREATE TABLE IF NOT EXISTS worker_receipts (
     execution_id TEXT NOT NULL REFERENCES worker_executions(execution_id) ON DELETE RESTRICT,
     sequence INTEGER NOT NULL CHECK (sequence > 0),
@@ -938,7 +945,7 @@ END;
 # (children spawned under a gateway turn inherit the gateway's source).
 # Compression/branch continuations of interactive sessions also carry
 # ``parent_session_id`` but NOT the marker, so they stay trigram-indexed.
-FTS_TRIGRAM_EXCLUDED_SOURCES = ("cron", "subagent")
+FTS_TRIGRAM_EXCLUDED_SOURCES = ("cron", "subagent", "kanban")
 
 def fts_trigram_session_sql(alias: str = "") -> str:
     """Predicate over a ``sessions`` row selecting sessions whose rows belong in
@@ -1188,15 +1195,24 @@ def fts_layout_drift(cursor: sqlite3.Cursor) -> list[str]:
 
 
 def fts_layout_current(cursor: sqlite3.Cursor) -> bool:
-    """True when every present FTS table, and the base index's source view, is exactly what this code creates:
+    """True when every present FTS table and its source view(s) match what this code creates:
     the only state the ``fts_storage_version`` stamp may be written over."""
     stored = _stored_vtables(cursor)
     if any(sql != FTS_VTABLE_LAYOUTS[table][-1] for table, sql in stored.items()):
         return False
-    if "messages_fts" not in stored:
-        return True
-    row = cursor.execute("SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'messages_fts_src'").fetchone()
-    return row is not None and _stored_form(row[0]) == _expected_stored_sql(FTS_SQL, "VIEW", "messages_fts_src")
+    if "messages_fts" in stored:
+        row = cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'messages_fts_src'"
+        ).fetchone()
+        if row is None or _stored_form(row[0]) != _expected_stored_sql(FTS_SQL, "VIEW", "messages_fts_src"):
+            return False
+    if "messages_fts_trigram" in stored:
+        trow = cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'messages_fts_trigram_src'"
+        ).fetchone()
+        if trow is None or _stored_form(trow[0]) != _expected_stored_sql(FTS_TRIGRAM_SQL, "VIEW", "messages_fts_trigram_src"):
+            return False
+    return True
 
 
 def base_source_view_is_stale(cursor: sqlite3.Cursor) -> bool:

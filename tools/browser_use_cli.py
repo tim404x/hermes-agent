@@ -652,9 +652,19 @@ def _run_cli_killing_process_group(cmd, code, env, timeout):
     still holding them, and on Windows ``run()``'s unbounded post-kill ``communicate()`` then
     blocks on pipe EOF forever — so the tool call, plus its activity heartbeat, wedges (#106244).
     """
+    import uuid
+    from gateway.systemd_scope import restart_safe_gateway_child_argv, systemd_user_bus_env
+    dispatch = restart_safe_gateway_child_argv(
+        list(cmd),
+        unit_suffix=f"browser-harness-{uuid.uuid4().hex[:8]}",
+        require_restart_safe_scope=False,
+        outlives_parent=False,
+        batch=True,
+    )
+    spawn_env = systemd_user_bus_env(env) if dispatch.mode == "scoped" else env
     proc = subprocess.Popen(
-        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace", env=env, **_group_popen_kwargs(),
+        dispatch.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", env=spawn_env, **_group_popen_kwargs(),
     )
     try:
         stdout, stderr = proc.communicate(input=code, timeout=timeout)

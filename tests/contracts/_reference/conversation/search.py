@@ -30,7 +30,7 @@ from ..backend import InMemoryBackend, register_repository
 
 # Bounded wait for the per-scope rebuild authority (contract: "bounded", the value is backend detail).
 _REBUILD_ADMISSION_WAIT_SECONDS = 5.0
-_TRIGRAM_EXCLUDED_SOURCES = ("cron", "subagent")
+_TRIGRAM_EXCLUDED_SOURCES = ("cron", "subagent", "kanban")
 _CJK_RANGES = ((0x4E00, 0x9FFF), (0x3400, 0x4DBF), (0x20000, 0x2A6DF), (0x3000, 0x303F), (0x3040, 0x309F), (0x30A0, 0x30FF), (0xAC00, 0xD7AF))
 _OPERATORS = frozenset({"AND", "OR", "NOT"})
 _SPECIAL_RE = re.compile(r"""[+{}():"^@/#&|~\[\]<>,;!?$=\\']""")
@@ -419,9 +419,9 @@ def _page(rows: list[Any], limit: int, offset: int) -> list[Any]:
 
 
 def _ranked(rows: list[_Row], sort: SearchSort) -> list[_Row]:
-    """Word and substring route order: timestamp for NEWEST / OLDEST, equal rank (id order) otherwise and within a timestamp."""
+    """Word and substring route order: (timestamp, id) DESC for NEWEST, ASC for OLDEST, id order for RELEVANCE."""
     if sort is SearchSort.NEWEST:
-        return sorted(rows, key=lambda r: (-r.timestamp, r.id))
+        return sorted(rows, key=lambda r: (-r.timestamp, -r.id))
     if sort is SearchSort.OLDEST:
         return sorted(rows, key=lambda r: (r.timestamp, r.id))
     return sorted(rows, key=lambda r: r.id)
@@ -548,7 +548,9 @@ class InMemorySessionSearch:
                         limit: int = 20, offset: int = 0, sort: SearchSort = SearchSort.RELEVANCE, include_inactive: bool = False,
                         fields: Optional[Collection[str]] = None, after_ts: Optional[int] = None,
                         before_ts: Optional[int] = None, session_ids: Optional[Sequence[str]] = None,
-                        compacted_in_session: Optional[str] = None) -> tuple[SearchHit, ...]:
+                        compacted_in_session: Optional[str] = None, allow_or_relax: bool = True,
+                        deadline_monotonic: Optional[float] = None,
+                        search_meta: Optional[dict[str, Any]] = None) -> tuple[SearchHit, ...]:
         scope = self._backend.scope
         projection = _search_fields(fields)
         if not query or not query.strip():
@@ -563,19 +565,19 @@ class InMemorySessionSearch:
             exclude_sources=exclude_sources, role_filter=role_filter, after_ts=after_ts, before_ts=before_ts,
             session_ids=session_ids) and (left_live is None or row.id in left_live)]
         tool_route = bool(role_filter) and "tool" in (role_filter or ())
-        if tool_route:
-            found = _tool_route(pool, text, sort, limit, offset)
-        elif any(_is_cjk(char) for char in text):
-            unindexed = bool(source_filter) and any(src in _TRIGRAM_EXCLUDED_SOURCES for src in source_filter or ())
+        if any(_is_cjk(char) for char in text):
+            unindexed = tool_route or (bool(source_filter) and any(src in _TRIGRAM_EXCLUDED_SOURCES for src in source_filter or ()))
             found = _cjk_route(pool, text, unindexed, sort, limit, offset)
         else:
             try:
                 found = _word_route(pool, parse_query(text), sort, limit, offset)
             except QuerySyntaxError:
                 return ()
-            if not found:
+            if not found and tool_route and session_ids:
+                found = _tool_route(pool, text, sort, limit, offset)
+            if not found and not tool_route:
                 found = _substring_retry(pool, text, sort, limit, offset)
-            relaxed = _or_relaxed(text) if not found else None
+            relaxed = _or_relaxed(text) if (not found and allow_or_relax) else None
             if relaxed is not None:
                 try:
                     found = _word_route(pool, parse_query(relaxed), sort, limit, offset)

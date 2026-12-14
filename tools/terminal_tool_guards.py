@@ -524,12 +524,27 @@ def trailing_amp_background_command(command: str) -> str | None:
     return stripped
 
 
-def _read_script_for_guard(env: Any, guard_cwd: str, script_path: str, max_bytes: int) -> Optional[str]:
-    """Best-effort script read: host filesystem first, then a bounded
-    ``env.execute('head -c ... < path')`` for remote backends. Binary content
-    (NUL byte) is not a script: feeding it to the guard tokenizes machine code
-    into bogus paths and crashes the scanner, so it yields None."""
-    if env is None:
+def _read_script_for_guard(
+    env: Any,
+    guard_cwd: str,
+    script_path: str,
+    max_bytes: int,
+    *,
+    cancel_event: Optional[Any] = None,
+) -> Optional[str]:
+    """Best-effort script read for remote backends via bounded
+    ``env.execute('head -c ... < path')``.
+
+    Host-filesystem backends (``env_uses_host_filesystem(env) is True``) MUST
+    never spawn ``env.execute("head ...")``: local reads are already handled
+    directly in ``cron.lifecycle_guard`` and missing/binary/dir paths on the
+    host will not suddenly exist inside a bash subshell.
+    """
+    from terminal_backends.environment import env_uses_host_filesystem
+
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    if env is None or env_uses_host_filesystem(env):
         return None
     try:
         local_path = Path(script_path).expanduser()
@@ -548,6 +563,8 @@ def _read_script_for_guard(env: Any, guard_cwd: str, script_path: str, max_bytes
     # pinned the gateway's tool thread for 30+ min on a shlex scan). One
     # byte over budget is enough for lifecycle_guard to fail closed. The
     # `< path` redirect keeps leading-dash paths out of argv.
+    if cancel_event is not None and cancel_event.is_set():
+        return None
     try:
         result = env.execute(f"head -c {max_bytes + 1} < {shlex.quote(script_path)}")
         if result.get("returncode", -1) == 0:
@@ -566,6 +583,7 @@ def gateway_lifecycle_block(
     cwd: str,
     workdir: Optional[str],
     session_key: str,
+    cancel_event: Optional[Any] = None,
 ) -> Optional[str]:
     """Refuse gateway lifecycle commands issued from inside the supervised gateway.
 
@@ -580,6 +598,7 @@ def gateway_lifecycle_block(
     a self-restart into a respawn loop, so it passes too.
     Returns the JSON error string when blocked, else None.
     """
+    from terminal_backends.environment import env_uses_host_filesystem
     from terminal_backends.hosted_scope import hosted_scope
     from gateway.systemd_scope import _is_supervised_gateway_process
     from tools.terminal_tool import _resolve_command_cwd, get_session_cwd
@@ -617,13 +636,23 @@ def gateway_lifecycle_block(
         mounted_host=getattr(env, "host_cwd", None),
         env=env,
     )
+    read_remote = (
+        None
+        if env_uses_host_filesystem(env)
+        else (
+            lambda p: _read_script_for_guard(
+                env, guard_cwd, p, _MAX_REFERENCED_SCRIPT_BYTES, cancel_event=cancel_event,
+            )
+        )
+    )
     unsafe, refusal = scan_gateway_lifecycle(
         command,
         cwd=guard_cwd,
         # Local backend only: the command shares this process's PID namespace, and the probe above
         # proved this process IS the supervised gateway (#149944).
         gateway_pid=os.getpid() if env_type == "local" else None,
-        read_remote_script=lambda p: _read_script_for_guard(env, guard_cwd, p, _MAX_REFERENCED_SCRIPT_BYTES),
+        read_remote_script=read_remote,
+        cancel_event=cancel_event,
     )
     if unsafe and refusal:
         # Not a lifecycle command: a script the command EXECUTES could not be scanned (budget,

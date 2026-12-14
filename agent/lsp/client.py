@@ -271,10 +271,25 @@ class LSPClient:
             # console-less host (CREATE_NO_WINDOW; 0 on POSIX).
             # Language servers are third-party binaries a write_file can start: they get the
             # scrubbed env (no gateway tokens, no provider keys), plus their own configured env.
+            import uuid
+            from gateway.systemd_scope import restart_safe_gateway_child_argv, systemd_user_bus_env
+            spawn_env = delegated_child_subprocess_env({**hermes_subprocess_env(), **(self._env or {})})
+            # Cap Rayon thread pools (ty/ruff/rust-analyzer) so LSP servers don't fan out 32 threads each.
+            spawn_env.setdefault("RAYON_NUM_THREADS", "2")
+            dispatch = restart_safe_gateway_child_argv(
+                list(cmd),
+                unit_suffix=f"lsp-{self.server_id}-{uuid.uuid4().hex[:8]}",
+                require_restart_safe_scope=False,
+                outlives_parent=False,
+                batch=True,
+            )
+            if dispatch.mode == "scoped":
+                spawn_env = systemd_user_bus_env(spawn_env)
+            launch_cmd = dispatch.argv
             self._proc = await asyncio.create_subprocess_exec(
-                cmd[0], *cmd[1:], limit=_STREAM_LIMIT,
+                launch_cmd[0], *launch_cmd[1:], limit=_STREAM_LIMIT,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                env=delegated_child_subprocess_env({**hermes_subprocess_env(), **(self._env or {})}), cwd=self._cwd,
+                env=spawn_env, cwd=self._cwd,
                 start_new_session=True,  # detached-spawn: ok — the group goes to own_process_groups below
                 creationflags=windows_hide_flags(),
             )
