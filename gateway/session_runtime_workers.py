@@ -259,11 +259,12 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
         order = authority._ordered_writes = asyncio.Lock()
 
     async def run():
+        from gateway.multiplex_executors import run_in_profile_write_executor
         if ordered:
             async with order:
-                result = await asyncio.to_thread(write)
+                result = await run_in_profile_write_executor(authority, write)
         else:
-            result = await asyncio.to_thread(write)
+            result = await run_in_profile_write_executor(authority, write)
         if then is None:
             return result
         followed = then(result)

@@ -287,10 +287,13 @@ def _claim(holder, conn, session_id, payload, *, execution_id):
     row = _owned(conn, session_id, execution_id, payload['delegation_id'])
     _text(payload['claim_id'])
     now = time.time()
-    if row['state'] == 'running':
+    statuses = ", ".join(f"'{s}'" for s in DELEGATION_COMPLETION_STATUSES)
+    if row['state'] not in DELEGATION_COMPLETION_STATUSES or row['event_json'] is None:
         return {'value': False}
-    changed = conn.execute('''UPDATE async_delegations SET delivery_claim=?,delivery_claimed_at=?,
-        delivery_attempts=delivery_attempts+1,updated_at=? WHERE delegation_id=? AND delivery_state='pending'
+    changed = conn.execute(f'''UPDATE async_delegations SET delivery_claim=?,delivery_claimed_at=?,
+        delivery_attempts=delivery_attempts+1,updated_at=? WHERE delegation_id=?
+        AND state IN ({statuses}) AND event_json IS NOT NULL
+        AND delivery_state='pending'
         AND (delivery_claim IS NULL OR delivery_claimed_at < ?)''',
         (payload['claim_id'], now, now, payload['delegation_id'], now - 300)).rowcount
     return {'value': changed == 1}
@@ -310,10 +313,15 @@ def _delivery(holder, conn, session_id, payload, *, execution_id, action):
     _shape(payload, {'delegation_id', 'claim_id'})
     _owned(conn, session_id, execution_id, payload['delegation_id'])
     _text(payload['claim_id'])
+    statuses = ", ".join(f"'{s}'" for s in DELEGATION_COMPLETION_STATUSES)
+    terminal_guard = (
+        f" AND state IN ({statuses}) AND event_json IS NOT NULL"
+        if action == 'ack' else ""
+    )
     # Only constant, closed statement fragments enter this query.
     changed = conn.execute('UPDATE async_delegations SET ' + _DELIVERY_UPDATES[action] +
         ",updated_at=:now,delivery_claim=NULL,delivery_claimed_at=NULL WHERE delegation_id=:delegation_id "
-        "AND delivery_state='pending' AND delivery_claim=:claim_id",
+        "AND delivery_state='pending' AND delivery_claim=:claim_id" + terminal_guard,
         payload | {'now': time.time(), 'cap': DELEGATION_MAX_DELIVERY_ATTEMPTS}).rowcount
     return {'value': changed == 1}
 

@@ -572,11 +572,14 @@ class GatewayStartupMixin:
         try:
             try:
                 from gateway.delivery_ledger import ledger_enabled, sweep_failed_for_runtime
-                if not await asyncio.to_thread(ledger_enabled):
+                from gateway.multiplex_executors import run_in_delivery_ledger_executor
+                if not await run_in_delivery_ledger_executor(ledger_enabled):
                     return 0
                 # Cancelling this task cannot stop the worker thread committing the claim: shield it so
                 # a stop landing mid-claim still learns which rows it now owns.
-                claim = asyncio.ensure_future(asyncio.to_thread(sweep_failed_for_runtime, platform.value, profile=profile))
+                claim = asyncio.ensure_future(
+                    run_in_delivery_ledger_executor(sweep_failed_for_runtime, platform.value, profile=profile)
+                )
                 claimed = await asyncio.shield(claim)
             except Exception:
                 logger.debug("runtime delivery ledger sweep failed after %s reconnect", platform.value, exc_info=True)
@@ -598,9 +601,10 @@ class GatewayStartupMixin:
             # 'failed', so release every claim still 'attempting' (the guard skips sent and released
             # rows) in one thread hop that a second cancel cannot cut short.
             from gateway.delivery_ledger import release_runtime_claim
+            from gateway.multiplex_executors import run_in_delivery_ledger_executor
             with suppress(Exception):
                 owned = await claim if claim is not None else []
-            await asyncio.to_thread(lambda: [release_runtime_claim(
+            await run_in_delivery_ledger_executor(lambda: [release_runtime_claim(
                 row["obligation_id"], row.get("last_error") or "send_path_degraded") for row in owned])
             raise
 

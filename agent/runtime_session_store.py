@@ -371,6 +371,23 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self._outbox_owner.close()
             raise
 
+    @property
+    def profile_home(self) -> Path | None:
+        """Concrete profile home bound to this worker store's owner RPC, if available.
+
+        Unwraps ``functools.partial`` (used by ``ChildSessionStore`` for depth-1 managed-worker
+        orchestrators) so nested subagents inherit the parent's concrete profile home too.
+        """
+        import functools
+        home = getattr(self.rpc, "home", None)
+        if not isinstance(home, (str, Path)) and isinstance(self.rpc, functools.partial):
+            for arg in (*self.rpc.args, *self.rpc.keywords.values()):
+                cand = getattr(arg, "home", None)
+                if isinstance(cand, (str, Path)) and str(cand).strip():
+                    home = cand
+                    break
+        return Path(home) if isinstance(home, (str, Path)) and str(home).strip() else None
+
     def _reconcile_adopted(self, adopted):
         """Carry a retained outbox across verified owner replacement.
 

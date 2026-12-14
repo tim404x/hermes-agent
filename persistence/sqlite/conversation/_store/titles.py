@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 import re
+import sqlite3
 from typing import Any, Optional
 from persistence.sqlite._schema import (
-    TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM, TITLE_SOURCE_USER, _TITLE_SOURCE_RANK, _title_rank,
-    next_title_in_lineage,
+    TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM, TITLE_SOURCE_USER, _NUMBERED_TITLE_RE,
+    _TITLE_SOURCE_RANK, _title_rank, next_title_in_lineage,
 )
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._schema_ddl import _COMPRESSION_CHILD_SQL, _non_continuation_child_sql
@@ -169,6 +170,53 @@ def set_auto_title(holder: StoreHolder, session_id: str, title: str, *, source: 
     return _set_session_title(holder, session_id, title, source=source)
 
 
+def set_auto_title_deduped(
+    holder: StoreHolder, session_id: str, title: str, *, source: str,
+) -> Optional[str]:
+    """Atomically allocate and persist an automatic title inside ONE write transaction.
+
+    On a unique-title conflict (``ValueError`` from ``_resolve_title_conflict`` or
+    ``sqlite3.IntegrityError`` from ``idx_sessions_title_unique``), computes the next
+    title in the lineage on the same writer connection using the covering index and
+    retries so parallel callers never race or drop to ``title=NULL``.
+
+    Returns the persisted title string, or ``None`` when a higher-authority title
+    already holds the row (or the session does not exist).
+    """
+    if source not in (TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM):
+        raise ValueError(f"invalid automatic title source: {source!r}")
+    sanitized = sanitize_title(title)
+    if not sanitized:
+        return None
+
+    def _fit_title_budget(candidate: str) -> str:
+        if len(candidate) <= MAX_TITLE_LENGTH:
+            return candidate
+        m = _NUMBERED_TITLE_RE.match(candidate)
+        if not m:
+            return candidate[:MAX_TITLE_LENGTH].rstrip()
+        suffix = f" #{m.group(2)}"
+        head_budget = MAX_TITLE_LENGTH - len(suffix)
+        if head_budget <= 0:
+            return candidate[:MAX_TITLE_LENGTH]
+        return f"{m.group(1)[:head_budget].rstrip()}{suffix}"
+
+    def _do(conn) -> Optional[str]:
+        candidate = sanitized
+        for _ in range(8):
+            try:
+                affected = _set_session_title_in_transaction(holder, conn, session_id, candidate, source=source)
+                return candidate if session_id in affected else None
+            except (ValueError, sqlite3.IntegrityError):
+                next_cand = _fit_title_budget(next_title_in_lineage(conn, candidate))
+                if not next_cand or next_cand == candidate:
+                    raise
+                candidate = next_cand
+        raise ValueError(f"Could not allocate unique title for lineage {sanitized!r}")
+
+    return holder._execute_write(_do)
+
+
 def get_session_title(holder: StoreHolder, session_id: str) -> Optional[str]:
     """Get the title for a session, or None."""
     row = holder._read_one("SELECT title FROM sessions WHERE id = ?", (session_id,))
@@ -256,11 +304,11 @@ def resolve_session_by_title(holder: StoreHolder, title: str) -> Optional[str]:
     # the lookup returning None is what lets Desktop mint a fresh canonical chat.
     if title == CANONICAL_BOT_CHAT_TITLE:
         return exact["id"] if exact is not None else None
-    # Escape LIKE wildcards so "%"/"_" in titles cannot false-match.
+    # Prefix range uses idx_sessions_title_unique instead of a case-insensitive LIKE scan.
     numbered = holder._read_all(
         "SELECT id, title, started_at FROM sessions "
-        "WHERE title LIKE ? ESCAPE '\\' ORDER BY started_at DESC",
-        (f"{_escape_like(title)} #%",))
+        "WHERE title >= ? AND title < ? AND title IS NOT NULL ORDER BY started_at DESC",
+        (f"{title} #", f"{title} $"))
     return numbered[0]["id"] if numbered else (exact["id"] if exact else None)
 
 
