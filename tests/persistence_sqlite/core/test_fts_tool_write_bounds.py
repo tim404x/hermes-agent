@@ -52,7 +52,7 @@ def test_new_tool_rows_bound_fts_content_but_explicit_tool_search_is_complete(db
     assert search_messages(db, "tool-tail-token") == []
     assert [
         row["id"]
-        for row in search_messages(db, "tool-tail-token", role_filter=["tool"])
+        for row in search_messages(db, "tool-tail-token", role_filter=["tool"], session_ids=["session"])
     ] == [tool_id]
     assert [row["id"] for row in search_messages(db, "user-tail-token")] == [
         user_id
@@ -89,7 +89,7 @@ def test_reopen_keeps_bounded_rows_consistent_without_a_marker(tmp_path):
         assert [
             row["id"]
             for row in search_messages(reopened,
-                "new-tail-token", role_filter=["tool"]
+                "new-tail-token", role_filter=["tool"], session_ids=["session"]
             )
         ] == [new_id]
 
@@ -136,7 +136,7 @@ def test_full_rebuild_keeps_every_tool_row_bounded(db):
     assert search_messages(db, "after-tail-token") == []
     assert [
         row["id"]
-        for row in search_messages(db, "after-tail-token", role_filter=["tool"])
+        for row in search_messages(db, "after-tail-token", role_filter=["tool"], session_ids=["session"])
     ] == [after_id]
 
     db._conn.execute(
@@ -215,7 +215,7 @@ def test_legacy_inline_fts_also_bounds_new_tool_rows(tmp_path):
         assert [
             row["id"]
             for row in search_messages(legacy,
-                "legacy-tail-token", role_filter=["tool"]
+                "legacy-tail-token", role_filter=["tool"], session_ids=["session"]
             )
         ] == [message_id]
     finally:
