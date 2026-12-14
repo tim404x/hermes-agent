@@ -41,6 +41,7 @@ from ._schema_ddl import (
     _ephemeral_child_sql, _first_segments_not_marked_with_their_parent, _sql_json_extract, base_index_recognised,
     base_source_view_is_stale, fts_layout_current, fts_layout_drift, fts_trigram_session_sql,
 )
+from .conversation._store.lineage_revision import drop_lineage_revision_triggers
 from .conversation._store.list_revision import drop_visible_list_triggers
 from .gateway._revision import EXPIRY_INDEX
 from .gateway._targets import TARGET_INDEX, install_routing_index
@@ -972,6 +973,7 @@ def _rebuild_table_statements(cursor, table, legacy_name, ddl, copy_sql, indexes
     # them to the legacy name and the DROP leaves them dangling, failing every later write to the tables they fire
     # on. Drop them first, in this transaction; the next writable open of a current build re-creates the set.
     drop_visible_list_triggers(cursor, table)
+    drop_lineage_revision_triggers(cursor, table)
     cursor.execute(f"ALTER TABLE {table} RENAME TO {legacy_name}")
     cursor.execute(ddl)
     cursor.execute(copy_sql)

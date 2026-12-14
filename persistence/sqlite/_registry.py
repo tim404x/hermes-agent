@@ -335,9 +335,31 @@ def _teardown_swept_generations(
     return len(generations)
 
 
+_close_hooks: list = []
+
+
+def register_close_hook(hook) -> None:
+    """Register a ``hook(under: Optional[Path])`` invoked by :func:`close_all` and
+    :func:`close_all_under` so auxiliary read-only pools release handles on shutdown or cleanup."""
+    with _lock:
+        if hook not in _close_hooks:
+            _close_hooks.append(hook)
+
+
+def _run_close_hooks(under: Optional[Path] = None) -> None:
+    with _lock:
+        hooks = list(_close_hooks)
+    for hook in hooks:
+        try:
+            hook(under)
+        except Exception as exc:
+            logger.debug("close hook %r failed: %s", hook, exc)
+
+
 def close_all() -> int:
     """Close every shared StoreHolder regardless of refcount; returns the count. For gateway
     shutdown, after all agents and cron jobs finished. Idempotent."""
+    _run_close_hooks(None)
     teardown_barriers: dict[Path, _TeardownBarrier] = {}
     with _lock:
         active_teardowns = list(_tearing_down.values())
@@ -368,6 +390,7 @@ def close_all_under(directory: str | Path) -> int:
         root = Path(directory).expanduser().resolve()
     except OSError:
         root = Path(directory).expanduser()
+    _run_close_hooks(root)
     teardown_barriers: dict[Path, _TeardownBarrier] = {}
     with _lock:
         generations = [
