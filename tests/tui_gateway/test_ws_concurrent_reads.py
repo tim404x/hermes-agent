@@ -685,3 +685,89 @@ async def test_async_owner_scope_and_agentless_stats_use_scoped_read_executor(tm
         assert all(name.startswith("dedicated-read") for name in threads_seen), threads_seen
     finally:
         dedicated.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [
+    {"session_id": "live", "refresh": True},
+    {"session_id": "live", "refresh": True, "picker_usage": True},
+    {"session_id": "cold"},
+])
+async def test_owner_model_discovery_that_may_write_stays_in_order(rig, owner, lanes, params):
+    sock, gates, log = rig
+    gates["model.options"] = release = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    sock.inbound.put_nowait(rpc("opts", "model.options", **params))
+    sock.inbound.put_nowait(rpc("cfg", "config.set"))
+    try:
+        assert await serial_lane_holds(lanes, "opts", queued=1), log
+    finally:
+        release.set()
+        sock.inbound.put_nowait(None)
+        await asyncio.wait_for(task, 10)
+    assert log.index("done:opts") < log.index("start:cfg")
+    assert lanes[0].read_admission._value == ws_mod._WS_CONCURRENT_READ_LIMIT + ws_mod._WS_WAITING_READ_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_held_owner_reads_use_the_serving_profile_and_return_admission(rig, owner, lanes, monkeypatch):
+    """A held lane keeps FIFO but only a warm sibling read may take a dedicated slot."""
+    from types import SimpleNamespace
+    from gateway.read_executor import active_read_executor
+
+    sock, gates, log = rig
+    started = asyncio.Event()
+    connection = ws_mod._authority_connection()
+    sibling = SimpleNamespace(authority=SimpleNamespace(sessions={}))
+
+    def wait_for_start(req, held):
+        if req["params"].get("profile") != "other":
+            return None
+        if "other" in held:
+            return "other", None
+        return None if started.is_set() else ("other", started)
+
+    connection.awaits_profile_start = wait_for_start
+    connection.serving_connection = lambda params: sibling if params.get("profile") == "other" else connection
+    monkeypatch.setattr(ws_mod, "_authority_connection", lambda *a: connection)
+    dispatch = ws_mod._dispatch_request
+    executors = {}
+
+    async def record(authority, req, method, transport):
+        executors[req["id"]] = active_read_executor()
+        return await dispatch(authority, req, method, transport)
+
+    monkeypatch.setattr(ws_mod, "_dispatch_request", record)
+    gates["commands.catalog"] = release = asyncio.Event()
+    task = asyncio.create_task(ws_mod.handle_ws(sock))
+    capacity = ws_mod._WS_CONCURRENT_READ_LIMIT + ws_mod._WS_WAITING_READ_LIMIT
+    try:
+        for frame in (
+            rpc("warm", "commands.catalog", profile="other", session_id="sibling"),
+            rpc("cold", "commands.catalog", profile="other", session_id="live"),
+            rpc("titled", "session.list", profile="other", title="Bot Chat"),
+            rpc("refresh", "model.options", profile="other", refresh=True),
+            rpc("after", "ping"),
+        ):
+            sock.inbound.put_nowait(frame)
+        assert await settle(lambda: "done:after" in log), log
+        assert list(executors) == ["after"]
+        assert lanes[0].read_admission._value == capacity
+        sibling.authority.sessions["sibling"] = object()  # only live once the profile starts
+        started.set()
+        assert await settle(lambda: "start:warm" in log), log
+        assert list(executors) == ["after", "warm"]
+        assert executors["warm"] is ws_mod._ws_read_dispatch_pool
+        assert lanes[0].read_admission._value == capacity - 1
+        assert lanes[0].concurrent_read_slots._value == ws_mod._WS_CONCURRENT_READ_LIMIT - 1
+        release.set()
+        assert await settle(lambda: "done:refresh" in log), log
+        assert list(executors) == ["after", "warm", "cold", "titled", "refresh"]
+        assert all(executors[k] is None for k in ("cold", "titled", "refresh"))
+        assert lanes[0].read_admission._value == capacity
+        assert lanes[0].concurrent_read_slots._value == ws_mod._WS_CONCURRENT_READ_LIMIT
+    finally:
+        started.set()
+        release.set()
+        sock.inbound.put_nowait(None)
+        await asyncio.wait_for(task, 10)
