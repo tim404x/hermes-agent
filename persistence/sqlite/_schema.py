@@ -1941,13 +1941,14 @@ def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_command
             return check() is not None
         return holder._conn is None or holder._quarantine_reason() is not None
 
-    with holder._lock:
+    from persistence.sqlite._state.write import track_writer_mutex
+    with track_writer_mutex(holder._lock, db=holder, label="_schema:fts_incremental_merge"):
         if _unsafe_locked():
             return 0
         tables = _present_fts_tables(holder)
     for tbl in tables:
         if not holder._fts_usermerge_floor_applied:
-            with holder._lock:
+            with track_writer_mutex(holder._lock, db=holder, label="_schema:fts_incremental_merge"):
                 if _unsafe_locked():
                     return executed
                 conn = holder._conn
@@ -1961,7 +1962,7 @@ def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_command
                 if getattr(holder, "_writers_waiting", 0) > 0:
                     holder._requeue_fts_merge_on_yield(state)
                     return executed
-            with holder._lock:
+            with track_writer_mutex(holder._lock, db=holder, label="_schema:fts_incremental_merge"):
                 if _unsafe_locked():
                     return executed
                 conn = holder._conn
@@ -1972,7 +1973,7 @@ def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_command
                 executed += 1
                 if conn.total_changes - before < 2:
                     break
-    with holder._lock:
+    with track_writer_mutex(holder._lock, db=holder, label="_schema:fts_incremental_merge"):
         if holder._conn is not None:
             holder._fts_usermerge_floor_applied = True
     return executed
