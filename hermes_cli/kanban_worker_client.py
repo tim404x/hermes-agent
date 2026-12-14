@@ -9,12 +9,81 @@ except ModuleNotFoundError as exc:
 
 import asyncio
 from dataclasses import dataclass
+import importlib
 import os
 from pathlib import Path
 import sqlite3
 import sys
 import time
 from typing import Optional
+
+# Reconnect, discovery and receipt-exit modules that must bind to the SAME checkout generation as
+# ``hermes_constants`` at worker startup. Without preloading them before the first dial, an
+# in-place ``hermes update`` can replace ``gateway/status.py`` (or another lazy-imported module)
+# on disk while this long-lived submitter stays alive on the old ``sys.modules``, causing the
+# reconnect loop to crash with an uncaught ``ImportError`` inside ``missing_owner_state()``
+# instead of riding out the restart within ``OWNER_WAIT_S``.
+_RECONNECT_PRELOAD_MODULES = (
+    "agent.proxy_bypass",
+    "agent.retry_utils",
+    "gateway.config",
+    "gateway.control_socket",
+    "gateway.drain_control",
+    "gateway.runtime_ownership",
+    "gateway.session_kanban",
+    "gateway.status",
+    "gateway.status_launcher",
+    "hermes_cli.gateway",
+    "hermes_cli.gateway_client",
+    "hermes_cli.gateway_launchd_runtime",
+    "hermes_cli.gateway_lifecycle_guards",
+    "hermes_cli.gateway_lock_repair",
+    "hermes_cli.gateway_multiplex_mode",
+    "hermes_cli.gateway_owner_restart",
+    "hermes_cli.gateway_runtime",
+    "hermes_cli.gateway_runtime_discovery",
+    "hermes_cli.gateway_runtime_multiplex",
+    "hermes_cli.gateway_runtime_progress",
+    "hermes_cli.gateway_runtime_replace",
+    "hermes_cli.gateway_runtime_service",
+    "hermes_cli.gateway_runtime_service_identity",
+    "hermes_cli.gateway_runtime_start",
+    "hermes_cli.profiles",
+    "hermes_cli.profiles_run_elsewhere",
+    "hermes_cli.service_manager",
+    "hermes_cli.setup_platforms",
+    "hermes_cli.update_lock",
+)
+_WINDOWS_RECONNECT_PRELOAD_MODULES = (
+    "hermes_cli.gateway_windows",
+    "hermes_cli.gateway_windows_store",
+)
+
+
+def _preload_reconnect_modules() -> None:
+    """Import reconnect/exit modules eagerly so an on-disk update cannot skew lazy imports."""
+    modules = _RECONNECT_PRELOAD_MODULES
+    if sys.platform == "win32":
+        modules = modules + _WINDOWS_RECONNECT_PRELOAD_MODULES
+    for mod_name in modules:
+        importlib.import_module(mod_name)
+
+
+def _retryable_for_claim(exc, claim: "_Claim") -> bool:
+    """Return True if *exc* should be waited out within ``OWNER_WAIT_S`` for *claim*."""
+    from hermes_cli.gateway_client import GatewayUnavailableError
+    from hermes_cli.gateway_owner_restart import restartable
+    if restartable(exc):
+        return True
+    # A forced restart (SIGKILL -> reset-failed -> start) briefly leaves systemd in
+    # ActiveState=failed before start runs. An already-admitted worker polling its receipt
+    # rides out that transient window within OWNER_WAIT_S instead of exiting early, while
+    # an unadmitted cold dial still fails closed immediately on service_failed.
+    return (
+        claim.admission_id is not None
+        and isinstance(exc, GatewayUnavailableError)
+        and exc.reason_code == "service_failed"
+    )
 
 # A worker that loses its owner (a dropped socket, a restart, `hermes update` draining it or a new
 # owner still starting) waits for it instead of exiting: the condition is the host's, not the card's,
@@ -54,6 +123,7 @@ async def run(params, board_db):
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
         raise GatewayClientError('Kanban requires the assigned local profile owner')
+    _preload_reconnect_modules()
     # A lost socket is not a lost attempt, and exiting here would let ``_watch_submitter`` end the
     # owner's in-flight turn, so the next connection resumes whatever the last one reached. The
     # wait is bounded from the owner's last answer: an owner that keeps answering keeps the
@@ -76,10 +146,12 @@ async def run(params, board_db):
                         receipt = await _await_receipt(client, params, board_db, claim)
                     finally:
                         drain.cancel()
+        except ImportError as exc:
+            raise GatewayClientError(f'Gateway client mixed-checkout ImportError: {exc}') from exc
         # A restart also surfaces as a refused or reset dial, a failed handshake, or an answer
         # that never came.
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
-            if not restartable(exc):
+            if not _retryable_for_claim(exc, claim):
                 raise
             if claim.silent_for() >= OWNER_WAIT_S:
                 # WebSocket errors can embed remote bodies; only our own messages are quoted.
