@@ -205,6 +205,22 @@ def _visible_signature(holder, store: str) -> Optional[tuple]:
     return (st.st_dev, st.st_ino), ("rev", *revision), ()
 
 
+def _sessions_signature(holder, store: str) -> Optional[tuple]:
+    """Store-kept revision signature for ``sessions``-only queries (e.g. ``count_sessions``) that
+    never read ``messages``: immune to the 2 s WAL racy-mtime window and message/worker writes."""
+    from persistence.sqlite.conversation._store.lineage_revision import sessions_and_lineage_revision
+
+    try:
+        st = os.stat(store)
+        with holder._read_ctx() as conn:
+            revision = sessions_and_lineage_revision(conn, holder=holder)
+    except Exception:  # health: allow BLE001 -- any failed read means "no revision": stat signature decides
+        return None
+    if revision is None:
+        return None
+    return (st.st_dev, st.st_ino), ("srev", *revision), ()
+
+
 def _fresh(kept: tuple, signature: tuple, now: float) -> bool:
     if kept[0] != signature:
         return False
@@ -229,22 +245,32 @@ def stats() -> dict[tuple, int]:
 
 
 def _family(signature: tuple) -> str:
-    return "rev" if signature[1][:1] == ("rev",) else "stat"
+    tag = signature[1][:1]
+    if tag == ("rev",):
+        return "rev"
+    if tag == ("srev",):
+        return "srev"
+    return "stat"
 
 
 def memoized(holder, kind: str, key: tuple, compute: Callable[[], T],
              keep: Optional[Callable[[T], T]] = None, weigh: Optional[Callable[[T], int]] = None, *,
-             visible_only: bool = False) -> T:
+             visible_only: bool = False, sessions_only: bool = False) -> T:
     """``compute()``, or the answer it gave for *key* on this store while the store has not moved since.
     ``keep`` makes an answer safe to share: every read-only caller gets its result, kept or not. ``weigh``
     counts an answer's rows. ``visible_only``: the answer can neither include nor depend on an internal row
-    (``list_revision``), so the store's visible list revision keys it when the store has one; the files' stat
-    signature otherwise."""
+    (``list_revision``), so the store's visible list revision keys it when the store has one; ``sessions_only``:
+    the answer depends only on ``sessions`` projection fields and local-policy receipts (never ``messages``),
+    so ``sessions_and_lineage_revision`` keys it when present; the files' stat signature otherwise."""
     store = _memo_store(holder)
     if store is None:
         return compute()
     # BEFORE the read: the answer is at least this new.
-    signature = (_visible_signature(holder, store) if visible_only else None) or _signature(store)
+    signature = (
+        (_visible_signature(holder, store) if visible_only else None)
+        or (_sessions_signature(holder, store) if sessions_only else None)
+        or _signature(store)
+    )
     if signature is None or not _reads_this_file(holder, signature):
         answer = compute()
         return keep(answer) if keep is not None else answer
