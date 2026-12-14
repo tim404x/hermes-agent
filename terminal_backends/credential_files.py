@@ -205,8 +205,21 @@ def _register_one(relative_path: str, container_base: str = "/root/.hermes") -> 
     # Both spellings: the declared one (a protected name that is a symlink elsewhere is still
     # protected) and the resolved file the upload reads. Agent state is never a skill credential
     # file, so like an escaping path it stays a missing-credential failure rather than ready.
+    home_root = hermes_home.resolve()
+    if resolved.is_relative_to(home_root):
+        resolved_parts = resolved.relative_to(home_root).parts
+    elif resolved == _is_shared_google_creds_symlink(relative_path, hermes_home):
+        # An approved shared token lives outside profiles/<name>, not outside its shared store.
+        shared_root = (get_default_hermes_root(home=hermes_home) / "google-creds").resolve()
+        if not resolved.is_relative_to(shared_root):
+            _get_registered().pop(container_path, None)
+            return "missing"
+        resolved_parts = resolved.relative_to(shared_root).parts
+    else:
+        _get_registered().pop(container_path, None)
+        return "missing"
     if (_is_agent_state(Path(os.path.normpath(relative_path)).parts)
-            or _is_agent_state(resolved.relative_to(hermes_home.resolve()).parts)):
+            or _is_agent_state(resolved_parts)):
         logger.warning("credential_files: refused %r — Hermes agent state is not a skill credential file", relative_path)
         _get_registered().pop(container_path, None)
         return "missing"
