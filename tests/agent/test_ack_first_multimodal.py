@@ -58,7 +58,7 @@ def _user_wire(agent, messages, idx, plugin_user_context=""):
     """The first user message of the request ``build_api_messages`` sends for ``messages``."""
     wire, _ = build_api_messages(
         agent, messages, current_turn_user_idx=idx, ext_prefetch_cache="",
-        plugin_user_context=plugin_user_context, moa_config=None, active_system_prompt="SYSTEM")
+        plugin_user_context=plugin_user_context, active_system_prompt="SYSTEM")
     return next(m["content"] for m in wire if m.get("role") == "user")
 
 
