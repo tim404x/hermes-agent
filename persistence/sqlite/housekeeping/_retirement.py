@@ -717,12 +717,15 @@ def prune_stale_state_meta(
     keep_recent_per_session: int = _KEEP_RECENT_ADMISSION_RESULTS_PER_SESSION,
     now: float | None = None,
 ) -> int:
-    """Single-connection entry point (used by tests/tools) for stale ``state_meta`` eviction & compaction."""
+    """Single-connection entry point (used by tests/tools) for stale ``state_meta`` eviction & compaction,
+    plus 24h retention pruning of terminal ``worker_receipts`` rows."""
+    from ..workers._runtime_workers import prune_terminal_worker_receipts
+
     scan_now = time.time() if now is None else float(now)
     del_adm, cmp_adm, cmp_lp, del_lp = collect_stale_state_meta_candidates(
         conn, max_age_s=max_age_s, keep_recent_per_session=keep_recent_per_session, now=scan_now,
     )
-    return apply_stale_state_meta_batch(
+    touched = apply_stale_state_meta_batch(
         conn,
         delete_keys=del_adm + del_lp,
         compact_adm_ids=cmp_adm,
@@ -731,6 +734,8 @@ def prune_stale_state_meta(
         keep_recent_per_session=keep_recent_per_session,
         now=scan_now,
     )
+    touched += prune_terminal_worker_receipts(conn, max_age_s=max_age_s, now=scan_now)
+    return touched
 
 
 def prune_retired_tombstones(conn, older_than=RETRY_HORIZON_S):

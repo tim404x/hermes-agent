@@ -78,12 +78,16 @@ def _preflight(home, skills, monkeypatch):
 
 @pytest.mark.platforms("posix")
 class TestExistingButUnmountableIsReady:
-    def test_guard_really_refuses_these_files(self, tmp_path, monkeypatch):
-        """Precondition: the layout reproduces the live refusal (else the tests below prove nothing)."""
+    def test_guard_allows_shared_google_creds_symlink_and_refuses_protected_stores(self, tmp_path, monkeypatch):
+        """PR-C: explicit service-token symlinks into <default_root>/google-creds are allowed,
+        while protected master stores (.env / auth.json) and arbitrary symlinks stay refused."""
         home, _skills = _make_home(tmp_path)
+        (home / "auth.json").write_text('{"api_key": "secret"}')
         monkeypatch.setenv("HERMES_HOME", str(home))
-        assert _cred_mod.register_credential_file("google_token.json") is False
-        assert _cred_mod.register_credential_file("google_client_secret.json") is False
+        assert _cred_mod.register_credential_file("google_token.json") is True
+        assert _cred_mod.register_credential_file("google_client_secret.json") is True
+        assert _cred_mod.register_credential_file(".env") is False
+        assert _cred_mod.register_credential_file("auth.json") is False
 
     def test_skill_view_reports_available(self, tmp_path, monkeypatch):
         home, skills = _make_home(tmp_path)
@@ -97,9 +101,18 @@ class TestExistingButUnmountableIsReady:
         home, skills = _make_home(tmp_path)
         assert _preflight(home, skills, monkeypatch) is None
 
-    def test_guard_stays_intact_nothing_is_mounted(self, tmp_path, monkeypatch):
-        """Readiness must not widen the mount surface: refused files stay unmounted."""
+    def test_guard_stays_intact_refused_files_are_not_mounted(self, tmp_path, monkeypatch):
+        """Readiness must not widen the mount surface: refused protected files stay unmounted."""
         home, skills = _make_home(tmp_path)
+        (home / "auth.json").write_text('{"api_key": "secret"}')
+        (skills / _SKILL / "SKILL.md").write_text(
+            "---\n"
+            f"name: {_SKILL}\n"
+            "description: Skill referencing refused store\n"
+            "required_credential_files:\n"
+            "  - auth.json\n"
+            "---\n\n# body\n"
+        )
         _view(home, skills, monkeypatch)
         assert get_credential_file_mounts() == []
 
@@ -117,14 +130,23 @@ class TestExistingButUnmountableIsReady:
         assert get_credential_file_mounts() == []
 
     def test_refusal_is_surfaced_on_remote_backends(self, tmp_path, monkeypatch):
-        """On a sandbox backend the skill is told which present files will not reach the sandbox."""
+        """On a sandbox backend the skill is told which present refused files will not reach the sandbox."""
         home, skills = _make_home(tmp_path)
+        (home / "auth.json").write_text('{"api_key": "secret"}')
+        (skills / _SKILL / "SKILL.md").write_text(
+            "---\n"
+            f"name: {_SKILL}\n"
+            "description: Skill referencing refused store\n"
+            "required_credential_files:\n"
+            "  - auth.json\n"
+            "  - .env\n"
+            "---\n\n# body\n"
+        )
         monkeypatch.setenv("TERMINAL_ENV", "docker")
         payload = _view(home, skills, monkeypatch)
         assert payload["setup_needed"] is False
-        assert sorted(payload.get("unmountable_credential_files") or []) == [
-            "google_client_secret.json", "google_token.json"]
-        assert "google_token.json" in payload.get("credential_files_note", "")
+        assert sorted(payload.get("unmountable_credential_files") or []) == [".env", "auth.json"]
+        assert "auth.json" in payload.get("credential_files_note", "")
 
 
 @pytest.mark.platforms("posix")
@@ -193,12 +215,14 @@ class TestGenuinelyMissingStillFlags:
 @pytest.mark.platforms("posix")
 def test_register_report_separates_missing_from_refused(tmp_path):
     home, _skills = _make_home(tmp_path)
+    (home / "auth.json").write_text('{"api_key": "secret"}')
     with patch.dict(os.environ, {"HERMES_HOME": str(home)}):
         report = _cred_mod.register_credential_files_report(
-            ["google_token.json", "nope.json", ".env"])
+            ["google_token.json", "nope.json", ".env", "auth.json"])
+    assert report.registered == ["google_token.json"]
     assert report.missing == ["nope.json"]
-    assert sorted(report.refused) == [".env", "google_token.json"]
-    assert get_credential_file_mounts() == []
+    assert sorted(report.refused) == [".env", "auth.json"]
+    assert len(get_credential_file_mounts()) == 1
 
 
 @pytest.mark.platforms("posix")
