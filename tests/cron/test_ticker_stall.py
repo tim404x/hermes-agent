@@ -62,11 +62,14 @@ def _hold_jobs_flock(path: Path, release: threading.Event, held: threading.Event
 
 
 class TestBoundedJobsLock:
-    def test_lock_acquisition_times_out_and_degrades(self, monkeypatch, caplog):
-        """A foreign holder of .jobs.lock must NOT block _jobs_lock forever."""
+    def test_lock_acquisition_times_out_and_fails_closed(self, monkeypatch, caplog):
+        """A foreign holder of .jobs.lock must NOT block forever and must fail CLOSED
+        with JobsLockTimeoutError naming the holder stamp (never clobbering jobs.json unlocked)."""
+        from cron.jobs import JobsLockTimeoutError
+
         jobs_mod.ensure_dirs()
         lock_path = jobs_mod._jobs_lock_file()
-        lock_path.touch()
+        lock_path.write_text("4242:999:foreign_op:1700000000.000\n", encoding="utf-8")
 
         monkeypatch.setattr(jobs_mod, "_JOBS_LOCK_TIMEOUT_SECONDS", 1.0)
 
@@ -82,18 +85,21 @@ class TestBoundedJobsLock:
             start = time.monotonic()
             entered = False
             with caplog.at_level("ERROR", logger="cron.jobs"):
-                with _jobs_lock():
-                    entered = True
+                with pytest.raises(JobsLockTimeoutError) as exc_info:
+                    with _jobs_lock(op="test_op"):
+                        entered = True
             elapsed = time.monotonic() - start
 
-            assert entered, "critical section must still run in degraded mode"
+            assert not entered, "critical section must NEVER run without the lock"
             assert elapsed < 10, f"lock wait was not bounded (took {elapsed:.1f}s)"
-            assert any(r.levelname == "ERROR" for r in caplog.records), (
-                "degraded-mode fallback must be logged at ERROR"
-            )
+            assert "4242:999:foreign_op:1700000000.000" in str(exc_info.value)
+            assert any(
+                r.levelname == "ERROR" and "4242:999:foreign_op:1700000000.000" in r.message
+                for r in caplog.records
+            ), "fail-closed lock timeout with holder stamp must be logged at ERROR"
         finally:
             release.set()
-            holder.join(timeout=10)
+            holder.join(timeout=5)
 
 
     def test_reentrant_nesting_still_works(self):
