@@ -110,6 +110,9 @@ def test_worker_that_unwinds_after_a_kill_still_retries(monkeypatch, caplog):
     monkeypatch.setenv("HERMES_STREAM_STALE_TIMEOUT", "0.3")
     monkeypatch.setenv("HERMES_STREAM_STALE_GIVEUP", "5")
     monkeypatch.setenv("HERMES_STREAM_RETRIES", "2")
+    # This test exercises unwinding across 1 + 2 retries; raise the unified stale budget
+    # above the default 2 so all 3 attempts run and prove none is abandoned.
+    monkeypatch.setenv("HERMES_STREAM_STALE_MAX_ATTEMPTS", "3")
     agent = _anthropic_agent()
     unblock = threading.Event()
     agent._abort_request_anthropic_client = lambda client, reason=None: unblock.set()

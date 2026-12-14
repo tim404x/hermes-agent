@@ -15,14 +15,27 @@ class VertexProfile(ProviderProfile):
     """Vertex AI — reuse Gemini's thinking_config translation for extra_body."""
 
     def build_extra_body(self, *, session_id: str | None = None, **context: Any) -> dict[str, Any]:
-        """Emit ``extra_body.google.thinking_config`` like the ``gemini`` provider's OpenAI-compat subpath."""
-        from agent.gemini_model_family import build_gemini_thinking_config, snake_case_gemini_thinking_config
+        """Emit ``extra_body.google.thinking_config`` and (on streaming Gemini 3+ calls)
+        ``extra_body.google.stream_function_call_arguments`` on Vertex OpenAI-compat."""
+        from agent.gemini_model_family import (
+            build_gemini_thinking_config,
+            snake_case_gemini_thinking_config,
+            vertex_supports_stream_function_call_arguments,
+        )
         from agent.reasoning_effort import gemini_top_thinking_level
 
-        raw = build_gemini_thinking_config(context.get("model") or "", context.get("reasoning_config"))
-        raw = gemini_top_thinking_level(context.get("model"), context.get("reasoning_config"), raw) if raw else raw
+        model = context.get("model") or ""
+        raw = build_gemini_thinking_config(model, context.get("reasoning_config"))
+        raw = gemini_top_thinking_level(model, context.get("reasoning_config"), raw) if raw else raw
         thinking_config = snake_case_gemini_thinking_config(raw) if raw else None
-        return {"extra_body": {"google": {"thinking_config": thinking_config}}} if thinking_config else {}
+        google_extra: dict[str, Any] = {}
+        if thinking_config:
+            google_extra["thinking_config"] = thinking_config
+        # Vertex unary (stream=False) rejects stream_function_call_arguments with HTTP 400
+        # ("streaming function call is not supported in unary API"); emit only on streaming calls.
+        if context.get("stream") is True and vertex_supports_stream_function_call_arguments(model):
+            google_extra["stream_function_call_arguments"] = True
+        return {"extra_body": {"google": google_extra}} if google_extra else {}
 
 
 vertex = VertexProfile(
