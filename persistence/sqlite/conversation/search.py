@@ -74,6 +74,8 @@ class SQLiteSessionSearch:
         fields: Optional[Collection[str]] = None, after_ts: Optional[int] = None, before_ts: Optional[int] = None,
         session_ids: Optional[Sequence[str]] = None, compacted_in_session: str | Sequence[str] | None = None,
         sender_scope: Optional[SenderScope] = None,
+        allow_or_relax: bool = True, deadline_monotonic: Optional[float] = None,
+        search_meta: Optional[dict[str, Any]] = None,
     ) -> tuple[SearchHit, ...]:
         holder = self._store.holder()
         with refusals(holder):
@@ -83,7 +85,8 @@ class SQLiteSessionSearch:
                 include_inactive=include_inactive, fields=fields, after_ts=after_ts, before_ts=before_ts,
                 session_ids=_optional_list(session_ids), compacted_in_session=(
                     compacted_in_session if isinstance(compacted_in_session, str) else _optional_list(compacted_in_session)),
-                sender_scope=sender_scope)
+                sender_scope=sender_scope, allow_or_relax=allow_or_relax,
+                deadline_monotonic=deadline_monotonic, search_meta=search_meta)
         return tuple(_hit(match) for match in matches)
 
     def any_term_query(self, query: str) -> Optional[str]:

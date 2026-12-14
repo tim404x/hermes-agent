@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 from collections import Counter
 from itertools import chain
 from pathlib import Path
@@ -248,10 +249,49 @@ def _resolve_skill_dir(name: str, category: str | None = None) -> Path:
     return base / (category or "") / name
 
 
+# Per-batch caches/flags owned by `_skill_manage_batch`:
+# - `_batch_skill_cache`: resolves `_find_skill(name)` once per batch (invalidated on create/delete/rollback).
+# - `_defer_prompt_cache_clear`: defers `clear_skills_system_prompt_cache()` + `skill_index.bump_generation()`
+#   until the batch commits or rolls back instead of rebuilding prompt snapshots on every sub-op.
+_batch_skill_cache: _ctxvars.ContextVar[Optional[dict[str, Optional[dict[str, Any]]]]] = _ctxvars.ContextVar(
+    "skill_manage_batch_skill_cache", default=None,
+)
+_defer_prompt_cache_clear: _ctxvars.ContextVar[bool] = _ctxvars.ContextVar(
+    "skill_manage_defer_prompt_cache_clear", default=False,
+)
+_yaml_tls = threading.local()
+_FRONTMATTER_NAME_RE = re.compile(r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", re.DOTALL)
+_SIMPLE_NAME_LINE_RE = re.compile(r"^name\s*:\s*([^\r\n]+?)[ \t]*$", re.MULTILINE)
+_SAFE_UNQUOTED_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_YAML_NON_STR_KEYWORDS = frozenset({"true", "false", "yes", "no", "on", "off", "null", "y", "n", "~"})
+
+
+def _get_tls_ruamel_loader():
+    """Return a cached per-thread safe ``ruamel.yaml.YAML(typ='safe')`` parser."""
+    loader = getattr(_yaml_tls, "safe_yaml", None)
+    if loader is None:
+        from ruamel.yaml import YAML
+        loader = YAML(typ="safe")
+        _yaml_tls.safe_yaml = loader
+    return loader
+
+
+def _invalidate_batch_skill_cache(name: Optional[str] = None) -> None:
+    cache = _batch_skill_cache.get()
+    if cache is None:
+        return
+    if name is None:
+        cache.clear()
+    else:
+        cache.pop(name, None)
+        cache.pop(Path(name).name, None)
+
+
 def _iter_skill_dirs(root: Path):
-    """Skill dirs under *root* using the index's own walk so symlinked skills stay editable."""
-    for skill_md in iter_skill_index_files(root, "SKILL.md"):
-        if not is_excluded_skill_path(skill_md):
+    """Yield skill directories under *root* via the stat-cached ``agent.skill_index``."""
+    from agent.skill_index import root_index
+    for skill_md in root_index(root).skill_index_files():
+        if not is_excluded_skill_path(skill_md, root=root):
             yield skill_md.parent
 
 
@@ -273,7 +313,43 @@ def _read_frontmatter_name(skill_md: Path, wanted: Optional[str] = None) -> Opti
 
 
 def _frontmatter_name(content: str) -> Optional[str]:
-    name = _parse_frontmatter(content[:4000])[0].get("name")
+    m = _FRONTMATTER_NAME_RE.match(content)
+    if not m:
+        return None
+    fm_block = m.group(1)
+    # Strict fast-path: only accept unambiguous single-line unquoted identifiers or
+    # simple quoted strings containing no escapes, inner quotes, or `#`.
+    nm = _SIMPLE_NAME_LINE_RE.search(fm_block)
+    if nm:
+        raw_val = nm.group(1).strip()
+        if raw_val and "#" not in raw_val:
+            if (
+                _SAFE_UNQUOTED_NAME_RE.match(raw_val)
+                and raw_val.lower() not in _YAML_NON_STR_KEYWORDS
+                and not raw_val.replace(".", "", 1).isdigit()
+            ):
+                return raw_val[:MAX_NAME_LENGTH]
+            if (
+                len(raw_val) >= 2
+                and raw_val[0] == raw_val[-1]
+                and raw_val[0] in ("'", '"')
+                and "\\" not in raw_val
+                and raw_val[0] not in raw_val[1:-1]
+            ):
+                return raw_val[1:-1][:MAX_NAME_LENGTH]
+    try:
+        parsed = _get_tls_ruamel_loader().load(fm_block)
+        if isinstance(parsed, dict) and isinstance(parsed.get("name"), str):
+            return parsed["name"][:MAX_NAME_LENGTH]
+        return None
+    except Exception:
+        try:
+            from agent.skill_utils import parse_frontmatter
+            frontmatter, _ = parse_frontmatter(content)
+        except Exception:
+            logger.debug("frontmatter parse failed for skill %s", "header", exc_info=True)
+            return None
+    name = frontmatter.get("name")
     if isinstance(name, str):
         return name[:MAX_NAME_LENGTH]
     return None
@@ -282,22 +358,16 @@ def _frontmatter_name(content: str) -> Optional[str]:
 def _find_skill(name: str, labels: Optional[dict[Path, Optional[str]]] = None) -> Optional[dict[str, Any]]:
     """Find a skill (local skills dir, then skills.external_dirs) -> ``{"path": Path}`` | None.
 
-    Accepts the bare dir name (``axolotl``; matches category-nested skills too) and the
-    categorized relative path (``mlops/axolotl``) — the two forms skill_view resolves. The
-    categorized form matches RELATIVE to the local root only (relative_to raises for external dirs).
+    Routed via ``agent.skill_index`` (O(1) stat-checked directory cache) and memoized per
+    atomic batch. Two-pass lookup: Pass 1 checks directory name & categorized relative path
+    with zero file opens; Pass 2 falls back to frontmatter ``name:`` only on a Pass 1 miss."""
+    cache = None if labels is not None else _batch_skill_cache.get()
+    if cache is not None and name in cache:
+        cached = cache[name]
+        if cached is None or (cached["path"] / "SKILL.md").exists():
+            return {"path": cached["path"]} if cached is not None else None
+        cache.pop(name, None)
 
-    As a last resort the frontmatter ``name:`` is matched too, so the name ``skills list``
-    and the dashboard display (frontmatter name wins over the directory name there)
-    resolves everywhere instead of failing with a misleading "not found in active
-    profile" error when the two names diverge. Directory-name matches keep priority —
-    a frontmatter match is only considered after the whole scan found no
-    directory/categorized match, so one skill's frontmatter cannot shadow another
-    skill's directory. A display name held by two or more distinct skills resolves to
-    nothing: like skill_view's same-tier collision refusal, refusing to guess beats
-    silently mutating the wrong skill; the directory name still resolves.
-
-    ``labels`` (batch preflight) gives folders the display name earlier ops will leave them,
-    including folders those ops have yet to create."""
     from agent.skill_utils import get_all_skills_dirs
     local_root = None
     if "/" in name or "\\" in name:
@@ -321,13 +391,19 @@ def _find_skill(name: str, labels: Optional[dict[Path, Optional[str]]] = None) -
         planned = (d for d in labels or () if d.is_relative_to(skills_dir) and not (d / "SKILL.md").exists())
         for skill_dir in chain(_iter_skill_dirs(skills_dir), planned):
             if skill_dir.name == name:
-                return {"path": skill_dir}
+                found = {"path": skill_dir}
+                if cache is not None:
+                    cache[name] = found
+                return found
             if local_root is not None and (
                 (is_local and skill_dir.relative_to(skills_dir).as_posix() == name)
                 or ((resolved := skill_dir.resolve()).is_relative_to(local_root)
                     and resolved.relative_to(local_root).as_posix() == name)  # POSIX form
             ):
-                return {"path": skill_dir}
+                found = {"path": skill_dir}
+                if cache is not None:
+                    cache[name] = found
+                return found
             scanned.append(skill_dir)
     # Frontmatter is read only once no directory matched: one skill_manage call resolves its target
     # several times, and each lookup used to parse the header of every skill walked before it.
@@ -343,12 +419,17 @@ def _find_skill(name: str, labels: Optional[dict[Path, Optional[str]]] = None) -
                 seen_display.add(key)
                 display_matches.append(skill_dir)
     if len(display_matches) == 1:
-        return {"path": display_matches[0]}
+        found = {"path": display_matches[0]}
+        if cache is not None:
+            cache[name] = found
+        return found
     if display_matches:
         logger.warning(
             "Skill display name '%s' is ambiguous (%d skills claim it: %s) — refusing to guess; "
             "resolve it by directory name instead",
             name, len(display_matches), "; ".join(str(p) for p in display_matches))
+    if cache is not None:
+        cache[name] = None
     return None
 
 
@@ -469,6 +550,7 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
         original = target.read_text(encoding="utf-8-sig")
     if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
         return _err(err)
+    from tools.skill_manager_scan import _scan_scope
     scope, baseline, scan_error = _scan_baseline(skill_dir, target)
     if scan_error:
         return _err(scan_error)
@@ -481,7 +563,16 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
             atomic_write_text(target, content, preserve_mode=True, create_mode=0o644)
     except provenance.CatalogError as exc:
         return _err(str(exc))
-    scan_error = _security_scan_skill(skill_dir, baseline, scope)
+    # Incremental scan: scan touched file (+ aliases) and SKILL.md while full structural checks
+    # still run over the entire skill_dir. Unchanged sibling files are never re-tokenized/re-scanned.
+    if scope is None:
+        scan_files = _scan_scope(skill_dir, target)
+        skill_md = skill_dir / "SKILL.md"
+        if skill_md.is_file() and skill_md not in scan_files:
+            scan_files.append(skill_md)
+    else:
+        scan_files = scope
+    scan_error = _security_scan_skill(skill_dir, baseline, scan_files)
     if not scan_error:
         return None
     try:
@@ -850,13 +941,21 @@ def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
     captures the after-state of ``folder`` now (a later batch op changes it), then returns the step
     that publishes the edit: ledger row and curator telemetry (``on_skill_lifecycle`` for plugins).
     ``folder`` is where the write landed: the edit may have changed what ``name`` resolves to."""
+    if action in ("create", "delete") or (action in ("edit", "patch") and not file_path):
+        # Clear the tiny per-batch skill cache whenever a skill is created, deleted, or its
+        # SKILL.md is edited (which can change frontmatter `name:` display aliases).
+        _invalidate_batch_skill_cache()
+        if action in ("create", "delete"):
+            with suppress(Exception):
+                from agent.skill_index import bump_generation
+                bump_generation()
     after = None
     with suppress(Exception):
         after = skill_ledger.capture_before(None if action == "delete" else folder)
-    with suppress(Exception):
-        # health: allow PLC0415 -- loads the prompt stack, needed only after a write
-        from agent.prompt_builder import clear_skills_system_prompt_cache
-        clear_skills_system_prompt_cache(clear_snapshot=True)
+    if not _defer_prompt_cache_clear.get():
+        with suppress(Exception):
+            from agent.prompt_builder import clear_skills_system_prompt_cache
+            clear_skills_system_prompt_cache(clear_snapshot=True)
     return lambda: _publish_success(
         action, name, result, file_path=file_path, absorbed_into=absorbed_into, task_id=task_id,
         session_id=session_id, before=ledger_before, after=after)
@@ -930,16 +1029,15 @@ def skill_manage(
     # to a helper: guards, ledger capture, patch matching, validation, rollback,
     # and the atomic replacement all belong to the same ownership window.
     with _skill_mutation_lock(name):
-        # Ledger pre-capture: telemetry, not a gate — failures must NEVER block the mutation. delete
-        # destroys the whole package (consolidation may have re-homed support files first), so
-        # complete it from the newest curator backup or a restore is hollow.
-        # Audit ledger (tracker #79686 P3): capture the pre-mutation state of the skill directory so every
-        # mutation — any actor — lands in the append-only JSONL ledger with before/after blobs.
+        # Ledger pre-capture: telemetry, not a gate — failures must NEVER block the mutation.
+        # On delete, snapshot directly from the live skill_dir on disk (no 414 MiB
+        # .curator_backups tarball gunzip on the hot path; rollback_entry still fills from
+        # curator backups on demand if an entry ever needs restoration).
         _pre = _ledger_before = None
         with suppress(Exception):
             _pre = _find_skill(name)
             _ledger_before = skill_ledger.capture_before(
-                _pre["path"] if _pre else None, complete_package=(action == "delete"), skill=name)
+                _pre["path"] if _pre else None, complete_package=False, skill=name)
         if _folders is not None and _pre and Path(_pre["path"]).resolve() not in _folders:
             return json.dumps(_err(
                 f"'{name}' now means the skill in {_pre['path']}, because an earlier operation changed a display "
