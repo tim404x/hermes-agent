@@ -1442,16 +1442,32 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
     return True
 
 
+def _latest_comment_id(conn: sqlite3.Connection, task_id: str) -> int:
+    """Return the highest ``task_comments.id`` for ``task_id`` (0 if none).
+
+    Recorded in operator-revive event payloads (``revive_after_comment_id``) so
+    ``active_pr`` distinguishes comments that existed AT revive time from new
+    worker PR comments posted later in the exact same integer second.
+    """
+    row = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) FROM task_comments WHERE task_id = ?", (task_id,),
+    ).fetchone()
+    return int(row[0]) if row and row[0] is not None else 0
+
+
 def set_model_override(
     conn: sqlite3.Connection, task_id: str, model: Optional[str], provider: Optional[str] = None,
 ) -> bool:
     """Set (empty ``model`` clears BOTH) the per-task model/provider override.
     Allowed while ``running``: it applies on the NEXT dispatch, which is the
-    rate-limit-recovery flow (set, then reclaim/retry)."""
+    rate-limit-recovery flow (set, then reclaim/retry). Also clears any stale
+    ``last_failure_error`` stamp so switching away from a failing provider lifts
+    ``blocker_auth``."""
     model, provider = _validate_model_override(model, provider)
     return _set_task_override(
         conn, task_id,
-        "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (model, provider),
+        "UPDATE tasks SET model_override = ?, provider_override = ?, last_failure_error = NULL WHERE id = ?",
+        (model, provider),
         "model_override_set", {"model": model, "provider": provider},
         ("model_override", "provider_override"), archived_msg="cannot set model override",
     )
@@ -3460,12 +3476,17 @@ def promote_task(
 
     with write_txn(conn):
         upd = conn.execute(
-            "UPDATE tasks SET status = 'ready' "
+            "UPDATE tasks SET status = 'ready', current_run_id = NULL, "
+            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+            "consecutive_failures = 0, last_failure_error = NULL "
             "WHERE id = ? AND status IN ('todo', 'blocked')", (task_id,),
         )
         if upd.rowcount != 1:
             return False, f"task {task_id} status changed during promotion"
-        _append_event(conn, task_id, "promoted_manual", {"actor": actor, "reason": reason})
+        prom_payload: dict[str, Any] = {"actor": actor, "reason": reason}
+        if (cid := _latest_comment_id(conn, task_id)) > 0:
+            prom_payload["revive_after_comment_id"] = cid
+        _append_event(conn, task_id, "promoted_manual", prom_payload)
 
     return True, None
 
@@ -3516,7 +3537,10 @@ def unblock_task(conn: sqlite3.Connection, task_id: str, *, auto_release: Option
         payload = dict(auto_release or {})
         if new_status != "ready" or resume_status != "ready" or auto_release == {}:
             payload.update(status=new_status, resume_status=resume_status)
-        _append_event(conn, task_id, "unblocked", payload)
+        if not (auto_release and auto_release.get("auto") == "scheduled_until"):
+            if (cid := _latest_comment_id(conn, task_id)) > 0:
+                payload["revive_after_comment_id"] = cid
+        _append_event(conn, task_id, "unblocked", payload or None)
         return True
 
 
@@ -3562,8 +3586,11 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
         cur = conn.execute(
             # consecutive_failures deliberately PRESERVED: review reopen is not
             # a success signal; only complete_task resets the breaker (#35072).
+            # Clear last_failure_error so a reviewer spawn/auth error doesn't
+            # trap the restored implementer in blocker_auth.
             "UPDATE tasks SET status = ?, current_run_id = NULL, "
             "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+            "last_failure_error = NULL, "
             "reopen_epoch = COALESCE(reopen_epoch, 0) + 1 "
             + (", assignee = ?" if implementer else "")
             + " WHERE id = ? AND status = 'review'",
@@ -3694,7 +3721,18 @@ def specify_triage_task(
         ).fetchone()
         if existing is None:
             return False
-        sets: list[str] = ["status = 'todo'"]
+        sets: list[str] = [
+            "status = 'todo'",
+            "current_run_id = NULL",
+            "claim_lock = NULL",
+            "claim_expires = NULL",
+            "worker_pid = NULL",
+            "worker_started_at = NULL",
+            "block_recurrences = 0",
+            "block_kind = NULL",
+            "consecutive_failures = 0",
+            "last_failure_error = NULL",
+        ]
         params: list[Any] = []
         changed_fields: list[str] = []
         if title is not None and title.strip() != (existing["title"] or ""):
@@ -3723,10 +3761,12 @@ def specify_triage_task(
                 "Specified — updated " + ", ".join(changed_fields) + " and promoted to todo.",
                 int(time.time()),
             )
-        _append_event(
-            conn, task_id, "specified",
-            {"changed_fields": changed_fields} if changed_fields else None,
-        )
+        spec_payload: dict[str, Any] = {}
+        if changed_fields:
+            spec_payload["changed_fields"] = changed_fields
+        if (cid := _latest_comment_id(conn, task_id)) > 0:
+            spec_payload["revive_after_comment_id"] = cid
+        _append_event(conn, task_id, "specified", spec_payload or None)
     # Own IMMEDIATE txn (outside the one above): a parent-free specified task
     # flips to 'ready' now instead of idling until the next tick.
     recompute_ready(conn)
@@ -3747,15 +3787,21 @@ def untriage_task(
         if prior is None:
             return False
         conn.execute(
-            "UPDATE tasks SET status='todo', block_recurrences=0, block_kind=NULL WHERE id=? AND status='triage'",
+            "UPDATE tasks SET status='todo', current_run_id=NULL, claim_lock=NULL, "
+            "claim_expires=NULL, worker_pid=NULL, worker_started_at=NULL, "
+            "block_recurrences=0, block_kind=NULL, consecutive_failures=0, "
+            "last_failure_error=NULL WHERE id=? AND status='triage'",
             (task_id,),
         )
         if reason:
             add_comment(conn, task_id, author or "operator", f"UNTRIAGE: {reason}")
-        _append_event(conn, task_id, "untriaged", {
+        untriage_payload: dict[str, Any] = {
             "prev_block_kind": prior["block_kind"], "prev_block_recurrences": prior["block_recurrences"],
             "reason": reason,
-        })
+        }
+        if (cid := _latest_comment_id(conn, task_id)) > 0:
+            untriage_payload["revive_after_comment_id"] = cid
+        _append_event(conn, task_id, "untriaged", untriage_payload)
     recompute_ready(conn)
     return True
 

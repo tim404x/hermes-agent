@@ -1601,18 +1601,16 @@ def reopen_task(
         )
         if cur.rowcount != 1:
             return False
-        _kb._append_event(
-            conn,
-            task_id,
-            "reopened",
-            {
-                "prior_status": prior_status,
-                "status": effective_status,
-                "reopen_epoch": new_epoch,
-                "reason": reason,
-                "actor": author,
-            },
-        )
+        reopen_payload: dict[str, Any] = {
+            "prior_status": prior_status,
+            "status": effective_status,
+            "reopen_epoch": new_epoch,
+            "reason": reason,
+            "actor": author,
+        }
+        if (cid := _kb._latest_comment_id(conn, task_id)) > 0:
+            reopen_payload["revive_after_comment_id"] = cid
+        _kb._append_event(conn, task_id, "reopened", reopen_payload)
         if prior_status in ("done", "archived"):
             inv = _kb.invalidate_descendants_for_parent_reopen(conn, task_id, author=author)
             terminations.extend(inv["terminations"])
