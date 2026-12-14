@@ -234,7 +234,9 @@ def _maybe_title_session_at_turn_start(
     try:
         from agent.agent_init_session import agent_interface
         from session_rules.turns import flatten_message_text
-        from agent.title_generator import apply_oneshot_title, apply_subagent_title, maybe_auto_title
+        from agent.title_generator import (
+            apply_oneshot_title, maybe_auto_title, schedule_subagent_title,
+        )
 
         # Turn's user message as text; image-only turns yield "" and are skipped.
         user_text = ""
@@ -260,7 +262,7 @@ def _maybe_title_session_at_turn_start(
                 return
         persistence = agent_interface(agent)
         if platform == "subagent":
-            apply_subagent_title(session_db, session_id, user_text, persistence=persistence)
+            schedule_subagent_title(session_db, session_id, user_text, persistence=persistence)
             return
         if oneshot:
             apply_oneshot_title(session_db, session_id, user_text, persistence=persistence)

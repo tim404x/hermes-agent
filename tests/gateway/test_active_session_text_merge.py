@@ -132,25 +132,30 @@ async def test_non_dm_message_does_not_wait_for_topic_recovery_executor(monkeypa
 
 @pytest.mark.asyncio
 async def test_dm_topic_recovery_stays_offloaded(monkeypatch):
-    """Real Telegram DM topic recovery must still run outside the event loop."""
+    """Real Telegram DM topic recovery must still run outside the event loop (on the isolated
+    ingress executor inside _process_message_background, never blocking handle_message)."""
+    import threading
     adapter = _make_adapter()
-    recovery = MagicMock(return_value="topic-222")
+    loop_thread = threading.current_thread()
+    offloaded_thread = None
+
+    def _recover(_src):
+        nonlocal offloaded_thread
+        offloaded_thread = threading.current_thread()
+        return "topic-222"
+
+    recovery = MagicMock(side_effect=_recover)
     adapter.set_topic_recovery_fn(recovery)
-    offloaded = False
-
-    async def _inline_to_thread(func, *args, **kwargs):
-        nonlocal offloaded
-        offloaded = True
-        return func(*args, **kwargs)
-
-    monkeypatch.setattr(asyncio, "to_thread", _inline_to_thread)
+    adapter._process_message_in_task = AsyncMock()
     event = _make_event("hello", chat_type="dm", thread_id="1")
     original_source = event.source
 
     await adapter.handle_message(event)
-    await asyncio.sleep(0)
+    if adapter._session_tasks:
+        await asyncio.gather(*list(adapter._session_tasks.values()))
 
-    assert offloaded is True
+    assert offloaded_thread is not None and offloaded_thread is not loop_thread
+    assert offloaded_thread.name.startswith("hermes-ingress")
     assert recovery.call_count == 1
     assert recovery.call_args.args[0] is original_source
     assert event.source.thread_id == "topic-222"

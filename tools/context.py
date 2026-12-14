@@ -439,6 +439,41 @@ def run_async(coro):
                         worker_loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                 except Exception:
                     pass
+                try:
+                    worker_loop.run_until_complete(worker_loop.shutdown_asyncgens())
+                except Exception:
+                    pass
+                try:
+                    # Reap the loop's default executor (asyncio_0..N) before close so
+                    # ephemeral worker loops never leak daemon threads.
+                    worker_loop.run_until_complete(worker_loop.shutdown_default_executor(timeout=5.0))
+                except TypeError:
+                    # Python <3.12: shutdown_default_executor() has no timeout kwarg and its
+                    # internal finally: thread.join() blocks even when cancelled by wait_for().
+                    # Reap _default_executor directly via a bounded daemon join instead.
+                    executor = getattr(worker_loop, "_default_executor", None)
+                    if executor is not None:
+                        worker_loop._default_executor = None  # type: ignore[attr-defined]
+                        reaper = threading.Thread(
+                            target=executor.shutdown,
+                            kwargs={"wait": True},
+                            name="hermes-executor-reap",
+                            daemon=True,
+                        )
+                        reaper.start()
+                        reaper.join(timeout=5.0)
+                        if reaper.is_alive():
+                            try:
+                                executor.shutdown(wait=False, cancel_futures=True)
+                            except Exception:
+                                pass
+                except Exception:
+                    executor = getattr(worker_loop, "_default_executor", None)
+                    if executor is not None:
+                        try:
+                            executor.shutdown(wait=False, cancel_futures=True)
+                        except Exception:
+                            pass
                 worker_loop.close()
 
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)

@@ -209,8 +209,22 @@ def worker_route(policy, construct):
     frozen, model = policy.effective()
     if 'fallback_model' in construct:
         frozen = {**frozen, 'fallback_providers': construct['fallback_model'] or [], 'fallback_model': None}
-    runtime, fallback_entry = route_runtime(policy, frozen, model, construct['api_key'])
-    if fallback_entry is not None:
+    from gateway.run_turn_prepare import _rebind_unavailable_policy_route
+    orig_provider = (frozen.get('model') or {}).get('provider')
+    frozen, model, rebound_entry, unavail_reason = _rebind_unavailable_policy_route(None, policy, frozen, model)
+    if unavail_reason is not None and rebound_entry is None:
+        from hermes_cli.auth import AuthError
+        raise AuthError(
+            f"Configured provider is unavailable ({unavail_reason}) and no healthy fallback route is available.",
+            provider=orig_provider or "",
+        )
+    if rebound_entry is not None:
+        from hermes_cli.fallback_config import resolve_entry_api_key
+        launch_key = resolve_entry_api_key(rebound_entry)
+    else:
+        launch_key = construct['api_key']
+    runtime, fallback_entry = route_runtime(policy, frozen, model, launch_key)
+    if fallback_entry is not None and rebound_entry is None:
         return {}
     api_mode = runtime.get('api_mode')
     # A built-in provider's chat_completions is the resolver's default unless model.api_mode set it: None
@@ -220,8 +234,25 @@ def worker_route(policy, construct):
     if (api_mode == 'chat_completions' and runtime.get('provider') != 'custom'
             and not (frozen.get('model') or {}).get('api_mode')):
         api_mode = None
-    return {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
-            'api_mode': api_mode}
+    active_entry = fallback_entry if fallback_entry is not None else rebound_entry
+    if active_entry is not None:
+        out = {
+            'provider': runtime.get('provider'),
+            'api_key': runtime.get('api_key'),
+            'base_url': runtime.get('base_url'),
+            'api_mode': api_mode,
+        }
+        chosen_model = (active_entry.get('model') or model or runtime.get('model') or '').strip()
+        if chosen_model:
+            out['model'] = chosen_model
+        if 'fallback_providers' in frozen:
+            out['fallback_model'] = frozen['fallback_providers']
+        return out
+    res = {'api_key': construct['api_key'] or runtime.get('api_key'), 'base_url': runtime.get('base_url'),
+           'api_mode': api_mode}
+    if 'fallback_providers' in frozen and 'fallback_model' in construct:
+        res['fallback_model'] = frozen['fallback_providers']
+    return res
 
 
 def checkpoint_agent_kwargs(config):

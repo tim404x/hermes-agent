@@ -67,26 +67,53 @@ _ROLES = frozenset({"leaf", "orchestrator"})
 def _parent_live_home(parent_agent: Any) -> Optional[Path]:
     """Resolve the live transcripts' profile home from parent-owned state.
 
-    The parent's storage handle is bound to its profile, so the handle's
-    profile directory IS the home. Returns None when the parent exposes no
-    usable handle — the caller then falls back to the ambient resolve, which
-    is exactly the #91996 failure mode, so the skip is logged rather than
-    silent.
+    Checks in order:
+    1. ``parent_agent.persistence.scope.profile_dir``
+    2. ``parent_agent._session_db.profile_home`` (``RuntimeSessionStore`` in managed workers)
+    3. ``parent_agent._session_db.scope.profile_dir`` (direct ``Persistence`` handle)
+    4. ``parent_agent._session_db.db_path.parent`` (direct ``SessionDB``, e.g. cron)
+
+    Returns None when no usable concrete ``str``/``Path`` handle is exposed — the caller
+    then falls back to the ambient resolve, which is the #91996 failure mode, so the skip
+    is logged rather than silent.
     """
-    persistence = getattr(parent_agent, "persistence", None)
-    parent_home = getattr(getattr(persistence, "scope", None), "profile_dir", None)
     # Concrete str/Path only — NOT the os.PathLike protocol: MagicMock (and any
     # duck-typed test double) registers __fspath__ and so IS PathLike, which is
     # how a Mock "home" slipped through and transcripts landed at
     # str(<MagicMock>) paths (PR #131931 side-effect screen).
-    if isinstance(parent_home, (str, Path)):
+    persistence = getattr(parent_agent, "persistence", None)
+    parent_home = getattr(getattr(persistence, "scope", None), "profile_dir", None)
+    if isinstance(parent_home, (str, Path)) and str(parent_home).strip():
         return Path(parent_home)
+
+    session_db = getattr(parent_agent, "_session_db", None)
+    if session_db is not None:
+        store_home = getattr(session_db, "profile_home", None)
+        if isinstance(store_home, (str, Path)) and str(store_home).strip():
+            return Path(store_home)
+        store_scope_home = getattr(getattr(session_db, "scope", None), "profile_dir", None)
+        if isinstance(store_scope_home, (str, Path)) and str(store_scope_home).strip():
+            return Path(store_scope_home)
+        db_path = getattr(session_db, "db_path", None)
+        if isinstance(db_path, (str, Path)):
+            raw = str(db_path).strip()
+            if raw and raw != ":memory:":
+                return Path(raw).parent
+
     if persistence is not None:
         logger.debug(
             "delegate_task: parent persistence.scope.profile_dir is %r (not a str/Path); "
             "live-transcript home pinning skipped, falling back to ambient "
             "HERMES_HOME resolve (transcripts may land in a different profile, #91996)",
             parent_home,
+        )
+        return None
+    if session_db is not None:
+        logger.debug(
+            "delegate_task: parent _session_db (%s) exposes no concrete profile_home/db_path; "
+            "live-transcript home pinning skipped, falling back to ambient "
+            "HERMES_HOME resolve (transcripts may land in a different profile, #91996)",
+            type(session_db).__name__,
         )
         return None
     logger.warning(

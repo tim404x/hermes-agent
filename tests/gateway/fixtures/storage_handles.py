@@ -12,6 +12,8 @@ def close_storage_handles():
     yield
     while _HANDLES:
         _HANDLES.pop().close()
+    from gateway import delivery_ledger as dl
+    dl.close_ledger_stores()
 
 
 def storage_handle(home):

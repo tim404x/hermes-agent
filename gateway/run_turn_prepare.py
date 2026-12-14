@@ -45,6 +45,139 @@ _TIER_FROM_RUNNER = object()
 _FIRST_CONTACT_CLAIM = threading.Lock()
 
 
+def _live_profile_config_and_home(authority) -> tuple[dict, Optional[Path]]:
+    """Best-effort live profile config and concrete profile directory for *authority*."""
+    from hermes_constants import get_hermes_home
+    home: Optional[Path] = None
+    if authority is not None:
+        with suppress(Exception):
+            from gateway.session_persistence import authority_persistence
+            pdir = getattr(getattr(authority_persistence(authority), "scope", None), "profile_dir", None)
+            if isinstance(pdir, (str, Path)) and str(pdir).strip():
+                home = Path(pdir)
+        if home is None:
+            for attr in ("home", "profile_id"):
+                val = getattr(authority, attr, None)
+                if isinstance(val, (str, Path)) and str(val).strip():
+                    cand = Path(val)
+                    if cand.is_absolute():
+                        home = cand
+                        break
+    if home is None:
+        with suppress(Exception):
+            home = get_hermes_home()
+    live_cfg: dict = {}
+    if authority is not None:
+        with suppress(Exception):
+            from gateway.session_policy import profile_config
+            loaded = profile_config(authority)
+            if isinstance(loaded, dict):
+                live_cfg = loaded
+    if not live_cfg and home is not None:
+        with suppress(Exception):
+            from gateway.run import _load_gateway_config
+            loaded = _load_gateway_config(home / "config.yaml")
+            if isinstance(loaded, dict):
+                live_cfg = loaded
+    return live_cfg, home
+
+
+_STALE_PROVIDER_MODEL_KEYS = (
+    "api_key", "base_url", "api_mode", "selection_profile",
+    "api_key_from", "key_env", "api_key_env", "request_overrides",
+)
+
+
+def _rebind_unavailable_policy_route(
+    authority, policy, frozen: dict, model: Any,
+) -> tuple[dict, Any, Optional[dict], Optional[str]]:
+    """When a frozen policy pins a provider that is disabled in live config or quarantined
+    after an account-disabled error, auto-rebind onto the first healthy fallback entry or
+    the profile's live default route so zero wire attempts hit the dead provider.
+
+    Returns ``(effective_frozen, effective_model, fallback_entry_or_none, unavailable_reason)``.
+    """
+    from agent.provider_quarantine import provider_unavailable_reason
+    from hermes_cli.fallback_config import get_fallback_chain
+
+    provider = (frozen.get("model") or {}).get("provider")
+    live_cfg, home = _live_profile_config_and_home(authority)
+
+    # Always strip disabled/quarantined entries from the fallback chain even when the primary
+    # provider is healthy so runtime fallback can never step onto a quarantined provider.
+    raw_chain = list(get_fallback_chain(frozen) or ())
+    healthy_chain = [
+        e for e in raw_chain
+        if (e or {}).get("provider")
+        and provider_unavailable_reason((e or {}).get("provider"), live_config=live_cfg, home=home) is None
+    ]
+    if raw_chain and len(healthy_chain) != len(raw_chain):
+        frozen = dict(frozen)
+        frozen["fallback_providers"] = healthy_chain
+        frozen.pop("fallback_model", None)
+
+    if not provider:
+        return frozen, model, None, None
+    reason = provider_unavailable_reason(provider, live_config=live_cfg, home=home)
+    if reason is None:
+        return frozen, model, None, None
+
+    # 1. Try the frozen policy's own fallback chain first (unless safe_mode forbids fallbacks),
+    # skipping any disabled/quarantined entries and stripping stale primary-provider keys.
+    if not getattr(policy, "safe_mode", False):
+        for entry in healthy_chain:
+            fb_provider = (entry or {}).get("provider")
+            fb_model = (entry or {}).get("model")
+            if not fb_provider:
+                continue
+            rebound = dict(frozen)
+            rebound_model_cfg = {
+                k: v for k, v in (frozen.get("model") or {}).items()
+                if k not in _STALE_PROVIDER_MODEL_KEYS
+            }
+            rebound_model_cfg["provider"] = fb_provider
+            if fb_model:
+                rebound_model_cfg["default"] = fb_model
+            else:
+                rebound_model_cfg.pop("default", None)
+            if entry.get("base_url"):
+                rebound_model_cfg["base_url"] = entry["base_url"]
+            if entry.get("api_key_env") or entry.get("key_env"):
+                rebound_model_cfg["api_key_env"] = entry.get("api_key_env") or entry.get("key_env")
+            rebound["model"] = rebound_model_cfg
+            rebound["fallback_providers"] = healthy_chain
+            rebound.pop("fallback_model", None)
+            logger.warning(
+                "Auto-rebound frozen session policy off unavailable provider %r (%s) -> fallback %s/%s",
+                provider, reason, fb_provider, fb_model or "default",
+            )
+            return rebound, fb_model or "", dict(entry), reason
+
+    # 2. Fall back to the profile's live default route when healthy (and not ignored in safe/bypass mode).
+    live_model_cfg = live_cfg.get("model") if isinstance(live_cfg.get("model"), dict) else None
+    live_provider = (live_model_cfg or {}).get("provider")
+    if (
+        live_provider
+        and str(live_provider).strip().lower() != "auto"
+        and not getattr(policy, "ignore_user_config", False)
+        and not getattr(policy, "safe_mode", False)
+        and provider_unavailable_reason(live_provider, live_config=live_cfg, home=home) is None
+    ):
+        rebound = dict(frozen)
+        for section in ("model", "providers", "custom_providers", "fallback_providers", "fallback_model"):
+            if section in live_cfg:
+                rebound[section] = live_cfg[section]
+        live_model = (live_model_cfg or {}).get("default") or ""
+        rebound_entry = {"provider": live_provider, "model": live_model}
+        logger.warning(
+            "Auto-rebound frozen session policy off unavailable provider %r (%s) -> profile default %s/%s",
+            provider, reason, live_provider, live_model or "default",
+        )
+        return rebound, live_model, rebound_entry, reason
+
+    return frozen, model, None, reason
+
+
 def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, record_notice=True) -> tuple[str, dict]:
     """``_resolve_session_agent_runtime`` for a session bound to a launch policy: the route's FROZEN
     config and launch credential, walking its own fallback chain on an AuthError unless
@@ -58,20 +191,41 @@ def _resolve_policy_agent_runtime(runner, policy, *, fallback=True, record_notic
     authority = active_authority(runner)
     # A follow_profile_config session's route is the profile's current one, model and endpoint from one read.
     frozen, model = policy.effective(authority)
+    orig_provider = (frozen.get('model') or {}).get('provider')
+    orig_model = model
+    rebound_entry = None
+    if fallback:
+        frozen, model, rebound_entry, unavail_reason = _rebind_unavailable_policy_route(
+            authority, policy, frozen, model
+        )
+        if unavail_reason is not None and rebound_entry is None:
+            from hermes_cli.auth import AuthError
+            raise AuthError(
+                f"Configured provider is unavailable ({unavail_reason}) and no healthy fallback route is available.",
+                provider=orig_provider or "",
+            )
     provider = (frozen.get('model') or {}).get('provider')
-    runtime, fallback_entry = route_runtime(policy, frozen, model, route_launch_key(authority, policy, frozen),
-                                            fallback=fallback)
-    if fallback_entry is not None:
+    if rebound_entry is not None:
+        from hermes_cli.fallback_config import resolve_entry_api_key
+        launch_key = resolve_entry_api_key(rebound_entry)
+    else:
+        launch_key = route_launch_key(authority, policy, frozen)
+    runtime, fallback_entry = route_runtime(policy, frozen, model, launch_key, fallback=fallback)
+    effective_fallback = fallback_entry or rebound_entry
+    if effective_fallback is not None:
         from hermes_cli.fallback_config import pre_agent_fallback_notice
         from agent.primary_auth_fallback import RUNTIME_KEY, set_pending_fallback, set_pending_primary_auth_failure
-        set_pending_primary_auth_failure(runtime.get(RUNTIME_KEY))
+        if fallback_entry is not None:
+            set_pending_primary_auth_failure(runtime.get(RUNTIME_KEY))
         notice = pre_agent_fallback_notice(
-            provider or '', model or '',
-            runtime.get('provider') or fallback_entry.get('provider') or 'unknown',
-            fallback_entry.get('model') or 'default')
+            orig_provider or provider or '', orig_model or model or '',
+            runtime.get('provider') or effective_fallback.get('provider') or 'unknown',
+            effective_fallback.get('model') or 'default')
         if record_notice:
-            set_pending_fallback(notice, {"provider": provider, "model": model})
-        return fallback_entry['model'], _runtime_agent_kwargs(runtime)
+            set_pending_fallback(notice, {"provider": orig_provider, "model": orig_model})
+        resolved_model = effective_fallback.get('model') or model
+        kwargs = _runtime_agent_kwargs(runtime)
+        return _default_model_if_unset(resolved_model, kwargs), kwargs
     kwargs = _runtime_agent_kwargs(runtime)
     return _default_model_if_unset(model, kwargs), kwargs
 

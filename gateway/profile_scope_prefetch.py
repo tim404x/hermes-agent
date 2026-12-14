@@ -23,14 +23,15 @@ logger = logging.getLogger("gateway.run")
 
 
 async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> tuple:
-    """``(secrets, terminal policy, scope generation)`` for *profile_home*, read in a worker thread
-    (#144883) unless the enclosing body already prepared it (and *fresh* is False)."""
+    """``(secrets, terminal policy, scope generation)`` for *profile_home*, read on the fast
+    ingress executor (#144883) unless the enclosing body already prepared it (and *fresh* is False)."""
+    from gateway.multiplex_executors import run_in_ingress_executor
     from gateway.run import _load_profile_secret_scope, _profile_runtime_scope
     from gateway.run_profile_scope import prepare_profile_runtime_scope
     generation = scope_generation()
     prepared = None if fresh else prepared_for(profile_home)
     if prepared is None:
-        prepared = await asyncio.to_thread(
+        prepared = await run_in_ingress_executor(
             prepare_profile_runtime_scope, Path(profile_home), _load_profile_secret_scope, _profile_runtime_scope)
     return (*prepared, generation)
 
