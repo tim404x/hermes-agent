@@ -133,6 +133,7 @@ def has_live_connection(path: Path | str) -> bool:
     Point-in-time answer: a raw open/close right after it returns ``False`` can still race a
     new connection. Hold :func:`offline_file_access` across the I/O whenever possible."""
     key = _key(path)
+    _drain_idle_readers(key)
     with _live_lock:
         return _live_main_key(key) is not None
 
@@ -268,13 +269,40 @@ def file_length_matches_header(conn: sqlite3.Connection) -> Optional[bool]:
         return None
 
 
+_idle_release_hooks: list = []
+
+
+def register_idle_release_hook(hook) -> None:
+    """Register a ``hook(canonical_path: str)`` that closes idle pooled connections for *path*
+    before :func:`has_live_connection`, :func:`offline_file_access` or :func:`read_header_bytes_preopen`
+    inspects live handles."""
+    with _live_lock:
+        if hook not in _idle_release_hooks:
+            _idle_release_hooks.append(hook)
+
+
+def _drain_idle_readers(canonical_path: str) -> None:
+    """Invoke registered idle-reader release hooks OUTSIDE ``_live_lock`` so closing a pooled
+    holder (which may acquire ``_HEADER_PROBE_LOCK``) never inverts lock order with GC."""
+    with _live_lock:
+        hooks = list(_idle_release_hooks)
+    for hook in hooks:
+        try:
+            hook(canonical_path)
+        except Exception as exc:
+            logger.debug("idle reader release hook failed for %s: %s", canonical_path, exc)
+
+
 def read_header_bytes_preopen(path: Path | str, *, length: int = 100, force: bool = False) -> Optional[bytes]:
     """Read the first *length* bytes of *path* -- only when no connection is live. The ONLY
     sanctioned byte-level read of a database file, for first-open validation (real SQLite? zeroed?
     overwritten?). Check and open/read/close run together under ``_live_lock`` so a connection
     cannot be opened between deciding "nothing is live" and closing this descriptor."""
+    key = _key(path)
+    if not force:
+        _drain_idle_readers(key)
     with _live_lock:
-        if not force and _live_main_key(_key(path)) is not None:
+        if not force and _live_main_key(key) is not None:
             logger.debug(
                 "refusing byte-level read of %s: a live connection exists in "
                 "this process and close() would cancel its POSIX locks",
@@ -292,10 +320,12 @@ def offline_file_access(path: Path | str, *, what: str = "read"):
     """Hold the connection-lifecycle lock across a raw read of a database file: checking
     :func:`has_live_connection` and *then* doing raw I/O is a check/use race (a connection opened
     in between loses its POSIX locks to the raw ``close()``). Held only for the raw I/O."""
+    key = _key(path)
+    _drain_idle_readers(key)
     with _live_lock:
-        main = _live_main_key(_key(path))
+        main = _live_main_key(key)
         if main is not None:
-            subject = "it" if main == _key(path) else f"its main database {main}"
+            subject = "it" if main == key else f"its main database {main}"
             raise LiveConnectionError(
                 f"Refusing to {what} {path}: a connection to {subject} is still open "
                 "in this process, and raw file access would cancel that "
