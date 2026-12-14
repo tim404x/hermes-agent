@@ -209,7 +209,11 @@ class TestGenuinelyMissingStillFlags:
         assert payload["missing_credential_files"] == ["config.yaml", "state.db"]
         assert payload["setup_needed"] is True
         assert payload["readiness_status"] == "setup_needed"
-        assert get_credential_file_mounts() == []
+        # The approved shared token still mounts; neither agent-state file may do so.
+        assert get_credential_file_mounts() == [{
+            "host_path": str((home / "google_token.json").resolve()),
+            "container_path": "/root/.hermes/google_token.json",
+        }]
 
 
 @pytest.mark.platforms("posix")
