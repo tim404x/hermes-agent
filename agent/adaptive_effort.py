@@ -34,12 +34,12 @@ from agent.reasoning_effort import EFFORT_LADDER
 _ALLOWED_STEPDOWN_EFFORTS = frozenset({"low", "medium"})
 _DEFAULT_MIN_EFFORT = "medium"
 _DEFAULT_READONLY_HOP_EFFORT = "medium"
-_DEFAULT_MAX_COMPLEX_READ_HOPS = 4
+_DEFAULT_MAX_COMPLEX_READ_HOPS: Optional[int] = None  # unlimited unless explicitly configured
 _VERTEX_LARGE_CONTEXT_TOKENS = 100_000
 
 # Strictly pure read-only / inspection / discovery built-in tools (zero side effects).
-# Note: ``kanban_heartbeat`` mutates claim state and is excluded; ``todo_list`` is
-# checked by argument (read-only ONLY when ``todos`` is absent/empty).
+# Note: ``kanban_heartbeat`` mutates claim state and is excluded; ``todo_list`` and
+# ``process_manage`` are checked by argument below.
 READ_ONLY_MECHANICAL_TOOLS: frozenset[str] = frozenset(
     {
         "read_file",
@@ -51,30 +51,37 @@ READ_ONLY_MECHANICAL_TOOLS: frozenset[str] = frozenset(
         "tool_search",
         "tool_describe",
         "session_search",
+        "vision_analyze",
         "kanban_show",
+        "kanban_list",
         "kanban_attachments",
         "process_list",
     }
 )
+_READ_ONLY_PROCESS_MANAGE_ACTIONS: frozenset[str] = frozenset({"list", "poll", "log"})
 
 # High-stakes keywords: external sends, money/finance, legal/compliance, security/auth,
 # destructive ops, deploys/restarts, or explicit deep-thinking asks.
+# Applied to Hop-0 / mutating / synthesis hops (and caps high-stakes read-only continuations
+# at "medium" rather than "low"). Deliberately excludes generic engineering words (token,
+# release, adversarial, wire, safe, contract, budget) and shell positional variables ($0..$9, foo$1).
 _HIGH_STAKES_RE = re.compile(
-    r"(?:\$\s*\d|\b(?:"
+    r"(?:(?<!\w)\$\s*(?:0\.\d{2}|[1-9]\d+(?:,\d{3})*(?:\.\d{1,2})?(?:[kmb])?|"
+    r"[1-9](?:,\d{3})+(?:\.\d{1,2})?|[1-9]\.\d{1,2}(?:[kmb])?|[1-9][kmb])\b|\b(?:"
     r"send|reply|email|gmail|slack|whatsapp|linkedin|imessage|dm|outbox|broadcast|"
-    r"wire|transfer|pay|paid|invoice|payment|payout|budget|mercury|stripe|porter|"
-    r"tax|safe|cap\s*table|payroll|reimburse|usd|brl|eur|dollar|dollars|"
-    r"contract|sow|nda|legal|counsel|visa|compliance|license|"
-    r"password|secret|token|credential|oauth|rotate|security|auth|1password|"
+    r"transfer|pay|paid|invoice|payment|payout|mercury|stripe|porter|"
+    r"tax|cap\s*table|payroll|reimburse|usd|brl|eur|dollar|dollars|"
+    r"sow|nda|legal|counsel|visa|compliance|license|"
+    r"password|secret|credential|oauth|rotate|security|auth|1password|"
     r"delete|remove|drop|purge|wipe|rm\s+-rf|truncate|destroy|"
-    r"deploy|release|restart|reload|migration|rollback|"
-    r"think|deep\s+research|full\s+research|adversarial|postmortem|architecture"
+    r"deploy|restart|reload|migration|rollback|"
+    r"think|deep\s+research|full\s+research|postmortem|architecture"
     r")\b)",
     re.IGNORECASE,
 )
 
-# Write / coding / comparison / synthesis tasks where the next request after a read
-# may author a patch or produce a deep comparative synthesis -> keep configured effort!
+# Write / coding / comparison / synthesis tasks: keeps Hop-0 planning at full configured effort
+# (pure read-only continuation hops still step down while gathering context).
 _WRITE_OR_SYNTHESIS_RE = re.compile(
     r"\b(?:"
     r"implement|build|create|write|edit|patch|fix|refactor|debug|design|architect|"
@@ -106,13 +113,15 @@ _TRIVIAL_LOOKUP_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Tool result error indicators — any match restores full configured effort on the next hop.
+# Fallback regex for non-JSON / truncated tool output only (structured JSON parsing runs first).
+# Uses (?=\S) after \s* so the regex engine can NEVER backtrack across whitespace after ':'
+# and falsely treat `{"error": null}` / `{"error": false}` / `{"error": ""}` as an error.
 _TOOL_ERROR_KEY_RE = re.compile(
-    r'"(?:error|traceback)"\s*:\s*(?!null\b|false\b|""\s*[,}])'
+    r'"(?:error|traceback)"\s*:\s*(?=\S)(?!null\b|false\b|""\s*[,}])'
     r'|"errors"\s*:\s*(?:\{[^}]+\}|\[[^\]]+\])'
     r'|"not_found"\s*:\s*(?:true\b|\[[^\]]+\])'
     r'|"success"\s*:\s*false\b'
-    r'|"exit_code"\s*:\s*(?!0\b)-?\d+',
+    r'|"exit_code"\s*:\s*(?=\S)(?!0\b)-?\d+',
     re.IGNORECASE,
 )
 
@@ -150,24 +159,27 @@ def _normalize_stepdown_level(raw: Any, *, default: str) -> str:
     return default
 
 
-def _parse_non_negative_int(raw: Any, *, default: int) -> Optional[int]:
-    """Parse a non-negative int while preserving ``0`` and rejecting bools / invalid strings."""
+_INVALID_INT = object()
+
+
+def _parse_non_negative_int(raw: Any, *, default: Optional[int]) -> Any:
+    """Parse a non-negative int while preserving ``0`` and ``None`` default; returns ``_INVALID_INT`` on bad input."""
     if raw is None:
         return default
     if isinstance(raw, bool):
-        return None
+        return _INVALID_INT
     if isinstance(raw, int):
-        return raw if raw >= 0 else None
+        return raw if raw >= 0 else _INVALID_INT
     if isinstance(raw, str):
         stripped = raw.strip()
         if not stripped:
             return default
         try:
             val = int(stripped)
-            return val if val >= 0 else None
+            return val if val >= 0 else _INVALID_INT
         except ValueError:
-            return None
-    return None
+            return _INVALID_INT
+    return _INVALID_INT
 
 
 def _parse_json_mapping(raw_args: Any) -> Optional[Mapping[str, Any]]:
@@ -215,6 +227,17 @@ def is_read_only_mechanical_tool(tool_name: str, raw_args: Any = None) -> bool:
         if parsed is None:
             return False  # fail closed if args unreadable
         return "todos" not in parsed or parsed.get("todos") is None
+    if name == "process_manage":
+        parsed = _parse_json_mapping(raw_args)
+        if parsed is None:
+            return False
+        action = str(parsed.get("action") or "").strip().lower()
+        if action not in _READ_ONLY_PROCESS_MANAGE_ACTIONS:
+            return False
+        # poll/log with acknowledge=True mutates session acknowledgement state; treat as non-read-only.
+        if action in {"poll", "log"} and parsed.get("acknowledge"):
+            return False
+        return True
     if name.startswith("mcp__"):
         return _mcp_tool_is_trusted_read_only(name)
     return False
@@ -273,8 +296,47 @@ def _unwrap_deferred_tool_calls(raw_args: Any) -> list[tuple[str, Any]]:
     return out
 
 
+def _mapping_indicates_tool_error(obj: Mapping[str, Any]) -> bool:
+    """Structured inspection of a parsed JSON tool-result envelope."""
+    for key in ("error", "traceback"):
+        if key in obj:
+            val = obj[key]
+            if val is None or val is False:
+                continue
+            if isinstance(val, str) and not val.strip():
+                continue
+            if isinstance(val, (list, dict)) and not val:
+                continue
+            return True
+    if "errors" in obj:
+        errs = obj["errors"]
+        if isinstance(errs, (list, dict)) and len(errs) > 0:
+            return True
+        if isinstance(errs, str) and errs.strip():
+            return True
+    if "not_found" in obj:
+        nf = obj["not_found"]
+        if nf is True or (isinstance(nf, list) and len(nf) > 0):
+            return True
+    if obj.get("success") is False or obj.get("isError") is True:
+        return True
+    if "exit_code" in obj:
+        ec = obj["exit_code"]
+        if isinstance(ec, int) and not isinstance(ec, bool) and ec != 0:
+            return True
+    nested_res = obj.get("result")
+    if isinstance(nested_res, Mapping) and _mapping_indicates_tool_error(nested_res):
+        return True
+    return False
+
+
 def _tool_result_indicates_error(content: Any) -> bool:
-    """Fail-closed check whether a tool result message reports an error or failure."""
+    """Fail-closed check whether a tool result message reports an error or failure.
+
+    Parses JSON envelopes structurally first so benign values like ``{"error": null}``,
+    ``{"error": false}``, ``{"error": ""}``, or source code inside ``"content"`` never
+    trigger false-positive error classification.
+    """
     if isinstance(content, list):
         text = "\n".join(
             str(part.get("text") or "") for part in content if isinstance(part, Mapping)
@@ -285,10 +347,26 @@ def _tool_result_indicates_error(content: Any) -> bool:
         return False
     if not text:
         return False
+    stripped = text.lstrip()
+    if stripped.startswith("{") and len(stripped) <= 262_144:
+        try:
+            parsed = json.loads(stripped)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            if _mapping_indicates_tool_error(parsed):
+                return True
+            # Check batched tool_call results (e.g. {"results": [{"error": "..."}]})
+            results = parsed.get("results")
+            if isinstance(results, list):
+                for item in results:
+                    if isinstance(item, Mapping) and _mapping_indicates_tool_error(item):
+                        return True
+            return False
     head = text[:2048]
     if _TOOL_ERROR_KEY_RE.search(head):
         return True
-    lowered = head.lstrip().lower()
+    lowered = stripped[:256].lower()
     if lowered.startswith(("error:", "traceback (most recent call last):", "tool error")):
         return True
     return False
@@ -542,53 +620,83 @@ def resolve_adaptive_hop_effort(
     max_hops = _parse_non_negative_int(
         adaptive_cfg.get("max_complex_read_hops"), default=_DEFAULT_MAX_COMPLEX_READ_HOPS
     )
-    if max_hops is None:
+    if max_hops is _INVALID_INT:
         return None  # fail closed on invalid config value
+
+    vertex_threshold = _parse_non_negative_int(
+        adaptive_cfg.get("vertex_large_context_tokens"), default=_VERTEX_LARGE_CONTEXT_TOKENS
+    )
+    if vertex_threshold is _INVALID_INT:
+        return None  # fail closed on invalid config value
+
+    vertex_cont_guard_raw = adaptive_cfg.get("vertex_continuation_cache_guard", True)
+    if not isinstance(vertex_cont_guard_raw, bool):
+        return None  # fail closed on non-boolean config value
+    vertex_cont_guard = vertex_cont_guard_raw
 
     general_floor = "medium"
 
     hop = inspect_turn_hop_context(messages, current_turn_user_idx, original_user_message)
-    # High-stakes guard checks EVERY user message in the turn (original prompt + mid-turn steers).
-    if any(_HIGH_STAKES_RE.search(t) for t in hop.all_user_texts):
-        return None
-
     provider = str(getattr(agent, "provider", "") or "").strip().lower()
     warm_levels = getattr(agent, "_adaptive_warm_levels", None)
     if not isinstance(warm_levels, set):
         warm_levels = set()
 
+    def _vertex_cache_shard_blocked(candidate_effort: str, *, is_continuation: bool) -> bool:
+        if provider != "vertex" or not vertex_threshold:
+            return False
+        if is_continuation and not vertex_cont_guard:
+            return False
+        return (
+            int(approx_tokens or 0) >= vertex_threshold
+            and configured_effort in warm_levels
+            and candidate_effort not in warm_levels
+        )
+
     target_effort: Optional[str] = None
     required_floor = general_floor
 
     if hop.completed_tool_rounds == 0 or hop.has_trailing_user_steer:
+        # High-stakes guard applies to Hop-0 and fresh mid-turn user steers (every user message
+        # in the turn so an earlier high-stakes ask is never bypassed by a short follow-up).
+        if any(_HIGH_STAKES_RE.search(t) for t in hop.all_user_texts):
+            return None
         # Hop 0 or fresh mid-turn user steer: classify the latest user text positively.
         if _is_trivial_hop0_prompt(hop.latest_user_text):
-            if (
-                provider == "vertex"
-                and int(approx_tokens or 0) >= _VERTEX_LARGE_CONTEXT_TOKENS
-                and configured_effort in warm_levels
-                and general_floor not in warm_levels
-            ):
+            if _vertex_cache_shard_blocked(general_floor, is_continuation=False):
                 return None
             target_effort = general_floor
             required_floor = general_floor
     else:
-        # Tool-continuation hop (iteration >= 1, no intervening user steer):
-        # Keep configured HIGH/XHIGH on errors, after any mutating tool, or if the user asked
-        # for a write/edit/patch/comparison/synthesis (where the next hop may author code or
-        # synthesize the final answer).
-        if hop.last_hop_had_error or hop.turn_has_mutating_tool or not hop.last_hop_tools:
+        # Pure read-only tool-continuation hop (iteration >= 1, no intervening user steer):
+        # Classify by the LAST hop's tools + error state (not sticky turn_has_mutating_tool or
+        # whole-prompt regexes) so read-only context gathering steps down while mutating,
+        # error-recovery, and Hop-0/steer hops stay at full configured effort.
+        if hop.last_hop_had_error or not hop.last_hop_tools:
             return None
         if not all(is_read_only_mechanical_tool(t, a) for t, a in hop.last_hop_tools):
             return None
-        if any(_WRITE_OR_SYNTHESIS_RE.search(t) for t in hop.all_user_texts):
+        if max_hops is not None and (max_hops == 0 or hop.completed_tool_rounds > max_hops):
             return None
-        if max_hops == 0 or hop.completed_tool_rounds > max_hops:
+        # On high-stakes turns (money/sends/legal/security/deletes/deploys/architecture), keep
+        # pure read-only continuation hops at least at "medium" (never "low") so the hop that
+        # follows context gathering retains strong reasoning quality.
+        turn_is_high_stakes = any(_HIGH_STAKES_RE.search(t) for t in hop.all_user_texts)
+        effective_readonly_effort = (
+            "medium"
+            if turn_is_high_stakes and _effort_rank(readonly_effort) < _effort_rank("medium")
+            else readonly_effort
+        )
+        if _vertex_cache_shard_blocked(effective_readonly_effort, is_continuation=True):
             return None
-        target_effort = readonly_effort
+        target_effort = effective_readonly_effort
         # Enforce the documented two-key opt-in for "low": wire floor stays "medium" unless
-        # BOTH min_effort == "low" AND readonly_hop_effort == "low".
-        required_floor = "low" if (min_effort == "low" and readonly_effort == "low") else "medium"
+        # BOTH min_effort == "low" AND effective_readonly_effort == "low".
+        required_floor = (
+            "low"
+            if (min_effort == "low" and effective_readonly_effort == "low")
+            else "medium"
+        )
 
     if not target_effort:
         return None

@@ -3,6 +3,10 @@
   "name": "tool_search",
   "parameters": {
     "properties": {
+      "include_schemas": {
+        "description": "When true, inline full parameter schemas for the top 3 matched tools (bounded byte cap) so you can call tool_call directly without a separate tool_describe hop.",
+        "type": "boolean"
+      },
       "limit": {
         "description": "Max matches per query (default 5).",
         "type": "integer"
