@@ -64,7 +64,8 @@ from ._store.sessions import (
 from ._store.telegram import list_unlinked_telegram_sessions_for_user
 from ._store.titles import (
     _resolve_title_conflict, get_next_title_in_lineage, get_session_by_title, get_session_title,
-    get_session_title_source, resolve_session_by_title, sanitize_title, set_auto_title, set_session_title,
+    get_session_title_source, resolve_session_by_title, sanitize_title, set_auto_title,
+    set_auto_title_deduped, set_session_title,
     set_session_title_source,
 )
 from ._errors import refusals
@@ -434,6 +435,11 @@ class SQLiteSessionRepository:
         holder = self._store.holder()
         with refusals(holder, session_id), _title_refusals(session_id):
             return bool(set_auto_title(holder, session_id, title, source=source.value))
+
+    def set_auto_title_deduped(self, session_id: SessionId, title: str, *, source: TitleSource) -> Optional[str]:
+        holder = self._store.holder()
+        with refusals(holder, session_id), _title_refusals(session_id):
+            return set_auto_title_deduped(holder, session_id, title, source=source.value)
 
     def delete(
         self,
