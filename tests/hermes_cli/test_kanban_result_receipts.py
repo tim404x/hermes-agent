@@ -366,7 +366,7 @@ def test_changed_input_and_explicit_reopen_with_unchanged_body_are_not_adopted(b
         # Adoption returns None; dispatcher spawns executor for new logical revision!
         assert kbrr.adopt_result_receipt(conn, tid) is None
         spawned_ids: list[str] = []
-        res = kbd.dispatch_once(conn, spawn_fn=lambda t, _ws: spawned_ids.append(t.id) or 12345)
+        res = kbd.dispatch_once(conn, spawn_fn=lambda t, _ws, **_kw: spawned_ids.append(t.id) or 12345)
         assert spawned_ids == [tid]
         assert res.adopted == []
 
@@ -529,7 +529,7 @@ def test_corrupt_or_missing_artifact_fails_closed_everywhere(board_env, monkeypa
 
         # dispatch_once fails closed (no adoption, no spawn, audit event logged).
         spawn_calls: list[str] = []
-        res = kbd.dispatch_once(conn, spawn_fn=lambda t, _ws: spawn_calls.append(t.id) or 777)
+        res = kbd.dispatch_once(conn, spawn_fn=lambda t, _ws, **_kw: spawn_calls.append(t.id) or 777)
         assert spawn_calls == []
         assert res.adopted == []
         assert res.corrupt_receipts == [tid]
