@@ -1641,11 +1641,12 @@ def add_comment(
     # ``allow_nested=True``: kanban_swarm blackboard seeding composes writes under one outer commit.
     with write_txn(conn, allow_nested=True):
         _require_task(conn, task_id)
-        cur = conn.execute(
+        now = int(time.time())
+        cid = int(conn.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at, kind) VALUES (?, ?, ?, ?, ?)",
-            (task_id, author.strip(), body, int(time.time()), norm_kind))
-        _append_event(conn, task_id, "commented", {"author": author, "len": len(body), "kind": norm_kind})
-        return int(cur.lastrowid or 0)
+            (task_id, author.strip(), body, now, norm_kind)).lastrowid or 0)
+        _append_event(conn, task_id, "commented", {"author": author, "len": len(body), "kind": norm_kind, "comment_id": cid}, created_at=now)
+        return cid
 
 
 def _require_task(conn: sqlite3.Connection, task_id: str) -> None:
@@ -1815,12 +1816,13 @@ def _insert_comment(
 
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
-    run_id: Optional[int] = None,
+    run_id: Optional[int] = None, created_at: Optional[int] = None,
 ) -> None:
     """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped)."""
     conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
-        "VALUES (?, ?, ?, ?, ?)", (task_id, run_id, kind, _json_or_null(payload), int(time.time())),
+        "VALUES (?, ?, ?, ?, ?)",
+        (task_id, run_id, kind, _json_or_null(payload), int(time.time()) if created_at is None else int(created_at)),
     )
 
 
@@ -2055,10 +2057,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                     continue
                 conn.execute("UPDATE tasks SET status = ? WHERE id = ? AND status = ?",
                              (resume_status, task_id, cur_status))
-                _append_event(
-                    conn, task_id, "promoted",
-                    {"status": resume_status} if resume_status != "ready" else None,
-                )
+                _append_event(conn, task_id, "promoted", _promotion_event_payload(conn, task_id, cur_status, resume_status))
                 promoted += 1
     return promoted
 
@@ -3470,7 +3469,7 @@ def promote_task(
         )
         if upd.rowcount != 1:
             return False, f"task {task_id} status changed during promotion"
-        _append_event(conn, task_id, "promoted_manual", {"actor": actor, "reason": reason})
+        _append_event(conn, task_id, "promoted_manual", _promotion_event_payload(conn, task_id, cur_status, "ready", actor=actor, reason=reason))
 
     return True, None
 
@@ -4200,6 +4199,7 @@ from hermes_cli.kanban_db_dispatch import (
     _worker_terminal_timeout_env,
     infra_loss_booking,
 )
+from hermes_cli.kanban_dispatch.pr_ownership import promotion_event_payload as _promotion_event_payload
 from hermes_cli.kanban_result_receipts import (
     CorruptResultReceiptError,
     OutboxEntry,

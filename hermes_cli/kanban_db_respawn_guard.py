@@ -17,6 +17,8 @@ from typing import Any
 from typing import Iterator
 from typing import Optional
 
+from hermes_cli.kanban_dispatch.pr_ownership import filter_active_pr_comment_rows
+
 # Patterns in a failed run's recorded error that indicate a quota / auth
 # blocker. These errors won't resolve by retrying immediately — auto-block
 # instead. The auth family is a curated list, not an open `auth\w*` stem: that
@@ -143,19 +145,24 @@ def check_respawn_guard(
         return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
-    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
+    #    Comments whose cited PR URLs are ALL demonstrably owned by distinct
+    #    other tasks (via structured board publication records) are excluded.
+    #    Exception: a handoff AFTER the newest remaining PR comment (operator
+    #    reassign, reviewer changes_requested, review reopen, an explicit
+    #    scheduled wake via ``scheduled_until``, or initial zero-run promotion)
+    #    authorizes the next run on THAT PR or scheduled cadence — not a
     #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
     #    so the worker that opened the PR is still not re-spawned against it.
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
-    if pr_times:
-        # Strictly after: a same-second tie stays guarded (fail closed).
-        if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
-                conn, "task_events", task_id, max(pr_times),
-                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
+    pr_rows = filter_active_pr_comment_rows(
+        conn,
+        task_id,
+        ((t, c["id"], c["body"]) for t, c in _rows_since(
+            conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+            cols=", id, body", unreadable=now)),  # duplicate-PR risk: fail closed
+        _RESPAWN_GUARD_PR_URL_RE,
+    )
+    if pr_rows:
+        if _has_active_pr_lift_event(conn, task_id, pr_rows):
             return None
         return "active_pr"
 
@@ -199,13 +206,145 @@ def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, 
             yield t, row
 
 
+_ACTIVE_PR_SAME_SECOND_LIFT_KINDS = frozenset({
+    "changes_requested",
+    "review_reopened",
+    "unblocked",
+    "promoted",
+    "promoted_manual",
+    "status",
+})
+
+_PROMOTION_LIFT_KINDS = frozenset({"promoted", "promoted_manual", "status"})
+
+
+def _comment_event_rowids_for_ids(
+    conn: sqlite3.Connection, task_id: str, comment_ids: set[int]
+) -> Optional[int]:
+    """Return the maximum ``task_events.rowid`` among ``commented`` events linked
+    to every ``comment_id`` in ``comment_ids``, or ``None`` if any target comment
+    lacks a linked ``commented`` event (fail closed on unlinked legacy ties)."""
+    if not comment_ids:
+        return None
+    matched: dict[int, int] = {}
+    for row in conn.execute(
+        "SELECT rowid AS event_rowid, payload FROM task_events "
+        "WHERE task_id = ? AND kind = 'commented'",
+        (task_id,),
+    ):
+        data = _kb._json_or(row["payload"], {})
+        if not isinstance(data, dict):
+            continue
+        cid = data.get("comment_id")
+        if isinstance(cid, int) and cid in comment_ids:
+            matched[cid] = max(matched.get(cid, -1), int(row["event_rowid"]))
+    if len(matched) != len(comment_ids):
+        return None
+    return max(matched.values())
+
+
+def _is_zero_run_promotion_event(
+    conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[str],
+    has_prior_runs_cache: list[Optional[bool]],
+) -> bool:
+    """True for an explicit ``todo -> ready`` promotion recorded with zero prior
+    ``task_runs`` (across ``promoted``, ``promoted_manual``, and dashboard
+    ``status``), plus a legacy fallback for unstamped ``promoted`` rows when
+    ``task_runs`` is currently empty."""
+    data = _kb._json_or(payload, {})
+    if isinstance(data, dict) and "from_status" in data:
+        return data.get("from_status") == "todo" and data.get("zero_prior_runs") is True
+    if kind != "promoted":
+        return False
+    if has_prior_runs_cache[0] is None:
+        has_prior_runs_cache[0] = (
+            conn.execute(
+                "SELECT 1 FROM task_runs WHERE task_id = ? LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            is not None
+        )
+    return not has_prior_runs_cache[0]
+
+
+def _has_active_pr_lift_event(
+    conn: sqlite3.Connection, task_id: str, active_pr_rows: list[tuple[int, Optional[int]]]
+) -> bool:
+    """Return True when a valid handoff, scheduled wake, review transition, or
+    initial zero-run ``todo -> ready`` promotion authorizes spawning after the
+    newest guarding PR comment.
+
+    Profile-changing ``assigned`` handoffs must be strictly after ``latest_pr``
+    (a same-second tie fails closed). Explicit review transitions
+    (``changes_requested``, ``review_reopened``), scheduled wakes
+    (``unblocked`` with ``auto == 'scheduled_until'``), and initial zero-run
+    ``todo -> ready`` promotions (``promoted``, ``promoted_manual``, ``status``)
+    also lift on a same-second tie ONLY when their ``task_events.rowid`` is
+    strictly greater than the linked ``commented`` event rowid of every
+    guard-triggering PR comment at ``latest_pr`` (failing closed on unlinked
+    legacy ties).
+    """
+    latest_pr = max(ts for ts, _ in active_pr_rows)
+    tied_raw_ids = [cid for ts, cid in active_pr_rows if ts == latest_pr]
+    tied_has_missing_id = any(cid is None for cid in tied_raw_ids)
+    tied_comment_ids = {int(cid) for cid in tied_raw_ids if cid is not None}
+    tied_comment_rowid: Optional[int] = None
+    checked_comment_rowid = False
+    has_prior_runs_cache: list[Optional[bool]] = [None]
+
+    def _get_tied_comment_rowid() -> Optional[int]:
+        nonlocal tied_comment_rowid, checked_comment_rowid
+        if not checked_comment_rowid:
+            tied_comment_rowid = (
+                None
+                if tied_has_missing_id
+                else _comment_event_rowids_for_ids(conn, task_id, tied_comment_ids)
+            )
+            checked_comment_rowid = True
+        return tied_comment_rowid
+
+    for t, e in _rows_since(
+        conn,
+        "task_events",
+        task_id,
+        latest_pr,
+        "AND kind IN ('assigned', 'changes_requested', 'review_reopened', 'unblocked', 'promoted', 'promoted_manual', 'status')",
+        cols=", rowid AS event_rowid, kind, payload",
+        strict=False,
+    ):
+        kind = e["kind"]
+        if kind in _PROMOTION_LIFT_KINDS:
+            if not _is_zero_run_promotion_event(
+                conn, task_id, kind, e["payload"], has_prior_runs_cache
+            ):
+                continue
+        elif not _is_handoff_event(kind, e["payload"]):
+            continue
+        ev_rowid = int(e["event_rowid"])
+        if t > latest_pr:
+            linked_rowid = _get_tied_comment_rowid()
+            if linked_rowid is not None and ev_rowid < linked_rowid:
+                continue
+            return True
+        if kind not in _ACTIVE_PR_SAME_SECOND_LIFT_KINDS:
+            continue
+        linked_rowid = _get_tied_comment_rowid()
+        if linked_rowid is not None and ev_rowid > linked_rowid:
+            return True
+    return False
+
+
 def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
     """Only an ``assigned`` event that moves the card to a DIFFERENT profile is
-    a handoff. A no-op re-assign (dev→dev via CLI/dashboard/``reassign
-    --reclaim``), an unassign, or the dispatcher's own
+    a handoff, and only an ``unblocked`` event with ``auto == 'scheduled_until'``
+    is a scheduled wake. A no-op re-assign (dev→dev via CLI/dashboard/``reassign
+    --reclaim``), an unassign, a plain manual unblock, or the dispatcher's own
     ``kanban.default_assignee`` write would otherwise lift ``active_pr`` for
     the very implementer that opened the PR. Events without ``from`` (written
     before it was recorded) are not trusted as handoffs — fail closed."""
+    if kind == "unblocked":
+        data = _kb._json_or(payload, {})
+        return isinstance(data, dict) and data.get("auto") == "scheduled_until"
     if kind != "assigned":
         return True
     data = _kb._json_or(payload, {})
@@ -213,6 +352,25 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
         return False
     to = data.get("assignee")
     return bool(to) and "from" in data and data["from"] != to
+
+
+def append_deduped_dispatch_event(
+    conn: sqlite3.Connection, task_id: str, kind: str, payload: dict[str, Any],
+) -> bool:
+    """Append ``(kind, payload)`` to ``task_events`` unless the task's most
+    recently appended event already has the exact same kind and serialized
+    payload. Orders by ``id DESC`` (append order) so legacy ISO-text
+    ``created_at`` rows cannot outrank newer integer timestamps."""
+    with _kb.write_txn(conn):
+        last = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if last is not None and last["kind"] == kind and last["payload"] == _kb._json_or_null(payload):
+            return False
+        _kb._append_event(conn, task_id, kind, payload)
+        return True
 
 
 from hermes_cli import kanban_db as _kb
