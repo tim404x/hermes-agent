@@ -68,6 +68,8 @@ class SQLiteSessionSearch:
         limit: int = 20, offset: int = 0, sort: SearchSort = SearchSort.RELEVANCE, include_inactive: bool = False,
         fields: Optional[Collection[str]] = None, after_ts: Optional[int] = None, before_ts: Optional[int] = None,
         session_ids: Optional[Sequence[str]] = None, compacted_in_session: Optional[str] = None,
+        allow_or_relax: bool = True, deadline_monotonic: Optional[float] = None,
+        search_meta: Optional[dict[str, Any]] = None,
     ) -> tuple[SearchHit, ...]:
         holder = self._store.holder()
         with refusals(holder):
@@ -75,7 +77,8 @@ class SQLiteSessionSearch:
                 query, source_filter=_optional_list(source_filter), exclude_sources=_optional_list(exclude_sources),
                 role_filter=_optional_list(role_filter), limit=limit, offset=offset, sort=_SORT[sort],
                 include_inactive=include_inactive, fields=fields, after_ts=after_ts, before_ts=before_ts,
-                session_ids=_optional_list(session_ids), compacted_in_session=compacted_in_session)
+                session_ids=_optional_list(session_ids), compacted_in_session=compacted_in_session,
+                allow_or_relax=allow_or_relax, deadline_monotonic=deadline_monotonic, search_meta=search_meta)
         return tuple(_hit(match) for match in matches)
 
     def any_term_query(self, query: str) -> Optional[str]:

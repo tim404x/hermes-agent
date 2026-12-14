@@ -159,6 +159,15 @@ def _same_as_stored(
             _loaded_view_content(row["role"], decode_content_fn(row["content"]))
         ):
             serialized["content"] = row["content"]
+        # Normalize canonical reasoning dedup: a pre-v4 row storing identical text in both
+        # `reasoning` and `reasoning_content` is semantically equal to the deduplicated form
+        # `(reasoning=None, reasoning_content=text)`.
+        if (
+            serialized["reasoning"] is None
+            and serialized["reasoning_content"] is not None
+            and row["reasoning"] == row["reasoning_content"] == serialized["reasoning_content"]
+        ):
+            serialized["reasoning"] = row["reasoning"]
         if all(row[column] == serialized[column] for column in _REPLAY_COLUMNS):
             return True
     return False

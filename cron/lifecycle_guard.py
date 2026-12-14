@@ -16,9 +16,10 @@ import shlex
 import signal
 import stat
 import sys
+import threading
 from itertools import pairwise
 from pathlib import Path
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -363,11 +364,79 @@ _BINARY_MAGICS = (
     b"\xce\xfa\xed\xfe",     # Mach-O 32-bit, byte-swapped
     b"\xcf\xfa\xed\xfe",     # Mach-O 64-bit, byte-swapped
     b"\xca\xfe\xba\xbe",     # Mach-O universal ("fat") binary
-    b"MZ",                   # PE/COFF — Windows .exe/.dll
-    b"!<arch>",              # static archive (.a)
+    b"\xbe\xba\xfe\xca",     # Mach-O universal, byte-swapped
     b"\x1f\x8b",             # gzip
     b"PK\x03\x04",           # zip (also .jar/.whl/.egg)
+    b"SQLite format 3\x00",  # SQLite database
+    b"\x00\x01\x00\x00",     # TrueType font (.ttf)
+    b"\x89PNG\r\n\x1a\n",    # PNG image
+    b"\xff\xd8\xff",         # JPEG image
+    b"\xfd7zXZ\x00",         # xz archive
+    b"\x28\xb5\x2f\xfd",     # zstd archive
 )
+
+# Container magics whose prefix bytes are printable ASCII: a shell script starting with
+# `%PDF-1.4\nhermes gateway restart` would execute line 2 in bash, so only treat these as
+# binary when the sniffed header also carries NUL or non-text control bytes.
+_ASCII_CONTAINER_MAGICS = (
+    b"MZ",                   # PE/COFF — Windows .exe/.dll
+    b"!<arch>",              # static archive (.a)
+    b"OTTO",                 # OpenType font (.otf)
+    b"wOFF",                 # WOFF font
+    b"wOF2",                 # WOFF2 font
+    b"%PDF-",                # PDF document
+    b"GIF87a",               # GIF image
+    b"GIF89a",               # GIF image
+    b"BZh",                  # bzip2 archive
+    b"RIFF",                 # WebP / WAV / AVI container
+)
+
+# Lightweight URL stripper + path/script extractor for masked heredoc bodies.
+_URL_STRIP_RE = re.compile(r"""[A-Za-z][A-Za-z0-9+.-]*://\S+""")
+_BARE_SCRIPT_RE = re.compile(
+    r"""(?<![A-Za-z0-9_./-])[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:sh|bash|zsh|ksh|dash|py|pl|rb)(?![A-Za-z0-9_])"""
+)
+
+# Extensions of non-executable data/media/archive files. When a path with one
+# of these extensions is only *mentioned* inside a masked heredoc body (e.g. a
+# Python heredoc reading JSON/CSV/SQLite/fonts), skip opening or shell-tokenizing
+# it as a script. Directly executed paths (`bash data.json`) are NOT skipped.
+_NON_SCRIPT_DATA_EXTENSIONS = frozenset({
+    ".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".yaml", ".yml", ".toml",
+    ".xml", ".html", ".htm", ".css", ".svg",
+    ".ttf", ".otf", ".woff", ".woff2",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp",
+    ".pdf", ".db", ".sqlite", ".sqlite3", ".wal", ".shm",
+    ".parquet", ".arrow", ".feather", ".npy", ".npz", ".pt", ".pth",
+    ".ckpt", ".safetensors", ".onnx", ".bin", ".dat",
+    ".tar", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".zip", ".whl", ".jar",
+    ".pyc", ".pyo", ".so", ".dylib", ".dll", ".o", ".a",
+    ".mp4", ".mov", ".mkv", ".mp3", ".wav", ".flac", ".ogg", ".log",
+})
+
+# Lightweight path extractor for masked heredoc bodies (Python/data literals).
+# Finds quoted or bare path tokens containing a path separator without feeding
+# multi-KB Python/data heredoc bodies through shell `shlex`.
+_MENTIONED_PATH_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])(?:~|(?:\.\.?))?/[A-Za-z0-9_.@+~/-]+"""
+    r"""|(?<![A-Za-z0-9_/])[A-Za-z0-9_.-]+/[A-Za-z0-9_.@+~/-]+"""
+)
+
+
+class _LocalReadResult(NamedTuple):
+    """Tri-state result for local referenced-script inspection.
+
+    - ``read``: regular text file read successfully (``text`` is str).
+    - ``missing``: path does not exist locally (remote backends may fall back
+      to ``read_remote_script``).
+    - ``skip_local``: path exists locally as a directory or binary file — NOT
+      missing, so callers MUST NEVER fall back to ``read_remote_script``.
+    - ``unsafe``: fail-closed (device/FIFO, live SQLite, cloud placeholder, or
+      oversized text script).
+    """
+
+    status: str  # "read" | "missing" | "skip_local" | "unsafe"
+    text: Optional[str] = None
 
 
 # --- profile identity -------------------------------------------------------------------------
@@ -1264,54 +1333,133 @@ def _collect_heredoc_written_scripts(
     return written
 
 
-def _walk_candidates(command: str, walk_command: str, cwd: Optional[str], executed: bool) -> list[tuple[Path, bool]]:
-    """Referenced-script candidates: executed-view paths first, then paths only mentioned in masked
-    bodies. A heredoc body written to a candidate path is that script's text (see the walk); a body
-    that is only written stays documentation (#88336)."""
+def _extract_mentioned_paths(command: str, *, cwd: Optional[str]) -> list[Path]:
+    """Extract candidate script paths from masked heredoc bodies without shlex.
+
+    Strips ``scheme://...`` URLs first so they never match as UNC-like ``//host/...``
+    paths, skips non-script data/media extensions (``.json``, ``.ttf``, ``.db``, etc.),
+    and also extracts bare script filenames (``restart.sh``, ``ops.py``) referenced
+    inside interpreter heredocs.
+    """
+    scrubbed = _URL_STRIP_RE.sub(" ", command)
+    seen: set[Path] = set()
+    found: list[Path] = []
+    tokens = [m.group(0) for m in _MENTIONED_PATH_RE.finditer(scrubbed)]
+    tokens.extend(m.group(0) for m in _BARE_SCRIPT_RE.finditer(scrubbed))
+    for raw_token in tokens:
+        token = raw_token.rstrip(".,;:)'\"`]}!?")
+        if not token or token.startswith("//"):
+            continue
+        candidate = _expand_candidate_path(token)
+        if candidate is None:
+            continue
+        if not candidate.is_absolute():
+            try:
+                candidate = Path(cwd or Path.cwd()) / candidate
+            except OSError:
+                continue
+        if candidate.suffix.lower() in _NON_SCRIPT_DATA_EXTENSIONS:
+            continue
+        if candidate not in seen:
+            seen.add(candidate)
+            found.append(candidate)
+    return found
+
+
+def _masked_heredoc_body_text(command: str, walk_command: str) -> str:
+    """Return only the text of heredoc bodies that ``strip_inert_heredoc_bodies`` masked.
+
+    ``strip_inert_heredoc_bodies`` preserves line count, so lines where ``walk_command``
+    differs from ``command`` are exclusively the masked heredoc bodies — never outer
+    shell lines like ``cat > /tmp/runbook.txt <<'EOF'``.
+    """
+    raw_lines = command.split("\n")
+    walk_lines = walk_command.split("\n")
+    if len(raw_lines) == len(walk_lines):
+        masked = [raw for raw, walk in zip(raw_lines, walk_lines) if raw != walk]
+        return "\n".join(masked)
+    return ""
+
+
+def _walk_candidates(
+    command: str, walk_command: str, cwd: Optional[str], executed: bool,
+) -> list[tuple[Path, bool]]:
+    """``(script_path, candidate_executed)`` pairs: executed paths first, then paths only
+    mentioned inside masked heredoc bodies.
+
+    Masked bodies (e.g. ``python3 - <<'PY'``) are scanned with lightweight path extraction
+    rather than shell ``shlex``, so multi-KB Python/data literals are never shell-tokenized
+    while lifecycle scripts passed to ``os.system('/x/restart.sh')`` are still read.
+    A file that is only written stays documentation (#88336)."""
     candidates = [(path, executed) for path in _iter_referenced_shell_scripts(walk_command, cwd=cwd)]
     if walk_command != command:
-        candidates += [(path, False) for path in _iter_referenced_shell_scripts(command, cwd=cwd)]
+        seen = {path for path, _ in candidates}
+        body_text = _masked_heredoc_body_text(command, walk_command)
+        for path in _extract_mentioned_paths(body_text, cwd=cwd):
+            if path not in seen:
+                seen.add(path)
+                candidates.append((path, False))
     return candidates
 
 
 # --- referenced-script reading ----------------------------------------------------------------
 
 def _has_binary_magic(data: bytes) -> bool:
-    """True when *data* starts with a known compiled-binary signature. Deliberately narrower than
-    "contains a NUL": ``bash`` still executes a NUL-bearing script, so a padded script must not
-    bypass the scan. A shebang always wins (interpreted, never binary). Extensions are not
-    consulted: a suffixless script must still be scanned and fail closed if oversized."""
+    """True when *data* starts with a known binary file signature. A shebang always wins
+    (interpreted, never binary). Pure non-ASCII/control headers match directly; ASCII-prefixed
+    container magics (``%PDF-``, ``MZ``, ``RIFF``, ``GIF89a``, etc.) require NUL or non-text
+    control bytes in the sniffed header so a shell script starting with ``%PDF-1.4`` on line 1
+    and ``hermes gateway restart`` on line 2 cannot bypass scanning."""
     if data.startswith(b"#!"):
         return False
-    return data.startswith(_BINARY_MAGICS)
+    if data.startswith(_BINARY_MAGICS):
+        return True
+    if data.startswith(_ASCII_CONTAINER_MAGICS):
+        sample = data[:512]
+        if b"\x00" in sample:
+            return True
+        return any((b < 9) or (14 <= b < 32) for b in sample)
+    return False
 
 
-def _read_referenced_script(
+def _read_referenced_script_state(
     path: Path, *, max_bytes: Optional[int] = None
-) -> tuple[Optional[str], bool]:
-    """Read a referenced script without racing SQLite connection lifecycle.
+) -> _LocalReadResult:
+    """Tri-state local script reader without racing SQLite connection lifecycle.
 
-    The registry check must cover the complete ``open``/``read``/``close``
-    sequence. A separate ``has_live_connection`` check would leave a race in
-    which another thread opens SQLite after the check but before this function
-    closes its descriptor, cancelling that connection's POSIX locks.
+    The registry check covers the complete ``open``/``read``/``close`` sequence.
+    Distinguishes locally present non-script files (``skip_local``: directories,
+    binary magics, binary files containing NUL bytes) from truly absent paths
+    (``missing``) so callers never invoke ``read_remote_script`` for local paths.
     """
     from hermes_cli.sqlite_safe_read import LiveConnectionError, offline_file_access
 
     try:
         with offline_file_access(path, what="read referenced script"):
-            return _read_referenced_script_unlocked(path, max_bytes=max_bytes)
+            return _read_referenced_script_unlocked_state(path, max_bytes=max_bytes)
     except LiveConnectionError:
-        return None, True
+        return _LocalReadResult("unsafe", None)
     except (OSError, ValueError):
         # Invalid path values, including embedded NULs, are not scripts.
-        return None, False
+        return _LocalReadResult("skip_local", None)
 
 
-def _read_referenced_script_unlocked(
+def _read_referenced_script(
     path: Path, *, max_bytes: Optional[int] = None
 ) -> tuple[Optional[str], bool]:
-    """Return ``(text, unsafe)`` using bounded, regular-file-only reads.
+    """Read a referenced script without racing SQLite connection lifecycle."""
+    result = _read_referenced_script_state(path, max_bytes=max_bytes)
+    if result.status == "read":
+        return result.text, False
+    if result.status == "unsafe":
+        return None, True
+    return None, False
+
+
+def _read_referenced_script_unlocked_state(
+    path: Path, *, max_bytes: Optional[int] = None
+) -> _LocalReadResult:
+    """Return a tri-state ``_LocalReadResult`` using bounded, regular-file-only reads.
 
     Shared choke point for every local script read, so the cloud-placeholder refusal lives here: a
     FileProvider path is never opened — not even to check hydration — because an evicted
@@ -1322,37 +1470,33 @@ def _read_referenced_script_unlocked(
     """
     byte_limit = _capped_read_limit(max_bytes)
     if _on_cloud_path(path):
-        return None, True
+        return _LocalReadResult("unsafe", None)
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
         descriptor = os.open(path, flags)
+    except (FileNotFoundError, NotADirectoryError):
+        return _LocalReadResult("missing", None)
     except (OSError, ValueError):
-        # OSError: unreadable/missing/over-long. ValueError: embedded NUL in *path*. Either is
-        # "nothing to scan" — never crash the guard.
-        return None, False
+        # ValueError: embedded NUL in *path*; OSError: EACCES/ENAMETOOLONG/etc.
+        return _LocalReadResult("skip_local", None)
     try:
-        # ValueError: an embedded NUL byte in *path* itself — a binary's decoded bytes tokenized into a
-        # bogus script path by the recursion (#77703).
         metadata = os.fstat(descriptor)
-        # Directories are not scripts. Docker Desktop writes ``fpath=(~/.docker/completions …)`` into
-        # ``~/.zshrc``; the walk then treats that dir as a referenced script and used to fail-closed,
-        # blocking ``source ~/.zshrc`` (#86753). Devices/sockets stay fail-closed.
         if not stat.S_ISREG(metadata.st_mode):
             # Directories are not scripts (`fpath=(~/.docker/completions …)` in ~/.zshrc must not
-            # block `source ~/.zshrc`). Devices/sockets stay fail-closed.
-            return None, not stat.S_ISDIR(metadata.st_mode)
-        # Sniff a small prefix first: compiled binaries are never shell scripts, so skip them
-        # WITHOUT reading the rest or feeding decoded garbage into the recursion.
-        # Deliberately NOT keyed on the mere presence of a NUL byte (#77927): bash executes a text script
-        # straight past an embedded NUL, so NUL-bearing text must fall through to the magic-number check +
-        # NUL-strip below.
+            # block `source ~/.zshrc`). Present locally -> skip_local (never remote-read).
+            # Devices/sockets stay fail-closed.
+            if stat.S_ISDIR(metadata.st_mode):
+                return _LocalReadResult("skip_local", None)
+            return _LocalReadResult("unsafe", None)
+        # Sniff a small prefix first: known binaries are never shell scripts, so skip them
+        # WITHOUT reading the rest or invoking remote fallback.
         data = os.read(descriptor, _BINARY_SNIFF_BYTES)
         if _has_binary_magic(data):
-            return None, False
+            return _LocalReadResult("skip_local", None)
         # A regular file whose size already exceeds the cap fails closed without reading it (the
         # walk budget can be far below 1 MiB).
         if metadata.st_size > byte_limit:
-            return None, True
+            return _LocalReadResult("unsafe", None)
         # Read the remainder (bounded); loop because os.read may return short.
         while len(data) <= byte_limit:
             chunk = os.read(descriptor, byte_limit + 1 - len(data))
@@ -1360,18 +1504,28 @@ def _read_referenced_script_unlocked(
                 break
             data += chunk
     except OSError:
-        return None, False
+        return _LocalReadResult("skip_local", None)
     finally:
         os.close(descriptor)
     if _has_binary_magic(data):
-        return None, False
-    # Size check BEFORE NUL stripping: stripping shrinks the buffer and would let an oversized file
-    # slip under the threshold past this fail-closed branch.
+        return _LocalReadResult("skip_local", None)
+    # Size check BEFORE NUL inspection: oversized files must always fail closed.
     if len(data) > byte_limit:
-        return None, True
+        return _LocalReadResult("unsafe", None)
     if b"\x00" in data:
-        data = data.replace(b"\x00", b"")
-    return data.decode("utf-8", errors="replace"), False
+        # GNU bash rejects files with NUL in the first 80 bytes as binary executables.
+        # If NUL appears *after* byte 80 (trailing-NUL evasion), bash still runs the
+        # leading shell commands, so return the NUL-stripped text for full scanning
+        # (including gateway_pid and recursive script walks). If NUL is in the header
+        # (genuine binary), only return text if NUL-stripped bytes match a direct
+        # lifecycle restart (#77927); otherwise skip_local without failing closed.
+        stripped = data.replace(b"\x00", b"").decode("utf-8", errors="replace")
+        if b"\x00" not in data[:80]:
+            return _LocalReadResult("read", stripped)
+        if _direct_lifecycle_scan(stripped):
+            return _LocalReadResult("read", stripped)
+        return _LocalReadResult("skip_local", None)
+    return _LocalReadResult("read", data.decode("utf-8", errors="replace"))
 
 
 def _sanitize_remote_script_text(
@@ -1433,6 +1587,7 @@ def _contains_unsafe_gateway_action(
     read_remote_script: Optional[_ReadRemoteScriptFn] = None, executed: bool = True,
     written: Optional[dict[Path, list[str]]] = None, charge: bool = True,
     gateway_pid: Optional[int] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> bool:
     """``executed=False`` means *command* is the content of a file that is only MENTIONED in inert
     (masked) text: it is still scanned for a literal lifecycle command, but "could not scan" (budget,
@@ -1442,6 +1597,9 @@ def _contains_unsafe_gateway_action(
     shared by every depth so a nested ``sh -c 'bash P'`` / ``systemd-run bash -c P`` payload still
     resolves P to the body its parent wrote. ``charge=False`` is only for such a body: it is a
     substring of text already charged, so its first scan is free and any repeat is charged."""
+    if cancel_event is not None and cancel_event.is_set():
+        budget.refusal = "gateway lifecycle scan cancelled after pre-exec timeout"
+        return True
     # Charge BEFORE _direct_lifecycle_scan: every scan in it tokenizes with shlex.
     if not budget.charge_text(command, written_body=not charge):
         return _budget_exhausted(budget, "text", depth) if executed else False
@@ -1452,7 +1610,7 @@ def _contains_unsafe_gateway_action(
         return _contains_unsafe_gateway_action(
             text, cwd=cwd, depth=depth + 1, visited=visited, budget=budget,
             read_remote_script=read_remote_script, executed=executed, written=written,
-            charge=charge, gateway_pid=gateway_pid,
+            charge=charge, gateway_pid=gateway_pid, cancel_event=cancel_event,
         )
 
     if _direct_lifecycle_scan(command) or (
@@ -1475,6 +1633,9 @@ def _contains_unsafe_gateway_action(
     walk_command = strip_inert_heredoc_bodies(command)
 
     for payload in _iter_shell_command_payloads(walk_command):
+        if cancel_event is not None and cancel_event.is_set():
+            budget.refusal = "gateway lifecycle scan cancelled after pre-exec timeout"
+            return True
         if recurse(payload, cwd, executed):
             return True
 
@@ -1483,6 +1644,11 @@ def _contains_unsafe_gateway_action(
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
     for script_path, candidate_executed in _walk_candidates(command, walk_command, cwd, executed):
+        if cancel_event is not None and cancel_event.is_set():
+            budget.refusal = "gateway lifecycle scan cancelled after pre-exec timeout"
+            return True
+        if not candidate_executed and script_path.suffix.lower() in _NON_SCRIPT_DATA_EXTENSIONS:
+            continue
         if _scan_written_bodies(written.pop(_resolve_lenient(script_path), []), recurse, cwd, candidate_executed):
             return True
         # Do not touch a FileProvider path even to discover whether the file is hydrated.
@@ -1504,12 +1670,19 @@ def _contains_unsafe_gateway_action(
         visited.add(resolved)
         # Never read more than the walk can still afford to tokenize; a file larger than the
         # remainder fails closed exactly like an oversized one.
-        script_text, unsafe = _read_referenced_script(script_path, max_bytes=budget.bytes_remaining)
-        if unsafe:
+        local_result = _read_referenced_script_state(script_path, max_bytes=budget.bytes_remaining)
+        if local_result.status == "unsafe":
             if candidate_executed:
                 return _refuse_unreadable(budget, script_path, _unreadable_reason(script_path))
             continue
-        if script_text is None and read_remote_script is not None:
+        if local_result.status == "skip_local":
+            # Exists locally as a directory or binary file — never fall back to remote read.
+            continue
+        script_text = local_result.text
+        if local_result.status == "missing" and read_remote_script is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                budget.refusal = "gateway lifecycle scan cancelled after pre-exec timeout"
+                return True
             # Local path missing; the remote backend's output crosses the same trust boundary as a
             # local read — sanitize identically (binary skip + size fail-closed).
             if not budget.charge_remote_read():
@@ -1539,6 +1712,7 @@ def scan_gateway_lifecycle(
     command: str, *, cwd: Optional[str] = None,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
     gateway_pid: Optional[int] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> tuple[bool, Optional[str]]:
     """``(unsafe, refusal)``: *refusal* names a non-lifecycle reason the walk failed closed (budget,
     size, device, live SQLite, cloud) so callers can tell the model; ``None`` when the verdict is a
@@ -1559,6 +1733,7 @@ def scan_gateway_lifecycle(
         unsafe = _contains_unsafe_gateway_action(
             command, cwd=cwd, depth=0, visited=set(), budget=budget,
             read_remote_script=read_remote_script, gateway_pid=gateway_pid,
+            cancel_event=cancel_event,
         )
         return unsafe, budget.refusal if unsafe else None
     except Exception:
@@ -1580,10 +1755,13 @@ def scan_gateway_lifecycle(
 def contains_gateway_lifecycle_command_or_referenced_script(
     command: str, *, cwd: Optional[str] = None,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> bool:
     """Detect lifecycle/submit commands, including bounded nested scripts (see
     ``scan_gateway_lifecycle`` for the contract)."""
-    return scan_gateway_lifecycle(command, cwd=cwd, read_remote_script=read_remote_script)[0]
+    return scan_gateway_lifecycle(
+        command, cwd=cwd, read_remote_script=read_remote_script, cancel_event=cancel_event,
+    )[0]
 
 
 def check_gateway_lifecycle(prompt: Optional[str], script: Optional[str] = None) -> None:

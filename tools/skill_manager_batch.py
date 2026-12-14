@@ -254,51 +254,66 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
     # skill_manage() calls re-enter them. Without the outer fence a concurrent writer landing
     # between the snapshot and a rollback would be silently reverted.
     with _smt._skill_mutation_locks(names):
-        snap_root = Path(tempfile.mkdtemp(prefix="skill_batch_"))
-        create_targets = {names[i]: _smt._resolve_skill_dir(names[i], op.get("category"))
-                          for i, op in enumerate(operations) if op.get("action") == "create"}
-        snapshots, snap_err = _snapshot_skills(names, snap_root, _smt._find_skill, create_targets)
-        if snap_err is not None:
-            shutil.rmtree(snap_root, ignore_errors=True)
-            return tool_error(snap_err, success=False)
-        # Single-op path with the gate bypassed (the batch already cleared/staged it).
-        results = []
+        cache_token = _smt._batch_skill_cache.set({})
+        defer_token = _smt._defer_prompt_cache_clear.set(True)
+        snap_root: Optional[Path] = None
+        results: list[dict[str, Any]] = []
         rollback_failed = False
-        token = _smt._skill_gate_bypass.set(True)
         try:
-            for i, op in enumerate(operations):
-                raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
-                                              task_id=task_id, session_id=session_id)
-                try:
-                    parsed = json.loads(raw)
-                except Exception:
-                    parsed = {"success": False, "error": "unparseable op result"}
-                if not parsed.get("success"):
-                    note, rollback_failed = _rollback(snapshots, _smt._find_skill, results)
-                    fail = {  # key order is wire-visible
-                        "success": False,
-                        "error": (f"operations[{i}] ({op['action']} on '{names[i]}') failed: "
-                                  f"{parsed.get('error', 'unknown error')} — batch aborted, {note}."),
-                        "failed_index": i, "completed_before_failure": i}
-                    # Carry the failing op's teaching payload (patch's file_preview /
-                    # fuzzy-match hints) through — without it the model recovers blind.
-                    for k, v in parsed.items():
-                        if k not in ("success", "error") and v is not None:
-                            fail.setdefault(k, v)
-                    return json.dumps(fail, ensure_ascii=False)
-                entry = {"name": names[i], "action": op["action"],
-                         "file_path": op.get("file_path"), "success": True}
-                # Advisory payloads (linter findings, org-sharing note) ride on the op result; the
-                # compact success row otherwise hides them and the model never sees a finding.
-                entry.update({k: parsed[k] for k in _ADVISORY_KEYS if parsed.get(k) is not None})
-                results.append(entry)
+            snap_root = Path(tempfile.mkdtemp(prefix="skill_batch_"))
+            create_targets = {names[i]: _smt._resolve_skill_dir(names[i], op.get("category"))
+                              for i, op in enumerate(operations) if op.get("action") == "create"}
+            snapshots, snap_err = _snapshot_skills(names, snap_root, _smt._find_skill, create_targets)
+            if snap_err is not None:
+                return tool_error(snap_err, success=False)
+            # Single-op path with the gate bypassed (the batch already cleared/staged it).
+            token = _smt._skill_gate_bypass.set(True)
+            try:
+                for i, op in enumerate(operations):
+                    try:
+                        raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
+                                                      task_id=task_id, session_id=session_id)
+                        parsed = json.loads(raw)
+                    except Exception as exc:
+                        parsed = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+                    if not parsed.get("success"):
+                        _smt._invalidate_batch_skill_cache()
+                        note, rollback_failed = _rollback(snapshots, _smt._find_skill, results)
+                        fail = {  # key order is wire-visible
+                            "success": False,
+                            "error": (f"operations[{i}] ({op['action']} on '{names[i]}') failed: "
+                                      f"{parsed.get('error', 'unknown error')} — batch aborted, {note}."),
+                            "failed_index": i, "completed_before_failure": i}
+                        # Carry the failing op's teaching payload (patch's file_preview /
+                        # fuzzy-match hints) through — without it the model recovers blind.
+                        for k, v in parsed.items():
+                            if k not in ("success", "error") and v is not None:
+                                fail.setdefault(k, v)
+                        return json.dumps(fail, ensure_ascii=False)
+                    entry = {"name": names[i], "action": op["action"],
+                             "file_path": op.get("file_path"), "success": True}
+                    # Advisory payloads (linter findings, org-sharing note) ride on the op result; the
+                    # compact success row otherwise hides them and the model never sees a finding.
+                    entry.update({k: parsed[k] for k in _ADVISORY_KEYS if parsed.get(k) is not None})
+                    results.append(entry)
+            finally:
+                _smt._skill_gate_bypass.reset(token)
         finally:
-            _smt._skill_gate_bypass.reset(token)
-            if rollback_failed:
-                # Keep the snapshots so the operator can still recover by hand.
-                logger.warning("skill_manage batch rollback failed, snapshots kept at %s", snap_root)
-            else:
-                shutil.rmtree(snap_root, ignore_errors=True)
+            _smt._defer_prompt_cache_clear.reset(defer_token)
+            _smt._batch_skill_cache.reset(cache_token)
+            if results:
+                with suppress(Exception):
+                    from agent.skill_index import bump_generation
+                    bump_generation()
+                with suppress(Exception):
+                    from agent.prompt_builder import clear_skills_system_prompt_cache
+                    clear_skills_system_prompt_cache(clear_snapshot=True)
+            if snap_root is not None:
+                if rollback_failed:
+                    # Keep the snapshots so the operator can still recover by hand.
+                    logger.warning("skill_manage batch rollback failed, snapshots kept at %s", snap_root)
+                else:
+                    shutil.rmtree(snap_root, ignore_errors=True)
     # utf-8-sig + errors="replace": SKILL.md files are user-authored and sometimes carry a Notepad BOM or
     # stray non-UTF-8 bytes. Pinning UTF-8 with replacement keeps skill_view deterministic across platforms
     # — falling back to the machine locale (cp1252/GBK) would make the same skill render differently per
