@@ -6,6 +6,7 @@ import re
 import sqlite3
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Collection, Mapping, Optional, TypedDict
 from persistence.conversation.search import SenderScope
@@ -90,7 +91,10 @@ _LIKE_COALESCED_COLUMN_SQL = (
 
 
 _FTS_RANK_ORDER_BY = "ORDER BY rank"
-_FTS_ORDER_BY = {"newest": "ORDER BY m.timestamp DESC, rank", "oldest": "ORDER BY m.timestamp ASC, rank"}
+_FTS_ORDER_BY = {
+    "newest": "ORDER BY m.timestamp DESC, m.id DESC",
+    "oldest": "ORDER BY m.timestamp ASC, m.id ASC",
+}
 
 
 _CONTEXT_WINDOW_SQL = """WITH target AS (
@@ -432,18 +436,78 @@ def _count_cjk(text: str) -> int:
     return sum(1 for ch in text if _is_cjk(ord(ch)))
 
 
+_PROGRESS_HANDLER_VM_STEPS = 10_000
+
+
+class SearchDeadlineExceeded(sqlite3.OperationalError):
+    """Raised when the cooperative SQLite progress handler interrupts a timed-out search."""
+
+
+_OR_TOKEN_RE = re.compile(r'"[^"]+"\*?|\S+')
+_OR_BARE_TOKEN_RE = re.compile(r"^[^\W_]+\*?$", re.UNICODE)
+
+
+@contextmanager
+def _progress_deadline(conn: sqlite3.Connection, deadline_monotonic: Optional[float]):
+    """Attach a cooperative SQLite VM progress handler to abort queries past *deadline_monotonic*."""
+    if deadline_monotonic is None:
+        yield
+        return
+    if time.monotonic() >= deadline_monotonic:
+        raise SearchDeadlineExceeded("session search deadline already expired before query start")
+
+    def _check_deadline() -> int:
+        return 1 if time.monotonic() >= deadline_monotonic else 0
+
+    conn.set_progress_handler(_check_deadline, _PROGRESS_HANDLER_VM_STEPS)
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        if "interrupted" in str(exc).lower() and time.monotonic() >= deadline_monotonic:
+            raise SearchDeadlineExceeded(f"session search interrupted after deadline: {exc}") from exc
+        raise
+    finally:
+        conn.set_progress_handler(None, 0)
+
+
+def _quote_or_unit(token: str) -> Optional[str]:
+    """Quote an FTS5 token for OR-relaxation so punctuation never triggers FTS5 syntax errors,
+    while preserving valid quoted phrases, Unicode word stems, and trailing ``*`` wildcards."""
+    stripped = token.strip()
+    if not stripped or stripped == "*":
+        return None
+    if len(stripped) >= 3 and stripped[0] == '"' and stripped.endswith('"*'):
+        inner = stripped[1:-2].strip()
+        return stripped if inner else None
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        inner = stripped[1:-1].strip()
+        return stripped if inner else None
+    if _OR_BARE_TOKEN_RE.match(stripped):
+        return stripped
+    # Preserve trailing prefix wildcard outside quotes (`foo-bar*` -> `"foo-bar"*`).
+    wildcard = stripped.endswith("*") and len(stripped) > 1
+    stem = stripped[:-1] if wildcard else stripped
+    if not stem:
+        return None
+    escaped = stem.replace('"', '""')
+    return f'"{escaped}"*' if wildcard else f'"{escaped}"'
+
+
 def _or_relaxed_query(query: str) -> Optional[str]:
     """The sanitized implicit-AND query rewritten as an any-term OR query, or ``None`` when
     relaxation does not apply: fewer than two searchable units (a single term cannot relax)
-    or explicit ``OR``/``NOT`` (the caller expressed exact semantics). Quoted phrases stay
-    whole units: ``"docker networking" tls`` -> ``"docker networking" OR tls``."""
+    or explicit ``OR``/``NOT`` (the caller expressed exact semantics). Quoted phrases (with
+    optional trailing ``*``) stay whole units and punctuated tokens are FTS5-quoted so
+    ``foo-bar baz:qux`` becomes ``"foo-bar" OR "baz:qux"``."""
     units: list[str] = []
-    for raw_token in _LIKE_TOKEN_RE.findall(query):
+    for raw_token in _OR_TOKEN_RE.findall(query):
         upper = raw_token.upper()
         if upper in {"OR", "NOT"}:
             return None
         if upper != "AND":
-            units.append(raw_token)
+            quoted = _quote_or_unit(raw_token)
+            if quoted is not None:
+                units.append(quoted)
     return " OR ".join(units) if len(units) >= 2 else None
 
 
@@ -485,12 +549,45 @@ def _describe_search_path(holder: StoreHolder, query: str) -> str:
 
 def _fts_match_sql(table: str, match_query: str, order_by_sql: str, *, limit: int, offset: int,
                    conn=None, **filters) -> tuple[str, list]:
-    """MATCH query + params against one FTS5 index joined to messages/sessions."""
+    """MATCH query + params against one FTS5 index joined to messages/sessions.
+
+    For chronological sorts (``newest``/``oldest``), uses a two-phase materialized CTE so
+    SQLite sorts only ``(m.id, timestamp, rank)`` and evaluates ``snippet()`` + reads full
+    message columns ONLY on the final ``<= limit`` rows instead of every FTS match.
+    """
     where = [f"{table} MATCH ?"]
     params: list = [match_query]
     _search_filter_clauses(where, params, **filters)
+    displayed = _displayed(where)
     where.extend(_one_copy_terms(where, conn))
     params.extend([limit, offset])
+    if order_by_sql != _FTS_RANK_ORDER_BY:
+        ts_dir = "ASC" if "ASC" in order_by_sql else "DESC"
+        stamp_expr, stamp_join = search_timestamp_sql(conn) if displayed else ("m.timestamp", "")
+        cte_order = order_by_sql.replace("m.timestamp", "timestamp") if displayed else order_by_sql
+        outer_tail = _SEARCH_SELECT_TAIL.replace("m.timestamp", "matched.msg_ts AS timestamp")
+        sql = f"""
+            WITH matched AS MATERIALIZED (
+                SELECT m.id AS msg_id, {stamp_expr} AS timestamp, {stamp_expr} AS msg_ts, rank AS msg_rank
+                FROM {table}
+                JOIN messages m ON m.id = {table}.rowid{stamp_join}
+                JOIN sessions s ON s.id = m.session_id
+                WHERE {' AND '.join(where)}
+                {cte_order}
+                LIMIT ? OFFSET ?
+            )
+            SELECT m.id, m.session_id, m.role,
+                   (SELECT snippet({table}, -1, '>>>', '<<<', '...', 40)
+                    FROM {table}
+                    WHERE {table}.rowid = matched.msg_id AND {table} MATCH ?) AS snippet,
+                   {outer_tail}
+            FROM matched
+            JOIN messages m ON m.id = matched.msg_id
+            JOIN sessions s ON s.id = m.session_id
+            ORDER BY matched.msg_ts {ts_dir}, matched.msg_id {ts_dir}
+        """
+        params.append(match_query)
+        return sql, params
     sql = _search_select_sql(
         f"snippet({table}, -1, '>>>', '<<<', '...', 40) AS snippet",
         f"{table}\n            JOIN messages m ON m.id = {table}.rowid", where, order_by_sql, "LIMIT ? OFFSET ?", conn,
@@ -540,21 +637,25 @@ def _attribute_ranked_corruption(
     return exc
 
 
-def _fts_match_read(holder: StoreHolder, table: str, match_query: str, order_by_sql: str, **kwargs) -> list[dict[str, Any]]:
+def _fts_match_read(
+    holder: StoreHolder, table: str, match_query: str, order_by_sql: str, *,
+    deadline_monotonic: Optional[float] = None, **kwargs,
+) -> list[dict[str, Any]]:
     """One MATCH read whose corruption error is attributed inside ``_read_retrying_ioerr``'s callback,
     before the storage-health latch sees it (see ``_attribute_ranked_corruption``). A probe IOERR that
     outlasts the retry budget is published and raised here as the original, unattributed error."""
     def read(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         sql, params = _fts_match_sql(table, match_query, order_by_sql, conn=conn, **kwargs)
-        try:
-            return conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError:
-            raise
-        except sqlite3.DatabaseError as exc:
-            attributed = _attribute_ranked_corruption(conn, table, match_query, order_by_sql, exc)
-            if attributed is exc:
+        with _progress_deadline(conn, deadline_monotonic):
+            try:
+                return conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
                 raise
-            raise attributed from exc
+            except sqlite3.DatabaseError as exc:
+                attributed = _attribute_ranked_corruption(conn, table, match_query, order_by_sql, exc)
+                if attributed is exc:
+                    raise
+                raise attributed from exc
 
     def read_indexed(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         # The marker and MATCH must see the same snapshot. A rebuild can replace the index between reads.
@@ -589,13 +690,17 @@ def _detach_fts_for_search(holder: StoreHolder, exc: sqlite3.DatabaseError) -> b
 
 
 def _match_rows(holder: StoreHolder, table: str, match_query: str, order_by_sql: str, *, fail_open: Optional[str] = None,
-                operational_debug: Optional[str] = None, **kwargs) -> Optional[list[dict[str, Any]]]:
+                operational_debug: Optional[str] = None, deadline_monotonic: Optional[float] = None,
+                **kwargs) -> Optional[list[dict[str, Any]]]:
     """Run one MATCH against *table*; ``None`` when the query cannot execute (tokenizer /
     syntax, or any other ``OperationalError``) and, with *fail_open*, after a corruption-class
     ``DatabaseError`` detached the derived indexes; the caller decides the fallback. A live
-    search never runs the unbounded rebuild. Other ``DatabaseError``s propagate."""
+    search never runs the unbounded rebuild. ``SearchDeadlineExceeded`` propagates."""
     try:
-        return _fts_match_read(holder, table, match_query, order_by_sql, **kwargs)
+        return _fts_match_read(holder, table, match_query, order_by_sql,
+                               deadline_monotonic=deadline_monotonic, **kwargs)
+    except SearchDeadlineExceeded:
+        raise
     except sqlite3.OperationalError:
         if operational_debug:
             logger.debug(operational_debug, exc_info=True)
@@ -609,13 +714,17 @@ def _match_rows(holder: StoreHolder, table: str, match_query: str, order_by_sql:
         return None
 
 
-def _like_rows(holder: StoreHolder, where: list[str], params: list, *, order_by: str, limit_sql: str) -> list[dict[str, Any]]:
+def _like_rows(
+    holder: StoreHolder, where: list[str], params: list, *, order_by: str, limit_sql: str,
+    deadline_monotonic: Optional[float] = None,
+) -> list[dict[str, Any]]:
     """Canonical-table LIKE scan; ``params[0]`` is the snippet anchor term."""
 
-    def read(conn):
+    def read(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         terms = [*where, *_one_copy_terms(where, conn)]
         sql = _search_select_sql(_LIKE_SNIPPET_SQL, "messages m", terms, order_by, limit_sql, conn)
-        return conn.execute(sql, params).fetchall()
+        with _progress_deadline(conn, deadline_monotonic):
+            return conn.execute(sql, params).fetchall()
 
     return [dict(row) for row in holder._read_retrying_ioerr(read)]
 
@@ -659,8 +768,10 @@ def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[st
 
 
 def _search_messages_like_fallback(
-    holder: StoreHolder, query: str, *, limit: int, offset: int, sort: Optional[str], **filters) -> list[dict[str, Any]]:
-    """Search canonical messages while derived FTS state is stale or rebuilding."""
+    holder: StoreHolder, query: str, *, limit: int, offset: int, sort: Optional[str],
+    deadline_monotonic: Optional[float] = None, **filters,
+) -> list[dict[str, Any]]:
+    """Search canonical messages via LIKE (stale FTS or explicitly session-scoped fallback)."""
     predicate, params, snippet_term = _compile_like_boolean_query(query)
     if not predicate or snippet_term is None:
         return []
@@ -668,7 +779,8 @@ def _search_messages_like_fallback(
     _search_filter_clauses(where, params, **filters)
     order = "ASC" if isinstance(sort, str) and sort.strip().lower() == "oldest" else "DESC"
     return _like_rows(holder, where, [snippet_term, *params, limit, offset],
-                           order_by=f"ORDER BY m.timestamp {order}, m.id {order}", limit_sql="LIMIT ? OFFSET ?")
+                      order_by=f"ORDER BY m.timestamp {order}, m.id {order}", limit_sql="LIMIT ? OFFSET ?",
+                      deadline_monotonic=deadline_monotonic)
 
 
 def _refresh_fts_stale_state(holder: StoreHolder) -> None:
@@ -731,21 +843,27 @@ def search_messages(
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: str | list[str] | None = None, sender_scope: Optional[SenderScope] = None,
+    compacted_in_session: str | list[str] | None = None,
+    sender_scope: Optional[SenderScope] = None,
+    allow_or_relax: bool = True,
+    deadline_monotonic: Optional[float] = None,
+    search_meta: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
-    """:meth:`_search_messages_impl` plus one log line per slow search with the routing
+    """:meth:`_search_messages_impl` plus one log line per slow search with the true routing
     path taken. Threshold HERMES_SEARCH_SLOW_MS (default 1000; 0 logs every call)."""
     started = time.time()
     searching_from = None
     rows = None
+    meta: dict[str, Any] = search_meta if search_meta is not None else {}
     try:
         with _search_admission(holder):
             searching_from = time.time()
-            rows = _search_messages_impl(holder,
-                query, source_filter=source_filter, exclude_sources=exclude_sources, role_filter=role_filter,
+            rows = _search_messages_impl(
+                holder, query, source_filter=source_filter, exclude_sources=exclude_sources, role_filter=role_filter,
                 limit=limit, offset=offset, sort=sort, include_inactive=include_inactive, fields=fields,
                 after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
-                compacted_in_session=compacted_in_session, sender_scope=sender_scope)
+                compacted_in_session=compacted_in_session, sender_scope=sender_scope,
+                allow_or_relax=allow_or_relax, deadline_monotonic=deadline_monotonic, search_meta=meta)
         return rows
     finally:
         # The slow-search line times the search itself; the wait for admission is reported beside it, so a fast
@@ -754,20 +872,35 @@ def search_messages(
         elapsed_ms = (ended - (searching_from or ended)) * 1000.0
         waited_ms = ((searching_from or ended) - started) * 1000.0
         if elapsed_ms >= _search_slow_ms():
+            executed_path = meta.get("path") or _describe_search_path(holder, query)
             logger.info("slow session search: path=%s elapsed=%.0fms admission_wait=%.0fms rows=%s query=%r",
-                        _describe_search_path(holder, query), elapsed_ms, waited_ms,
+                        executed_path, elapsed_ms, waited_ms,
                         len(rows) if rows is not None else "err", query[: 200])
 
 
-def _search_messages_stale(holder: StoreHolder, query: str, limit: int, offset: int, sort: Optional[str],
-                           filters: Mapping[str, Any], result_fields: Optional[tuple[str, ...]]) -> list[dict[str, Any]]:
-    """Search canonical rows while FTS is detached or incomplete. Latin retries use this path on the
+def _search_messages_stale(
+    holder: StoreHolder, query: str, limit: int, offset: int, sort: Optional[str],
+    filters: Mapping[str, Any], result_fields: Optional[tuple[str, ...]], *,
+    allow_or_relax: bool = True, deadline_monotonic: Optional[float] = None,
+    search_meta: Optional[dict[str, Any]] = None,
+) -> list[dict[str, Any]]:
+    """Search canonical rows while FTS is detached. Latin retries use this path on the
     triggering and later requests: exact terms, then any term on a miss. A triggering
     CJK trigram failure uses the separate any-term fallback in _search_cjk."""
-    matches = _search_messages_like_fallback(holder, query, limit=limit, offset=offset, sort=sort, **filters)
-    relaxed = None if matches or _contains_cjk(query) else _or_relaxed_query(query)
+    if search_meta is not None:
+        search_meta["path"] = "like_scan_fts_stale"
+    matches = _search_messages_like_fallback(
+        holder, query, limit=limit, offset=offset, sort=sort,
+        deadline_monotonic=deadline_monotonic, **filters)
+    relaxed = None if (matches or not allow_or_relax or _contains_cjk(query)) else _or_relaxed_query(query)
     if relaxed is not None:
-        matches = _search_messages_like_fallback(holder, relaxed, limit=limit, offset=offset, sort=sort, **filters)
+        matches = _search_messages_like_fallback(
+            holder, relaxed, limit=limit, offset=offset, sort=sort,
+            deadline_monotonic=deadline_monotonic, **filters)
+        if matches and search_meta is not None:
+            search_meta["relaxed_from"] = query
+            search_meta["relaxed_query"] = relaxed
+            search_meta["path"] = "like_scan_fts_stale_or_relaxed"
     return _finalize_search_matches(holder, matches, result_fields=result_fields)
 
 
@@ -789,12 +922,21 @@ class _SearchRoute(_SearchFilters):
     offset: int
 
 
+_active_search_opts: ContextVar[
+    Optional[tuple[bool, Optional[float], Optional[dict[str, Any]], str, Optional[str]]]
+] = ContextVar("_active_search_opts", default=None)
+
+
 def _search_messages_impl(
     holder: StoreHolder, query: str, source_filter: list[str] | None = None, exclude_sources: list[str] | None = None,
     role_filter: list[str] | None = None, limit: int = 20, offset: int = 0, sort: str | None = None,
     include_inactive: bool = False, fields: Optional[Collection[str]] = None,
     after_ts: Optional[int] = None, before_ts: Optional[int] = None, session_ids: Optional[list[str]] = None,
-    compacted_in_session: str | list[str] | None = None, sender_scope: Optional[SenderScope] = None,
+    compacted_in_session: str | list[str] | None = None,
+    sender_scope: Optional[SenderScope] = None,
+    allow_or_relax: bool = True,
+    deadline_monotonic: Optional[float] = None,
+    search_meta: Optional[dict[str, Any]] = None,
 ) -> list[dict[str, Any]]:
     """FTS5 search across session messages (keywords, ``"phrases"``, AND/OR/NOT, ``prefix*``).
     Returns snippet + session metadata + 1-message context per hit; ``fields`` selects a
@@ -804,21 +946,27 @@ def _search_messages_impl(
     ``after_ts``/``before_ts`` bound ``sessions.started_at`` on every route (FTS5, CJK,
     trigram, LIKE fallback); so does ``session_ids`` (search
     inside those sessions only)."""
+    meta = search_meta if search_meta is not None else {}
     result_fields = _search_message_fields(fields)
     if not query or not query.strip():
+        meta["path"] = "empty"
         return []
     if compacted_in_session is not None and not isinstance(compacted_in_session, str):
         return _search_left_live_pages(
             holder, query, compacted_in_session, limit=limit, offset=offset, sort=sort, fields=fields,
             include_inactive=include_inactive, source_filter=source_filter, exclude_sources=exclude_sources,
-            role_filter=role_filter, after_ts=after_ts, before_ts=before_ts, session_ids=session_ids, sender_scope=sender_scope)
+            role_filter=role_filter, after_ts=after_ts, before_ts=before_ts, session_ids=session_ids,
+            sender_scope=sender_scope, allow_or_relax=allow_or_relax,
+            deadline_monotonic=deadline_monotonic, search_meta=meta)
     # Only an inactive row can have left a session's live transcript. In-session search asks once per lineage
     # segment, and each full-text query below visits every match in the store before the session filter applies.
     if compacted_in_session is not None and holder._read_one(
             "SELECT 1 FROM messages WHERE session_id = ? AND active = 0 LIMIT 1", (compacted_in_session,)) is None:
         return []
+    raw_input_query = query
     query = _sanitize_fts5_query(query)
     if not query:
+        meta["path"] = "empty"
         return []
     filters: _SearchFilters = {
         "include_inactive": include_inactive,
@@ -831,43 +979,58 @@ def _search_messages_impl(
         "compacted_in_session": compacted_in_session,
         "sender_scope": sender_scope,
     }
-    # New oversized tool results index only a bounded prefix; an explicit tool-role search is the
-    # opt-in full-body path and scans canonical rows via LIKE.
-    if role_filter and "tool" in role_filter:
-        matches = _search_messages_like_fallback(holder, query, limit=limit, offset=offset, sort=sort, **filters)
-        return _finalize_search_matches(holder, matches, result_fields=result_fields)
     _refresh_fts_stale_state(holder)
-    if holder._fts_stale:
-        return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
-    if not holder._fts_enabled:
+    try:
+        try:
+            if holder._fts_stale:
+                return _search_messages_stale(
+                    holder, query, limit, offset, sort, filters, result_fields,
+                    allow_or_relax=allow_or_relax, deadline_monotonic=deadline_monotonic, search_meta=meta)
+            if not holder._fts_enabled:
+                meta["path"] = "fts_disabled"
+                return []
+
+            order_by_sql = _FTS_ORDER_BY.get(sort.strip().lower() if isinstance(sort, str) else None, _FTS_RANK_ORDER_BY)
+            route: _SearchRoute = {
+                "order_by_sql": order_by_sql,
+                "limit": limit,
+                "offset": offset,
+                "include_inactive": include_inactive,
+                "source_filter": source_filter,
+                "exclude_sources": exclude_sources,
+                "role_filter": role_filter,
+                "after_ts": after_ts,
+                "before_ts": before_ts,
+                "session_ids": session_ids,
+                "compacted_in_session": compacted_in_session,
+                "sender_scope": sender_scope,
+            }
+            opts_token = _active_search_opts.set((allow_or_relax, deadline_monotonic, meta, raw_input_query, sort))
+            try:
+                matches = _search_indexed(holder, query, route)
+            finally:
+                _active_search_opts.reset(opts_token)
+            if not matches and holder._fts_stale:
+                # A retry or primary read detached the indexes: answer as every later request on this store will.
+                return _search_messages_stale(
+                    holder, query, limit, offset, sort, filters, result_fields,
+                    allow_or_relax=allow_or_relax, deadline_monotonic=deadline_monotonic, search_meta=meta)
+            return _finalize_search_matches(holder, matches, result_fields=result_fields)
+        except _FtsBackfillPending:
+            # Apply filters and pagination once over all rows in a rebuilding store.
+            return _search_messages_stale(
+                holder, query, limit, offset, sort, filters, result_fields,
+                allow_or_relax=allow_or_relax, deadline_monotonic=deadline_monotonic, search_meta=meta)
+    except SearchDeadlineExceeded:
+        meta["path"] = "timeout"
+        meta["timed_out"] = True
+        logger.warning("session search aborted by SQLite progress handler deadline (query=%r)", raw_input_query[:200])
         return []
 
-    order_by_sql = _FTS_ORDER_BY.get(sort.strip().lower() if isinstance(sort, str) else None, _FTS_RANK_ORDER_BY)
-    route: _SearchRoute = {
-        "order_by_sql": order_by_sql,
-        "limit": limit,
-        "offset": offset,
-        "include_inactive": include_inactive,
-        "source_filter": source_filter,
-        "exclude_sources": exclude_sources,
-        "role_filter": role_filter,
-        "after_ts": after_ts,
-        "before_ts": before_ts,
-        "session_ids": session_ids,
-        "compacted_in_session": compacted_in_session,
-        "sender_scope": sender_scope,
-    }
-    try:
-        matches = _search_indexed(holder, query, route)
-    except _FtsBackfillPending:
-        # Apply filters, ordering and pagination once across indexed and unindexed rows.
-        return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
-    if not matches and holder._fts_stale:
-        return _search_messages_stale(holder, query, limit, offset, sort, filters, result_fields)
-    return _finalize_search_matches(holder, matches, result_fields=result_fields)
 
-
-def _left_live_attempts(holder: StoreHolder, query: str, filters: Mapping[str, Any]) -> Optional[list[tuple[str, str]]]:
+def _left_live_attempts(
+    holder: StoreHolder, query: str, filters: Mapping[str, Any], *, allow_or_relax: bool = True,
+) -> Optional[list[tuple[str, str]]]:
     """The (index, MATCH) sequence ``_search_indexed`` tries for one session, each step only when the previous
     matched nothing; None when a stored-row scan answers, which the session index already bounds."""
     if filters["role_filter"] and "tool" in filters["role_filter"]:
@@ -882,127 +1045,250 @@ def _left_live_attempts(holder: StoreHolder, query: str, filters: Mapping[str, A
     attempts = [("messages_fts", query)]
     if holder._trigram_available and _trigram_eligible_tokens(query):
         attempts.append(("messages_fts_trigram", _quote_fts_tokens(query.strip('"').strip())))
-    if (relaxed := _or_relaxed_query(query)) is not None:
+    if allow_or_relax and (relaxed := _or_relaxed_query(query)) is not None:
         attempts.append(("messages_fts", relaxed))
     return attempts
 
 
-def _search_left_live_pages(holder: StoreHolder, query: str, owners: list[str], *, limit: int, offset: int,
-                            sort: Optional[str], fields: Optional[Collection[str]], **filters) -> list[dict[str, Any]]:
+def _search_left_live_pages(
+    holder: StoreHolder, query: str, owners: list[str], *, limit: int, offset: int,
+    sort: Optional[str], fields: Optional[Collection[str]],
+    allow_or_relax: bool = True, deadline_monotonic: Optional[float] = None,
+    search_meta: Optional[dict[str, Any]] = None, **filters,
+) -> list[dict[str, Any]]:
     """``compacted_in_session`` for several sessions: each one's own page, joined in the given order. A MATCH visits
     every hit in the store before the session filter, so one ranked pass serves all the sessions instead of one each."""
+    meta = search_meta if search_meta is not None else {}
     owners = [sid for sid in owners if holder._read_one(
         "SELECT 1 FROM messages WHERE session_id = ? AND active = 0 LIMIT 1", (sid,)) is not None]
     sanitized = _sanitize_fts5_query(query)
-    attempts = _left_live_attempts(holder, sanitized, filters) if sanitized and len(owners) > 1 and limit >= 0 else None
+    attempts = (
+        _left_live_attempts(holder, sanitized, filters, allow_or_relax=allow_or_relax)
+        if sanitized and len(owners) > 1 and limit >= 0 else None
+    )
     order_by = _FTS_ORDER_BY.get(sort.strip().lower() if isinstance(sort, str) else None, _FTS_RANK_ORDER_BY)
 
     def read(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
         if _meta_row(conn, "fts_rebuild_high_water") is not None:
             raise _FtsBackfillPending
         pages: dict[str, list[dict[str, Any]]] = {}
-        for table, match_query in attempts or ():
-            if not (waiting := [sid for sid in owners if sid not in pages]):
-                break
-            where, params = [f"{table} MATCH ?"], [match_query]
-            _search_filter_clauses(where, params, compacted_in_session=waiting, **filters)
-            where.extend(_one_copy_terms(where, conn))
-            source = f"{table} JOIN messages m ON m.id = {table}.rowid"
-            ranked: dict[str, list[int]] = {}
-            unfilled = len(waiting)
-            for row in conn.execute(f"SELECT m.id, m.session_id FROM {source} JOIN sessions s ON s.id = m.session_id "
-                                    f"WHERE {' AND '.join(where)} {order_by}", params):
-                ids = ranked.setdefault(row[1], [])
-                ids.append(row[0])
-                if len(ids) == offset + limit and not (unfilled := unfilled - 1):
-                    break  # rows arrive in page order: every page is full
-            chosen = {sid: page for sid, ids in ranked.items() if (page := ids[offset:offset + limit])}
-            wanted = [i for page in chosen.values() for i in page]
-            # Snippets only for the rows a page keeps.
-            rows = {row["id"]: dict(row) for start in range(0, len(wanted), 500) for row in conn.execute(_search_select_sql(
-                f"snippet({table}, -1, '>>>', '<<<', '...', 40) AS snippet", source,
-                [f"{table} MATCH ?", f"{table}.rowid IN ({','.join('?' for _ in wanted[start:start + 500])})"], "", ""),
-                (match_query, *wanted[start:start + 500]))}
-            pages.update({sid: [rows[i] for i in page] for sid, page in chosen.items()})
+        with _progress_deadline(conn, deadline_monotonic):
+            for table, match_query in attempts or ():
+                if not (waiting := [sid for sid in owners if sid not in pages]):
+                    break
+                where, params = [f"{table} MATCH ?"], [match_query]
+                _search_filter_clauses(where, params, compacted_in_session=waiting, **filters)
+                where.extend(_one_copy_terms(where, conn))
+                source = f"{table} JOIN messages m ON m.id = {table}.rowid"
+                ranked: dict[str, list[int]] = {}
+                unfilled = len(waiting)
+                for row in conn.execute(f"SELECT m.id, m.session_id FROM {source} JOIN sessions s ON s.id = m.session_id "
+                                        f"WHERE {' AND '.join(where)} {order_by}", params):
+                    ids = ranked.setdefault(row[1], [])
+                    ids.append(row[0])
+                    if len(ids) == offset + limit and not (unfilled := unfilled - 1):
+                        break  # rows arrive in page order: every page is full
+                chosen = {sid: page for sid, ids in ranked.items() if (page := ids[offset:offset + limit])}
+                wanted = [i for page in chosen.values() for i in page]
+                # Snippets only for the rows a page keeps.
+                rows = {row["id"]: dict(row) for start in range(0, len(wanted), 500) for row in conn.execute(_search_select_sql(
+                    f"snippet({table}, -1, '>>>', '<<<', '...', 40) AS snippet", source,
+                    [f"{table} MATCH ?", f"{table}.rowid IN ({','.join('?' for _ in wanted[start:start + 500])})"], "", ""),
+                    (match_query, *wanted[start:start + 500]))}
+                pages.update({sid: [rows[i] for i in page] for sid, page in chosen.items()})
         return pages
 
     def attempt(conn: sqlite3.Connection) -> Optional[dict[str, list[dict[str, Any]]]]:
         try:
             return read(conn)
+        except SearchDeadlineExceeded:
+            raise
         except (sqlite3.DatabaseError, _FtsBackfillPending):
             # Not judged here: the per-session reads below attribute index damage before the storage-health latch.
             logger.debug("grouped left-live search failed; searching each session", exc_info=True)
             return None
 
-    if attempts is not None and (pages := _in_one_read(holder, attempt)) is not None:
-        return _finalize_search_matches(holder, [row for sid in owners for row in pages.get(sid, ())],
-                                        result_fields=_search_message_fields(fields))
+    try:
+        if attempts is not None and (pages := _in_one_read(holder, attempt)) is not None:
+            meta["path"] = "fts5_left_live_grouped"
+            return _finalize_search_matches(holder, [row for sid in owners for row in pages.get(sid, ())],
+                                            result_fields=_search_message_fields(fields))
+    except SearchDeadlineExceeded:
+        meta["path"] = "timeout"
+        meta["timed_out"] = True
+        logger.warning("grouped left-live search aborted by SQLite progress handler deadline (query=%r)", query[:200])
+        return []
     return [row for sid in owners for row in _search_messages_impl(
-        holder, query, limit=limit, offset=offset, sort=sort, fields=fields, compacted_in_session=sid, **filters)]
+        holder, query, limit=limit, offset=offset, sort=sort, fields=fields, compacted_in_session=sid,
+        allow_or_relax=allow_or_relax, deadline_monotonic=deadline_monotonic, search_meta=meta, **filters)]
 
 
 def _search_indexed(holder: StoreHolder, query: str, route: _SearchRoute) -> list[dict[str, Any]]:
+    opts = _active_search_opts.get()
+    if opts is not None:
+        allow_or_relax, deadline_monotonic, meta, raw_input_query, sort = opts
+        if meta is None:
+            meta = {}
+    else:
+        allow_or_relax, deadline_monotonic, meta, raw_input_query, sort = True, None, {}, query, None
     role_filter, source_filter = route["role_filter"], route["source_filter"]
+    limit, offset = route["limit"], route["offset"]
+    filters: _SearchFilters = {
+        "include_inactive": route["include_inactive"],
+        "source_filter": source_filter,
+        "exclude_sources": route["exclude_sources"],
+        "role_filter": role_filter,
+        "after_ts": route["after_ts"],
+        "before_ts": route["before_ts"],
+        "session_ids": route["session_ids"],
+        "compacted_in_session": route["compacted_in_session"],
+        "sender_scope": route["sender_scope"],
+    }
     # Tool rows and FTS_TRIGRAM_EXCLUDED_SOURCES sessions are excluded from the trigram
-    # index (see FTS_TRIGRAM_SQL); an explicit filter for them must scan the base table.
-    wants_unindexed_rows = (bool(role_filter) and "tool" in role_filter) or (
+    # index (see FTS_TRIGRAM_SQL); ``messages_fts`` DOES index tool rows (8 KiB prefix +
+    # tool_name + tool_calls), so tool searches always run FTS5 first and only fall back
+    # to full-body LIKE when explicitly scoped to ``session_ids`` or ``compacted_in_session``.
+    wants_unindexed_trigram = (bool(role_filter) and "tool" in role_filter) or (
         bool(source_filter) and any(src in FTS_TRIGRAM_EXCLUDED_SOURCES for src in source_filter))
     is_cjk = _contains_cjk(query)
     if is_cjk:
-        matches = _search_cjk(holder, query, wants_unindexed_rows, route)
+        matches = _search_cjk(
+            holder, query, wants_unindexed_trigram, route,
+            deadline_monotonic=deadline_monotonic, search_meta=meta)
     else:
+        meta["path"] = "fts5"
         try:
-            matches = _fts_match_read(holder, "messages_fts", query, **route)
+            matches = _fts_match_read(
+                holder, "messages_fts", query, deadline_monotonic=deadline_monotonic, **route)
+        except SearchDeadlineExceeded:
+            raise
         except sqlite3.OperationalError:
+            meta["path"] = "fts5_syntax_error"
             return []  # FTS5 syntax error despite sanitization
         except sqlite3.DatabaseError as exc:
-            # Corruption parent class: detach the derived indexes and answer from
-            # canonical rows; repair paths own the rebuild.
-            # A corrupt FTS index raises the malformed / "fts5: corrupt structure record" class on the
-            # MATCH read, the same class the write path handles (#66296). OperationalError (query
-            # syntax) is a subclass caught above; this arm is the corruption parent. The existing
-            # stale-open/repair paths retain rebuild ownership.
             if not _detach_fts_for_search(holder, exc):
                 raise
             return []
 
+    # Full-body LIKE supplement for explicit tool-role searches ONLY when scoped to explicit
+    # ``session_ids`` or ``compacted_in_session`` (bounded session set; merges indexed prefix hits
+    # and deep matches past the 8 KiB FTS tool prefix BEFORE sorting and paginating so newer deep
+    # rows are never masked and pagination never duplicates rows across offsets).
+    if not is_cjk and role_filter and "tool" in role_filter and (route["session_ids"] or route["compacted_in_session"]):
+        fetch_n = limit + offset
+        fts_full = matches
+        if offset > 0 or len(matches) < limit:
+            try:
+                fts_route: _SearchRoute = {**route, "limit": fetch_n, "offset": 0}
+                fts_full = _fts_match_read(
+                    holder, "messages_fts", query, deadline_monotonic=deadline_monotonic,
+                    **fts_route,
+                )
+            except SearchDeadlineExceeded:
+                raise
+            except sqlite3.DatabaseError:
+                fts_full = matches
+        like_hits = _search_messages_like_fallback(
+            holder, query, limit=fetch_n, offset=0, sort=sort,
+            deadline_monotonic=deadline_monotonic, **filters)
+        if like_hits:
+            merged_by_id: dict[int, dict[str, Any]] = {}
+            for row in fts_full:
+                merged_by_id[row["id"]] = row
+            added_deep = False
+            for row in like_hits:
+                if row["id"] not in merged_by_id:
+                    merged_by_id[row["id"]] = row
+                    added_deep = True
+            combined = list(merged_by_id.values())
+            sort_key = sort.strip().lower() if isinstance(sort, str) else "relevance"
+            if sort_key in ("newest", "oldest"):
+                combined.sort(
+                    key=lambda r: (float(r.get("timestamp") or 0.0), int(r["id"])),
+                    reverse=(sort_key == "newest"),
+                )
+            matches = combined[offset : offset + limit]
+            if added_deep or not fts_full:
+                meta["path"] = "like_scoped_tool"
+
+    # Deferred-rebuild supplement: while the backfill is pending the FTS indexes miss
+    # the (progress, high_water] gap; top up with a bounded LIKE scan so old messages
+    # never vanish mid-rebuild. Cost decays to zero as the backfill advances.
+    if fts_rebuild_status(holder) is not None and len(matches) < limit:
+        try:
+            gap_matches = _search_unindexed_gap(
+                holder, query, limit - len(matches),
+                deadline_monotonic=deadline_monotonic, **filters)
+            seen_ids = {m["id"] for m in matches}
+            matches.extend(m for m in gap_matches if m["id"] not in seen_ids)
+        except SearchDeadlineExceeded:
+            raise
+        except sqlite3.OperationalError as exc:
+            logger.debug("Unindexed-gap supplement skipped: %s", exc)
+
     # unicode61 puts no boundary between Latin and adjacent CJK ("修改youer服务端" is
     # one token, so MATCH "youer" misses). On a zero-result Latin miss retry the
     # trigram index (>=3-char tokens). Gated on a miss so hits keep their ranking ("cat"
-    # may then match "concatenate"). Skipped for role='tool' (trigram excludes tool rows).
-    if not matches and not is_cjk and not (bool(role_filter) and "tool" in role_filter):
+    # may then match "concatenate"). Skipped for tool-only searches (trigram excludes tool
+    # rows), while mixed role filters like ["user", "tool"] still benefit for non-tool roles.
+    if not matches and not is_cjk and not (bool(role_filter) and set(role_filter) == {"tool"}):
         fb_query = _quote_fts_tokens(query.strip('"').strip())
         if holder._trigram_available and _trigram_eligible_tokens(query):
-            matches = _match_rows(holder, "messages_fts_trigram", fb_query, fail_open="Trigram", **route) or matches
+            trigram_matches = _match_rows(
+                holder, "messages_fts_trigram", fb_query, fail_open="Trigram",
+                deadline_monotonic=deadline_monotonic, **route)
+            if trigram_matches:
+                matches = trigram_matches
+                meta["path"] = "trigram"
 
-    # OR-relaxed retry: the implicit AND between terms means a paraphrased multi-word query
-    # misses a stored sentence that lacks even ONE word ("when does Sarah like her standup
-    # scheduled" vs "Sarah prefers the standup meeting scheduled ... Thursday mornings"). Once
-    # the exact query and the substring fallbacks all miss, retry the unicode61 index matching
-    # ANY term. The caller's ``sort`` still applies (``route`` carries order_by_sql): rank order
-    # puts rows covering more terms first, newest/oldest keep their timestamp order. Gated on a
-    # zero-result miss so hits keep exact-match semantics; explicit OR/NOT, single-term and
-    # CJK-routed queries are left alone.
-    if not matches and not is_cjk and not holder._fts_stale:
+    # OR-relaxed retry (only when caller permits per-store relaxation; multi-store search
+    # runs global strict-AND across all authorized stores first before any OR pass).
+    if not matches and allow_or_relax and not is_cjk and not holder._fts_stale:
         relaxed = _or_relaxed_query(query)
         if relaxed is not None:
-            matches = _match_rows(holder, "messages_fts", relaxed, fail_open="OR-relaxed",
-                                       operational_debug="OR-relaxed FTS retry failed; keeping empty result",
-                                       **route) or matches
+            or_matches = _match_rows(
+                holder, "messages_fts", relaxed, fail_open="OR-relaxed",
+                operational_debug="OR-relaxed FTS retry failed; keeping empty result",
+                deadline_monotonic=deadline_monotonic, **route)
+            if or_matches:
+                matches = or_matches
+                meta["path"] = "fts5_or_relaxed"
+                meta["relaxed_from"] = raw_input_query
+                meta["relaxed_query"] = relaxed
     return matches
 
 
-def _search_cjk(holder: StoreHolder, query: str, wants_unindexed_rows: bool, route: _SearchRoute) -> list[dict[str, Any]]:
+def _search_cjk(
+    holder: StoreHolder, query: str, wants_unindexed_rows: bool, route: _SearchRoute, *,
+    deadline_monotonic: Optional[float] = None, search_meta: Optional[dict[str, Any]] = None,
+) -> list[dict[str, Any]]:
     """CJK routing: the unicode61 table splits CJK into single characters (false positives,
     missed phrases). Trigram serves >=3 CJK chars per token unless the query wants rows it
-    excludes (role='tool', cron/subagent sources); everything else is a LIKE substring scan
+    excludes (role='tool', cron/subagent/kanban sources); everything else is a LIKE substring scan
     with one clause per non-operator token so "广西 OR 桂林 OR 漓江" matches each term."""
     raw_query = _strip_cjk_wildcards(query).strip('"').strip()
     match_query = _quote_fts_tokens(raw_query)
     if _trigram_route_ok(holder, raw_query) and not wants_unindexed_rows:
-        matches = _match_rows(holder, "messages_fts_trigram", match_query, fail_open="Trigram", **route)
+        matches = _match_rows(
+            holder, "messages_fts_trigram", match_query, fail_open="Trigram",
+            deadline_monotonic=deadline_monotonic, **route)
         if matches is not None:
+            if search_meta is not None:
+                search_meta["path"] = "trigram"
             return matches
+    # Tool-role CJK queries without explicit session_ids/compacted_in_session must NOT trigger an
+    # unscoped full-table LIKE scan: query the base `messages_fts` index instead and restrict
+    # full-body LIKE to explicitly scoped sessions.
+    role_filter = route["role_filter"]
+    if role_filter and "tool" in role_filter and not (route["session_ids"] or route["compacted_in_session"]):
+        if search_meta is not None:
+            search_meta["path"] = "fts5_cjk_tool"
+        fts_hits = _match_rows(
+            holder, "messages_fts", match_query, fail_open="CJK tool FTS",
+            deadline_monotonic=deadline_monotonic, **route)
+        return fts_hits or []
+    if search_meta is not None:
+        search_meta["path"] = "like_scan_cjk"
     non_op_tokens = _non_operator_tokens(raw_query) or [raw_query]
     like_params: list = [p for tok in non_op_tokens for p in _like_params(tok)]
     like_where = [f"({' OR '.join([_LIKE_ANY_COLUMN_SQL] * len(non_op_tokens))})"]
@@ -1020,8 +1306,32 @@ def _search_cjk(holder: StoreHolder, query: str, wants_unindexed_rows: bool, rou
         sender_scope=route["sender_scope"],
     )
     # instr() for the snippet uses the first search token.
-    return _like_rows(holder, like_where, [non_op_tokens[0], *like_params, route["limit"], route["offset"]],
-                           order_by="ORDER BY m.timestamp DESC", limit_sql="LIMIT ? OFFSET ?")
+    return _like_rows(
+        holder, like_where, [non_op_tokens[0], *like_params, route["limit"], route["offset"]],
+        order_by="ORDER BY m.timestamp DESC, m.id DESC", limit_sql="LIMIT ? OFFSET ?",
+        deadline_monotonic=deadline_monotonic)
+
+
+def _search_unindexed_gap(
+    holder: StoreHolder, fts_query: str, limit: int, *,
+    deadline_monotonic: Optional[float] = None, **filters,
+) -> list[dict[str, Any]]:
+    """LIKE-scan ids in (fts_rebuild_progress, fts_rebuild_high_water] — rows the deferred
+    rebuild hasn't indexed yet. The FTS query degrades to AND-joined substring terms
+    (quoted phrases kept whole): recall-over-precision mid-rebuild."""
+    status = fts_rebuild_status(holder)
+    if status is None or limit <= 0:
+        return []
+    terms = [tok for tok in (t.strip('"').strip("*").strip() for t in _LIKE_TOKEN_RE.findall(fts_query))
+             if tok and tok.upper() not in _LIKE_SKIP_TOKENS]
+    if not terms:
+        return []
+    where = ["m.id > ? AND m.id <= ?", *([_LIKE_ANY_COLUMN_SQL] * len(terms))]
+    params: list = [status["indexed"], status["total"], *(p for term in terms for p in _like_params(term))]
+    _search_filter_clauses(where, params, **filters)
+    return _like_rows(
+        holder, where, [terms[0], *params, limit], order_by="ORDER BY m.timestamp DESC",
+        limit_sql="LIMIT ?", deadline_monotonic=deadline_monotonic)
 
 
 def search_sessions_by_id(

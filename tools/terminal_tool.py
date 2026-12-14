@@ -1497,12 +1497,20 @@ def _bounded_pre_exec_block(command: str, *, env: Any, plan: _ExecPlan, workdir:
     fails CLOSED. ``env=None`` (a sandbox not started yet) is guarded through a cwd-only stand-in; /stop still reaches it."""
     env = SimpleNamespace(cwd=plan.cwd, host_cwd=plan.host_cwd) if env is None else env
     timeout = max(plan.effective_timeout, _PRE_EXEC_GUARD_MIN_TIMEOUT_S)
+    guard_cancel = threading.Event()
     token = acting_for_tid.set(threading.current_thread().ident)
     try:
-        bounded = run_bounded_sync(lambda: _pre_exec_block(command, env=env, env_type=plan.env_type, cwd=plan.cwd,
-                                                           workdir=workdir, session_key=session_key),
-                                   timeout, label="terminal.pre-exec-guard")
+        bounded = run_bounded_sync(
+            lambda: _pre_exec_block(
+                command, env=env, env_type=plan.env_type, cwd=plan.cwd,
+                workdir=workdir, session_key=session_key, cancel_event=guard_cancel,
+            ),
+            timeout,
+            label="terminal.pre-exec-guard",
+            on_timeout=guard_cancel.set,
+        )
     finally:
+        guard_cancel.set()
         acting_for_tid.reset(token)
     if bounded.timed_out:
         raise _Rejected(_error_json(f"Terminal pre-execution guard did not finish within {timeout}s (process-identity "
@@ -1659,6 +1667,7 @@ def _refuse_missing_local_workdir(workdir: str, env: Any) -> None:
 def _pre_exec_block(
     command: str, *, env: Any, env_type: str, cwd: str,
     workdir: Optional[str], session_key: str,
+    cancel_event: Optional[threading.Event] = None,
 ) -> None:
     """Raise :class:`_Rejected` with the blocked-result JSON when the command must not run.
 
@@ -1667,6 +1676,7 @@ def _pre_exec_block(
     """
     blocked = gateway_lifecycle_block(
         command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
+        cancel_event=cancel_event,
     )
     if blocked:
         raise _Rejected(blocked)

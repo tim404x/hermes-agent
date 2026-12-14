@@ -415,9 +415,11 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         # Single-op path with the gate bypassed (the batch already cleared/staged it).
         results = []
         pending = []  # (folder, publish) per applied op: history and usage are written only on commit
-        rollback_failed = False
+        cache_token = _smt._batch_skill_cache.set({})
+        defer_token = _smt._defer_prompt_cache_clear.set(True)
         token = _smt._skill_gate_bypass.set(True)
         history_token = _batch_history.set({})
+        rollback_failed = False
         try:
             for i, op in enumerate(operations):
                 try:
@@ -429,6 +431,7 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                     logger.exception("skill_manage batch operation raised; undoing the batch")
                     parsed = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
                 if not parsed.get("success"):
+                    _smt._invalidate_batch_skill_cache()
                     note, rollback_failed = _rollback(snapshots, results, [f for f, _ in pending], claims)
                     pending.clear()
                     fail = {  # key order is wire-visible
@@ -453,6 +456,15 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
             _smt._skill_gate_bypass.reset(token)
             for _, publish in pending:
                 publish()
+            _smt._defer_prompt_cache_clear.reset(defer_token)
+            _smt._batch_skill_cache.reset(cache_token)
+            if results:
+                with suppress(Exception):
+                    from agent.skill_index import bump_generation
+                    bump_generation()
+                with suppress(Exception):
+                    from agent.prompt_builder import clear_skills_system_prompt_cache
+                    clear_skills_system_prompt_cache(clear_snapshot=True)
             if rollback_failed:
                 # Keep the snapshots so the operator can still recover by hand.
                 logger.warning("skill_manage batch rollback failed, snapshots kept at %s", snap_root)

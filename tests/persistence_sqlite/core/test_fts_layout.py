@@ -1083,14 +1083,14 @@ class TestFTSExternalContentMigration:
             db.close()
 
     def test_v23_cjk_tool_role_filter_uses_like_fallback(self, tmp_path):
-        """A CJK query with role_filter=['tool'] must bypass the trigram index
-        (tool rows aren't in it) and still find matches via LIKE."""
+        """A CJK query with role_filter=['tool'] and explicit session_ids bypasses the trigram
+        index (tool rows aren't in it) and still finds matches via session-scoped LIKE."""
         db = StoreHolder(db_path=tmp_path / "fresh.db")
         try:
             create_session(db, session_id="s1", source="cli")
             append_message(db, "s1", role="tool", content="错误日志：数据库连接超时",
                               tool_name="terminal")
-            hits = search_messages(db, "数据库连接", role_filter=["tool"])
+            hits = search_messages(db, "数据库连接", role_filter=["tool"], session_ids=["s1"])
             assert len(hits) == 1
             assert hits[0]["role"] == "tool"
         finally:

@@ -1349,11 +1349,30 @@ def _run_data_migrations(holder: StoreHolder, cursor: sqlite3.Cursor, current_ve
             for session_id, parent_id in _first_segments_not_marked_with_their_parent(cursor):
                 cursor.execute("UPDATE sessions SET model_config = json_set(model_config, '$._delegate_from', ?) "
                                "WHERE id = ?", (parent_id, session_id))
+    if current_version < 36:
+        # v36: conservatively backfill `terminal_at` on pre-existing terminal worker executions
+        # (using the session's ended_at / last_activity_at / started_at, or migration time if absent)
+        # so 24h receipt pruning can use `idx_worker_executions_terminal_at` without scanning NULLs.
+        with _best_effort_backfill(36, stamps=fts5_available):
+            cols = {row[1] for row in cursor.execute("PRAGMA table_info(worker_executions)")}
+            if "terminal_at" in cols:
+                cursor.execute(
+                    """
+                    UPDATE worker_executions
+                    SET terminal_at = COALESCE(
+                        (SELECT COALESCE(s.ended_at, s.last_activity_at, s.started_at)
+                         FROM sessions s WHERE s.id = worker_executions.session_id),
+                        ?
+                    )
+                    WHERE status = 'terminal' AND terminal_at IS NULL
+                    """,
+                    (time.time(),),
+                )
     _advance_message_uid_backfill(holder, cursor)
     fts_migrations_complete = True
-    if current_version < 30 and fts5_available:
+    if current_version < 36 and fts5_available:
         # v29: cron sessions leave the trigram substring index (they stay in the word index);
-        # v30: delegate-child transcripts too (FTS_TRIGRAM_EXCLUDED_SOURCES + _delegate_from).
+        # v30: delegate-child transcripts too; v36 also excludes kanban (FTS_TRIGRAM_EXCLUDED_SOURCES + _delegate_from).
         # Repair installs the current view and claims its backfill atomically; never rebuild twice.
         fts_migrations_complete = not for_fts_repair and _migrate_trigram_cron_exclusion(holder, cursor)
 
