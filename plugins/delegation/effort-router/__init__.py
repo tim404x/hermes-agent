@@ -4,13 +4,14 @@ Same route as ``default`` (the ``delegation`` section), plus a per-task ``effort
 ``delegation.backends.effort-router.options`` lists models, a per-task ``option`` (another model for that
 subagent). The parent picks the effort per task. Strict tiers keep a cheap level away from work that matters:
 
-- **Deep floor (xhigh).** A goal that is a review, audit, red-team, QA or fact-check, a plan or design, a debugging
-  or root-cause hunt, or a synthesis/comparison/recommendation runs at ``xhigh`` (en/pt/fr/es), whoever asked
-  less. A goal that is one plain read (``Read the review notes in /tmp/x``) is not deep work.
-- **Floor (high).** Work whose goal or context touches money, legal, sends, access grants or permission changes,
-  code changes, destructive operations or research synthesis, or names any write/action verb (en/pt/fr/es), never
-  runs below ``high``, hyphenated compounds included (``wire-transfer``, ``re-send``); so does a goal that hands
-  something to someone (``Get the deck to Armin``, ``Show Jackson the dashboard``). Floors only ever raise:
+- **Deep work (high floor).** Reviews, audits, red-teaming, QA, fact-checks, plans, design, debugging, root-cause
+  analysis, synthesis, comparisons and recommendations require at least ``high`` (en/pt/fr/es). Reserve explicit
+  ``xhigh`` for the most advanced large-scale ML work. A plain read (``Read the review notes in /tmp/x``) is not
+  deep work.
+- **Sensitive work and actions (high floor).** The same floor applies if the goal or context mentions money,
+  legal matters, sends, access grants, permission or code changes, destructive operations, research synthesis or
+  a write/action verb (en/pt/fr/es). This includes hyphenated compounds (``wire-transfer``, ``re-send``) and
+  handoffs (``Get the deck to Armin``, ``Show Jackson the dashboard``). Floors only ever raise:
   an explicit cheaper pick is raised, a default below the floor is raised and an empty default keeps the level the
   child would inherit when that already meets it (``task["inherited_effort"]``), else carries the floor
   explicitly, so the child can never inherit a low parent level.
@@ -23,7 +24,7 @@ subagent). The parent picks the effort per task. Strict tiers keep a cheap level
 The schema, guidance and rules are the same at every depth and on every option, so an orchestrator child tiers
 its own sub-subtasks the same way and a GPT or Gemini reviewer gets the same tier as an Opus one. Each child's
 route label says what was picked and why (``effort medium (auto: deterministic)``, ``effort high (floor: asked
-low, money)``, ``gpt · effort xhigh (deep: review)``).
+low, money)``, ``gpt · effort high (deep: asked medium, review)``).
 
 Options use the official ``model_map`` entry shape (``advanced-delegation``): ``name``, ``description``,
 ``provider`` and/or ``base_url``, ``model``, optional ``api_key``, ``api_mode``, ``service_tier``,
@@ -44,7 +45,6 @@ logger = logging.getLogger(__name__)
 
 LEVELS = ("low", "medium", "high", "xhigh")
 FLOOR = "high"
-DEEP = "xhigh"
 _AUTO = "medium"
 _AT_OR_BELOW_AUTO = frozenset({"minimal", "low", "medium", "none", "false", "disabled"})
 _RANK = {"none": 0, "false": 0, "disabled": 0, "minimal": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5,
@@ -177,7 +177,7 @@ _OTHER_LANGUAGE = _words(
     r"las", r"con", r"del", r"al", r"por", r"que", r"en", r"es", r"arquivos?", r"fichiers?", r"archivos?")
 _URL_OR_PATH = re.compile(r"(?:[a-z][a-z0-9+.-]*://|www\.)\S+|\S*[/\\~]\S*|\S+@\S+|\S+\.\w{1,8}\b", re.IGNORECASE)
 
-# Deep floor (xhigh): the GOAL is a review, a plan, a debugging hunt or a synthesis. Read on the accent-folded goal
+# Deep work: the GOAL is a review, a plan, a debugging hunt or a synthesis. Read on the accent-folded goal
 # with URLs and paths blanked and dashes as spaces, so a file named plan-v2.md or a red-team folder decides nothing.
 _DEEP = (
     ("review", _words(
@@ -254,8 +254,8 @@ def floor_reason(goal: str, context: str = "") -> Optional[str]:
 
 
 def deep_reason(goal: str) -> Optional[str]:
-    """The kind of deep work (review, planning, debugging, synthesis) the goal asks for, which runs at xhigh, or
-    None. One plain read (read, fetch, list ...) is never deep work, whatever it reads."""
+    """The kind of deep work (review, planning, debugging, synthesis) the goal asks for, or None.
+    One plain read (read, fetch, list ...) is never deep work, whatever it reads."""
     if is_mechanical(goal) and _PLAIN_READ.match(_without_read_only_command(goal)):
         return None
     text = _DASHES.sub(" ", _URL_OR_PATH.sub(" ", _fold(goal))).replace("-", " ")[:_DEEP_HEAD]
@@ -320,10 +320,10 @@ def _cheapest(goal: str) -> str:
 
 
 def _floor(goal: str, context: str) -> tuple[Optional[str], Optional[str]]:
-    """``(level, why)`` the task may not run below: xhigh for deep work, high for sensitive or write work."""
+    """Deep work, sensitive tasks and writes share a high floor but keep distinct route labels."""
     deep = deep_reason(goal)
     if deep:
-        return DEEP, f"deep: {deep}"
+        return FLOOR, f"deep: {deep}"
     reason = floor_reason(goal, context)
     return (FLOOR, f"floor: {reason}") if reason else (None, None)
 
@@ -403,6 +403,13 @@ def _warn_once(message: str) -> None:
         logger.warning(message)
 
 
+_EFFORT_GUIDANCE = (
+    "Reviews, audits, QA, plans, debugging and synthesis run at high by default. "
+    "Reserve xhigh for the most advanced large-scale ML work. "
+    "Money, legal, sends, code changes, deletes and any write never below high."
+)
+
+
 class EffortRouterProvider(DelegationProvider):
     @property
     def name(self) -> str:
@@ -414,17 +421,17 @@ class EffortRouterProvider(DelegationProvider):
 
     @property
     def summary(self) -> str:
-        return ("Default route with strict per-task effort tiers (xhigh for reviews, plans, debugging and synthesis; "
-                "high floor; low only for deterministic reads), plus optional per-task model options.")
+        return ("Default route with per-task model options and effort tiers: low only for deterministic reads; "
+                "high floor for reviews, plans, debugging, synthesis, sensitive tasks and writes. "
+                "Reserve xhigh for the most advanced large-scale ML work.")
 
     def task_parameters(self, config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         default = str((config or {}).get("reasoning_effort") or "the parent's level")
         params = {"effort": {"type": "string", "enum": list(LEVELS), "description": (
             f"Reasoning effort for this subagent. low ONLY for a deterministic step (read a known file, fetch a "
             f"known URL, run a fixed read-only command, extract fields); medium only for one bounded read-only "
-            f"step with an objective answer. Omitted = {default} (medium for a deterministic step). Reviews, "
-            f"audits, QA, plans, debugging and synthesis run at xhigh; money, legal, sends, code changes, deletes "
-            f"and any write never below high. A cheaper pick is raised.")}}
+            f"step with an objective answer. Omitted = {default} (medium for a deterministic step). "
+            f"{_EFFORT_GUIDANCE} A cheaper pick is raised.")}}
         options = configured_options(self.settings(config))
         if options:
             lines = ["Which configured model runs this subagent. Omit for the default subagent model. Same effort "
@@ -434,9 +441,7 @@ class EffortRouterProvider(DelegationProvider):
 
     def description(self, config: Mapping[str, Any]) -> str:
         text = ("Effort tiering: give each task an `effort`. low only for deterministic reads, medium only for one "
-                "bounded read-only step, else the default; reviews, plans, debugging and synthesis run xhigh; money, "
-                "legal, sends, code changes, deletes and any write never below high. Your own subagents follow the "
-                "same rule.")
+                f"bounded read-only step, else the default. {_EFFORT_GUIDANCE} Your own subagents follow the same rule.")
         if configured_options(self.settings(config)):
             text += (" `option` runs a subagent on another model; for an adversarial or multi-model review give "
                      "each option the same brief, blind to the others, then cross-examine where they disagree.")
