@@ -12,6 +12,7 @@ import ast
 import contextlib
 import contextvars
 import errno
+import hashlib
 import importlib
 import json
 import logging
@@ -745,7 +746,7 @@ def _collect_plugin_py_files(root_dir: Path) -> Optional[list[Path]]:
     out: list[Path] = []
     try:
         resolved_root = root_dir.resolve()
-        for py_path in sorted(root_dir.rglob("*.py")):
+        for py_path in root_dir.rglob("*.py"):
             if "__pycache__" in py_path.parts or ".venv" in py_path.parts:
                 continue
             try:
@@ -757,7 +758,13 @@ def _collect_plugin_py_files(root_dir: Path) -> Optional[list[Path]]:
                 return None
     except OSError:
         return None
+    out.sort()
     return out
+
+
+_PLUGIN_SAFE_INSPECT_BUILTINS: frozenset[str] = frozenset({
+    "hasattr", "isinstance", "issubclass", "type", "id", "repr", "bool", "callable",
+})
 
 
 def _parse_plugin_py_file(py_path: Path, markers: tuple[str, ...]):
@@ -775,11 +782,14 @@ def _parse_plugin_py_file(py_path: Path, markers: tuple[str, ...]):
     except SyntaxError:
         return None
     funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    classes: dict[str, ast.ClassDef] = {}
     imports: dict[str, tuple[str, str]] = {}
-    assigns_register = False
+    assigned_names: set[str] = set()
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             funcs[node.name] = node
+        elif isinstance(node, ast.ClassDef):
+            classes[node.name] = node
         elif isinstance(node, ast.ImportFrom):
             mod = ("." * node.level) + (node.module or "")
             for alias in node.names:
@@ -789,11 +799,11 @@ def _parse_plugin_py_file(py_path: Path, markers: tuple[str, ...]):
                 imports[alias.asname or alias.name.split(".", 1)[0]] = (alias.name, "")
         elif isinstance(node, ast.Assign):
             for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "register":
-                    assigns_register = True
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "register":
-            assigns_register = True
-    return funcs, imports, assigns_register
+                if isinstance(target, ast.Name):
+                    assigned_names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            assigned_names.add(node.target.id)
+    return funcs, classes, imports, assigned_names
 
 
 def _resolve_plugin_helper_file(
@@ -803,23 +813,56 @@ def _resolve_plugin_helper_file(
     plugin_dir: Optional[Path],
     *,
     is_bundled: bool,
+    importing_file: Optional[Path] = None,
+    prefer_submodule: bool = False,
 ) -> Optional[Path]:
     """Resolve a local import to a ``.py`` path inside *plugin_dir* (or a bundled category sibling)."""
     if plugin_dir is None:
         return None
     if mod.startswith("."):
         rel = mod.lstrip(".")
+        level = len(mod) - len(rel)
+        if importing_file is not None:
+            base_dir = importing_file.parent
+            for _ in range(level - 1):
+                base_dir = base_dir.parent
+        else:
+            if level > 1:
+                return None
+            base_dir = plugin_dir
+        try:
+            base_dir.resolve().relative_to(plugin_dir.resolve())
+        except (OSError, ValueError):
+            return None
         if not rel and orig:
-            for cand in (plugin_dir / f"{orig}.py", plugin_dir / orig / "__init__.py"):
+            for cand in (base_dir / f"{orig}.py", base_dir / orig / "__init__.py"):
                 if cand in py_files_set:
                     return cand
+            if not prefer_submodule:
+                init_cand = base_dir / "__init__.py"
+                if init_cand in py_files_set and init_cand != importing_file:
+                    return init_cand
             return None
         if rel:
             rel_parts = rel.split(".")
-            for cand in (
-                plugin_dir.joinpath(*rel_parts).with_suffix(".py"),
-                plugin_dir.joinpath(*rel_parts, "__init__.py"),
-            ):
+            init_cand = base_dir.joinpath(*rel_parts, "__init__.py")
+            mod_cand = base_dir.joinpath(*rel_parts).with_suffix(".py")
+            if prefer_submodule and orig:
+                # Respect Python import precedence: if pkg/__init__.py exists, return it FIRST
+                # whenever it binds `orig` (checked by caller); otherwise fall through to submodule.
+                sub_cands = (
+                    base_dir.joinpath(*rel_parts, f"{orig}.py"),
+                    base_dir.joinpath(*rel_parts, orig, "__init__.py"),
+                )
+                if init_cand in py_files_set:
+                    return init_cand
+                for cand in sub_cands:
+                    if cand in py_files_set:
+                        return cand
+                if mod_cand in py_files_set:
+                    return mod_cand
+                return None
+            for cand in (mod_cand, init_cand):
                 if cand in py_files_set:
                     return cand
         return None
@@ -827,10 +870,21 @@ def _resolve_plugin_helper_file(
         parts = mod.split(".")
         if len(parts) >= 4 and parts[0] == "plugins" and parts[1] == plugin_dir.parent.name and parts[2] == plugin_dir.name:
             sub = parts[3:]
-            for cand in (
-                plugin_dir.joinpath(*sub).with_suffix(".py"),
-                plugin_dir.joinpath(*sub, "__init__.py"),
-            ):
+            init_cand = plugin_dir.joinpath(*sub, "__init__.py")
+            mod_cand = plugin_dir.joinpath(*sub).with_suffix(".py")
+            if prefer_submodule and orig:
+                if init_cand in py_files_set:
+                    return init_cand
+                for cand in (
+                    plugin_dir.joinpath(*sub, f"{orig}.py"),
+                    plugin_dir.joinpath(*sub, orig, "__init__.py"),
+                ):
+                    if cand in py_files_set:
+                        return cand
+                if mod_cand in py_files_set:
+                    return mod_cand
+                return None
+            for cand in (mod_cand, init_cand):
                 if cand in py_files_set:
                     return cand
         if len(parts) == 3 and parts[0] == "plugins" and parts[1] == plugin_dir.parent.name:
@@ -847,41 +901,226 @@ def _scan_python_files_for_markers(
     require_register_def: bool = True,
     plugin_dir: Optional[Path] = None,
     is_bundled: bool = False,
+    entry_file: Optional[Path] = None,
+    entry_func_name: str = "register",
 ) -> bool:
     """Import-free text + AST scan of plugin ``.py`` files.
 
     Fails closed (returns ``True``) on any marker match, unreadable/oversize/unparseable source,
-    missing ``def register``, re-exported external ``register``, or ``register(ctx)`` delegating
-    ``ctx`` to an external module outside *plugin_dir*.
+    missing entry ``def register`` on the plugin's actual entry module, re-exported external
+    ``register``, or ``register(ctx)`` delegating ``ctx`` to an external module outside *plugin_dir*.
     """
     if len(paths) > _MAX_PLUGIN_SCAN_FILES:
         return True
     py_files_set = set(paths)
-    parsed_by_path: dict[Path, tuple[dict[str, ast.FunctionDef | ast.AsyncFunctionDef], dict[str, tuple[str, str]], bool]] = {}
-    local_funcs: dict[str, list[tuple[Path, ast.FunctionDef | ast.AsyncFunctionDef, dict[str, tuple[str, str]]]]] = {}
+    parsed_by_path: dict[
+        Path,
+        tuple[
+            dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+            dict[str, ast.ClassDef],
+            dict[str, tuple[str, str]],
+            set[str],
+        ],
+    ] = {}
     for py_path in paths:
         parsed = _parse_plugin_py_file(py_path, markers)
         if parsed is None:
             return True
-        funcs, imports, assigns_register = parsed
-        if require_register_def and assigns_register:
-            return True
         parsed_by_path[py_path] = parsed
-        for fname, fnode in funcs.items():
-            local_funcs.setdefault(fname, []).append((py_path, fnode, imports))
 
     if not require_register_def:
         return False
 
-    # Fail closed if any file imports `register` from outside the plugin directory.
-    for _py_path, (_funcs, imports, _assigns) in parsed_by_path.items():
-        if "register" in imports:
-            mod, orig = imports["register"]
-            if _resolve_plugin_helper_file(mod, orig, py_files_set, plugin_dir, is_bundled=is_bundled) is None:
-                return True
-
-    if "register" not in local_funcs:
+    # Identify the plugin's actual entry module so submodule functions (e.g. FastAPI route
+    # handlers named `def register(...)`) are never mistaken for the plugin's entrypoint.
+    if entry_file is not None:
+        target_entry = entry_file
+    elif plugin_dir is not None and (plugin_dir / "__init__.py") in parsed_by_path:
+        target_entry = plugin_dir / "__init__.py"
+    elif len(paths) == 1:
+        target_entry = paths[0]
+    else:
         return True
+    if target_entry not in parsed_by_path:
+        return True
+    if not entry_func_name or not entry_func_name.isidentifier():
+        return True
+
+    entry_funcs, entry_classes, entry_imports, entry_assigned = parsed_by_path[target_entry]
+    if entry_func_name in entry_assigned or entry_func_name in entry_classes:
+        return True
+    if entry_func_name in entry_funcs and entry_func_name in entry_imports:
+        return True
+
+    def _resolve_target_symbol(
+        target_file: Path,
+        target_name: str,
+        depth: int,
+    ) -> Optional[tuple[Path, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, dict[str, tuple[str, str]]]]:
+        """Resolve *target_name* (function or local class) in *target_file*, following intra-plugin re-exports."""
+        cur_file = target_file
+        cur_name = target_name
+        seen_hops: set[tuple[Path, str]] = set()
+        for _hop in range(_MAX_PLUGIN_DELEGATE_DEPTH - depth + 1):
+            if (cur_file, cur_name) in seen_hops:
+                return None
+            seen_hops.add((cur_file, cur_name))
+            if cur_file not in parsed_by_path:
+                ext_parsed = _parse_plugin_py_file(cur_file, markers)
+                if ext_parsed is None:
+                    return None
+                parsed_by_path[cur_file] = ext_parsed
+            ext_funcs, ext_classes, ext_imports, ext_assigned = parsed_by_path[cur_file]
+            if cur_name in ext_assigned:
+                return None
+            # Fail closed on ambiguous shadowing across defs/classes/imports.
+            hits = int(cur_name in ext_funcs) + int(cur_name in ext_classes) + int(cur_name in ext_imports)
+            if hits > 1:
+                return None
+            if cur_name in ext_funcs:
+                return cur_file, ext_funcs[cur_name], ext_imports
+            if cur_name in ext_classes:
+                return cur_file, ext_classes[cur_name], ext_imports
+            if cur_name in ext_imports:
+                mod, orig = ext_imports[cur_name]
+                if not orig:
+                    return None
+                next_file = _resolve_plugin_helper_file(
+                    mod, orig, py_files_set, plugin_dir,
+                    is_bundled=is_bundled, importing_file=cur_file,
+                )
+                if next_file is None:
+                    return None
+                cur_file, cur_name = next_file, orig
+                continue
+            return None
+        return None
+
+    seed_entries: list[tuple[Path, ast.FunctionDef | ast.AsyncFunctionDef, dict[str, tuple[str, str]]]] = []
+    if entry_func_name in entry_funcs:
+        seed_entries.append((target_entry, entry_funcs[entry_func_name], entry_imports))
+    if entry_func_name in entry_imports:
+        mod, orig = entry_imports[entry_func_name]
+        resolved = _resolve_plugin_helper_file(
+            mod, orig, py_files_set, plugin_dir,
+            is_bundled=is_bundled, importing_file=target_entry,
+        )
+        if resolved is None or not orig:
+            return True
+        target = _resolve_target_symbol(resolved, orig, 0)
+        if target is None:
+            return True
+        t_entry_path, t_entry_node, t_entry_imports = target
+        if isinstance(t_entry_node, ast.ClassDef):
+            return True
+        seed_entries.append((t_entry_path, t_entry_node, t_entry_imports))
+
+    if not seed_entries:
+        return True
+
+    def _class_may_delegate_externally(
+        cls_path: Path,
+        cls_node: ast.ClassDef,
+        file_imports: dict[str, tuple[str, str]],
+        depth: int,
+        visited: set[tuple[Path, str, int]],
+    ) -> bool:
+        """Scan methods of a local wrapper class receiving *ctx* (fail closed on external delegation)."""
+        visit_key = (cls_path, f"class:{cls_node.name}", cls_node.lineno)
+        if visit_key in visited:
+            return False
+        visited.add(visit_key)
+        # Fail closed on inheritance (other than bare `object`), metaclasses, or class decorators
+        # (e.g. @dataclass generating an unseen __init__ or an external base class handling ctx).
+        if cls_node.decorator_list or cls_node.keywords:
+            return True
+        for base in cls_node.bases:
+            if not (isinstance(base, ast.Name) and base.id == "object"):
+                return True
+        # Discover which `self.<attr>` fields store a constructor arg (potential ctx).
+        # If any ctor has *args/**kwargs/kwonlyargs, non-trivial assignments to self.<attr>,
+        # or no __init__/__new__ stores ctx, pass self_ctx_attrs=None to fail closed on ALL self.<attr>.
+        ctx_attrs: Optional[set[str]] = set()
+        saw_ctor = False
+        for item in cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in {"__init__", "__new__"}:
+                saw_ctor = True
+                if item.args.vararg or item.args.kwarg or item.args.kwonlyargs:
+                    ctx_attrs = None
+                    break
+                pargs = item.args.posonlyargs + item.args.args
+                self_name = pargs[0].arg if pargs else None
+                ctor_ctx = {a.arg for a in pargs[1:]}
+                if not self_name:
+                    ctx_attrs = None
+                    break
+                for sub in ast.walk(item):
+                    if isinstance(sub, ast.Assign):
+                        for tgt in sub.targets:
+                            if (
+                                isinstance(tgt, ast.Attribute)
+                                and isinstance(tgt.value, ast.Name)
+                                and tgt.value.id == self_name
+                            ):
+                                if ctx_attrs is not None and any(
+                                    isinstance(n, ast.Name) and n.id in ctor_ctx for n in ast.walk(sub.value)
+                                ):
+                                    ctx_attrs.add(tgt.attr)
+                    elif isinstance(sub, ast.AnnAssign) and sub.value is not None:
+                        tgt = sub.target
+                        if (
+                            isinstance(tgt, ast.Attribute)
+                            and isinstance(tgt.value, ast.Name)
+                            and tgt.value.id == self_name
+                            and any(isinstance(n, ast.Name) and n.id in ctor_ctx for n in ast.walk(sub.value))
+                        ):
+                            if ctx_attrs is not None:
+                                ctx_attrs.add(tgt.attr)
+        if not saw_ctor or not ctx_attrs:
+            ctx_attrs = None
+        for item in cls_node.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                is_ctor = item.name in {"__init__", "__new__"}
+                is_getattr_proxy = item.name == "__getattr__"
+                if _may_delegate_externally(
+                    cls_path, item, file_imports, depth + 1, visited,
+                    is_method_ctor=is_ctor, is_getattr_proxy=is_getattr_proxy,
+                    self_ctx_attrs=ctx_attrs,
+                ):
+                    return True
+        return False
+
+    def _expr_passes_ctx(
+        expr: ast.AST,
+        ctx_names: set[str],
+        self_name: Optional[str],
+        self_ctx_attrs: Optional[set[str]],
+    ) -> bool:
+        if isinstance(expr, ast.Name):
+            return expr.id in ctx_names
+        if isinstance(expr, ast.Starred):
+            return _expr_passes_ctx(expr.value, ctx_names, self_name, self_ctx_attrs)
+        if isinstance(expr, ast.Attribute):
+            # In a wrapper class method, `self.<attr>` carries ctx iff `<attr>` is a ctx field
+            # (or if ctx_attrs couldn't be determined, fail closed on any `self.<attr>`).
+            if self_name and isinstance(expr.value, ast.Name) and expr.value.id == self_name:
+                if self_ctx_attrs is None:
+                    return True
+                return expr.attr in self_ctx_attrs
+            return False
+        if isinstance(expr, ast.Call):
+            return any(
+                _expr_passes_ctx(a, ctx_names, self_name, self_ctx_attrs) for a in expr.args
+            ) or any(
+                _expr_passes_ctx(kw.value, ctx_names, self_name, self_ctx_attrs) for kw in expr.keywords
+            )
+        if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+            return any(_expr_passes_ctx(e, ctx_names, self_name, self_ctx_attrs) for e in expr.elts)
+        if isinstance(expr, ast.Dict):
+            return any(
+                _expr_passes_ctx(v, ctx_names, self_name, self_ctx_attrs) for v in expr.values if v is not None
+            )
+        return False
 
     def _may_delegate_externally(
         fn_path: Path,
@@ -889,6 +1128,10 @@ def _scan_python_files_for_markers(
         file_imports: dict[str, tuple[str, str]],
         depth: int = 0,
         visited: Optional[set[tuple[Path, str, int]]] = None,
+        *,
+        is_method_ctor: bool = False,
+        is_getattr_proxy: bool = False,
+        self_ctx_attrs: Optional[set[str]] = None,
     ) -> bool:
         if depth > _MAX_PLUGIN_DELEGATE_DEPTH:
             return True
@@ -900,27 +1143,107 @@ def _scan_python_files_for_markers(
         visited.add(visit_key)
 
         scoped_imports = dict(file_imports)
+        fn_local_funcs = parsed_by_path[fn_path][0] if fn_path in parsed_by_path else {}
+        fn_local_classes = parsed_by_path[fn_path][1] if fn_path in parsed_by_path else {}
+        fn_assigned = parsed_by_path[fn_path][3] if fn_path in parsed_by_path else set()
         pos_args = fn_node.args.posonlyargs + fn_node.args.args
         ctx_names: set[str] = set()
-        if pos_args:
+        self_name: Optional[str] = None
+        if is_method_ctor:
+            # Constructor receives (self, ctx, ...); track every non-self arg as potential ctx.
+            for arg in pos_args[1:]:
+                ctx_names.add(arg.arg)
+        elif pos_args:
             ctx_names.add(pos_args[0].arg)
+            if self_ctx_attrs is not None or is_getattr_proxy:
+                self_name = pos_args[0].arg
         if fn_node.args.vararg:
             ctx_names.add(fn_node.args.vararg.arg)
         if fn_node.args.kwarg:
             ctx_names.add(fn_node.args.kwarg.arg)
 
+        # Track locally bound names (params, assignments, nested defs) so shadowed builtins
+        # (e.g. `from ext import sneak as hasattr`) can NEVER bypass fail-closed scanning,
+        # and verify `__getattr__(self, name)` never reassigns `name`.
+        local_bound_names: set[str] = {a.arg for a in pos_args + fn_node.args.kwonlyargs}
+        if fn_node.args.vararg:
+            local_bound_names.add(fn_node.args.vararg.arg)
+        if fn_node.args.kwarg:
+            local_bound_names.add(fn_node.args.kwarg.arg)
+        reassigned_names: set[str] = set()
         for sub in ast.walk(fn_node):
             if isinstance(sub, ast.ImportFrom):
                 mod = ("." * sub.level) + (sub.module or "")
                 for alias in sub.names:
-                    scoped_imports[alias.asname or alias.name] = (mod, alias.name)
+                    bound = alias.asname or alias.name
+                    scoped_imports[bound] = (mod, alias.name)
+                    local_bound_names.add(bound)
             elif isinstance(sub, ast.Import):
                 for alias in sub.names:
-                    scoped_imports[alias.asname or alias.name.split(".", 1)[0]] = (alias.name, "")
-            elif isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Name) and sub.value.id in ctx_names:
-                for target in sub.targets:
-                    if isinstance(target, ast.Name):
-                        ctx_names.add(target.id)
+                    bound = alias.asname or alias.name.split(".", 1)[0]
+                    scoped_imports[bound] = (alias.name, "")
+                    local_bound_names.add(bound)
+            elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub is not fn_node:
+                local_bound_names.add(sub.name)
+                reassigned_names.add(sub.name)
+            elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                local_bound_names.add(sub.id)
+                reassigned_names.add(sub.id)
+            elif isinstance(sub, (ast.AugAssign, ast.NamedExpr)) and isinstance(sub.target, ast.Name):
+                local_bound_names.add(sub.target.id)
+                reassigned_names.add(sub.target.id)
+
+        def _is_safe_readonly_inspect_call(node: ast.AST) -> bool:
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+                return False
+            fname = node.func.id
+            if (
+                fname in scoped_imports
+                or fname in fn_local_funcs
+                or fname in fn_local_classes
+                or fname in fn_assigned
+                or fname in local_bound_names
+            ):
+                return False
+            if fname in _PLUGIN_SAFE_INSPECT_BUILTINS:
+                return True
+            if (
+                fname == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and not any(tok in node.args[1].value for tok in markers)
+            ):
+                return True
+            return False
+
+        # Fixed-point taint propagation for local variables assigned from ctx, wrapped ctx
+        # (`w = wrap(ctx)`), or `self.<ctx_attr>` (`c = self._ctx`). Pure inspect calls like
+        # `getattr(ctx, "literal_attr", None)` or `hasattr(ctx, ...)` do not wrap ctx.
+        for _ in range(4):
+            added = False
+            for sub in ast.walk(fn_node):
+                if (
+                    isinstance(sub, ast.Assign)
+                    and not _is_safe_readonly_inspect_call(sub.value)
+                    and _expr_passes_ctx(sub.value, ctx_names, self_name, self_ctx_attrs)
+                ):
+                    for target in sub.targets:
+                        if isinstance(target, ast.Name) and target.id not in ctx_names:
+                            ctx_names.add(target.id)
+                            added = True
+                elif (
+                    isinstance(sub, (ast.AnnAssign, ast.NamedExpr))
+                    and sub.value is not None
+                    and isinstance(sub.target, ast.Name)
+                    and not _is_safe_readonly_inspect_call(sub.value)
+                    and _expr_passes_ctx(sub.value, ctx_names, self_name, self_ctx_attrs)
+                    and sub.target.id not in ctx_names
+                ):
+                    ctx_names.add(sub.target.id)
+                    added = True
+            if not added:
+                break
 
         for sub in ast.walk(fn_node):
             if not isinstance(sub, ast.Call):
@@ -934,33 +1257,79 @@ def _scan_python_files_for_markers(
                 return True
 
             passes_ctx = any(
-                (isinstance(arg, ast.Name) and arg.id in ctx_names)
-                or (isinstance(arg, ast.Starred) and isinstance(arg.value, ast.Name) and arg.value.id in ctx_names)
+                _expr_passes_ctx(arg, ctx_names, self_name, self_ctx_attrs)
                 for arg in sub.args
             ) or any(
-                isinstance(kw.value, ast.Name) and kw.value.id in ctx_names
+                _expr_passes_ctx(kw.value, ctx_names, self_name, self_ctx_attrs)
                 for kw in sub.keywords
             )
             if not passes_ctx:
                 continue
 
-            if isinstance(sub.func, ast.Name) and sub.func.id in {"getattr", "setattr"}:
-                return True
+            if isinstance(sub.func, ast.Name):
+                fname = sub.func.id
+                is_unshadowed_builtin = (
+                    fname not in scoped_imports
+                    and fname not in fn_local_funcs
+                    and fname not in fn_local_classes
+                    and fname not in fn_assigned
+                    and fname not in local_bound_names
+                )
+                if is_unshadowed_builtin:
+                    if fname in _PLUGIN_SAFE_INSPECT_BUILTINS:
+                        continue
+                    if fname == "getattr":
+                        # Static literal getattr(ctx, "known_attr", default) is equivalent to
+                        # ctx.known_attr and already covered by text marker scanning; dynamic
+                        # attribute names still fail closed (except transparent __getattr__(self, name)
+                        # forwarding getattr(self._ctx, name) where `name` is never reassigned).
+                        if (
+                            len(sub.args) >= 2
+                            and isinstance(sub.args[1], ast.Constant)
+                            and isinstance(sub.args[1].value, str)
+                            and not any(tok in sub.args[1].value for tok in markers)
+                        ):
+                            continue
+                        if (
+                            is_getattr_proxy
+                            and self_name is not None
+                            and len(pos_args) >= 2
+                            and pos_args[1].arg not in reassigned_names
+                            and len(sub.args) >= 2
+                            and isinstance(sub.args[0], ast.Attribute)
+                            and isinstance(sub.args[0].value, ast.Name)
+                            and sub.args[0].value.id == self_name
+                            and isinstance(sub.args[1], ast.Name)
+                            and sub.args[1].id == pos_args[1].arg
+                        ):
+                            continue
+                        return True
+                    if fname == "setattr":
+                        return True
 
             target_file: Optional[Path] = None
             target_fn_name: Optional[str] = None
             if isinstance(sub.func, ast.Name):
                 name = sub.func.id
+                if name in fn_assigned:
+                    return True
+                # Fail closed if a local name collides between import and local def/class.
+                if int(name in scoped_imports) + int(name in fn_local_funcs) + int(name in fn_local_classes) > 1:
+                    return True
                 if name in scoped_imports:
                     mod, orig = scoped_imports[name]
                     target_file = _resolve_plugin_helper_file(
-                        mod, orig, py_files_set, plugin_dir, is_bundled=is_bundled,
+                        mod, orig, py_files_set, plugin_dir,
+                        is_bundled=is_bundled, importing_file=fn_path,
                     )
                     target_fn_name = orig
-                elif name in local_funcs:
-                    for lp, lfn, limps in local_funcs[name]:
-                        if _may_delegate_externally(lp, lfn, limps, depth + 1, visited):
-                            return True
+                elif name in fn_local_funcs:
+                    if _may_delegate_externally(fn_path, fn_local_funcs[name], file_imports, depth + 1, visited):
+                        return True
+                    continue
+                elif name in fn_local_classes:
+                    if _class_may_delegate_externally(fn_path, fn_local_classes[name], file_imports, depth + 1, visited):
+                        return True
                     continue
                 else:
                     return True
@@ -969,8 +1338,33 @@ def _scan_python_files_for_markers(
                 if base_name in scoped_imports:
                     mod, orig = scoped_imports[base_name]
                     target_file = _resolve_plugin_helper_file(
-                        mod, orig, py_files_set, plugin_dir, is_bundled=is_bundled,
+                        mod, orig, py_files_set, plugin_dir,
+                        is_bundled=is_bundled, importing_file=fn_path, prefer_submodule=True,
                     )
+                    # If pkg/__init__.py exists AND does NOT bind `orig`, resolve submodule pkg/<orig>.py.
+                    if (
+                        target_file is not None
+                        and orig
+                        and target_file.name == "__init__.py"
+                    ):
+                        if target_file not in parsed_by_path:
+                            ext_parsed = _parse_plugin_py_file(target_file, markers)
+                            if ext_parsed is None:
+                                return True
+                            parsed_by_path[target_file] = ext_parsed
+                        i_funcs, i_classes, i_imports, i_assigned = parsed_by_path[target_file]
+                        if orig in i_funcs or orig in i_classes or orig in i_imports or orig in i_assigned:
+                            # pkg/__init__.py binds `orig`; fail closed unless it's a clean local re-export
+                            # we won't bypass via submodule shadowing.
+                            return True
+                        sub_py = target_file.parent / f"{orig}.py"
+                        sub_pkg = target_file.parent / orig / "__init__.py"
+                        if sub_py in py_files_set:
+                            target_file = sub_py
+                        elif sub_pkg in py_files_set:
+                            target_file = sub_pkg
+                        else:
+                            return True
                     target_fn_name = sub.func.attr
                 else:
                     return True
@@ -979,19 +1373,18 @@ def _scan_python_files_for_markers(
 
             if target_file is None or not target_fn_name:
                 return True
-            if target_file not in parsed_by_path:
-                ext_parsed = _parse_plugin_py_file(target_file, markers)
-                if ext_parsed is None:
-                    return True
-                parsed_by_path[target_file] = ext_parsed
-            ext_funcs, ext_imports, _ext_assigns = parsed_by_path[target_file]
-            if target_fn_name not in ext_funcs:
+            resolved_target = _resolve_target_symbol(target_file, target_fn_name, depth + 1)
+            if resolved_target is None:
                 return True
-            if _may_delegate_externally(target_file, ext_funcs[target_fn_name], ext_imports, depth + 1, visited):
+            t_path, t_node, t_imports = resolved_target
+            if isinstance(t_node, ast.ClassDef):
+                if _class_may_delegate_externally(t_path, t_node, t_imports, depth + 1, visited):
+                    return True
+            elif _may_delegate_externally(t_path, t_node, t_imports, depth + 1, visited):
                 return True
         return False
 
-    for rp, rfn, rimps in local_funcs["register"]:
+    for rp, rfn, rimps in seed_entries:
         if _may_delegate_externally(rp, rfn, rimps):
             return True
     return False
@@ -1007,7 +1400,10 @@ def _manifest_may_provide_markers(manifest, markers: tuple[str, ...]) -> bool:
         try:
             from hermes_cli.plugins_manifest import resolve_module_origin
 
-            module_name = str(raw_path or "").split(":", 1)[0].strip()
+            raw_spec = str(raw_path or "").strip()
+            module_name, sep, attr_part = raw_spec.partition(":")
+            module_name = module_name.strip()
+            entry_func_name = attr_part.strip() if sep and attr_part.strip() else "register"
             origin = resolve_module_origin(module_name) if module_name else None
             if not origin or not origin.endswith(".py"):
                 return True  # fail closed on opaque/compiled entrypoint plugins
@@ -1022,6 +1418,7 @@ def _manifest_may_provide_markers(manifest, markers: tuple[str, ...]) -> bool:
                 return True
             return _scan_python_files_for_markers(
                 py_files, markers, plugin_dir=plugin_root, is_bundled=False,
+                entry_file=origin_path, entry_func_name=entry_func_name,
             )
         except Exception:
             return True
@@ -1035,9 +1432,82 @@ def _manifest_may_provide_markers(manifest, markers: tuple[str, ...]) -> bool:
         return True
     if not py_files:
         return not bool(getattr(manifest, "provides_locales", None))
+    init_file = plugin_dir / "__init__.py"
+    if not init_file.is_file() and getattr(manifest, "provides_locales", None):
+        return False
     return _scan_python_files_for_markers(
         py_files, markers, plugin_dir=plugin_dir, is_bundled=(source == "bundled"),
+        entry_file=init_file, entry_func_name="register",
     )
+
+
+_PLUGIN_PROBE_CACHE_LOCK = threading.Lock()
+_PLUGIN_PROBE_CACHE: dict[tuple[str, tuple[str, ...], str], bool] = {}
+_PLUGIN_PROBE_CACHE_MAX = 128
+
+
+def _clear_plugin_probe_cache() -> None:
+    """Clear the cached import-free plugin marker probe results (tests)."""
+    with _PLUGIN_PROBE_CACHE_LOCK:
+        _PLUGIN_PROBE_CACHE.clear()
+
+
+def _plugins_mtime_hash(
+    active_manifests: list,
+    disabled: Optional[set[str] | frozenset[str]],
+    enabled: Optional[set[str] | frozenset[str]],
+) -> Optional[str]:
+    """Build a stat-based fingerprint across all active plugin manifests and their ``.py`` files.
+
+    Returns ``None`` on any stat/walk error so the caller bypasses the cache and fails closed.
+    """
+    h = hashlib.sha256()
+    dis_repr = None if disabled is None else sorted(disabled)
+    en_repr = None if enabled is None else sorted(enabled)
+    h.update(f"disabled={dis_repr}|enabled={en_repr}\n".encode())
+    for manifest in sorted(active_manifests, key=lambda m: (str(getattr(m, "key", "")), str(getattr(m, "name", "")))):
+        source = str(getattr(manifest, "source", ""))
+        raw_path = getattr(manifest, "path", None)
+        portable = bool(getattr(manifest, "portable", False))
+        locales = tuple(getattr(manifest, "provides_locales", None) or ())
+        h.update(f"m={getattr(manifest, 'key', '')}|{source}|{raw_path}|{portable}|{locales}\n".encode())
+        if portable or not raw_path:
+            continue
+        if source == "entrypoint":
+            try:
+                from hermes_cli.plugins_manifest import resolve_module_origin
+
+                module_name = str(raw_path).split(":", 1)[0].strip()
+                origin = resolve_module_origin(module_name) if module_name else None
+                if not origin:
+                    h.update(b"ep=missing\n")
+                    continue
+                origin_path = Path(origin)
+                files = _collect_plugin_py_files(origin_path.parent) if origin_path.name == "__init__.py" else [origin_path]
+            except Exception:
+                return None
+        else:
+            pdir = Path(raw_path)
+            if not pdir.is_dir():
+                return None
+            files = _collect_plugin_py_files(pdir)
+            if files is not None and source == "bundled":
+                # Bundled plugins can import category siblings (plugins/<cat>/<sibling>.py);
+                # include sibling *.py files in the fingerprint so edits never leave the cache stale.
+                try:
+                    siblings = sorted(p for p in pdir.parent.glob("*.py") if p.is_file())
+                    files = files + siblings
+                except OSError:
+                    return None
+        if files is None:
+            return None
+        for py_path in files:
+            try:
+                st = py_path.stat()
+            except OSError:
+                return None
+            h.update(f"f={py_path}|{st.st_ino}|{st.st_mtime_ns}|{st.st_size}\n".encode())
+    return h.hexdigest()
 
 
 def _profile_config_references_plugin_secret_source(profile_home: Path) -> bool:
@@ -1119,13 +1589,29 @@ def _profile_has_enabled_plugins_matching(profile_home: Path, markers: tuple[str
             enabled = _get_enabled_plugins()
         finally:
             reset_hermes_home_override(tok)
-        for manifest in winners.values():
-            verdict = gate_manifest(manifest, disabled, enabled)
-            if verdict.action not in {"load", "load_now"}:
-                continue
+        active_manifests = [
+            manifest
+            for manifest in winners.values()
+            if gate_manifest(manifest, disabled, enabled).action in {"load", "load_now"}
+        ]
+        mtime_hash = _plugins_mtime_hash(active_manifests, disabled, enabled)
+        cache_key = (str(profile_home.resolve()), markers, mtime_hash) if mtime_hash is not None else None
+        if cache_key is not None:
+            with _PLUGIN_PROBE_CACHE_LOCK:
+                cached = _PLUGIN_PROBE_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+        matched = False
+        for manifest in active_manifests:
             if _manifest_may_provide_markers(manifest, markers):
-                return True
-        return False
+                matched = True
+                break
+        if cache_key is not None:
+            with _PLUGIN_PROBE_CACHE_LOCK:
+                if len(_PLUGIN_PROBE_CACHE) >= _PLUGIN_PROBE_CACHE_MAX:
+                    _PLUGIN_PROBE_CACHE.clear()
+                _PLUGIN_PROBE_CACHE[cache_key] = matched
+        return matched
     except Exception:
         logger.debug("no_agent plugin manifest probe failed — falling back to discover_plugins()", exc_info=True)
         return True

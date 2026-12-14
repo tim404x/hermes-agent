@@ -19,6 +19,78 @@ def scheduled_instant(value):
         return None
 
 
+def completed_occurrences_batch(
+    jobs_and_instants: list[tuple[dict, str]],
+) -> dict[tuple[str, str], tuple[str, str] | None]:
+    """Batch-check completed occurrences for multiple ``(job, raw_instant)`` pairs in one SQLite query.
+
+    Returns ``{(job_id, canonical_instant): (execution_id, completed_timestamp) | None}``.
+    Designed to run OUTSIDE ``_jobs_lock()`` so due-scan lock hold time stays sub-millisecond.
+    """
+    from cron.constants import FIRE_CLAIM_SKEW_SECONDS
+    from cron.executions import _executions_db_path, _transaction
+
+    canonical_pairs: list[tuple[str, str, datetime]] = []
+    seen: set[tuple[str, str]] = set()
+    for job, raw_instant in jobs_and_instants:
+        jid = str(job.get("id") or "")
+        inst = scheduled_instant(raw_instant)
+        if not jid or inst is None or (jid, inst) in seen:
+            continue
+        try:
+            earliest_real = datetime.fromisoformat(inst) - timedelta(seconds=FIRE_CLAIM_SKEW_SECONDS)
+        except (ValueError, OverflowError):
+            continue
+        seen.add((jid, inst))
+        canonical_pairs.append((jid, inst, earliest_real))
+
+    result: dict[tuple[str, str], tuple[str, str] | None] = {
+        (jid, inst): None for jid, inst, _ in canonical_pairs
+    }
+    if not canonical_pairs or not _executions_db_path().exists():
+        return result
+
+    earliest_by_key = {(jid, inst): earliest for jid, inst, earliest in canonical_pairs}
+    # Chunk queries to stay comfortably below SQLite's parameter limit (999) while filtering
+    # BOTH job_id and scheduled_instant so SQLite uses the occurrence index instead of scanning
+    # up to 1000 historical completed rows per job.
+    _CHUNK_SIZE = 200
+    try:
+        with _transaction() as conn:
+            for i in range(0, len(canonical_pairs), _CHUNK_SIZE):
+                chunk = canonical_pairs[i : i + _CHUNK_SIZE]
+                chunk_jids = list(dict.fromkeys(jid for jid, _, _ in chunk))
+                chunk_insts = list(dict.fromkeys(inst for _, inst, _ in chunk))
+                j_ph = ",".join("?" for _ in chunk_jids)
+                i_ph = ",".join("?" for _ in chunk_insts)
+                rows = conn.execute(
+                    f"SELECT job_id, scheduled_instant, id, finished_at, claimed_at FROM executions "
+                    f"WHERE status='completed' AND job_id IN ({j_ph}) AND scheduled_instant IN ({i_ph})",
+                    chunk_jids + chunk_insts,
+                ).fetchall()
+                for row in rows:
+                    key = (str(row["job_id"]), str(row["scheduled_instant"] or ""))
+                    if key not in earliest_by_key or result.get(key) is not None:
+                        continue
+                    ts = row["finished_at"] or row["claimed_at"]
+                    completed_at = scheduled_instant(ts)
+                    if completed_at is None or datetime.fromisoformat(completed_at) >= earliest_by_key[key]:
+                        result[key] = (str(row["id"]), str(ts or ""))
+    except Exception:
+        logger.warning("Cannot batch-check completed occurrences", exc_info=True)
+        return {}
+    return result
+
+
+def log_completed_occurrence_skip(job: dict, instant: str, execution_id: str, finished_at: str) -> None:
+    """Emit the #111414 skip trace when a due slot is consumed by an already-completed execution."""
+    logger.warning(
+        "Job '%s' (%s): scheduled occurrence %s was already completed by execution "
+        "%s (finished %s); skipping the due slot without a new run",
+        job.get("name", job.get("id")), job.get("id"), instant, execution_id, finished_at,
+    )
+
+
 def completed_occurrence(job, instant):
     """Unknown/failed/pruned attempts cannot prove completion: keep them eligible."""
     from cron.constants import FIRE_CLAIM_SKEW_SECONDS
