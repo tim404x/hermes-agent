@@ -1337,11 +1337,13 @@ def _handle_comment(args: dict, **kw) -> str:
     # comment from an authoritative-looking name like ``hermes-system`` and poison the future-worker context
     # with what reads as a system directive. See #19713.
     author = _persisted_identity()
+    source_task_id = owned_kanban_task() or None
     kind = args.get("kind")
     with _board(args.get("board")) as (kb, conn):
         cid = kb.add_comment(
             conn, tid, author=author, body=str(body),
             kind=kind if kind is not None else kb.DEFAULT_COMMENT_KIND,
+            source_task_id=source_task_id,
         )
         return _ok(task_id=tid, comment_id=cid)
 

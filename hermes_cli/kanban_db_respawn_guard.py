@@ -17,6 +17,10 @@ from typing import Any
 from typing import Iterator
 from typing import Optional
 
+from hermes_cli.kanban_dispatch.pr_ownership import _conn_state_token
+from hermes_cli.kanban_dispatch.pr_ownership import filter_active_pr_comment_rows
+from hermes_cli.kanban_dispatch.pr_ownership import note_non_ownership_write
+
 # Patterns in a failed run's recorded error that indicate a quota / auth
 # blocker. These errors won't resolve by retrying immediately — auto-block
 # instead. The auth family is a curated list, not an open `auth\w*` stem: that
@@ -143,18 +147,30 @@ def check_respawn_guard(
         return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
-    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
-    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
-    #    so the worker that opened the PR is still not re-spawned against it.
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
-    if pr_times:
+    #    Parent/upstream handoff comments are excluded when cross-task worker
+    #    provenance (``source_task_id != task_id``) or explicit structured board
+    #    publication records prove the cited PR URLs belong to other task(s) and
+    #    not ``task_id``.
+    #    Exception: a handoff AFTER the newest remaining PR comment (operator
+    #    reassign, reviewer changes_requested, review reopen) names the profile
+    #    that must now work on THAT PR — a closer or the implementer finishing
+    #    it, not a duplicate implementation (#111910). A crash/reclaim is not a
+    #    handoff, so the worker that opened the PR is still not re-spawned
+    #    against it.
+    comment_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(task_comments)")}
+    id_col = "id" if "id" in comment_cols else "NULL AS id"
+    pr_rows = filter_active_pr_comment_rows(
+        conn,
+        task_id,
+        ((t, c["id"], c["body"]) for t, c in _rows_since(
+            conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+            cols=f", {id_col}, CAST(body AS BLOB) AS body", unreadable=now)),  # duplicate-PR risk: fail closed
+        _RESPAWN_GUARD_PR_URL_RE,
+    )
+    if pr_rows:
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
-                conn, "task_events", task_id, max(pr_times),
+                conn, "task_events", task_id, max(t for t, _ in pr_rows),
                 "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
             return None
         return "active_pr"
@@ -213,6 +229,28 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
         return False
     to = data.get("assignee")
     return bool(to) and "from" in data and data["from"] != to
+
+
+def append_deduped_dispatch_event(
+    conn: sqlite3.Connection, task_id: str, kind: str, payload: dict[str, Any],
+) -> bool:
+    """Append ``(kind, payload)`` to ``task_events`` unless the task's most
+    recently appended event already has the exact same kind and serialized
+    payload. Orders by ``rowid DESC`` (append order) so legacy ISO-text
+    ``created_at`` rows cannot outrank newer integer timestamps."""
+    before_token = _conn_state_token(conn) if not conn.in_transaction else None
+    with _kb.write_txn(conn):
+        last = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if last is not None and last["kind"] == kind and last["payload"] == _kb._json_or_null(payload):
+            return False
+        _kb._append_event(conn, task_id, kind, payload)
+    if before_token is not None:
+        note_non_ownership_write(conn, before_token)
+    return True
 
 
 from hermes_cli import kanban_db as _kb

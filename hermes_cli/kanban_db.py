@@ -1623,24 +1623,23 @@ def task_graph_context(conn: sqlite3.Connection, task_id: str) -> dict:
 # --- Comments & events ---
 
 def add_comment(
-    conn: sqlite3.Connection, task_id: str, author: str, body: str, *, kind: str = DEFAULT_COMMENT_KIND
+    conn: sqlite3.Connection, task_id: str, author: str, body: str, *,
+    kind: str = DEFAULT_COMMENT_KIND, source_task_id: Optional[str] = None,
 ) -> int:
     if not body or not body.strip():
         raise ValueError("comment body is required")
     if not author or not author.strip():
         raise ValueError("comment author is required")
     norm_kind = _normalize_comment_kind(kind)
+    from hermes_cli.kanban_dispatch.pr_ownership import comment_event_payload
     from hermes_cli.kanban_swarm import redact_blackboard_comment
-    stripped = body.strip()
-    body = redact_blackboard_comment(stripped) or str(redact_review_value(stripped)).strip()
-    # ``allow_nested=True``: kanban_swarm blackboard seeding composes writes under one outer commit.
+    body = redact_blackboard_comment(body.strip()) or str(redact_review_value(body.strip())).strip()
     with write_txn(conn, allow_nested=True):
         _require_task(conn, task_id)
-        cur = conn.execute(
-            "INSERT INTO task_comments (task_id, author, body, created_at, kind) VALUES (?, ?, ?, ?, ?)",
-            (task_id, author.strip(), body, int(time.time()), norm_kind))
-        _append_event(conn, task_id, "commented", {"author": author, "len": len(body), "kind": norm_kind})
-        return int(cur.lastrowid or 0)
+        now = int(time.time())
+        cid = _insert_comment(conn, task_id, author.strip(), body, now, kind=norm_kind)
+        _append_event(conn, task_id, "commented", comment_event_payload(author, len(body), norm_kind, cid, source_task_id), created_at=now)
+        return cid
 
 
 def _require_task(conn: sqlite3.Connection, task_id: str) -> None:
@@ -1798,25 +1797,22 @@ def list_events(conn: sqlite3.Connection, task_id: str) -> list[Event]:
 def _insert_comment(
     conn: sqlite3.Connection, task_id: str, author: str, body: str, created_at: int, *,
     kind: str = DEFAULT_COMMENT_KIND,
-) -> None:
-    """Raw comment INSERT for callers already inside a write txn (``add_comment``
-    opens its own txn and emits ``commented``)."""
-    norm_kind = _normalize_comment_kind(kind)
-    conn.execute(
-        "INSERT INTO task_comments (task_id, author, body, created_at, kind) "
-        "VALUES (?, ?, ?, ?, ?)", (task_id, author, body, created_at, norm_kind),
-    )
+) -> int:
+    """Raw comment INSERT for callers already inside a write txn (``add_comment`` opens its own txn and emits ``commented``)."""
+    return int(conn.execute(
+        "INSERT INTO task_comments (task_id, author, body, created_at, kind) VALUES (?, ?, ?, ?, ?)",
+        (task_id, author, body, created_at, _normalize_comment_kind(kind)),
+    ).lastrowid or 0)
 
 
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
-    run_id: Optional[int] = None,
+    run_id: Optional[int] = None, created_at: Optional[int] = None,
 ) -> None:
     """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped)."""
     conn.execute(
-        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
-        "VALUES (?, ?, ?, ?, ?)", (task_id, run_id, kind, _json_or_null(payload), int(time.time())),
-    )
+        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+        (task_id, run_id, kind, _json_or_null(payload), int(time.time()) if created_at is None else int(created_at)))
 
 
 def _end_run(

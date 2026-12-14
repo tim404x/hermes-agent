@@ -30,12 +30,14 @@ from typing import TYPE_CHECKING
 from agent.skill_utils import REVIEW_LANE_SKILL
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.kanban_dispatch.pr_ownership import pr_ownership_scope
 from hermes_cli.kanban_dispatch.results import DispatchResult, describe_suppression
 from hermes_cli.kanban_worker_env import _worker_terminal_timeout_env
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Task
+    from hermes_cli.kanban_db_respawn_guard import append_deduped_dispatch_event
 
 
 # After this many consecutive non-success attempts on a task/profile the
@@ -2004,13 +2006,9 @@ def _dispatch_lane_task(
         # else happened on the card since (reassign, comment) — not one row per tick forever,
         # and not one row per foreign home per tick on a shared board (#101015).
         if not dry_run:
-            with _kb.write_txn(conn):
-                last = conn.execute(
-                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
-                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
-                if (last is None or last["kind"] != "skipped_nonspawnable"
-                        or last["payload"] != _kb._json_or_null({"assignee": assignee})):
-                    _kb._append_event(conn, task_id, "skipped_nonspawnable", {"assignee": assignee})
+            append_deduped_dispatch_event(
+                conn, task_id, "skipped_nonspawnable", {"assignee": assignee},
+            )
         return False
     # Per-profile cap: one profile's local model / API quota / browser pool
     # must not be overwhelmed by a fan-out even with global headroom.
@@ -2023,15 +2021,13 @@ def _dispatch_lane_task(
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
-        # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
-        # operator-configured fallback exists, persist the assignment and proceed. This removes the
-        # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
-        # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
-        # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
-        # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
+        # Deduplicate consecutive identical guard rows (mirroring
+        # skipped_nonspawnable) so a parked card does not flood task_events on
+        # every 2-second tick while still reporting in DispatchResult each tick.
         if not dry_run:
-            with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+            append_deduped_dispatch_event(
+                conn, task_id, "respawn_guarded", {"reason": guard_reason},
+            )
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2295,22 +2291,23 @@ def _dispatch_once_locked(
                 consumed += 1
         return consumed
 
-    spawned = dispatch_ready(ready_budget)
+    with pr_ownership_scope(conn):
+        spawned = dispatch_ready(ready_budget)
 
-    # A review agent (sdlc-review) approves (→ done) or requests changes
-    # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
-    # checks the FULL shared ``spawn_budget`` — the reservation above caps the
-    # ready lane, it grants no extra capacity here.
-    for row in review_rows:
-        if spawn_budget is not None and spawned >= spawn_budget:
-            break
-        if not row["assignee"]:
-            result.skipped_unassigned.append(row["id"])
-            continue
-        if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
-            spawned += 1
-    if spawn_budget is not None and spawned < spawn_budget:
-        dispatch_ready(spawn_budget - spawned)
+        # A review agent (sdlc-review) approves (→ done) or requests changes
+        # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
+        # checks the FULL shared ``spawn_budget`` — the reservation above caps the
+        # ready lane, it grants no extra capacity here.
+        for row in review_rows:
+            if spawn_budget is not None and spawned >= spawn_budget:
+                break
+            if not row["assignee"]:
+                result.skipped_unassigned.append(row["id"])
+                continue
+            if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
+                spawned += 1
+        if spawn_budget is not None and spawned < spawn_budget:
+            dispatch_ready(spawn_budget - spawned)
     return result
 
 
@@ -2790,4 +2787,5 @@ from hermes_cli import kanban_db_workspace as _kbw
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
 # keeps ``kanban_db_dispatch.check_respawn_guard`` patchable for tests.
+from hermes_cli.kanban_db_respawn_guard import append_deduped_dispatch_event
 from hermes_cli.kanban_db_respawn_guard import check_respawn_guard
