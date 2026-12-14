@@ -462,9 +462,38 @@ _PROVIDER_POLICY_BLOCKED_PATTERNS = (
     "no endpoints found matching your data policy",
 )
 
-# Upstream account ban relayed by an aggregator, often as HTTP 200 + an SSE error
-# event (no status): permanent for this account, so never the transient retry ladder.
-_ACCOUNT_POLICY_BLOCK_PATTERNS = ("blocked for a previous policy violation",)
+# Upstream account ban / disabled-account errors (often HTTP 200 + SSE error or 403
+# with no retryable status): permanent for this account, so 0 retries + immediate fallback
+# and provider quarantine.
+_ACCOUNT_DISABLED_PATTERNS = (
+    "service has been disabled in this account",
+    "this service has been disabled",
+    "access to this service has been disabled",
+    "account has been disabled",
+    "your account has been disabled",
+    "account is disabled",
+    "disabled due to a violation of",
+)
+_ACCOUNT_POLICY_BLOCK_PATTERNS = (
+    "blocked for a previous policy violation",
+    *_ACCOUNT_DISABLED_PATTERNS,
+)
+
+
+def is_account_disabled_error(error: Any) -> bool:
+    """True when *error* reports a permanently disabled account/service (0 retries + quarantine)."""
+    if error is None:
+        return False
+    parts = [str(error)]
+    body = getattr(error, "body", None)
+    if body is not None:
+        parts.append(str(body))
+    resp = getattr(error, "response", None)
+    resp_text = getattr(resp, "text", None) if resp is not None else None
+    if isinstance(resp_text, str) and resp_text:
+        parts.append(resp_text)
+    msg = " ".join(parts).lower()
+    return any(p in msg for p in _ACCOUNT_DISABLED_PATTERNS)
 
 # Per-prompt safety-filter blocks: deterministic for the unchanged request, so
 # fallback immediately. Each phrase is verbatim from one provider (Codex cyber

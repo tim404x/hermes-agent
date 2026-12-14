@@ -1170,14 +1170,28 @@ _change_broadcast_at: dict[str, float] = {}
 _change_backoff: dict[str, float] = {}
 
 
+_consecutive_slow_probes: dict[str, int] = {}
+
+
 def _update_probe_backoff(event: str, base_interval: float, elapsed: float, *, changed: bool) -> None:
     """Compute the next live-poll delay after a probe finishes: cost-aware duty-cycle cap plus
-    gentle exponential idle backoff for directory-walking watches."""
+    gentle exponential idle backoff for directory-walking watches.
+
+    Tree/idle-capped watches engage ``cost_floor`` immediately; fast interactive watches (where
+    ``idle_cap is None``) require 2 consecutive slow probes before engaging the 20x duty-cycle
+    floor so a single transient GIL/IO stall cannot mute live UI updates for 60s (#165447) while
+    sustained slow probes on any of the 12 watches are still capped at <=5% GIL duty cycle."""
+    cost_floor = min(max(0.0, elapsed) * _PROBE_COST_BACKOFF_FACTOR, _MAX_PROBE_BACKOFF_S)
     idle_cap = _IDLE_BACKOFF_MAX_S.get(event)
     if idle_cap is None:
-        _change_backoff[event] = base_interval
+        if cost_floor > base_interval:
+            streak = _consecutive_slow_probes.get(event, 0) + 1
+            _consecutive_slow_probes[event] = streak
+            _change_backoff[event] = max(base_interval, cost_floor) if streak >= 2 else base_interval
+        else:
+            _consecutive_slow_probes.pop(event, None)
+            _change_backoff[event] = base_interval
         return
-    cost_floor = min(max(0.0, elapsed) * _PROBE_COST_BACKOFF_FACTOR, _MAX_PROBE_BACKOFF_S)
     if not changed:
         prev = _change_backoff.get(event, base_interval)
         idle_next = min(max(base_interval, prev) * 2.0, idle_cap)

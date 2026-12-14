@@ -404,6 +404,122 @@ async def gated_auth_middleware(
     return response
 
 
+async def gated_auth_asgi(app, scope, receive, send) -> None:
+    """Pure-ASGI equivalent of :func:`gated_auth_middleware` (no ``BaseHTTPMiddleware`` body re-chunking)."""
+    request = Request(scope, receive)
+    extra_cookies: list[tuple[bytes, bytes]] = []
+
+    # Keep exact decision parity with ``gated_auth_middleware``, but invoke ``app`` directly
+    # on pass-through and inject any rotated/provider Set-Cookie headers onto ``http.response.start``
+    # without buffering or re-chunking the response body.
+    if not getattr(request.app.state, "auth_required", False):
+        await app(scope, receive, send)
+        return
+    from hermes_cli.dashboard_auth.plugin_activation import has_plugin_activation_token
+    if has_plugin_activation_token(request):
+        await app(scope, receive, send)
+        return
+    if (getattr(request.state, "token_authenticated", False)
+            or getattr(request.state, "native_http_principal", None)):
+        await app(scope, receive, send)
+        return
+    own_origin = _own_origin_writes(request)
+    other_page = not own_origin and _browser_says_other_page(request)
+    cookie_logout = (own_origin or other_page) and request.url.path == "/auth/logout"
+    if _path_is_public(request.url.path) and not cookie_logout:
+        await app(scope, receive, send)
+        return
+    bearer = _extract_bearer(request)
+    if bearer:
+        if cookie_logout:
+            await app(scope, receive, send)
+            return
+        try:
+            bearer_session = verify_bearer(request, bearer)
+        except ProviderError as e:
+            await unreachable_response(str(e))(scope, receive, send)
+            return
+        if bearer_session is not None:
+            request.state.session = bearer_session
+            await app(scope, receive, send)
+            return
+        await _unauth_response(request, reason="invalid_or_expired_session")(scope, receive, send)
+        return
+
+    gateway = webapp_sign_in.cookie_gateway(request)
+    at, _rt = read_session_cookies(request, gateway)
+    provider_hint = read_session_provider(request, gateway)
+    refusal = _cookie_write_refusal(
+        request, own_origin=own_origin, other_page=other_page, has_cookies=bool(at or _rt))
+    if refusal is not None:
+        await refusal(scope, receive, send)
+        return
+    if cookie_logout:
+        await app(scope, receive, send)
+        return
+    if not at and not _rt:
+        header_session = _session_token_header_session(request)
+        if header_session is not None:
+            request.state.session = header_session
+            await app(scope, receive, send)
+            return
+        auto = _auto_sso_response(request)
+        resp = auto if auto is not None else _unauth_response(request, reason="no_cookie")
+        await resp(scope, receive, send)
+        return
+    if webapp_sign_in.applies(request) and not webapp_sign_in.check(request):
+        await _unauth_response(request, reason="signed_out")(scope, receive, send)
+        return
+    session = None
+    if at:
+        try:
+            session = _verify_access_token(request, access_token=at, provider_hint=provider_hint)
+        except ProviderError as e:
+            await unreachable_response(str(e))(scope, receive, send)
+            return
+    if session is None:
+        try:
+            refreshed = await run_in_threadpool(
+                _attempt_refresh, request, refresh_token=_rt, provider_hint=provider_hint)
+        except ProviderError as e:
+            await unreachable_response(str(e))(scope, receive, send)
+            return
+        if refreshed is None:
+            await _session_expired_response(request)(scope, receive, send)
+            return
+        new_session, provider = refreshed
+        request.state.session = new_session
+        cookie_holder = Response()
+        set_session_cookies(
+            cookie_holder, access_token=new_session.access_token, refresh_token=new_session.refresh_token,
+            access_token_expires_in=_expires_in_seconds(new_session), use_https=detect_https(request),
+            prefix=prefix_from_request(request), provider=provider,
+            gateway=webapp_sign_in.cookie_gateway(request))
+        webapp_sign_in.renew(cookie_holder, request)
+        extra_cookies = [(k, v) for k, v in cookie_holder.raw_headers if k.lower() == b"set-cookie"]
+        audit_log(AuditEvent.REFRESH_SUCCESS, provider=provider, user_id=new_session.user_id,
+                  ip=_client_ip(request))
+    else:
+        request.state.session = session
+        if not provider_hint and session.provider:
+            cookie_holder = Response()
+            set_session_provider_cookie(
+                cookie_holder, provider=session.provider, use_https=detect_https(request),
+                prefix=prefix_from_request(request), gateway=gateway)
+            extra_cookies = [(k, v) for k, v in cookie_holder.raw_headers if k.lower() == b"set-cookie"]
+
+    if not extra_cookies:
+        await app(scope, receive, send)
+        return
+
+    async def _send_with_cookies(message) -> None:
+        if message["type"] == "http.response.start":
+            message = {**message, "headers": [*message.get("headers", ()), *extra_cookies]}
+        await send(message)
+
+    await app(scope, receive, _send_with_cookies)
+
+
 def _attempt_refresh(request: Request, *, refresh_token, provider_hint: str | None = None):
     """Rotate an expired session via the refresh token; ``(Session, provider_name)`` or ``None``.
     Concurrent requests carrying the same stale RT are coalesced (``refresh_singleflight``): a

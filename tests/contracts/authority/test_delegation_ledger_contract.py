@@ -428,12 +428,15 @@ def test_list_finished_delegations_reads_recent_terminal_rows_by_selector(backen
 
 
 def test_only_a_running_row_is_in_flight(backend, scope_a, clock):
-    # CONTRACT: ``running`` is the one in-flight state; a row stored with any other state, ``finalizing`` included, is finished for the in-flight read, the finished read and the orphan sweep.
+    # CONTRACT: ``running`` is the one in-flight state; non-terminal states like ``finalizing`` are refused by record_delegation_completion, while valid terminal states leave the in-flight read and appear in finished/orphan reads.
+    from persistence.core.errors import AuthorityRefusal
     coord = backend.open(scope_a).coordination
     did = dispatch(coord, "d-fin")
-    complete(coord, did, state="finalizing")
+    with pytest.raises(AuthorityRefusal):
+        complete(coord, did, state="finalizing")
+    complete(coord, did, state="interrupted")
     assert coord.list_inflight_delegations() == ()
-    assert [(row.delegation_id, row.state) for row in coord.list_finished_delegations(origin_ui_session_id="ui-1")] == [(did, "finalizing")]
+    assert [(row.delegation_id, row.state) for row in coord.list_finished_delegations(origin_ui_session_id="ui-1")] == [(did, "interrupted")]
     clock[0] += 61
     assert [item.delegation_id for item in coord.list_orphan_completions(now=clock[0])] == [did]
 

@@ -259,7 +259,9 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
     if ordered and order is None:
         order = authority._ordered_writes = asyncio.Lock()
 
-    hop = asyncio.to_thread if runner is None else runner
+    from functools import partial
+    from gateway.multiplex_executors import run_in_profile_write_executor
+    hop = partial(run_in_profile_write_executor, authority) if runner is None else runner
 
     async def run():
         try:

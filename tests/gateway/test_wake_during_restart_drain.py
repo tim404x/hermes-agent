@@ -113,21 +113,21 @@ async def test_wake_for_a_busy_session_is_refused_while_draining():
 
 
 @pytest.mark.asyncio
-async def test_wake_is_refused_when_drain_starts_during_admission():
+async def test_wake_is_refused_when_drain_starts_during_admission(monkeypatch):
+    import gateway.session_ingress_burst as burst_mod
     runner, adapter, source, turns = wake_route()
-    entered, release = threading.Event(), threading.Event()
+    entered, release = asyncio.Event(), asyncio.Event()
 
-    def slow_topic_recovery(
-        _source,
-    ):  # Telegram DM admission awaits this before it claims
+    async def slow_burst_gate(_adapter, _event, _session_key):
         entered.set()
-        release.wait(5)
+        await asyncio.wait_for(release.wait(), timeout=5)
+        return False
 
-    adapter._topic_recovery_fn = slow_topic_recovery
+    monkeypatch.setattr(burst_mod, "burst_gate", slow_burst_gate)
     admission = asyncio.create_task(
         deliver_wake(adapter, text="[kanban] Task t_1 completed.", source=source)
     )
-    assert await asyncio.to_thread(entered.wait, 5)
+    await asyncio.wait_for(entered.wait(), timeout=5)
     runner._draining = True  # /restart begins while admission is parked
     release.set()
     with pytest.raises(WakeNotAccepted) as refused:

@@ -1250,12 +1250,30 @@ def _push_completion_event(record: dict[str, Any], result: dict[str, Any], statu
                      "result lost: %s", record.get("delegation_id"), exc)
         return
     evt, result, silent = completion_event(record, result, status)
-    try:
-        if _persist_completion(evt, result, delivery="delivered" if silent else "pending") == "dropped":
-            return
-    except Exception as exc:
-        logger.error(f"Async delegation{label} %s: durable completion write failed; delivering in-memory "
-                     "only (a restart may report this unit as unknown): %s", record.get("delegation_id"), exc)
+    delivery = "delivered" if silent else "pending"
+    commit_err: Optional[Exception] = None
+    for attempt, delay in enumerate((0.0, 0.05, 0.15, 0.3)):
+        if delay:
+            time.sleep(delay)
+        try:
+            effective = _persist_completion(evt, result, delivery=delivery)
+            if not silent and effective != "pending":
+                # No new local offer: absent, terminal, stopped, or already offered by worker IPC.
+                return
+            commit_err = None
+            break
+        except Exception as exc:
+            commit_err = exc
+            if attempt < 3:
+                logger.warning(
+                    f"Async delegation{label} %s: durable completion commit attempt %d failed (%s); retrying",
+                    record.get("delegation_id"), attempt + 1, exc,
+                )
+    if commit_err is not None:
+        logger.error(f"Async delegation{label} %s: durable completion commit failed after retries; withholding in-memory "
+                     "completion notification so delivery never outruns committed terminal state: %s",
+                     record.get("delegation_id"), commit_err)
+        return
     if silent:
         logger.info("Async delegation %s: every child waits on an automatic resume; no completion delivered",
                     record.get("delegation_id"))

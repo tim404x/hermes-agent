@@ -12,6 +12,7 @@ best-effort: ledger failures must never block a send; callers wrap every call in
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -19,14 +20,25 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from gateway.dead_targets import classify_dead_error
 from hermes_constants import get_process_hermes_home
 from persistence.authority.coordination import ClaimedObligation, OwnerStamp, RetryDue
+from persistence_assembly import (
+    close_delivery_ledger_stores,
+    delivery_ledger_db_path,
+    drain_legacy_delivery_ledger,
+    open_delivery_ledger,
+    purge_delivery_ledger_profile as _purge_delivery_ledger_profile,
+    rekey_delivery_ledger_profile as _rekey_delivery_ledger_profile,
+)
 
 logger = logging.getLogger(__name__)
 _DB_LOCK = threading.Lock()
+DELIVERY_LEDGER_FILENAME = "delivery_ledger.db"
+
 
 # Redelivery policy knobs (deliberately not config — the ledger is gated by
 # ``gateway.delivery_ledger`` and these only matter in the rare recovery path).
@@ -169,17 +181,49 @@ def retry_not_before(updated_at: Any, last_error: Any, attempts: Any) -> Optiona
 def _scope():
     # Launch home, not get_hermes_home(): a multiplexed gateway records a served profile's replies
     # under that profile's home override, but the boot sweep reads from the launch context, so both
-    # must open the one shared store (adapter_profile tells the bots apart). No get_hermes_home()
-    # fallback for an unset HERMES_HOME: a default gateway run in the foreground has none.
+    # must open the one shared delivery_ledger.db (adapter_profile tells the bots apart). No
+    # get_hermes_home() fallback for an unset HERMES_HOME: a default gateway run in the foreground has none.
     from persistence_assembly import profile_scope
     return profile_scope(home=get_process_hermes_home())
 
 
-def _store():
-    """A handle on the ledger's store through the launch home's registered writer; the caller closes it."""
-    from persistence_assembly import open_persistence
-    return open_persistence(_scope())
+def ledger_db_path(home: Optional[Path] = None) -> Path:
+    """Dedicated SQLite file for delivery obligations, decoupled from ``state.db``."""
+    base = Path(home) if home is not None else Path(_scope().profile_dir)
+    return delivery_ledger_db_path(base)
 
+
+def _ledger_store(home: Optional[Path] = None):
+    base = Path(home) if home is not None else Path(_scope().profile_dir)
+    return open_delivery_ledger(base)
+
+
+def close_ledger_stores() -> None:
+    """Close and clear all cached standalone delivery_ledger.db connections."""
+    close_delivery_ledger_stores()
+
+
+@contextlib.contextmanager
+def _store():
+    """Yield the launch home's standalone ``delivery_ledger.db`` store."""
+    yield _ledger_store()
+
+
+def drain_legacy_state_db(home: Optional[Path] = None) -> int:
+    """One-time boot drain: move any pending/attempting/failed ``delivery_obligations`` rows
+    from legacy ``<home>/state.db`` into standalone ``<home>/delivery_ledger.db``."""
+    base = Path(home) if home is not None else Path(_scope().profile_dir)
+    return drain_legacy_delivery_ledger(base)
+
+
+def rekey_delivery_ledger_profile(home: Path, old_profile: str, new_profile: str) -> tuple[int, int]:
+    res = _rekey_delivery_ledger_profile(home, old_profile, new_profile)
+    return res if res is not None else (0, 0)
+
+
+def purge_delivery_ledger_profile(home: Path, profile: str) -> int:
+    res = _purge_delivery_ledger_profile(home, profile)
+    return res if res is not None else 0
 
 def _start_time(pid: int) -> Optional[int]:
     try:
@@ -250,6 +294,9 @@ def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: s
     redelivered once, with the recovered marker. A no-op when the same reply was already ledgered
     since *since* (the turn start), and idempotent across boots that die before their sweep."""
     with _DB_LOCK, _store() as store:
+        # Drain legacy state.db BEFORE crash-marker adoption so an already-ledgered legacy
+        # reply deduplicates instead of creating a second attempting row under a new id.
+        drain_legacy_state_db()
         store.coordination.record_crash_left_reply(
             obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
             thread_id=thread_id, content=content, since=since, adapter_profile=adapter_profile)
@@ -337,6 +384,8 @@ def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Opt
     because the runtime sweep matches profiles exactly and could otherwise never claim it."""
     now, (pid, started) = now if now is not None else time.time(), _owner_stamp()
     with _DB_LOCK, _store() as store:
+        # One-time boot drain of any pending/attempting/failed rows left in legacy state.db.
+        drain_legacy_state_db()
         # Owners are probed between the owner read and the sweep's write; an owner left out counts as live.
         dead = frozenset(owner for owner in store.coordination.list_obligation_owners()
                          if not _owner_alive(owner.pid, owner.started_at))

@@ -28,15 +28,21 @@ from persistence.core.backend import PersistenceStore
 __all__ = [
     "Persistence",
     "close_all_stores",
+    "close_delivery_ledger_stores",
     "close_stores_under",
     "close_watcher_reader",
+    "delivery_ledger_db_path",
+    "drain_legacy_delivery_ledger",
     "live_stores",
+    "open_delivery_ledger",
     "open_long_read",
     "open_persistence",
     "open_persistence_reader",
     "open_profile_repair",
     "open_store_admin",
     "profile_scope",
+    "purge_delivery_ledger_profile",
+    "rekey_delivery_ledger_profile",
     "storage_health",
     "store_exists",
     "store_home_key",
@@ -77,6 +83,48 @@ def close_watcher_reader(db_path: Path | str) -> None:
     from persistence.sqlite.housekeeping.maintenance import close_watcher_ro_conn
 
     close_watcher_ro_conn(db_path)
+
+
+def delivery_ledger_db_path(home: Path) -> Path:
+    """Return the standalone delivery ledger SQLite path under *home*."""
+    from persistence.sqlite.gateway._dedicated_ledger import ledger_db_path
+
+    return ledger_db_path(home)
+
+
+def open_delivery_ledger(home: Path) -> Any:
+    """Return the process-shared standalone ``delivery_ledger.db`` store under *home*."""
+    from persistence.sqlite.gateway._dedicated_ledger import get_dedicated_ledger_store
+
+    return get_dedicated_ledger_store(home)
+
+
+def close_delivery_ledger_stores() -> None:
+    """Close and clear all cached standalone ``delivery_ledger.db`` connections."""
+    from persistence.sqlite.gateway._dedicated_ledger import close_dedicated_ledger_stores
+
+    close_dedicated_ledger_stores()
+
+
+def drain_legacy_delivery_ledger(home: Path) -> int:
+    """One-time boot drain of pending legacy ``delivery_obligations`` from ``state.db``."""
+    from persistence.sqlite.gateway._dedicated_ledger import drain_legacy_state_db
+
+    return drain_legacy_state_db(home)
+
+
+def rekey_delivery_ledger_profile(home: Path, old_profile: str, new_profile: str) -> Optional[tuple[int, int]]:
+    """Rekey profile ownership rows in standalone ``delivery_ledger.db`` if present."""
+    from persistence.sqlite.gateway._dedicated_ledger import rekey_delivery_ledger_profile as _rekey
+
+    return _rekey(home, old_profile, new_profile)
+
+
+def purge_delivery_ledger_profile(home: Path, profile: str) -> Optional[int]:
+    """Abandon non-terminal delivery obligations for a purged profile in ``delivery_ledger.db``."""
+    from persistence.sqlite.gateway._dedicated_ledger import purge_delivery_ledger_profile as _purge
+
+    return _purge(home, profile)
 
 
 def watcher_probe_data_version(db_path: Path, identity: tuple[int, int]) -> Optional[tuple[int, int]]:

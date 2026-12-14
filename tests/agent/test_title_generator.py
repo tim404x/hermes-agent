@@ -1055,6 +1055,6 @@ class TestTitlesThroughTheStorageInterface:
         self._create(handle, "sess-1")
         store = MagicMock()
         title = apply_subagent_title(store, "sess-1", "Audit the billing module", persistence=handle)
-        assert title == "Subagent: Audit the billing module"
+        assert title == "Subagent: Audit the billing module [sess-1]"
         assert handle.sessions.get_title("sess-1") == title
         assert store.method_calls == []

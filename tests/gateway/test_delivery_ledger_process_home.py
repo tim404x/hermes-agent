@@ -32,8 +32,8 @@ ANSWER = "the final answer"
 
 
 def _holder():
-    """The holder of the ledger's store, for rows the tests read or force by hand."""
-    return raw_holder(storage_handle(dl._scope().profile_dir))
+    """The holder of the dedicated delivery_ledger.db store, for rows the tests read or force by hand."""
+    return dl._ledger_store()
 
 
 def _execute(sql, params=()):

@@ -31,6 +31,7 @@ __all__ = [
     "COMPLETION_DELIVERIES",
     "DELEGATION_CLAIM_STALE_SECONDS",
     "DELEGATION_COMPLETION_STATUSES",
+    "DELEGATION_DELIVERABLE_STATES",
     "DELEGATION_EVENT_KEYS",
     "DELEGATION_FAILURE_WINDOW_SECONDS",
     "DELEGATION_MAX_DELIVERY_ATTEMPTS",
@@ -99,6 +100,9 @@ DELEGATION_FAILURE_WINDOW_SECONDS = 24 * 3600.0
 DELEGATION_ORIGIN_SOURCES = ("cli", "tui", "gui", "tool", "oneshot")
 #: The terminal statuses a completion may carry; the stored state becomes this value.
 DELEGATION_COMPLETION_STATUSES = ("completed", "error", "interrupted", "stalled", "unknown")
+#: A give-up is committed separately by the automatic resume ledger as ``failed``. It may be
+#: claimed and acknowledged, but is not an additional status accepted from a worker completion.
+DELEGATION_DELIVERABLE_STATES = (*DELEGATION_COMPLETION_STATUSES, "failed")
 #: The delivery a completion is recorded with: ``pending`` is offered to the parent; ``delivered`` is never offered (every child of the unit waits on a promised automatic resume, which reports on its own).
 COMPLETION_DELIVERIES = ("pending", "delivered")
 #: The task fields a dispatch records, also the worker dispatch allowlist.
