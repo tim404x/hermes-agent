@@ -552,6 +552,7 @@ def test_terminal_early_return_reaps_a_real_worker_process(monkeypatch):
     it (#114509)."""
     from cron import scheduler
 
+    monkeypatch.setattr(scheduler, "_EXTERNAL_WORKER_WAIT_BACKSTOP_SECONDS", 0.2)
     monkeypatch.setattr(
         scheduler,
         "get_execution",
