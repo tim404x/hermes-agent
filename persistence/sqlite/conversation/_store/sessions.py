@@ -6,11 +6,14 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol, Sequence
 from session_rules.activity import ActivityProvenance, bound_activity_description, normalize_activity_provenance
 from persistence.sqlite._state.errors import SessionActiveWriteGuardError
+from persistence.sqlite._state.write import WriterMutexTimeout
 from persistence.sqlite._state.common import _shape_preview
 from persistence.sqlite._holder import ReadHolder, StoreHolder
 from persistence.sqlite._schema_ddl import (
@@ -463,6 +466,7 @@ def _insert_session_row(
 def create_session(holder: StoreHolder, session_id: str, source: str, **kwargs) -> str:
     """Create (upsert) a session record. Returns the session_id."""
     _insert_session_row(holder, session_id, source, **kwargs)
+    _invalidate_activity_session(holder, (session_id,))
     return session_id
 
 
@@ -633,6 +637,83 @@ def backfill_repo_roots(holder: StoreHolder, cwd_to_root: dict[str, str]) -> Non
         )
 
 
+_ACTIVITY_TOUCH_STATE_MAX = 512
+_ACTIVITY_EPOCH_LOCK = threading.Lock()
+_ACTIVITY_EPOCH_SEQ = 0
+# Per-canonical-db_path bounded session-incarnation epochs so two StoreHolders sharing a DB file
+# in the same process never keep stale activity watermarks across delete/recreate or clear.
+_DB_ACTIVITY_EPOCHS: dict[str, OrderedDict[str, int]] = {}
+
+
+def _db_epoch_key(holder: StoreHolder) -> str:
+    raw = getattr(holder, "db_path", None)
+    if raw is None:
+        return f"id:{id(holder)}"
+    try:
+        return os.path.realpath(os.fspath(raw))
+    except OSError:
+        return str(raw)
+
+
+def _current_activity_epoch(holder: StoreHolder, session_id: str) -> int:
+    key = _db_epoch_key(holder)
+    with _ACTIVITY_EPOCH_LOCK:
+        table = _DB_ACTIVITY_EPOCHS.get(key)
+        if table is None:
+            return 0
+        ep = table.get(session_id)
+        if ep is None:
+            return 0
+        table.move_to_end(session_id)
+        return ep
+
+
+def _bump_activity_epochs(holder: StoreHolder, session_ids: Sequence[str]) -> None:
+    global _ACTIVITY_EPOCH_SEQ
+    if not session_ids:
+        return
+    key = _db_epoch_key(holder)
+    with _ACTIVITY_EPOCH_LOCK:
+        table = _DB_ACTIVITY_EPOCHS.get(key)
+        if table is None:
+            table = _DB_ACTIVITY_EPOCHS[key] = OrderedDict()
+        for sid in session_ids:
+            _ACTIVITY_EPOCH_SEQ += 1
+            table[sid] = _ACTIVITY_EPOCH_SEQ
+            table.move_to_end(sid)
+        while len(table) > _ACTIVITY_TOUCH_STATE_MAX:
+            table.popitem(last=False)
+
+
+class _ActivityTouchBatch:
+    """One coalesced wave of ``touch_session_activity`` writes waiting on a single leader flush."""
+
+    __slots__ = ("done", "error")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.error: Optional[BaseException] = None
+
+
+def _invalidate_activity_session(holder: StoreHolder, session_ids: Sequence[str]) -> None:
+    """Forget cached activity watermarks, cancel queued touches, and bump the shared DB-level
+    session epoch so any sibling holder or in-flight activity write is fenced."""
+    if not session_ids:
+        return
+    _bump_activity_epochs(holder, session_ids)
+    cond = getattr(holder, "_activity_coalesce_cond", None)
+    if cond is None:
+        return
+    with cond:
+        state = getattr(holder, "_activity_touch_state", None)
+        pending = getattr(holder, "_pending_activity_touches", None)
+        for sid in session_ids:
+            if state is not None:
+                state.pop(sid, None)
+            if pending is not None:
+                pending.pop(sid, None)
+
+
 def touch_session_activity(
     holder: StoreHolder, session_id: str, ts: Optional[float] = None, *, description: Optional[str] = None,
     provenance: Optional[ActivityProvenance | str] = None,
@@ -640,23 +721,126 @@ def touch_session_activity(
     """Stamp durable mid-turn activity (observation-only; rate-limited by the caller) so surfaces see
     activity before any message row lands. Never moves ``last_activity_at`` backwards.
 
-    Called (rate-limited) from ``AIAgent._touch_activity`` so gateway/CLI surfaces and stall consumers
-    observe API/tool/compaction activity even when no new message row has been written yet (#72016 /
-    #72039).
+    Coalesces non-critical activity writes per holder:
+    - Monotonic fast-skip: a stamp at or behind the holder's already-committed watermark for the
+      same DB-level session epoch is a guaranteed 0-row no-op and returns without touching the
+      writer mutex.
+    - Bounded single-wave group-commit coalescing: concurrent touches across sessions merge into one
+      ``BEGIN IMMEDIATE`` batch (keeping only the newest timestamp per session) bounded by each
+      caller's absolute ``_ACTIVITY_WRITE_PATIENCE_S`` deadline, with shared per-DB epoch fencing,
+      item-level deadline enforcement, and timeout withdrawal so timed-out/cleared writes cannot
+      resurrect stale labels, rollbacks never poison the watermark, and ``try_acquire_turn_lease``
+      atomicity remains untouched.
     """
     if not session_id:
         return
     when = float(ts if ts is not None else time.time())
-    holder._write_sql(
-        "UPDATE sessions SET last_activity_at = ?, "
-        "last_activity_description = ?, last_activity_provenance = ? "
-        "WHERE id = ? AND (last_activity_at IS NULL OR last_activity_at < ?)",
-        (
-            when, bound_activity_description(description),
-            normalize_activity_provenance(provenance).value, session_id, when,
-        ),
-        patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
-    )
+    desc = bound_activity_description(description)
+    prov = normalize_activity_provenance(provenance).value
+
+    cond = getattr(holder, "_activity_coalesce_cond", None)
+    if cond is None:
+        holder._write_sql(
+            "UPDATE sessions SET last_activity_at = ?, "
+            "last_activity_description = ?, last_activity_provenance = ? "
+            "WHERE id = ? AND (last_activity_at IS NULL OR last_activity_at < ?)",
+            (when, desc, prov, session_id, when),
+            patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
+        )
+        return
+
+    patience = float(holder._ACTIVITY_WRITE_PATIENCE_S)
+    deadline = time.monotonic() + patience
+    my_token = object()
+    items: Optional[dict[str, tuple[float, str, str, int, object, float]]] = None
+    my_batch: Optional[_ActivityTouchBatch] = None
+
+    with cond:
+        my_epoch = _current_activity_epoch(holder, session_id)
+        prev = holder._activity_touch_state.get(session_id)
+        if prev is not None and prev[3] == my_epoch and when <= prev[0]:
+            holder._activity_touch_state.move_to_end(session_id)
+            return
+        existing = holder._pending_activity_touches.get(session_id)
+        if existing is None or existing[3] != my_epoch or when > existing[0]:
+            holder._pending_activity_touches[session_id] = (when, desc, prov, my_epoch, my_token, deadline)
+        elif when == existing[0] and deadline > existing[5]:
+            holder._pending_activity_touches[session_id] = (
+                existing[0], existing[1], existing[2], existing[3], existing[4], deadline,
+            )
+        if holder._activity_pending_batch is None:
+            holder._activity_pending_batch = _ActivityTouchBatch()
+        my_batch = holder._activity_pending_batch
+
+        while not my_batch.done.is_set():
+            if not holder._activity_flush_in_flight and holder._activity_pending_batch is my_batch:
+                items = holder._pending_activity_touches
+                holder._pending_activity_touches = {}
+                holder._activity_pending_batch = None
+                holder._activity_flush_in_flight = True
+                holder._activity_in_flight_sids = set(items.keys())
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                cur = holder._pending_activity_touches.get(session_id)
+                if cur is not None and cur[4] is my_token:
+                    holder._pending_activity_touches.pop(session_id, None)
+                raise WriterMutexTimeout(
+                    "database is locked (in-process state.db writer mutex exceeded write patience)"
+                )
+            cond.wait(timeout=remaining)
+
+        if items is None:
+            if my_batch.error is not None:
+                raise my_batch.error
+            return
+
+    # Execute exactly THIS ONE wave (never drain subsequent waves on this caller's thread)
+    # and hand off leadership via cond.notify_all() on completion.
+    committed: list[tuple[str, tuple[float, str, str, int]]] = []
+    batch_error: Optional[BaseException] = None
+    try:
+        remaining = max(0.0, deadline - time.monotonic())
+        if items:
+            def _apply_activity_batch(conn, _items=items, _committed=committed):
+                _committed.clear()
+                now_mono = time.monotonic()
+                for sid, (w, d, p, ep, _tok, item_deadline) in _items.items():
+                    if now_mono > item_deadline:
+                        continue
+                    if _current_activity_epoch(holder, sid) != ep:
+                        continue
+                    cur = conn.execute(
+                        "UPDATE sessions SET last_activity_at = ?, "
+                        "last_activity_description = ?, last_activity_provenance = ? "
+                        "WHERE id = ? AND (last_activity_at IS NULL OR last_activity_at < ?)",
+                        (w, d, p, sid, w),
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        _committed.append((sid, (w, d, p, ep)))
+            holder._execute_write(_apply_activity_batch, patience_s=remaining)
+    except BaseException as exc:
+        batch_error = exc
+        committed.clear()
+    finally:
+        with cond:
+            if batch_error is None:
+                for sid, entry in committed:
+                    if _current_activity_epoch(holder, sid) != entry[3]:
+                        continue
+                    prev = holder._activity_touch_state.get(sid)
+                    if prev is None or prev[3] != entry[3] or entry[0] > prev[0]:
+                        holder._activity_touch_state[sid] = entry
+                        holder._activity_touch_state.move_to_end(sid)
+                while len(holder._activity_touch_state) > _ACTIVITY_TOUCH_STATE_MAX:
+                    holder._activity_touch_state.popitem(last=False)
+            holder._activity_in_flight_sids.clear()
+            holder._activity_flush_in_flight = False
+            my_batch.error = batch_error
+            my_batch.done.set()
+            cond.notify_all()
+    if batch_error is not None:
+        raise batch_error
 
 
 def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
@@ -672,19 +856,42 @@ def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
     """
     if not session_id:
         return
-    try:
-        row = holder._read_one(
-            "SELECT last_activity_description, last_activity_provenance FROM sessions WHERE id = ?",
-            (session_id,),
-        )
-    except sqlite3.Error:
-        row = None
-    if row is not None and not row[0] and (not row[1] or row[1] == ActivityProvenance.UNKNOWN.value):
-        return
+    in_flight_unsettled = False
+    cond = getattr(holder, "_activity_coalesce_cond", None)
+    _bump_activity_epochs(holder, (session_id,))
+    if cond is not None:
+        wait_deadline = time.monotonic() + float(holder._ACTIVITY_WRITE_PATIENCE_S)
+        with cond:
+            # Drop any queued touch for this session and wait for an in-flight batch touching it.
+            holder._pending_activity_touches.pop(session_id, None)
+            while session_id in holder._activity_in_flight_sids:
+                remaining = wait_deadline - time.monotonic()
+                if remaining <= 0.0:
+                    in_flight_unsettled = True
+                    break
+                cond.wait(timeout=remaining)
+    if not in_flight_unsettled:
+        try:
+            row = holder._read_one(
+                "SELECT last_activity_description, last_activity_provenance FROM sessions WHERE id = ?",
+                (session_id,),
+            )
+        except sqlite3.Error:
+            row = None
+        if row is not None and not row[0] and (not row[1] or row[1] == ActivityProvenance.UNKNOWN.value):
+            return
+    # When an in-flight activity write had not settled yet, skip the WAL fast-path and execute the
+    # clear on holder._lock so it serializes strictly AFTER the in-flight transaction.
     holder._write_sql(
         "UPDATE sessions SET last_activity_description = ?, last_activity_provenance = ? WHERE id = ?",
         ("", ActivityProvenance.UNKNOWN.value, session_id), patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
     )
+    if cond is not None:
+        new_epoch = _current_activity_epoch(holder, session_id)
+        with cond:
+            prev = holder._activity_touch_state.get(session_id)
+            if prev is not None:
+                holder._activity_touch_state[session_id] = (prev[0], "", ActivityProvenance.UNKNOWN.value, new_epoch)
 
 
 def update_session_meta(
@@ -1971,6 +2178,7 @@ def delete_session(
         removed_ids.extend([session_id, *sorted(set(scope) - {session_id}), *sorted(delegate_ids)])
         return True
     holder._execute_write(_do)
+    _invalidate_activity_session(holder, removed_ids)
     return tuple(removed_ids)
 
 
@@ -1990,6 +2198,7 @@ def discard_unadmitted_session(holder: StoreHolder, session_id: str, *, media_ro
     result = holder._execute_write(_do)
     if result is None:
         return delete_session(holder, session_id, media_root=media_root)
+    _invalidate_activity_session(holder, result)
     return result
 
 
@@ -2028,7 +2237,9 @@ def delete_session_if_empty(holder: StoreHolder, session_id: str, sessions_dir: 
         conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         _delete_unreferenced_system_prompts(conn)
         return True
-    return (session_id,) if holder._execute_write(_do) else ()
+    deleted = (session_id,) if holder._execute_write(_do) else ()
+    _invalidate_activity_session(holder, deleted)
+    return deleted
 
 
 def delete_sessions(
@@ -2119,6 +2330,7 @@ def delete_sessions(
         # 3 rows, however many physical links those rows had.
         return len(existing)
     count = holder._execute_write(_do)
+    _invalidate_activity_session(holder, removed_ids)
     return count, tuple(removed_ids)
 
 
@@ -2162,4 +2374,5 @@ def delete_empty_sessions(holder: StoreHolder, sessions_dir: Optional[Path] = No
         _delete_unreferenced_system_prompts(conn)
         return len(session_ids)
     holder._execute_write(_do)
+    _invalidate_activity_session(holder, removed_ids)
     return tuple(removed_ids)

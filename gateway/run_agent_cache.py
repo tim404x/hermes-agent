@@ -655,19 +655,38 @@ class GatewayAgentCacheMixin:
         ):
             return False
         state = self._peek_session_state(session_key)
+        retired: list[Any] = []
         if state is not None:
             if state.turn.lease is not None:
                 from gateway.active_lease_io import release_soon
                 release_soon(state.turn.lease)
-            # One structured reset instead of a drifting pop-list. Turn-lease tokens are deliberately NOT
-            # cleared here — _release_turn_lease owns them.
-            state.turn.clear()
-            retired, state.turn.retired_agents = state.turn.retired_agents, []
-            for agent in retired:
-                # Evicted mid-turn (a one-turn agent): its turn no longer uses it.
-                self._spawn_release_thread(self._release_evicted_agent_soft, (agent,),
-                                           f"agent-retire-{str(session_key)[:24]}", inline_fallback=True,
-                                           session_key=session_key)
+        # Clear checkout reservation + drain retired_agents under _agent_cache_lock so a concurrent
+        # compare-and-retire eviction either observes the agent as active and queues it before this
+        # drain, OR runs after this drain and releases the now-idle agent itself.
+        _lock = getattr(self, "_agent_cache_lock", None)
+
+        def _clear_turn_locked():
+            checked_out = getattr(self, "_checked_out_agents", None)
+            if checked_out:
+                for aid in [aid for aid, pair in list(checked_out.items()) if pair[0] == session_key]:
+                    checked_out.pop(aid, None)
+            if state is not None:
+                # One structured reset instead of a drifting pop-list. Turn-lease tokens are
+                # deliberately NOT cleared here — _release_turn_lease owns them.
+                state.turn.clear()
+                retired.extend(state.turn.retired_agents)
+                state.turn.retired_agents = []
+
+        if _lock:
+            with _lock:
+                _clear_turn_locked()
+        else:
+            _clear_turn_locked()
+        for agent in retired:
+            # Evicted mid-turn (a one-turn agent): its turn no longer uses it.
+            self._spawn_release_thread(self._release_evicted_agent_soft, (agent,),
+                                       f"agent-retire-{str(session_key)[:24]}", inline_fallback=True,
+                                       session_key=session_key)
         # Turn boundary: a running-agent slot was just released; persist the new (lower) in-flight count
         # so the dashboard readout stays current. Preserves gateway_state (see _persist_active_agents).
         self._persist_active_agents()
@@ -1175,7 +1194,8 @@ class GatewayAgentCacheMixin:
         return hashlib.sha256(repr(key_tuple).encode("utf-8")).hexdigest()
 
     def _evict_cached_agent(self, session_key: str, *, commit_memory: bool = False,
-                            release_after_turn: bool = False) -> None:
+                            release_after_turn: bool = False,
+                            expected_session_id: Optional[str] = None) -> None:
         """Remove a cached agent (/new, /model, ...) and soft-release its LLM client pool (AIAgent
         holds reference cycles; without it RSS grows across /new). Soft = frees clients and child
         subagents but PRESERVES terminal sandbox / browser / bg processes since the session may
@@ -1188,34 +1208,52 @@ class GatewayAgentCacheMixin:
         required to keep gateway RSS flat across many /new, /model, undo and reset operations (#29298, same
         leak class as #25315).
 
-        ``release_after_turn``: an agent still mid-turn is released when that turn's running slot
-        clears (``_release_running_agent_state``) instead of being left to the garbage collector.
+        ``release_after_turn``: an agent still mid-turn (or checked out for an active turn) is
+        released when that turn's running slot clears (``_release_running_agent_state``) instead of
+        being left to the garbage collector.
+        ``expected_session_id``: when set, compare-and-evict atomically under ``_agent_cache_lock``
+        so a stale background callback cannot evict a replacement session's cached agent.
         """
         from gateway.run import _AGENT_PENDING_SENTINEL
-        # Prompt-stability state rides the agent-cache lifecycle: a fresh agent must re-render its
-        # session-context bytes (the pin) and re-see the current voice-channel state once.
         state = self._peek_session_state(session_key)
-        if state is not None:
-            state.conversation.ephemeral_pin = None
-            state.conversation.vc_last = None
-        # Tests build runners with ``_agent_cache_lock = None``; evict lock-free then. With the lock
-        # present ``_agent_cache`` is read directly (an initialized runner always has it).
         _lock = getattr(self, "_agent_cache_lock", None)
-        evicted = None
+
+        def _pop_and_classify_locked():
+            _cache = getattr(self, "_agent_cache", None)
+            if _cache is None:
+                return None, False
+            if expected_session_id is not None:
+                current = _cache.get(session_key)
+                candidate = _first_agent(current)
+                if (
+                    candidate is None
+                    or candidate is _AGENT_PENDING_SENTINEL
+                    or getattr(candidate, "session_id", None) not in (None, expected_session_id)
+                ):
+                    return None, False
+            # Prompt-stability state rides the agent-cache lifecycle: a fresh agent must re-render
+            # its session-context bytes (the pin) and re-see the current voice-channel state once.
+            if state is not None:
+                state.conversation.ephemeral_pin = None
+                state.conversation.vc_last = None
+            evicted = _cache.pop(session_key, None)
+            agent = _first_agent(evicted)
+            # Never tear down an agent that's mid-turn or checked out — its client, sandbox and
+            # child subagents are in use. Classify and queue retirement atomically under _lock.
+            if agent is None or agent is _AGENT_PENDING_SENTINEL:
+                return None, False
+            if id(agent) in self._running_agent_ids():
+                if release_after_turn and state is not None:
+                    state.turn.retired_agents.append(agent)
+                return agent, True
+            return agent, False
+
         if _lock:
             with _lock:
-                evicted = self._agent_cache.pop(session_key, None)
+                agent, deferred = _pop_and_classify_locked()
         else:
-            _cache = getattr(self, "_agent_cache", None)
-            if _cache is not None:
-                evicted = _cache.pop(session_key, None)
-        agent = _first_agent(evicted)
-        # Never tear down an agent that's mid-turn — its client, sandbox and child subagents are in use.
-        if agent is None or agent is _AGENT_PENDING_SENTINEL:
-            return
-        if id(agent) in self._running_agent_ids():
-            if release_after_turn and state is not None:
-                state.turn.retired_agents.append(agent)
+            agent, deferred = _pop_and_classify_locked()
+        if agent is None or deferred:
             return
         if commit_memory:
             target, args = self._commit_then_release_soft, (agent, session_key, True)

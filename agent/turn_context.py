@@ -1433,65 +1433,71 @@ def build_turn_context(
     # System prompt is cached per session for prefix caching. A warm agent (kept across turns)
     # first adopts any `hermes sessions refresh-prompts` request recorded since it set its prompt.
     _t_prompt_start = time.monotonic()
-    refresh_warm_prompt(agent, system_message, conversation_history)
-    if agent._cached_system_prompt is None:
-        restore_or_build_system_prompt(agent, system_message, conversation_history)
-    active_system_prompt = agent._cached_system_prompt
-    # `/delegation <backend> --now`: after the pin restore, so a fresh agent rebuilds too.
-    from agent.delegation_backends import apply_requested_tool_rebuild
-    apply_requested_tool_rebuild(agent)
-
-    # Bot Mode DM tool — injected ONLY into a bot's canonical "Bot Chat" session (same
-    # gate as the protocol section); gate is session-stable, so cache-safe.
+    agent._turn_skills_snapshot_active = True
+    agent._turn_skills_prompt_snapshot = None
     try:
-        from tools.message_agent_tool import ensure_message_agent_tool
+        refresh_warm_prompt(agent, system_message, conversation_history)
+        if agent._cached_system_prompt is None:
+            restore_or_build_system_prompt(agent, system_message, conversation_history)
+        active_system_prompt = agent._cached_system_prompt
+        # `/delegation <backend> --now`: after the pin restore, so a fresh agent rebuilds too.
+        from agent.delegation_backends import apply_requested_tool_rebuild
+        apply_requested_tool_rebuild(agent)
 
-        ensure_message_agent_tool(agent)
-    except Exception:
-        logger.debug("message_agent injection skipped", exc_info=True)
-    _t_prompt_end = time.monotonic()
+        # Bot Mode DM tool — injected ONLY into a bot's canonical "Bot Chat" session (same
+        # gate as the protocol section); gate is session-stable, so cache-safe.
+        try:
+            from tools.message_agent_tool import ensure_message_agent_tool
 
-    _ensure_session_row(agent, pending_cli_message)
-    _t_row_end = time.monotonic()
+            ensure_message_agent_tool(agent)
+        except Exception:
+            logger.debug("message_agent injection skipped", exc_info=True)
+        _t_prompt_end = time.monotonic()
 
-    # A turn interrupted before admission could not write its accepted input because
-    # it did not own the session lease. Persist that carried-forward row now, before
-    # compaction can rewrite or drop it.
-    from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
+        _ensure_session_row(agent, pending_cli_message)
+        _t_row_end = time.monotonic()
 
-    if conversation_history and any(
-        isinstance(msg, dict) and msg.get(_PERSIST_AFTER_ADMISSION_INTERRUPT)
-        for msg in conversation_history
-    ):
-        agent._flush_messages_to_session_db(conversation_history, conversation_history)
+        # A turn interrupted before admission could not write its accepted input because
+        # it did not own the session lease. Persist that carried-forward row now, before
+        # compaction can rewrite or drop it.
+        from agent.session_persistence import _PERSIST_AFTER_ADMISSION_INTERRUPT
 
-    # Before turn-start compaction: its summary request quotes recent user turns, this one included,
-    # so a vetoed prompt skips it (the turn makes no model call at all).
-    _blocks: list[str] = []
-    plugin_user_context = _collect_pre_llm_call_context(
-        agent, effective_task_id=effective_task_id, turn_id=turn_id,
-        original_user_message=original_user_message, messages=messages,
-        conversation_history=conversation_history, blocks=_blocks,
-    )
-    _t_hooks_end = time.monotonic()
-    plugin_block_message = _blocks[0] if _blocks else ""  # first veto wins
-    compaction = CompactionOutcome(
-        messages=messages, active_system_prompt=active_system_prompt,
-        conversation_history=conversation_history, current_turn_user_idx=current_turn_user_idx,
-    ) if plugin_block_message else run_turn_start_compaction(
-        agent, messages=messages, system_message=system_message,
-        active_system_prompt=active_system_prompt, conversation_history=conversation_history,
-        current_turn_user_idx=current_turn_user_idx, user_message=user_message,
-        effective_task_id=effective_task_id,
-    )
-    _t_compact_end = time.monotonic()
-    messages = compaction.messages
-    active_system_prompt = compaction.active_system_prompt
-    conversation_history = compaction.conversation_history
-    current_turn_user_idx = compaction.current_turn_user_idx
-    # Every turn, not only on a prompt restore: a long-lived agent (CLI, TUI, Desktop) keeps its
-    # prompt in memory for the whole conversation and would never re-check its skills index.
-    stage_skills_index_note(agent, active_system_prompt, messages)
+        if conversation_history and any(
+            isinstance(msg, dict) and msg.get(_PERSIST_AFTER_ADMISSION_INTERRUPT)
+            for msg in conversation_history
+        ):
+            agent._flush_messages_to_session_db(conversation_history, conversation_history)
+
+        # Before turn-start compaction: its summary request quotes recent user turns, this one included,
+        # so a vetoed prompt skips it (the turn makes no model call at all).
+        _blocks: list[str] = []
+        plugin_user_context = _collect_pre_llm_call_context(
+            agent, effective_task_id=effective_task_id, turn_id=turn_id,
+            original_user_message=original_user_message, messages=messages,
+            conversation_history=conversation_history, blocks=_blocks,
+        )
+        _t_hooks_end = time.monotonic()
+        plugin_block_message = _blocks[0] if _blocks else ""  # first veto wins
+        compaction = CompactionOutcome(
+            messages=messages, active_system_prompt=active_system_prompt,
+            conversation_history=conversation_history, current_turn_user_idx=current_turn_user_idx,
+        ) if plugin_block_message else run_turn_start_compaction(
+            agent, messages=messages, system_message=system_message,
+            active_system_prompt=active_system_prompt, conversation_history=conversation_history,
+            current_turn_user_idx=current_turn_user_idx, user_message=user_message,
+            effective_task_id=effective_task_id,
+        )
+        _t_compact_end = time.monotonic()
+        messages = compaction.messages
+        active_system_prompt = compaction.active_system_prompt
+        conversation_history = compaction.conversation_history
+        current_turn_user_idx = compaction.current_turn_user_idx
+        # Every turn, not only on a prompt restore: a long-lived agent (CLI, TUI, Desktop) keeps its
+        # prompt in memory for the whole conversation and would never re-check its skills index.
+        stage_skills_index_note(agent, active_system_prompt, messages)
+    finally:
+        agent._turn_skills_snapshot_active = False
+        agent._turn_skills_prompt_snapshot = None
     from agent.voice_turn_route import voice_turn_note
     spoken_reply_note = voice_turn_note(agent)
     plugin_user_context = _merge_gateway_notes(

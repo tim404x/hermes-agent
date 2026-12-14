@@ -1108,6 +1108,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # for a reused agent bound to this exact session_id.
         # Replacing the live transcript with that shorter copy causes immediate same-session amnesia. See
         # #50502.
+        bounds = getattr(self._runner, "_hygiene_payload_bounds", None)
+        bound_entry = bounds.pop(ctx.session_key, None) if isinstance(bounds, dict) and ctx.session_key else None
+        hard_limit = None
+        hygiene_truncated = False
+        if bound_entry is not None and bound_entry[0] == ctx.session_id:
+            hard_limit = bound_entry[1]
+            hygiene_truncated = bool(bound_entry[2]) if len(bound_entry) > 2 else True
         if reused_cached_agent and getattr(agent, "session_id", None) == ctx.session_id:
             selected = _select_cached_agent_history(agent_history, getattr(agent, "_session_messages", None))
             # Consecutive lagging turns per session (cleared on /new): one lag is a blip, a streak
@@ -1116,21 +1123,31 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             if streaks is None:  # tests may build bare runners
                 streaks = self._runner._transcript_lag_streaks = {}
             if selected is not agent_history:
-                streak = streaks[ctx.session_key] = streaks.get(ctx.session_key, 0) + 1
-                log = logger.error if streak >= _TRANSCRIPT_LAG_ESCALATION_TURNS else logger.warning
-                log(
-                    "Persisted transcript lagged live cached history for "
-                    "session %s (disk=%d, memory=%d, consecutive_turns=%d); preserving live "
-                    "conversation context (possible FTS write corruption)%s",
-                    ctx.session_key, len(agent_history), len(selected), streak,
-                    "; state.db is not receiving this session's writes and needs operator attention"
-                    if streak >= _TRANSCRIPT_LAG_ESCALATION_TURNS else "",
-                )
-                # The live history bypassed _build_gateway_agent_history's cleanup — re-apply
-                # the full canonicalization so no replay transform can slip through.
-                agent_history = canonicalize_replay_history(selected)
+                if hygiene_truncated:
+                    # Hygiene intentionally bounded ctx.history for this turn's model input (#111988);
+                    # canonicalize the live history so any unpersisted tail rows are not dropped, then
+                    # re-enforce the hard model-input cap on the final replay payload without mutating
+                    # the live/durable transcript.
+                    agent_history = canonicalize_replay_history(selected)
+                else:
+                    streak = streaks[ctx.session_key] = streaks.get(ctx.session_key, 0) + 1
+                    log = logger.error if streak >= _TRANSCRIPT_LAG_ESCALATION_TURNS else logger.warning
+                    log(
+                        "Persisted transcript lagged live cached history for "
+                        "session %s (disk=%d, memory=%d, consecutive_turns=%d); preserving live "
+                        "conversation context (possible FTS write corruption)%s",
+                        ctx.session_key, len(agent_history), len(selected), streak,
+                        "; state.db is not receiving this session's writes and needs operator attention"
+                        if streak >= _TRANSCRIPT_LAG_ESCALATION_TURNS else "",
+                    )
+                    # The live history bypassed _build_gateway_agent_history's cleanup — re-apply
+                    # the full canonicalization so no replay transform can slip through.
+                    agent_history = canonicalize_replay_history(selected)
             else:
                 streaks.pop(ctx.session_key, None)
+        if isinstance(hard_limit, int) and hard_limit > 0 and len(agent_history) > hard_limit:
+            from gateway.run_turn import bound_model_input_without_hygiene
+            agent_history = bound_model_input_without_hygiene(agent_history, hard_limit)
         # MEDIA paths already in history are excluded from this turn's extraction (compression-safe).
         return agent_history, observed_group_context, _collect_history_media_paths(agent_history)
 

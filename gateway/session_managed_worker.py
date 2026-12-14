@@ -670,6 +670,30 @@ def _warn_managed_scope_degraded(detail):
     logger.warning('%s; %s', detail, _MANAGED_DEGRADED_CONSEQUENCE)
 
 
+# Default native numerical thread caps injected into batch managed workers (before Python/BLAS
+# imports) so heavy ML/VIO/OpenBLAS/OpenMP/MKL descendants cannot spawn 100+ threads per worker
+# and saturate host cores. Explicit non-empty caller/task env overrides are always respected.
+_BATCH_THREAD_CAP_DEFAULTS: dict[str, str] = {
+    'OMP_NUM_THREADS': '4',
+    'OPENBLAS_NUM_THREADS': '4',
+    'MKL_NUM_THREADS': '4',
+    'NUMEXPR_NUM_THREADS': '4',
+    'VECLIB_MAXIMUM_THREADS': '4',
+}
+
+
+def _apply_batch_thread_caps(env: dict[str, str] | None, *, batch: bool) -> dict[str, str] | None:
+    """Apply default native thread-pool caps to batch managed workers without overriding explicit
+    caller/task values. Interactive workers (``batch=False``) are returned unchanged."""
+    if not batch:
+        return env
+    out = dict(os.environ) if env is None else dict(env)
+    for key, default in _BATCH_THREAD_CAP_DEFAULTS.items():
+        if not str(out.get(key) or '').strip():
+            out[key] = default
+    return out
+
+
 def _is_batch_managed_worker(row, policy):
     """True when a managed worker runs batch/unattended work (Kanban cards, finite/unattended
     turns, Hermes-launched automation) rather than an interactive human session."""
@@ -807,11 +831,13 @@ async def _spawn_registered_worker(authority, ref, row, policy=None, *, allow_sc
     worker = None
     try:
         env = await asyncio.to_thread(_worker_env, authority)
+        batch = _is_batch_managed_worker(row, policy)
+        env = _apply_batch_thread_caps(env, batch=batch)
         cwd = (await asyncio.to_thread(Path(__file__).resolve)).parents[1]
         cmd = [sys.executable, '-m', 'agent.managed_worker']
         if allow_scope:
             argv, scope_unit, spawn_env = await asyncio.to_thread(
-                _managed_worker_scope_argv, cmd, env, batch=_is_batch_managed_worker(row, policy))
+                _managed_worker_scope_argv, cmd, env, batch=batch)
         else:
             argv, scope_unit, spawn_env = cmd, None, env
         from gateway.session_worker_spawn import acquire_process
