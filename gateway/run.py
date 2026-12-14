@@ -3431,10 +3431,14 @@ class GatewayRunner(
             active_work=active_work)
 
     def _running_agent_ids(self) -> set:
-        """``id()`` of every agent mid-turn — identity-keyed so the lookup is O(1) and independent of
-        ``AIAgent.__eq__`` (MagicMock overrides it in tests)."""
-        return {id(a) for _, a in self._running_agent_items()
-                if a is not None and a is not _AGENT_PENDING_SENTINEL}
+        """``id()`` of every agent mid-turn or checked out for an active turn — identity-keyed so
+        the lookup is O(1) and independent of ``AIAgent.__eq__`` (MagicMock overrides it in tests)."""
+        ids = {id(a) for _, a in self._running_agent_items()
+               if a is not None and a is not _AGENT_PENDING_SENTINEL}
+        checked_out = getattr(self, "_checked_out_agents", None)
+        if checked_out:
+            ids.update(checked_out.keys())
+        return ids
 
     def _snapshot_running_agents(self) -> dict[str, Any]:
         return {k: a for k, a in self._running_agent_items() if a is not _AGENT_PENDING_SENTINEL}
@@ -3584,6 +3588,7 @@ class GatewayRunner(
         future: Any = None
         wait_started: float = 0.0
         cleanup_deferred: bool = False
+        mutated_transcript: bool = False
         history: Any = None
 
     def _thread_metadata_for_source(

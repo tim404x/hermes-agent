@@ -841,7 +841,17 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     _help_guidance_slot = len(stable_parts)
     stable_parts.append(HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS)
     stable_parts.extend(_guidance_parts(agent))
+    from agent.skill_index import current_generation as _skills_index_generation
+    _skills_gen_before = _skills_index_generation()
     skills_prompt = _skills_prompt(agent)
+    if getattr(agent, "_turn_skills_snapshot_active", False):
+        from agent.skills_index_delta import _agent_plugins_discovered, _skills_visibility_fingerprint
+        agent._turn_skills_prompt_snapshot = (
+            skills_prompt,
+            _skills_gen_before,
+            _agent_plugins_discovered(agent),
+            _skills_visibility_fingerprint(agent),
+        )
     # Skill-pointer variant requires BOTH skill_view AND the hermes-agent skill
     # in the rendered index (pure string check — inherits the index's stability).
     if "skill_view" in (agent.valid_tool_names or set()) and "- hermes-agent:" in skills_prompt:

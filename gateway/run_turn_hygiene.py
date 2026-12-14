@@ -389,6 +389,12 @@ class GatewayTurnHygieneMixin:
                         "commit boundary (#97963)", _sid,
                     )
                     try:
+                        _evict = getattr(_gw, "_evict_cached_agent", None)
+                        if callable(_evict):
+                            _evict(_skey, release_after_turn=True, expected_session_id=_sid)
+                    except Exception as _ev_err:
+                        logger.debug("hygiene cache eviction after deferred adoption failed: %s", _ev_err)
+                    try:
                         _reset_hygiene_failure_streak(_gw, _skey)
                     except Exception as _rs_err:
                         logger.debug("hygiene streak reset after deferred adoption failed: %s", _rs_err)
@@ -606,6 +612,7 @@ class GatewayTurnHygieneMixin:
             attempt, _compressed, history, plan, session_entry=session_entry, source=source,
             _quick_key=_quick_key, run_generation=run_generation,
         )
+        attempt.mutated_transcript = bool(_hyg_rotated or _hyg_in_place)
         # Summary failure aborts the compressor (nothing dropped). Warn the user visibly — agent.log
         # is invisible on TG/Discord — so they know the chat is "frozen" and can /compress or /reset.
         _comp = getattr(attempt.agent, "context_compressor", None)
@@ -782,12 +789,43 @@ class GatewayTurnHygieneMixin:
                 run_generation=run_generation,
             )
         finally:
-            # Evict the cached agent so the next turn rebuilds its system prompt.
-            self._evict_cached_agent(session_key)
+            # Only evict the warm cached agent when hygiene actually mutated the stored transcript
+            # (or a commit was already in flight while unwinding). Evicting unconditionally on a
+            # deferred turn-hold drops valid prepared compaction summaries, forces a full system
+            # prompt rebuild, and busts the provider prefix cache.
+            _commit_in_flight = bool(getattr(attempt.commit_fence, "commit_in_flight", False))
+            if attempt.mutated_transcript or _commit_in_flight:
+                self._evict_cached_agent(session_key)
             if not attempt.cleanup_deferred:
                 # A prepared summary this compaction took over but never used ends as the evicted agent's would.
                 release_for_agent(_hyg_agent)
                 await self._cleanup_agent_resources_off_loop(_hyg_agent, context="session hygiene")
+
+    def _reconcile_retained_cached_agent_after_hygiene(
+        self, session_key: str, session_id: str, effective_history: list[dict[str, Any]],
+    ) -> None:
+        """When hygiene deferred or aborted without mutating stored history, keep the warm cached
+        agent only if it still matches ``session_id`` and validate any prepared compaction summary
+        against the replayable projection of ``effective_history`` so stale summaries can never be
+        spliced and non-replay rows (leading system / observed) do not falsely discard valid ones."""
+        from gateway.run import _AGENT_PENDING_SENTINEL, _cached_agent_for_hygiene
+        cached = _cached_agent_for_hygiene(self, session_key)
+        if cached is None or cached is _AGENT_PENDING_SENTINEL:
+            return
+        cached_sid = getattr(cached, "session_id", None)
+        if cached_sid not in (None, session_id):
+            self._evict_cached_agent(session_key, expected_session_id=cached_sid)
+            return
+        prepared = getattr(getattr(cached, "context_compressor", None), "prepared_compaction", None)
+        validator = getattr(prepared, "validate_or_discard", None)
+        if callable(validator):
+            replayable = [
+                m for m in effective_history
+                if isinstance(m, dict)
+                and m.get("role") in ("user", "assistant", "tool")
+                and not m.get("observed")
+            ]
+            validator(replayable, session_id)
 
     async def _hmwa_run_session_hygiene(
         self, event, source, session_entry, session_key, history, _quick_key, run_generation,
@@ -802,12 +840,28 @@ class GatewayTurnHygieneMixin:
         hs = await self._hmwa_hygiene_settings(source, session_key)
         # Hygiene can never land with compression disabled; a sub-limit transcript is the identity (#111988).
         if not hs.compression_enabled:
-            return self._bound_hygiene_payload(history, hs, session_entry)
+            bounded = self._bound_hygiene_payload(history, hs, session_entry)
+            bounds = getattr(self, "_hygiene_payload_bounds", None)
+            if bounds is None:
+                bounds = self._hygiene_payload_bounds = {}
+            if isinstance(hs.hard_msg_limit, int) and hs.hard_msg_limit > 0:
+                bounds[session_key] = (session_entry.session_id, hs.hard_msg_limit, bounded is not history)
+            else:
+                bounds.pop(session_key, None)
+            return bounded
         plan = await self._hmwa_hygiene_plan(hs, history, session_entry, session_key)
         # No compression this turn (under both thresholds, cooldown, or one already in flight): without
         # the bound the model would get the full uncompressed transcript.
         if not plan.needs_compress:
-            return self._bound_hygiene_payload(history, hs, session_entry)
+            bounded = self._bound_hygiene_payload(history, hs, session_entry)
+            bounds = getattr(self, "_hygiene_payload_bounds", None)
+            if bounds is None:
+                bounds = self._hygiene_payload_bounds = {}
+            if isinstance(hs.hard_msg_limit, int) and hs.hard_msg_limit > 0:
+                bounds[session_key] = (session_entry.session_id, hs.hard_msg_limit, bounded is not history)
+            else:
+                bounds.pop(session_key, None)
+            return bounded
 
         attempt = self._HygieneAttempt(agent=None, meta=self._event_thread_metadata(event, source), history=history)
         try:
@@ -836,8 +890,19 @@ class GatewayTurnHygieneMixin:
         # A landed compression published a NEW transcript on attempt.history: leave it byte-identical.
         # Anything else (turn-hold, timeout, unwind, codex path) left the FULL uncompressed transcript
         # there — that is the fail-closed case (#111988).
+        bounds = getattr(self, "_hygiene_payload_bounds", None)
+        if bounds is None:
+            bounds = self._hygiene_payload_bounds = {}
+        bounds.pop(session_key, None)
         if attempt.history is history:
-            return self._bound_hygiene_payload(history, hs, session_entry)
+            bounded = self._bound_hygiene_payload(history, hs, session_entry)
+            if isinstance(hs.hard_msg_limit, int) and hs.hard_msg_limit > 0:
+                bounds[session_key] = (session_entry.session_id, hs.hard_msg_limit, bounded is not history)
+            if attempt.agent is not None and not getattr(attempt, "mutated_transcript", False):
+                self._reconcile_retained_cached_agent_after_hygiene(
+                    session_key, session_entry.session_id, bounded,
+                )
+            return bounded
         return attempt.history
 
     @staticmethod
@@ -847,9 +912,14 @@ class GatewayTurnHygieneMixin:
         from gateway.run_turn import bound_model_input_without_hygiene
         bounded = bound_model_input_without_hygiene(history, hs.hard_msg_limit)
         if bounded is not history:
+            with suppress(Exception):
+                session_entry._hygiene_payload_hard_limit = hs.hard_msg_limit
             logger.info(
                 "Session hygiene did not land for %s: bounding the model payload to %s of %s "
                 "messages (hard limit %s) — the stored transcript is unchanged",
                 session_entry.session_id, len(bounded), len(history), hs.hard_msg_limit,
             )
+        else:
+            with suppress(Exception):
+                session_entry._hygiene_payload_hard_limit = None
         return bounded
