@@ -18,6 +18,7 @@ from persistence import StoreContention, StoreReplaced
 from persistence.sqlite._state.common import fts_rebuild_admission, stat_db_file_identity
 from persistence.sqlite._state.holders import foreign_state_db_holders, in_process_state_db_holders, read_only_db_uri
 from persistence.sqlite._state.repair import _release_auto_maintenance_lock, _try_acquire_auto_maintenance_lock
+from persistence.sqlite._state.write import track_writer_mutex
 
 from .._backend import translated
 from .._holder import StoreHolder
@@ -79,7 +80,7 @@ def _optimize_fts(holder: StoreHolder) -> int:
     structural damage (or a split WAL generation) instead of leaving it diagnosable."""
     holder._raise_if_db_corrupt()
     optimized = 0
-    with holder._lock:
+    with track_writer_mutex(holder._lock, db=holder, label="_maintenance:_optimize_fts"):
         holder._raise_if_db_replaced()
         conn = holder._conn if holder._conn is not None else holder._reopen_after_close_locked(context="write")
         for tbl in _present_fts_tables(holder):
@@ -534,7 +535,7 @@ class _FtsStorageOptimizer:
                                       name="optimize-vacuum-ticker", daemon=True)
             ticker.start()
         try:
-            with holder._lock:
+            with track_writer_mutex(holder._lock, db=holder, label="_maintenance:_optimize_vacuum"):
                 conn = holder._conn
                 if conn is None:
                     raise sqlite3.ProgrammingError(f"SessionDB for {holder.db_path} is closed")
@@ -551,7 +552,7 @@ class _FtsStorageOptimizer:
         # read-mark (callers size via logical_size_bytes, not stat()). PASSIVE, never TRUNCATE:
         # a TRUNCATE reset from a transient CLI would race a live writer.
         try:
-            with holder._lock:
+            with track_writer_mutex(holder._lock, db=holder, label="_maintenance:_optimize_vacuum_checkpoint"):
                 # Best-effort: fold the WAL back into the main file so the on-disk size settles now rather
                 # than at close(). Callers must therefore NOT size the result by stat()ing the file; use
                 # logical_size_bytes, which is truthful immediately regardless of readers.
@@ -706,7 +707,7 @@ class MaintenanceAdmin(AdminFile):
                 optimized = _optimize_fts(holder)  # manages its own lock
             except Exception as exc:  # health: allow BLE001 -- a failed FTS optimize is logged and VACUUM still runs
                 logger.warning("FTS optimize before VACUUM failed: %s", exc)
-            with holder._lock:
+            with track_writer_mutex(holder._lock, db=holder, label="_maintenance:vacuum"):
                 holder._raise_if_db_replaced()
                 conn = holder._conn if holder._conn is not None else holder._reopen_after_close_locked(context="write")
                 # PASSIVE, not TRUNCATE: a manual `hermes sessions vacuum` runs in a transient CLI
