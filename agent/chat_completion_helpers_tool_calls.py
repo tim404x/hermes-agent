@@ -9,13 +9,17 @@ class _ToolCallAccumulator:
     """Assemble streamed tool-call deltas into complete ``tool_calls`` entries
     (``acc``: slot index -> entry dict). Ollama-compatible endpoints reuse index 0
     for every call in a parallel batch, distinguishing them only by id, so a new
-    id at an already-seen raw index is redirected to a fresh slot."""
+    id at an already-seen raw index is redirected to a fresh slot. Conversely,
+    Vertex AI's ``stream_function_call_arguments`` mode shifts or increments
+    ``index`` across chunks of the SAME tool call while keeping ``id`` constant,
+    so a previously seen ``id`` merges back into its canonical slot."""
 
     def __init__(self):
         self.acc: dict = {}
         self._notified: set = set()
         self._last_id_at_idx: dict = {}      # raw_index -> last seen non-empty id
         self._active_slot_by_idx: dict = {}  # raw_index -> current slot in acc
+        self._slot_by_id: dict[str, int] = {}  # non-empty tc_id -> canonical slot in acc
         # Argument deltas are collected per slot and joined once in ``materialize`` —
         # ``+=`` per chunk rebuilds the whole string every delta (quadratic on big args).
         self._argument_parts: dict[int, list[str]] = {}
@@ -70,19 +74,39 @@ class _ToolCallAccumulator:
         if raw_idx is None:
             raw_idx = 0
         tc_id = getattr(tc_delta, "id", None)
-        delta_id = tc_id or ""
-        if isinstance(tc_id, int):  # Poolside sends integer ids
+        if isinstance(tc_id, int) and not isinstance(tc_id, bool):  # Poolside sends integer ids
             tc_id = str(tc_id)
+        delta_id = tc_id if isinstance(tc_id, str) and tc_id else ""
 
-        self._active_slot_by_idx.setdefault(raw_idx, raw_idx)
-        if (
-            delta_id and raw_idx in self._last_id_at_idx and delta_id != self._last_id_at_idx[raw_idx]
-            and self._starts_new_call(tc_delta, self._active_slot_by_idx[raw_idx])
-        ):
-            self._active_slot_by_idx[raw_idx] = max(self.acc, default=-1) + 1
-        if delta_id:
+        # Vertex AI's stream_function_call_arguments emits the same tool-call id across
+        # shifting/incrementing chunk indices (e.g. index=1 thought_signature -> index=0 args,
+        # or index=0,1,2,... per fragment). Merge by canonical id first ONLY when the delta
+        # continues that call (not a new call on providers that reuse a placeholder id like
+        # "call_0" across distinct parallel calls with different names or already-closed args).
+        if delta_id and delta_id in self._slot_by_id and not self._starts_new_call(tc_delta, self._slot_by_id[delta_id]):
+            idx = self._slot_by_id[delta_id]
+            self._active_slot_by_idx[raw_idx] = idx
             self._last_id_at_idx[raw_idx] = delta_id
-        idx = self._active_slot_by_idx[raw_idx]
+        else:
+            if raw_idx not in self._active_slot_by_idx:
+                self._active_slot_by_idx[raw_idx] = (
+                    max(self.acc, default=-1) + 1 if raw_idx in self.acc else raw_idx
+                )
+            if (
+                delta_id and raw_idx in self._last_id_at_idx and delta_id != self._last_id_at_idx[raw_idx]
+                and self._starts_new_call(tc_delta, self._active_slot_by_idx[raw_idx])
+            ):
+                self._active_slot_by_idx[raw_idx] = max(self.acc, default=-1) + 1
+            elif (
+                delta_id and delta_id in self._slot_by_id
+                and self._active_slot_by_idx[raw_idx] == self._slot_by_id[delta_id]
+                and self._starts_new_call(tc_delta, self._slot_by_id[delta_id])
+            ):
+                self._active_slot_by_idx[raw_idx] = max(self.acc, default=-1) + 1
+            idx = self._active_slot_by_idx[raw_idx]
+            if delta_id:
+                self._last_id_at_idx[raw_idx] = delta_id
+                self._slot_by_id[delta_id] = idx
 
         entry = self.acc.setdefault(
             idx, {"id": tc_id or "", "type": "function", "function": {"name": "", "arguments": ""}, "extra_content": None},
@@ -94,7 +118,8 @@ class _ToolCallAccumulator:
         if tc_function:
             if getattr(tc_function, "name", None):
                 # Assignment, not +=: names arrive complete and some providers (MiniMax via
-                # NVIDIA NIM) resend the full name every chunk — += gives "read_fileread_file".
+                # NVIDIA NIM, Vertex stream_function_call_arguments) resend the full name
+                # every chunk — += gives "read_fileread_file".
                 entry["function"]["name"] = tc_function.name
             if getattr(tc_function, "arguments", None):
                 parts.append(tc_function.arguments)
@@ -106,7 +131,26 @@ class _ToolCallAccumulator:
             extra = (tc_delta.model_extra if isinstance(tc_delta.model_extra, dict) else {}).get("extra_content")
         if extra is not None:
             from agent.chat_completion_helpers import _dump_if_model
-            entry["extra_content"] = _dump_if_model(extra)
+            dumped = _dump_if_model(extra)
+            if isinstance(dumped, dict) and isinstance(entry.get("extra_content"), dict):
+                merged_extra = dict(entry["extra_content"])
+                for k, v in dumped.items():
+                    if isinstance(v, dict) and isinstance(merged_extra.get(k), dict):
+                        sub = dict(merged_extra[k])
+                        for nk, nv in v.items():
+                            if nv is None:
+                                continue
+                            if nv == "" and isinstance(sub.get(nk), str) and sub[nk]:
+                                continue
+                            sub[nk] = nv
+                        merged_extra[k] = sub
+                    elif v is not None:
+                        if v == "" and isinstance(merged_extra.get(k), str) and merged_extra[k]:
+                            continue
+                        merged_extra[k] = v
+                entry["extra_content"] = merged_extra
+            elif dumped or entry.get("extra_content") is None:
+                entry["extra_content"] = dumped
         name = entry["function"]["name"]
         if name and idx not in self._notified:
             self._notified.add(idx)

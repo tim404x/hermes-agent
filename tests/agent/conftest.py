@@ -25,10 +25,11 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _fresh_structured_output_memo(monkeypatch):
-    """The aux client remembers routes that rejected ``response_format`` for the whole process;
-    a rejection recorded by one test must not strip the field from the next test's request."""
-    from agent import auxiliary_structured_output
+    """The aux client remembers routes that rejected ``response_format`` or reasoning fields for
+    the whole process; a rejection recorded by one test must not strip fields from the next test."""
+    from agent import auxiliary_client, auxiliary_structured_output
     monkeypatch.setattr(auxiliary_structured_output, "_REJECTED_ROUTES", set())
+    monkeypatch.setattr(auxiliary_client, "_REASONING_FIELD_REJECTED_ROUTES", set())
 
 
 @pytest.fixture(autouse=True)

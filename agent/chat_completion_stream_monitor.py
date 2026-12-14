@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from agent import chat_completion_wait_notice as wn
 from agent.message_sanitization import normalize_finish_reason
+from agent.errors import StaleStreamError
 from agent.process_transport import is_local_server
 from agent.proxy_bypass import is_loopback_host
 from agent.sleep_clock import SleepWatch
@@ -79,6 +80,7 @@ class StreamingWaitMonitor:
     _liveness_withheld_at = None
     _lifetime = StreamLifetime(0.0)  # opt-in agent.stream_max_lifetime; real clock set when the monitor starts
     _lifetime_kill = None  # (attempt id, elapsed s) of the latest cap kill
+    _stale_kill = None  # (attempt id, elapsed s) of the latest stale-stream kill
     _released_attempt = 0  # attempt currently sleeping in interruptible retry backoff (_wait_stream_retry_backoff)
 
     # ── caller-owned receipts for metered attempts the loop never receives ──
@@ -338,9 +340,14 @@ class StreamingWaitMonitor:
             self.api_kwargs.get("model", "unknown"))
         self._request_cancelled["value"] = True
         if kind == "stale":
-            self._abandon_error = TimeoutError(
+            stale_attempts = getattr(getattr(self, "_stale_budget", None), "attempts", 0)
+            self._abandon_error = StaleStreamError(
                 f"Provider stream stalled: no chunks and the request worker did not unwind after "
-                f"{self._same_attempt_kills} stale-stream kills; request abandoned.")
+                f"{self._same_attempt_kills} stale-stream kills; request abandoned.",
+                elapsed=elapsed,
+                threshold=float(getattr(self, "_stream_stale_timeout", 0.0) or 0.0),
+                stale_attempts=stale_attempts,
+            )
         else:  # the copy names the setting, like a cap kill that did unwind
             self._abandon_error = StreamLifetimeExceeded(elapsed, self._lifetime.cap)
         self._call_done.set()
@@ -483,6 +490,46 @@ class StreamingWaitMonitor:
         err.__cause__ = e
         return err
 
+    def _as_stale_error(self, e: Exception) -> Exception:
+        """Tag a transport error from a stale-killed attempt (or a ReadTimeout that met or
+        exceeded the stale threshold) as :class:`StaleStreamError` so the unified stale-attempt
+        controller handles inner and outer loops identically."""
+        if isinstance(e, (StaleStreamError, StreamLifetimeExceeded)):
+            return e
+        budget = getattr(self, "_stale_budget", None)
+        threshold = float(getattr(self, "_stream_stale_timeout", 0.0) or 0.0)
+        kill = self._stale_kill
+        with self.stream_attempt_lock:
+            current_attempt = int(self.stream_attempt_state["current"])
+        if kill is not None and kill[0] == current_attempt:
+            elapsed = kill[1]
+            stale_attempts = getattr(budget, "attempts", 0)
+            err = StaleStreamError(
+                f"Provider stream stale for {int(elapsed)}s (threshold {int(threshold)}s): {e}",
+                elapsed=elapsed,
+                threshold=threshold,
+                stale_attempts=stale_attempts,
+            )
+            err.__cause__ = e
+            return err
+        import httpx as _httpx
+        if isinstance(e, _httpx.ReadTimeout) and threshold > 0 and threshold != float("inf"):
+            elapsed = max(0.0, time.time() - float(self.last_chunk_time["t"]))
+            if elapsed >= threshold:
+                count_fn = getattr(self, "_count_stale_attempt", None)
+                if callable(count_fn):
+                    count_fn(expected_attempt=current_attempt)
+                stale_attempts = getattr(budget, "attempts", 0)
+                err = StaleStreamError(
+                    f"Provider stream read timed out after {int(elapsed)}s (stale threshold {int(threshold)}s): {e}",
+                    elapsed=elapsed,
+                    threshold=threshold,
+                    stale_attempts=stale_attempts,
+                )
+                err.__cause__ = e
+                return err
+        return e
+
     def _monitor_loop(self) -> None:
         try:
             self._poll_until_done()
@@ -596,11 +643,22 @@ class StreamingWaitMonitor:
             attempt = int(self.stream_attempt_state["current"])
         return 0 if attempt in self._stale_counted_attempts else attempt
 
-    def _count_stale_attempt(self) -> None:
-        attempt = self._uncounted_stale_attempt()
-        if attempt:
+    def _count_stale_attempt(self, expected_attempt: int | None = None) -> int:
+        """Atomically count one stale physical attempt across both the cross-turn circuit
+        breaker and the unified ``StaleAttemptBudget`` (safe against concurrent monitor + worker calls)."""
+        with self.stream_attempt_lock:
+            attempt = int(self.stream_attempt_state["current"])
+            if not attempt or attempt == self._released_attempt:
+                return 0
+            if expected_attempt is not None and attempt != expected_attempt:
+                return 0
+            if attempt in self._stale_counted_attempts:
+                return 0
             self._stale_counted_attempts.add(attempt)
-            _cch()._bump_stale_streak(self.agent)
+            if getattr(self, "_stale_budget", None) is not None:
+                self._stale_budget.record_stale_attempt()
+        _cch()._bump_stale_streak(self.agent)
+        return attempt
 
     def _kill_stale_stream(self, elapsed: float) -> None:
         """SSE pings but no chunks: cancel the attempt and abort the request-local
@@ -608,6 +666,13 @@ class StreamingWaitMonitor:
         closed from this (stranger) thread — earlier stale-killed workers may
         still be unwinding SSL BIOs (FD-recycle corruption); the OpenAI primary
         is replaced lazily."""
+        with self.stream_attempt_lock:
+            _killed_attempt = int(self.stream_attempt_state["current"])
+        if _killed_attempt and _killed_attempt == self._released_attempt:
+            # Worker already unwound this attempt and is in retry backoff:
+            # nothing in flight to kill or charge to the stale budget.
+            self.last_chunk_time["t"] = time.time()
+            return
         _est_ctx = _cch().estimate_request_context_tokens(self.api_kwargs)
         logger.warning(
             "Stream stale for %.0fs (threshold %.0fs) — no chunks received. model=%s context=~%s tokens. Killing connection.",
@@ -616,6 +681,11 @@ class StreamingWaitMonitor:
         self.agent._buffer_diagnostic_status(
             f"⚠️ No response from provider for {int(elapsed)}s (model: {self.api_kwargs.get('model', 'unknown')}, "
             f"context: ~{_est_ctx:,} tokens). Reconnecting...")
+        # Tag and count BEFORE aborting the socket so the woken worker immediately sees
+        # StaleStreamError, updated stale_budget.attempts, and updated circuit-breaker state
+        # with zero monitor-vs-worker race.
+        self._stale_kill = (_killed_attempt, elapsed)
+        self._count_stale_attempt(expected_attempt=_killed_attempt)
         # Captured BEFORE the cancel/abort: the pool sweep can miss a checked-out
         # connection, so shut down the killed attempt's own socket too — still
         # shutdown-only, never close (see the helper).
@@ -624,7 +694,6 @@ class StreamingWaitMonitor:
             self._cancel_current_stream_attempt("stale_stream_kill")
             self.clients.close_once("stale_stream_kill")
         self._shutdown_stale_attempt_socket(_killed_response)
-        self._count_stale_attempt()
         self._rearm_or_abandon_after_kill(elapsed)
 
     def _abort_for_interrupt(self, stale_elapsed: float) -> None:

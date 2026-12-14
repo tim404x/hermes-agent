@@ -32,7 +32,7 @@ from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
-from agent.errors import EmptyStreamError
+from agent.errors import EmptyStreamError, StaleAttemptBudget, StaleStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
@@ -41,7 +41,12 @@ from agent.fast_mode import effective_request_overrides
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
 from agent.wire_projection import project_tool_calls
-from agent.request_compat import apply_stream_policy, request_compat_inputs, resolve_request_compat
+from agent.request_compat import (
+    apply_stream_policy,
+    request_compat_inputs,
+    resolve_request_compat,
+    strip_vertex_stream_function_call_arguments,
+)
 # Never fingerprint a remote endpoint: Ollama-compat routes misidentify and 401 without a key (#89863).
 from agent.model_metadata import is_local_endpoint
 from agent.usage_pricing import has_chat_usage_counts
@@ -801,6 +806,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
         response = agent.client.chat.completions.create(**api_kwargs)
     else:
         request_client = make_client("chat_completion_request")
+        api_kwargs = strip_vertex_stream_function_call_arguments(api_kwargs)
         # #93650: keep the bulk wire-format payload out of the SDK's GIL-holding
         # request transform. No-op unless this really is the OpenAI SDK, so the
         # MoA facade above and the suite's stand-in clients are unaffected.
@@ -1474,6 +1480,10 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
         provider=getattr(_profile, "name", None) or agent.provider, scope=agent)
     # Strip image parts on both paths; registered providers used to bypass this.
     compat = resolve_request_compat(**request_compat_inputs(agent, profile=_profile))
+    # Do NOT pass stream=True eagerly here: api_kwargs is reused by unary callers
+    # (_chat_summary_attempt, prompt-cache keep-alive replay, non-streaming fallback)
+    # where Vertex rejects stream_function_call_arguments with HTTP 400. Stream-open
+    # apply_stream_policy attaches stream_function_call_arguments onto stream_kwargs only.
     _common = dict(request_compat=compat, model=agent.model, messages=agent._prepare_messages_for_non_vision_model(api_messages),
         tools=tools_for_api, base_url=agent.base_url, timeout=agent._resolved_api_call_timeout(),
         max_tokens=agent.max_tokens, ephemeral_max_output_tokens=_ephemeral_out,
@@ -2720,6 +2730,11 @@ class _StreamingCall(StreamingWaitMonitor):
         self.stream_attempt_lock = threading.Lock()
         self.stream_attempt_state: dict[str, Any] = {"current": 0, "cancelled": set(), "discarded_chunks": 0, "discarded_bytes": 0}
         self._stale_counted_attempts: set[int] = set()  # breaker counts each attempt once
+        self._stale_kill: tuple[int, float] | None = None
+        self._stale_budget: StaleAttemptBudget = (
+            getattr(agent, "_active_stale_budget", None)
+            or StaleAttemptBudget(max_attempts=env_int("HERMES_STREAM_STALE_MAX_ATTEMPTS", 2))
+        )
         self.managed_stream_holder = {"stream": None}
         # Per-attempt: single-writer token, request-local client, raw HTTP response (chat wire).
         self._writer_token = self._attempt_request_client = self._attempt_stream_response = None
@@ -2901,14 +2916,25 @@ class _StreamingCall(StreamingWaitMonitor):
         if cfg is not None:
             return base, get_stream_read_timeout(self.agent.provider, self.agent.model, cfg, stale=stale, local=local), min(base, 60.0)
         read = env_float("HERMES_STREAM_READ_TIMEOUT", 120.0)
+        _stale_read_headroom_s = 15.0
         if read == 120.0 and local:
             read = base  # local providers prefill for minutes
             logger.debug("Local provider detected (%s) — stream read timeout raised to %.0fs", self.agent.base_url, read)
-        elif read == 120.0 and stale is not None and stale != float("inf") and stale > read:
-            # Reasoning models pause mid-stream for minutes; the stale detector
-            # tolerates that, so the raw read timeout must not fire first.
-            read = stale
-            logger.debug("Cloud reasoning stream — read timeout raised to %.0fs to match stale-stream detector", read)
+        elif (
+            read == 120.0
+            and stale is not None
+            and stale != float("inf")
+            and (stale + _stale_read_headroom_s) > read
+        ):
+            # Give StreamingWaitMonitor deterministic headroom (+15s) over httpx's raw
+            # socket read timeout so stale streams are reliably tagged StaleStreamError
+            # and counted by the unified stale-attempt controller instead of racing into
+            # untagged ReadTimeout.
+            read = stale + _stale_read_headroom_s
+            logger.debug(
+                "Cloud stream — read timeout raised to %.0fs (stale %.0fs + %.0fs headroom)",
+                read, stale, _stale_read_headroom_s,
+            )
         return base, read, 30.0
 
     def _choiceless_chunk(self, diag, chunk, finish_reason):
@@ -3599,7 +3625,9 @@ class _StreamingCall(StreamingWaitMonitor):
             logger.debug("Streaming worker caught %s after request cancellation — exiting without retry.", type(e).__name__)
             return False
         e = self._as_lifetime_error(e)  # a cap kill: transient, and its copy names the setting
-        _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout, StreamLifetimeExceeded))
+        e = self._as_stale_error(e)     # a stale-stream kill: tagged for unified stale budget
+        _is_stale = isinstance(e, StaleStreamError)
+        _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout, StreamLifetimeExceeded, StaleStreamError))
         # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader, ECONNRESET) — retry loop owns it.
         # anthropic.APIConnectionError: the Anthropic SDK wraps connect/read drops
         # (incl. stale-kill aborts) in its own type, not httpx's.
@@ -3621,6 +3649,18 @@ class _StreamingCall(StreamingWaitMonitor):
             return True
 
         _partial_tool_in_flight = self._forget_invisible_deltas(e)
+        if _is_stale and _partial_tool_in_flight:
+            # Never replay a partially emitted tool action after a stale stream kill.
+            e.partial_tool_in_flight = True
+            self._stale_budget.mark_partial_tool_stalled()
+            logger.warning(
+                "Stream stalled mid tool-call (%s); not replaying partially emitted tool action: %s",
+                ", ".join(self.result.get("partial_tool_names") or []) or "tool_call",
+                e,
+            )
+            self.result["error"] = e
+            return False
+
         if self.deltas_were_sent["yes"]:
             # Died AFTER tokens were delivered: normally no retry (would duplicate
             # text). Exception: a tool call in flight — aborting discards it, so
@@ -3641,6 +3681,25 @@ class _StreamingCall(StreamingWaitMonitor):
             return True
 
         if _is_transient or _is_empty_stream:
+            # Unified stale-stream budget & cross-turn circuit breaker: stop immediately
+            # before logging "reconnecting" or sleeping retry backoff when spent or tripped.
+            if _is_stale:
+                try:
+                    _check_stale_giveup(self.agent)
+                except RuntimeError as circuit_err:
+                    self.result["error"] = circuit_err
+                    return False
+                if self._stale_budget.exhausted:
+                    self.agent._log_stream_retry(
+                        kind="exhausted", error=e, attempt=self._stale_budget.attempts,
+                        max_attempts=self._stale_budget.max_attempts, mid_tool_call=False, diag=self.clients.diag,
+                    )
+                    from agent.stream_diag import buffer_connect_exhausted_notice
+                    buffer_connect_exhausted_notice(
+                        self.agent, e, attempts=self._stale_budget.attempts, base_url=self.agent.base_url,
+                    )
+                    self.result["error"] = e
+                    return False
             # Transient network / timeout error: retry with a fresh connection first.
             if attempt < max_retries:
                 self._retry_after_drop(e, attempt, max_retries, mid_tool_call=False, reason="stream_retry_cleanup")
@@ -3747,6 +3806,24 @@ class _StreamingCall(StreamingWaitMonitor):
                 stream_attempt_id = self._start_stream_attempt()
                 # Else /stop closes the socket and the retry opens a fresh one (a full read timeout each).
                 self._check_retry_dispatch_allowed()
+                # Enforce the unified stale-attempt budget and cross-turn stale circuit breaker
+                # BEFORE every physical dispatch (including inner retries).
+                if self._stale_budget.exhausted:
+                    self._cancel_current_stream_attempt("stale_budget_exhausted")
+                    self.result["error"] = StaleStreamError(
+                        f"Stale-stream attempt budget exhausted "
+                        f"({self._stale_budget.attempts}/{self._stale_budget.max_attempts})",
+                        threshold=float(self._stream_stale_timeout or 0.0),
+                        stale_attempts=self._stale_budget.attempts,
+                        partial_tool_in_flight=self._stale_budget.partial_tool_stalled,
+                    )
+                    return
+                try:
+                    _check_stale_giveup(self.agent)
+                except RuntimeError as circuit_err:
+                    self._cancel_current_stream_attempt("stale_circuit_open")
+                    self.result["error"] = circuit_err
+                    return
                 try:
                     self.result["response"] = _with_stream_emitters(
                         self.agent, lambda: self._call_wire(stream_attempt_id))
@@ -3822,7 +3899,11 @@ class _StreamingCall(StreamingWaitMonitor):
             from agent.error_classifier import classify_api_error
             _cls = classify_api_error(
                 error, provider=str(getattr(self.agent, "provider", "") or ""), model=str(getattr(self.agent, "model", "") or ""))
-        _reset_stale_streak(self.agent)  # deltas fired => provider responsive: clear the breaker
+        _stale_partial_tool = isinstance(error, StaleStreamError) and (
+            bool(_partial_names) or bool(getattr(error, "partial_tool_in_flight", False))
+        )
+        if not _stale_partial_tool:
+            _reset_stale_streak(self.agent)  # deltas fired => provider responsive: clear the breaker
         # #106260: continuing after a context-overflow error re-sends a larger request into the
         # same overflow. Return an EMPTY stub marked terminal so the loop ends the turn instead.
         # Scope is context_overflow ONLY: payload_too_large (413) has its own byte-scored recovery
@@ -3846,6 +3927,14 @@ class _StreamingCall(StreamingWaitMonitor):
         _stub = _build_partial_stream_stub("assistant", _partial_text, None,
             getattr(self.agent, "model", "unknown"), None, dropped_tool_names=_partial_names,
             api_mode=getattr(self.agent, "api_mode", None))
+        if _stale_partial_tool:
+            # Never auto-continue / replay a partially emitted tool action after a stale kill:
+            # end the turn cleanly with the user-visible warning and tool_calls=None.
+            if getattr(_stub, "choices", None):
+                _stub.choices[0].finish_reason = "stop"
+            if hasattr(_stub, "stop_reason"):
+                _stub.stop_reason = "end_turn"
+            _stub._stale_tool_terminal = True
         if _cls is not None and _cls.reason == FailoverReason.content_policy_blocked:
             _stub._content_filter_terminated = True
         return _stub
@@ -3922,7 +4011,10 @@ class _StreamingCall(StreamingWaitMonitor):
             # Same bounded Relay join as /stop (#81521), before the retry opens a new scope.
             _join_worker_for_relay_teardown(self.worker, label="Abandoned streaming")
             error, response = self._abandon_error, None
-            self._forget_invisible_deltas(error)  # nothing visible: retry, not a stub
+            _abandoned_partial_tool = self._forget_invisible_deltas(error)  # nothing visible: retry, not a stub
+            if isinstance(error, StaleStreamError) and _abandoned_partial_tool:
+                error.partial_tool_in_flight = True
+                self._stale_budget.mark_partial_tool_stalled()
         if error is not None:
             if self.deltas_were_sent["yes"]:
                 return self._partial_stream_stub(error)
