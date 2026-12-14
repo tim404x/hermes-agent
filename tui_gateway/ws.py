@@ -162,7 +162,7 @@ def _is_concurrent_read_request(req: Any) -> bool:
     # Only an explicit on-demand usage read is safe beside the serial lane on any socket.
     if method == "model.options":
         params = req.get("params")
-        return isinstance(params, dict) and params.get("picker_usage") is True
+        return isinstance(params, dict) and params.get("picker_usage") is True and not params.get("refresh")
     if method not in _WS_CONCURRENT_READ_METHODS:
         return False
     if method == "session.list":
@@ -1052,7 +1052,7 @@ class _WSDispatchLanes:
             while frames:
                 frame = frames[0]
                 frame_method = frame.get("method") if isinstance(frame, dict) else None
-                if self._concurrent_read(frame, frame_method):
+                if self._concurrent_read(frame, frame_method) and self._read_target_live(frame, frame_method):
                     from gateway.read_executor import use_read_executor
                     async with self.read_admission, self.concurrent_read_slots:
                         with use_read_executor(_ws_read_dispatch_pool):
@@ -1113,7 +1113,7 @@ class _WSDispatchLanes:
             return True
         params = self._params(req)
         return (self.authority_connection is not None and method in _WS_OWNER_READ_METHODS
-                and params.get("refresh") is not True)
+                and not params.get("refresh"))
 
     def _runs_beside(self, req: Any, method: Any) -> bool:
         """At the queue head: an owner projection runs beside the lane only for a session already live
@@ -1122,6 +1122,10 @@ class _WSDispatchLanes:
         connection = self.authority_connection
         if connection is not None and connection.awaits_profile_start(req, self.held) is not None:
             return False
+        return self._read_target_live(req, method)
+
+    def _read_target_live(self, req: Any, method: Any) -> bool:
+        """Recheck the serving session at dispatch, including after a held profile starts."""
         if _is_concurrent_read_request(req):
             return True
         params = self._params(req)
@@ -1129,7 +1133,9 @@ class _WSDispatchLanes:
         if not sid:
             return True
         # Live on the authority dispatch routes it to: a sibling profile's when ``profile`` names one.
-        target = connection.serving_connection(params)
+        if not isinstance(sid, str):
+            return False
+        target = self.authority_connection.serving_connection(params)
         return target is not None and sid in getattr(target.authority, "sessions", {})
 
     async def _dispatch_loop(self) -> None:

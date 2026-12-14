@@ -1813,6 +1813,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
           if (
             isForwardedReceipt(legacyAccepted, result) ||
+            isVoiceStoppedReceipt(result) ||
             result?.status === 'voice_stopped' ||
             result?.status === 'terminal' ||
             result?.status === 'unknown'
