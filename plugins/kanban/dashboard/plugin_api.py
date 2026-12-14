@@ -1154,14 +1154,22 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
             return False
         was_running = prev["status"] == "running"
         reopening_satisfied_parent = prev["status"] in {"done", "archived"} and effective_status not in {"done", "archived"}
+        reviving_to_work = (
+            prev["status"] in {"done", "archived", "triage", "blocked", "scheduled"}
+            and effective_status in {"ready", "todo"}
+        )
         cur = conn.execute(
             "UPDATE tasks SET status = ?, "
             "  claim_lock = CASE WHEN ? = 'running' THEN claim_lock ELSE NULL END, "
             "  claim_expires = CASE WHEN ? = 'running' THEN claim_expires ELSE NULL END, "
             "  worker_pid = CASE WHEN ? = 'running' THEN worker_pid ELSE NULL END, "
+            "  current_run_id = CASE WHEN ? = 'running' THEN current_run_id ELSE NULL END, "
+            "  consecutive_failures = CASE WHEN ? THEN 0 ELSE consecutive_failures END, "
+            "  last_failure_error = CASE WHEN ? THEN NULL ELSE last_failure_error END, "
             "  reopen_epoch = COALESCE(reopen_epoch, 0) + CASE WHEN ? THEN 1 ELSE 0 END "
             "WHERE id = ?",
-            (effective_status,) * 4 + (1 if reopening_satisfied_parent else 0, task_id))
+            (effective_status,) * 5
+            + (1 if reviving_to_work else 0, 1 if reviving_to_work else 0, 1 if reopening_satisfied_parent else 0, task_id))
         if cur.rowcount != 1:
             return False
         run_id = None
@@ -1170,9 +1178,18 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
                 conn, task_id, outcome="reclaimed", status="reclaimed",
                 summary=f"status changed to {effective_status} (dashboard/direct)")
             terminations.append((prev['worker_pid'], prev['claim_lock'], prev['worker_started_at'], task_id, run_id))
+        status_payload = {
+            "status": effective_status,
+            "requested_status": new_status,
+            "from": prev["status"],
+        }
+        if reviving_to_work:
+            cid = kanban_db._latest_comment_id(conn, task_id)
+            if cid > 0:
+                status_payload["revive_after_comment_id"] = cid
         conn.execute(
             "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'status', ?, ?)",
-            (task_id, run_id, json.dumps({"status": effective_status, "requested_status": new_status}), int(time.time())))
+            (task_id, run_id, json.dumps(status_payload), int(time.time())))
         if reopening_satisfied_parent:
             # Domain-layer invalidation composes via a savepoint inside our txn and hands
             # back worker terminations to perform post-commit.

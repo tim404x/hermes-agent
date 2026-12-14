@@ -95,18 +95,11 @@ def check_respawn_guard(
     ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:
         return "infrastructure_cooldown"
-    if latest_run is not None and latest_run["outcome"] == "rate_limited":
-        if rl_cooldown <= 0:
-            # Cooldown disabled — respawn immediately, skipping blocker_auth so
-            # the stamped rate-limit text doesn't re-trap the task.
-            return None
+    rate_limited = latest_run is not None and latest_run["outcome"] == "rate_limited"
+    if rate_limited and rl_cooldown > 0:
         ended_at = _kb._to_epoch(latest_run["ended_at"])
         if ended_at is not None and (now - ended_at) < rl_cooldown:
             return "rate_limit_cooldown"
-        # Cooldown elapsed — return early so blocker_auth doesn't catch the
-        # stamped rate-limit text; this path intentionally retries forever
-        # (spaced by the cooldown) until quota returns or a real run supersedes it.
-        return None
 
     # 2. Quota / auth blocker: retrying immediately will not help.  The text
     #    judged is normally the LATEST ended run's own ``error`` (fallbacks in
@@ -121,10 +114,14 @@ def check_respawn_guard(
     #    escape left.  A plain crash is different: its
     #    persisted error includes the worker's last captured output, which is
     #    context rather than a diagnosis and may contain benign commands such
-    #    as ``claude auth status`` (#117097).
+    #    as ``claude auth status`` (#117097).  After an elapsed rate-limit
+    #    cooldown (or when cooldown is disabled), skip ONLY blocker_auth so the
+    #    stamped rate-limit text doesn't re-trap the task, while still honoring
+    #    recent_success and active_pr below.
     err = _blocker_evidence(row["last_failure_error"], latest_run)
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and not infrastructure and _RESPAWN_BLOCKER_RE.search(err):
+    if (err and latest_outcome != "crashed" and not infrastructure
+            and not rate_limited and _RESPAWN_BLOCKER_RE.search(err)):
         return "blocker_auth"
 
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL
@@ -133,30 +130,56 @@ def check_respawn_guard(
         return None
 
     # 3. Completed run within guard window. Exception: an explicit re-queue
-    #    AFTER that success (done→ready drag, re-promotion, unblock, reclaim) is
-    #    a deliberate "run it again" — otherwise a manual done→ready would sit
-    #    silently held until the window elapses.
+    #    AFTER that success (done→ready drag, re-promotion, unblock, untriage,
+    #    specify, reclaim) is a deliberate "run it again" — otherwise a manual
+    #    revive would sit silently held until the window elapses.
     success = max((t for t, _ in _rows_since(
         conn, "task_runs", task_id, now - _RESPAWN_GUARD_SUCCESS_WINDOW, "AND outcome = 'completed'")), default=None)
     if success is not None and not any(_rows_since(
-            conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed', 'reopened')")):
+            conn, "task_events", task_id, success,
+            "AND kind IN ('status', 'promoted', 'promoted_manual', 'unblocked', 'reclaimed', 'reopened', 'untriaged', 'specified')")):
         return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
-    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
-    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
-    #    so the worker that opened the PR is still not re-spawned against it.
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
-    if pr_times:
-        # Strictly after: a same-second tie stays guarded (fail closed).
+    #    Steer comments (`kind = 'steer'`) are operator instructions referencing
+    #    an existing PR to merge/build on, not a worker opening a duplicate PR.
+    #    Exceptions that lift ``active_pr``:
+    #    - A handoff strictly AFTER the newest PR comment (operator reassign to
+    #      a different profile, reviewer changes_requested, review reopen; #111910).
+    #    - An explicit operator revive (untriaged, specified, manual unblocked,
+    #      reopened, promoted_manual, or dashboard status revive to ready/todo)
+    #      whose comment-ID watermark covers EVERY recent PR comment (eliminating
+    #      same-second timestamp ambiguity in both directions). Legacy revive
+    #      events without a watermark fall back to strict timestamp ordering.
+    #    An automatic scheduled_until timer wakeup, crash/reclaim, or
+    #    same-profile reassign is NOT a handoff or operator revive.
+    comment_cols = {r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}
+    steer_where = "AND COALESCE(kind, 'note') != 'steer'" if "kind" in comment_cols else ""
+    pr_entries = [
+        (int(c["id"]), t)
+        for t, c in _rows_since(
+            conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+            steer_where, cols=", id, body", unreadable=now,
+        )  # duplicate-PR risk: fail closed
+        if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")
+    ]
+    if pr_entries:
+        newest_pr_time = max(t for _, t in pr_entries)
+        newest_pr_id = max(cid for cid, _ in pr_entries)
+        # Handoff strictly after (same-second tie stays guarded, fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
-                conn, "task_events", task_id, max(pr_times),
+                conn, "task_events", task_id, newest_pr_time,
                 "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
             return None
+        # Explicit operator revive covering newest PR comment by comment-ID watermark
+        # (or strictly after newest_pr_time for legacy events without a watermark).
+        for rev_t, e in _rows_since(
+            conn, "task_events", task_id, newest_pr_time,
+            "AND kind IN ('untriaged', 'specified', 'unblocked', 'reopened', 'promoted_manual', 'status')",
+            cols=", kind, payload", strict=False,
+        ):
+            if _is_operator_revive_lifted(e["kind"], e["payload"], rev_t, newest_pr_time, newest_pr_id):
+                return None
         return "active_pr"
 
     return None
@@ -213,6 +236,34 @@ def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
         return False
     to = data.get("assignee")
     return bool(to) and "from" in data and data["from"] != to
+
+
+def _is_operator_revive_lifted(
+    kind: str, payload: Optional[str], rev_time: int, newest_pr_time: int, newest_pr_id: int,
+) -> bool:
+    """True when an explicit operator revive event supersedes the newest PR comment.
+
+    Automatic ``scheduled_until`` timer releases are excluded so a worker cannot
+    schedule itself past ``active_pr``. Dashboard ``status`` writes only count
+    when explicitly reviving a parked/terminal card back to ``ready``/``todo``.
+    When ``revive_after_comment_id`` is recorded, compare exact comment IDs so
+    same-second worker PR comments still re-arm ``active_pr`` while the revive's
+    own ``UNTRIAGE:``/``UNBLOCK:`` reason comment never self-traps.
+    """
+    data = _kb._json_or(payload, {})
+    if not isinstance(data, dict):
+        data = {}
+    if kind == "unblocked" and data.get("auto") == "scheduled_until":
+        return False
+    if kind == "status":
+        if data.get("status") not in ("ready", "todo"):
+            return False
+        if data.get("from") not in ("done", "archived", "triage", "blocked", "scheduled"):
+            return False
+    watermark = data.get("revive_after_comment_id")
+    if isinstance(watermark, int):
+        return newest_pr_id <= watermark
+    return rev_time > newest_pr_time
 
 
 from hermes_cli import kanban_db as _kb
