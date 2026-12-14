@@ -27,7 +27,7 @@ import { confirm } from '@/store/confirm'
 import { notify, notifyError } from '@/store/notifications'
 import { clearPreviewArtifacts } from '@/store/preview-status'
 import { isReadOnlyRuntimeId, isStoredTranscriptReadOnly } from '@/store/read-only-transcript'
-import { $sessions, knownSessionOwner, ownerLookupSessionRows, sessionMatchesStoredId } from '@/store/session'
+import { $connection, $sessions, knownSessionOwner, ownerLookupSessionRows, sessionMatchesStoredId } from '@/store/session'
 import { hasSessionOpenConfirmationHold } from '@/store/session-open-confirmation'
 import { resolveSessionConfirmationScope, waitForSteerConfirmation } from '@/store/session-open-confirmation-scope'
 import {
@@ -354,11 +354,33 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         throw new Error('Session owner is ambiguous; refusing to route tile upload.')
       }
 
+      let uploadOwner: SessionOwnerScope
+
+      if (decision.status === 'route') {
+        uploadOwner = decision.owner
+      } else {
+        const runtimeState = sessionId ? $sessionStates.get()[sessionId] : undefined
+        const runtimeProfile =
+          runtimeState && runtimeState.storedSessionId === storedIdRef.current && typeof runtimeState.owner === 'string'
+            ? runtimeState.owner.trim()
+            : ''
+        const scopeProfile = scopeRef.current?.profile?.trim() || ''
+        const boundProfile = scopeProfile || runtimeProfile
+
+        // Explicit connectionless primary (`scope.connectionId === null`): refuse to
+        // fall through to a foreign named gateway's HTTP upload endpoint.
+        if (scopeRef.current?.connectionId === null && $connection.get()?.connectionId?.trim()) {
+          throw new Error('Submission destination changed; retry from the original session')
+        }
+
+        uploadOwner = boundProfile || undefined
+      }
+
       // Pin the upload destination in `capturedRequests` so
       // `uploadComposerAttachment`'s `captureSubmissionDestination` reuses the
       // tile's resolved owner instead of calling global `knownOwnerForSession`.
       const pinnedUploadGateway = captureSubmissionDestination(storedIdRef.current, requestSessionGateway, {
-        owner: decision.status === 'route' ? decision.owner : undefined
+        owner: uploadOwner
       }).requestGateway
 
       const remote = isSessionRemote(storedIdRef.current ?? sessionId)
