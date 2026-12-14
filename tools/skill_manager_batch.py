@@ -10,6 +10,7 @@ import posixpath
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Any, Optional
 
 from tools.skill_manager_guards import _is_path_redirect
 from utils import atomic_write_bytes
