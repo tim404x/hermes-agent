@@ -375,8 +375,8 @@ CREATE TABLE IF NOT EXISTS worker_executions (
 -- inside the write transaction; without this each probe scanned the whole (only-growing) table.
 CREATE INDEX IF NOT EXISTS idx_worker_executions_session_status
     ON worker_executions(session_id, status);
-CREATE INDEX IF NOT EXISTS idx_worker_executions_terminal_at
-    ON worker_executions(terminal_at) WHERE status = 'terminal';
+-- Note: idx_worker_executions_terminal_at references reconciler-added column `terminal_at` and is
+-- created in `_schema._init_schema` AFTER `_reconcile_columns()` so legacy pre-v36 DBs upgrade cleanly.
 CREATE TABLE IF NOT EXISTS worker_receipts (
     execution_id TEXT NOT NULL REFERENCES worker_executions(execution_id) ON DELETE RESTRICT,
     sequence INTEGER NOT NULL CHECK (sequence > 0),

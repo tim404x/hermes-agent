@@ -1177,6 +1177,13 @@ def _init_schema(holder: StoreHolder):
         )
     except sqlite3.OperationalError as exc:
         logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
+    try:
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_worker_executions_terminal_at "
+            "ON worker_executions(terminal_at) WHERE status = 'terminal'"
+        )
+    except sqlite3.OperationalError as exc:
+        logger.debug("idx_worker_executions_terminal_at create skipped: %s", exc)
     _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
     # A missing list-revision trigger is (re)created here; that DDL moves the schema cookie
     # session_projection_revision() returns with the revision, so no stamp read before the gap matches.
