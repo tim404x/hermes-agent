@@ -216,10 +216,20 @@ def _message_row_params(holder: StoreHolder, session_id: str, role: str, msg: di
         "tool_name": encoded_tool_name, "display_kind": msg.get("display_kind"),
         "display_metadata": display_metadata, "api_content": _str_or_none(msg.get("api_content")),
     }
+    reasoning_val = _scrub_surrogates(_reasoning("reasoning"))
+    reasoning_content_val = _scrub_surrogates(_reasoning("reasoning_content"))
+    # Avoid duplicating identical thinking blobs across both columns (~35%+ DB bloat);
+    # keep `reasoning_content` as the single canonical copy when both carry identical text.
+    if (
+        reasoning_val is not None
+        and reasoning_content_val is not None
+        and reasoning_val == reasoning_content_val
+    ):
+        reasoning_val = None
     return (session_id, role, encoded_content, msg.get("tool_call_id"),
         encoded_tool_calls, encoded_tool_name,
         msg.get("effect_disposition"), message_timestamp, msg.get("token_count"), msg.get("finish_reason"),
-        _scrub_surrogates(_reasoning("reasoning")), _scrub_surrogates(_reasoning("reasoning_content")),
+        reasoning_val, reasoning_content_val,
         *(_reasoning_json_text(_reasoning(k))
           for k in ("reasoning_details", "codex_reasoning_items", "codex_message_items")),
         msg.get("platform_message_id") or msg.get("message_id"),

@@ -1557,6 +1557,7 @@ def _refuse_missing_local_workdir(workdir: str, env: Any) -> None:
 def _pre_exec_block(
     command: str, *, env: Any, env_type: str, cwd: str,
     workdir: Optional[str], session_key: str,
+    cancel_event: Optional[threading.Event] = None,
 ) -> None:
     """Raise :class:`_Rejected` with the blocked-result JSON when the command must not run.
 
@@ -1565,6 +1566,7 @@ def _pre_exec_block(
     """
     blocked = gateway_lifecycle_block(
         command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
+        cancel_event=cancel_event,
     )
     if blocked:
         raise _Rejected(blocked)
@@ -1683,18 +1685,23 @@ def terminal_tool(
             from tools.context import acting_for_tid
 
             # The guard chain runs on the deadline worker; keep it answerable to /stop
-            # aimed at this tool thread (a remote-backend script read polls is_interrupted()).
+            # aimed at this tool thread (a remote-backend script read polls is_interrupted())
+            # and wire a cooperative cancel token so a timed-out guard stops walking immediately.
             guard_timeout = max(plan.effective_timeout, _PRE_EXEC_GUARD_MIN_TIMEOUT_S)
+            guard_cancel = threading.Event()
             _acting_token = acting_for_tid.set(threading.current_thread().ident)
             try:
                 bounded_guard = run_bounded_sync(
                     lambda: _pre_exec_block(
                         command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=cwd_key,
+                        cancel_event=guard_cancel,
                     ),
                     guard_timeout,
                     label="terminal.pre-exec-guard",
+                    on_timeout=guard_cancel.set,
                 )
             finally:
+                guard_cancel.set()
                 acting_for_tid.reset(_acting_token)
             if bounded_guard.timed_out:
                 raise _Rejected(_error_json(

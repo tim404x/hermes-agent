@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from hermes_cli.config import cfg_get
-from hermes_constants import get_hermes_dir, get_hermes_home
+from hermes_constants import get_default_hermes_root, get_hermes_dir, get_hermes_home
 
 from agent.provider_media import GENERATED_SUBDIR, MEDIA_CACHE_MAX_AGE_HOURS
 from agent.skill_utils import EXCLUDED_SKILL_DIRS
@@ -54,8 +54,39 @@ def _mount(host_path: Path | str, container_path: str) -> dict[str, str]:
     return {"host_path": str(host_path), "container_path": container_path}
 
 
+def _is_shared_google_creds_symlink(rel: str, hermes_home: Path) -> Optional[Path]:
+    """Allow an explicit mountable service-token symlink whose link is a direct child of
+    ``hermes_home`` and whose target resolves inside ``get_default_hermes_root(home=hermes_home) / 'google-creds'``.
+
+    Multi-profile installs share OAuth credentials via symlinks like
+    ``~/.hermes/profiles/<bot>/google_token.json -> ~/.hermes/google-creds/google_token.json``.
+    Every other symlink escape (traversal components, non-service-token names, symlinked
+    ``google-creds`` directory, protected master stores, targets outside ``<default_root>/google-creds``)
+    remains strictly refused."""
+    rel_path = Path(rel)
+    if len(rel_path.parts) != 1 or rel_path.name not in _MOUNTABLE_SERVICE_TOKENS:
+        return None
+    host_path = hermes_home / rel_path.name
+    if not host_path.is_symlink():
+        return None
+    shared_root = get_default_hermes_root(home=hermes_home) / "google-creds"
+    if shared_root.is_symlink() or not shared_root.is_dir():
+        return None
+    try:
+        resolved_shared = shared_root.resolve(strict=True)
+        resolved = host_path.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(resolved_shared):
+        return None
+    if not resolved.is_file() or resolved.name in (".env", "auth.json"):
+        return None
+    return resolved
+
+
 def _contained_host_path(rel: str, hermes_home: Path, abs_msg: str, traversal_msg: str) -> Optional[Path]:
-    """Resolve *rel* under HERMES_HOME, refusing absolute paths and escapes."""
+    """Resolve *rel* under HERMES_HOME, refusing absolute paths and escapes (with a narrow
+    allowlist for explicit service-token symlinks into ``<default_root>/google-creds``)."""
     if os.path.isabs(rel):
         logger.warning(abs_msg, rel)
         return None
@@ -63,16 +94,25 @@ def _contained_host_path(rel: str, hermes_home: Path, abs_msg: str, traversal_ms
     from utils.path_safety import validate_within_dir  # resolves symlinks and ``..`` before checking
 
     if containment_error := validate_within_dir(host_path, hermes_home):
+        if allowed_shared := _is_shared_google_creds_symlink(rel, hermes_home):
+            return allowed_shared
         logger.warning(traversal_msg, rel, containment_error)
         return None
     return host_path.resolve()
 
 
-def _is_mountable_service_token(resolved: Path, hermes_home: Path) -> bool:
+def _is_mountable_service_token(resolved: Path, hermes_home: Path, *, rel: Optional[str] = None) -> bool:
     """True when *resolved* (symlinks already followed) is itself a ``_MOUNTABLE_SERVICE_TOKENS`` file at the
-    HERMES_HOME root. Comparing against ``(hermes_home / name).resolve()`` would follow the same planted link,
-    so a ``google_token.json`` symlinked at ``.env`` would pass as the token."""
-    return resolved.parent == hermes_home.resolve() and resolved.name in _MOUNTABLE_SERVICE_TOKENS
+    HERMES_HOME root, or an explicit direct-child service-token symlink resolving inside
+    ``get_default_hermes_root() / 'google-creds'``. Comparing against ``(hermes_home / name).resolve()``
+    would follow a planted link to ``.env``, so we verify the resolved destination directly."""
+    if resolved.parent == hermes_home.resolve() and resolved.name in _MOUNTABLE_SERVICE_TOKENS:
+        return True
+    if rel is not None:
+        allowed_shared = _is_shared_google_creds_symlink(rel, hermes_home)
+        if allowed_shared is not None and allowed_shared == resolved:
+            return True
+    return False
 
 
 # What each source of a mount entry logs when the read guard refuses it: guard unavailable, guard raised,
@@ -111,7 +151,7 @@ def _read_guard_allows_mount(rel: str, resolved: Path, hermes_home: Path, refusa
     except Exception:
         logger.exception(raised, rel)
         return False
-    if denied and not _is_mountable_service_token(resolved, hermes_home):
+    if denied and not _is_mountable_service_token(resolved, hermes_home, rel=rel):
         logger.warning(protected, rel)
         return False
     return True

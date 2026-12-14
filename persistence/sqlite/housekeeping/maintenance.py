@@ -798,6 +798,7 @@ class SQLiteSessionMaintenance(SessionPortability):
         self, *, max_age_s: float = 86400.0, keep_recent_per_session: int = 5, batch_size: int = 200,
     ) -> int:
         from ._retirement import apply_stale_state_meta_batch, collect_stale_state_meta_candidates
+        from ..workers._runtime_workers import prune_terminal_worker_receipts
 
         holder = self._store.holder()
         scan_now = time.time()
@@ -808,8 +809,6 @@ class SQLiteSessionMaintenance(SessionPortability):
                     conn, max_age_s=max_age_s, keep_recent_per_session=keep_recent_per_session, now=scan_now,
                 )
             delete_keys = del_adm + del_lp
-            if not delete_keys and not cmp_adm and not cmp_lp:
-                return 0
             # Phase 2: apply in bounded batches so concurrent turns never wait behind a large sweep.
             step = max(1, int(batch_size))
             total = 0
@@ -835,6 +834,16 @@ class SQLiteSessionMaintenance(SessionPortability):
                         conn, compact_lp_keys=c, max_age_s=max_age_s, now=scan_now,
                     )
                 ) or 0)
+            # Phase 3: prune terminal worker_receipts older than max_age_s in bounded chunks.
+            while True:
+                pruned = int(holder._execute_write(
+                    lambda conn: prune_terminal_worker_receipts(
+                        conn, max_age_s=max_age_s, now=scan_now, limit=step,
+                    )
+                ) or 0)
+                total += pruned
+                if pruned < step:
+                    break
             return total
 
     def prune_empty_ghost_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:

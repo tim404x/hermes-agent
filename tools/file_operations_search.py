@@ -9,6 +9,7 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -689,39 +690,43 @@ class SearchMixin:
         _cwd, usable = self._session_cwd_usable()
         return None if usable else "/"
 
-    def _rg_spawn_cwd(self, args: list[str]) -> tuple[str, Optional[str]]:
-        """Where a native rg starts, and the refusal when there is no right place: the session
+    def _rg_spawn_cwd(self, args: list[str], *, explicit_roots: Optional[list[str]] = None) -> tuple[str, Optional[str]]:
+        """Where a native rg/find starts, and the refusal when there is no right place: the session
         directory while it can be entered (Popen would fail in a missing one before rg starts).
-        Once it is gone, roots (they follow the last ``--``) decide: absolute ones do not need it
-        and run from "/"; a relative one is refused here as well as in ``_path_exists_probe``,
-        because the directory can vanish between that probe and this spawn (a filename search
-        waits for its root in between), and it must never be searched under "/" or an ancestor,
-        where it would find a namesake."""
+        Once it is gone, roots (explicitly supplied or following the last ``--``) decide: absolute
+        ones do not need it and run from "/"; a relative one is refused here as well as in
+        ``_path_exists_probe``, because the directory can vanish between that probe and this spawn,
+        and it must never be searched under "/" or an ancestor, where it would find a namesake."""
         cwd, usable = self._session_cwd_usable()
         if usable:
             return cwd, None
-        roots = args[len(args) - args[::-1].index("--"):] if "--" in args else []
+        if explicit_roots is not None:
+            roots = list(explicit_roots)
+        else:
+            roots = args[len(args) - args[::-1].index("--"):] if "--" in args else []
         relative = [root for root in roots if not os.path.isabs(root)] if roots else ["."]
         return "/", (_missing_session_cwd_error(cwd, relative[0]) if relative else None)
 
     def _run_rg_native(self, argv: list[str], fetch_limit: int, timeout: int,
-                       merge_stderr: bool = False, row_mark: str = "") -> ExecuteResult:
-        """Run ``argv`` (shell-quoted rg words) natively and stop reading after
-        ``fetch_limit`` lines — the ``| head -n`` of the shell pipeline without the
-        two bash spawns. ``shlex.split`` undoes the escaping the builders apply for
-        the shell path, so both transports see identical arguments. Exit code and
-        stdout follow the shell contract (rg 0/1/2; 124 on timeout with partial
-        output; 130 on interrupt), so ``_parse_search_output`` is shared. Once the
-        bound is reached rg is killed like ``head`` closing the pipe would.
-        ``merge_stderr`` mirrors the shell path's stderr handling: kept for real
-        searches (diagnostics name unreadable paths or the error), discarded
-        (``2>/dev/null``) for probes. Like the shell's ``2>&1``-free ``| head``, kept
-        stderr is drained on its own pipe so diagnostics never use up the
+                       merge_stderr: bool = False, row_mark: str = "", *,
+                       raw_argv: bool = False,
+                       explicit_roots: Optional[list[str]] = None) -> ExecuteResult:
+        """Run ``argv`` (shell-quoted rg words, or literal argv when ``raw_argv=True``)
+        natively and stop reading after ``fetch_limit`` lines — the ``| head -n`` of
+        the shell pipeline without the two bash spawns. ``shlex.split`` undoes the
+        escaping the builders apply for the shell path, so both transports see identical
+        arguments. Exit code and stdout follow the shell contract (rg 0/1/2; 124 on
+        timeout with partial output; 130 on interrupt), so ``_parse_search_output`` is
+        shared. Once the bound is reached the child process group is killed directly like
+        ``head`` closing the pipe would. ``merge_stderr`` mirrors the shell path's stderr
+        handling: kept for real searches (diagnostics name unreadable paths or the error),
+        discarded (``2>/dev/null``) for probes. Like the shell's ``2>&1``-free ``| head``,
+        kept stderr is drained on its own pipe so diagnostics never use up the
         ``fetch_limit`` lines meant for results; it is prepended to stdout. ``row_mark``
         prefixes each stdout line, like the shell path's ``| sed``."""
         from terminal_backends.local import _kill_process_group_posix, _make_run_env, _normalize_child_priority
-        args = shlex.split(" ".join(argv))
-        cwd, refusal = self._rg_spawn_cwd(args)
+        args = list(argv) if raw_argv else shlex.split(" ".join(argv))
+        cwd, refusal = self._rg_spawn_cwd(args, explicit_roots=explicit_roots)
         if refusal:
             return ExecuteResult(stdout=f"rg: {refusal}", exit_code=2)
         try:
@@ -1137,6 +1142,36 @@ class SearchMixin:
         if not paths:
             return paths
 
+        if self._native_read_enabled():
+            git_exec = shutil.which("git")
+            if not git_exec:
+                return paths
+            from terminal_backends.local import _make_run_env
+            native_root = self._native_path(root)
+            git_env = _make_run_env(self.env.env)
+            hide_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+            try:
+                probe_proc = subprocess.run(
+                    [git_exec, "-c", "core.fsmonitor=false", "-C", native_root, "rev-parse", "--is-inside-work-tree"],
+                    env=git_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=10, check=False, creationflags=hide_flags,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return paths
+            if probe_proc.returncode != 0:
+                return paths
+            try:
+                chk_proc = subprocess.run(
+                    [git_exec, "-c", "core.fsmonitor=false", "-C", native_root, "check-ignore", "--stdin"],
+                    input="\n".join(paths), text=True, encoding="utf-8", errors="replace",
+                    env=git_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    timeout=10, check=False, creationflags=hide_flags,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return paths
+            ignored = set(chk_proc.stdout.splitlines())
+            return [item_path for item_path in paths if item_path not in ignored]
+
         escaped_root = self._escape_shell_arg(root)
         lookup_cwd = self._lookup_cwd()  # ``git -C <root>``: the answer does not depend on the session directory
         probe = self._exec(
@@ -1158,6 +1193,22 @@ class SearchMixin:
         """Sort paths newest-first using metadata from the active backend."""
         if len(paths) < 2:
             return paths
+
+        if self._native_read_enabled():
+            base_cwd = getattr(self.env, "cwd", None) or self.cwd
+            mtimes: list[float] = []
+            for item in paths:
+                full = item if os.path.isabs(item) else os.path.join(base_cwd, item)
+                try:
+                    mtimes.append(os.stat(full).st_mtime)
+                except OSError:
+                    mtimes.append(0.0)
+            return [
+                item
+                for _, item in sorted(
+                    zip(mtimes, paths), key=lambda pair: pair[0], reverse=True
+                )
+            ]
 
         script = (
             'while IFS= read -r item || [ -n "$item" ]; do '
@@ -1198,33 +1249,84 @@ class SearchMixin:
         lookup_cwd = self._lookup_cwd()
         if lookup_cwd and not os.path.isabs(path):
             return [], None  # the session directory vanished after rg ran: never ``find .`` from "/"
-        # A live session keeps the plain lookup; only a deleted directory needs it run from "/".
-        has_find = self._has_command("find", cwd=lookup_cwd) if lookup_cwd else self._has_command("find")
-        if fetch_limit <= 0 or not has_find:
+        if fetch_limit <= 0:
             return [], None
 
-        escaped_path = self._escape_shell_arg(path)
-        escaped_pattern = self._escape_shell_arg(pattern)
-        q_roots = [escaped_path]
-        hidden_prune = self._hidden_prune_expr(q_roots)
-        cmd = (
-            f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
-            f"! -name '.*' -name {escaped_pattern} -printf '%T@ %p\\n' "
-            f"2>/dev/null | sort -rn"
-        )
-        result = self._exec(cmd, cwd=lookup_cwd, timeout=30)
-        if result.cwd_error:  # find never ran: the wrapper's message is not a list of directories
-            return [], None
-        stdout, limit_reason = _search_stdout_and_limit(result)
-
-        if not stdout.strip() and not limit_reason:
-            # Try without -printf (BSD find compatibility -- macOS)
-            cmd_simple = (
-                f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
-                f"! -name '.*' -name {escaped_pattern} -print 2>/dev/null"
+        if self._native_read_enabled():
+            find_exec = shutil.which("find")
+            if not find_exec:
+                return [], None
+            prune_names = sorted(SEARCH_PRUNE_DIR_NAMES)
+            prune_argv: list[str] = ["("]
+            for idx, dirname in enumerate(prune_names):
+                if idx > 0:
+                    prune_argv.append("-o")
+                prune_argv.extend(["-name", dirname])
+            prune_argv.extend(["-o", "-name", ".*", ")", "-prune"])
+            if self._root_under_hidden_dir(path):
+                # Keep hidden subtree under an explicit hidden root; prune only heavyweight dirs.
+                prune_argv = ["("]
+                for idx, dirname in enumerate(prune_names):
+                    if idx > 0:
+                        prune_argv.append("-o")
+                    prune_argv.extend(["-name", dirname])
+                prune_argv.extend([")", "-prune"])
+            # Pass `path` directly (NOT resolved native_root) so relative searches stay relative
+            # and match `Path(path)` in `_filter_hidden_descendants` even under hidden ancestors
+            # like `~/.hermes/...`. Use a generous cap so global mtime selection sees real trees.
+            native_max_lines = max(fetch_limit * 50, 50_000)
+            argv_printf = [
+                find_exec, "-H", path, "-mindepth", "1",
+                *prune_argv, "-o", "-type", "d", "!", "-name", ".*",
+                "-name", pattern, "-printf", "%T@ %p\n",
+            ]
+            result = self._run_rg_native(
+                argv_printf, native_max_lines, timeout=30, merge_stderr=False,
+                raw_argv=True, explicit_roots=[path],
             )
-            result = self._exec(cmd_simple, cwd=lookup_cwd, timeout=30)
+            if result.exit_code == 2 and result.stdout.startswith("rg:"):
+                return [], None
             stdout, limit_reason = _search_stdout_and_limit(result)
+            # Only fall back to BSD `-print` if GNU `-printf` actually failed (not on timeout or clean 0-match exit).
+            if not stdout.strip() and not limit_reason and result.exit_code not in (0, 124):
+                argv_print = [
+                    find_exec, "-H", path, "-mindepth", "1",
+                    *prune_argv, "-o", "-type", "d", "!", "-name", ".*",
+                    "-name", pattern, "-print",
+                ]
+                result = self._run_rg_native(
+                    argv_print, native_max_lines, timeout=30, merge_stderr=False,
+                    raw_argv=True, explicit_roots=[path],
+                )
+                if result.exit_code == 2 and result.stdout.startswith("rg:"):
+                    return [], None
+                stdout, limit_reason = _search_stdout_and_limit(result)
+        else:
+            has_find = self._has_command("find", cwd=lookup_cwd) if lookup_cwd else self._has_command("find")
+            if not has_find:
+                return [], None
+            escaped_path = self._escape_shell_arg(path)
+            escaped_pattern = self._escape_shell_arg(pattern)
+            q_roots = [escaped_path]
+            hidden_prune = self._hidden_prune_expr(q_roots)
+            cmd = (
+                f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
+                f"! -name '.*' -name {escaped_pattern} -printf '%T@ %p\\n' "
+                f"2>/dev/null | sort -rn"
+            )
+            result = self._exec(cmd, cwd=lookup_cwd, timeout=30)
+            if result.cwd_error:  # find never ran: the wrapper's message is not a list of directories
+                return [], None
+            stdout, limit_reason = _search_stdout_and_limit(result)
+
+            if not stdout.strip() and not limit_reason:
+                # Try without -printf (BSD find compatibility -- macOS)
+                cmd_simple = (
+                    f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
+                    f"! -name '.*' -name {escaped_pattern} -print 2>/dev/null"
+                )
+                result = self._exec(cmd_simple, cwd=lookup_cwd, timeout=30)
+                stdout, limit_reason = _search_stdout_and_limit(result)
 
         dirs = []
         for line in stdout.strip().split('\n'):
