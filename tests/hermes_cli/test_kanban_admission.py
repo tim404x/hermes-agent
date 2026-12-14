@@ -377,7 +377,7 @@ def test_real_dispatch_stops_before_materialization_or_spawn(fleet, all_assignee
             (root / 'PRIORITIES.md').unlink()
         runs = kb.list_runs(conn, task_id)
         for _ in range(2):
-            tick = dispatcher.dispatch_once(conn, spawn_fn=lambda *_args: pytest.fail('rejected worker spawned'))
+            tick = dispatcher.dispatch_once(conn, spawn_fn=lambda *_args, **_kw: pytest.fail('rejected worker spawned'))
             assert not tick.spawned
         assert not target.exists()
         assert_waiting(conn, task_id, 'priorities_unavailable', lane)
@@ -397,7 +397,7 @@ def test_rejected_review_returns_its_slot_to_untried_ready_work(fleet, all_assig
                      "VALUES (?, 'worker', 'rate_limited', 'rate_limited', unixepoch(), unixepoch())", (delayed,))
         ready = [kb.create_task(conn, title='queued', assignee='worker', priority=-index)
                  for index in range(max_spawn + 1)]
-        tick = dispatcher.dispatch_once(conn, max_spawn=max_spawn, spawn_fn=lambda *_args: None)
+        tick = dispatcher.dispatch_once(conn, max_spawn=max_spawn, spawn_fn=lambda *_args, **_kw: None)
         assert [task_id for task_id, *_ in tick.spawned] == ready[:max_spawn]
         assert_waiting(conn, review, 'not_ranked', 'review')
         assert kb.get_task(conn, ready[-1]).status == 'ready'
@@ -406,5 +406,5 @@ def test_rejected_review_returns_its_slot_to_untried_ready_work(fleet, all_assig
         for task_id in ready[:max_spawn]:
             assert kb.complete_task(conn, task_id, result='finished')
         rank(root, review)
-        next_tick = dispatcher.dispatch_once(conn, max_spawn=1, spawn_fn=lambda *_args: None)
+        next_tick = dispatcher.dispatch_once(conn, max_spawn=1, spawn_fn=lambda *_args, **_kw: None)
         assert [task_id for task_id, *_ in next_tick.spawned] == [review]
