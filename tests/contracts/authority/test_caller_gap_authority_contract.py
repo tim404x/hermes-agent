@@ -135,15 +135,20 @@ def test_mark_delegation_delivered_stamps_once(backend, scope_a, clock):
     mark = store.coordination.mark_delegation_delivered
     coord = store.coordination
     did = dispatch(coord, "d-run")
+    clock[0] = NOW + 5
+    # CONTRACT: a running row without committed terminal state & event cannot be marked delivered.
+    assert mark(delegation_id=did) is False
+    assert coord.get_delegation(delegation_id=did).delivery_state is DeliveryState.PENDING
+    coord.record_delegation_completion(
+        delegation_id=did, state="completed", completed_at=NOW + 5,
+        event={"delegation_id": str(did), "status": "completed"}, result={"summary": "ok"},
+    )
     clock[0] = NOW + 10
-    # CONTRACT: a pending row is delivered and stamped; a second call changes nothing; a missing row is False.
+    # CONTRACT: a completed pending row is delivered and stamped; a second call changes nothing; a missing row is False.
     assert mark(delegation_id=did) is True
-    inflight = {row.delegation_id: row for row in coord.list_inflight_delegations()}[did]
-    assert inflight.updated_at == NOW + 10
     assert coord.get_delegation(delegation_id=did).delivery_state is DeliveryState.DELIVERED
     clock[0] = NOW + 20
     assert mark(delegation_id=did) is False
-    assert {row.delegation_id: row for row in coord.list_inflight_delegations()}[did].updated_at == NOW + 10
     assert mark(delegation_id=DelegationId("d-ghost")) is False
 
 

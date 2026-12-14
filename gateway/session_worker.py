@@ -120,10 +120,15 @@ async def worker_request(connection, ref, params, *, operation):
     if operation == 'adopt':
         return asdict(await authority_persistence(authority).aio.worker_executions.adopt(
             epoch=authority.epoch, **scope, adoption_secret=claim)) | {'dispatch_receipts': True}
-    result = await authority_persistence(authority).aio.call(
-        persist_tracked, authority_persistence(authority), _flight_key(authority.profile_id, params, params['sequence']),
+    from gateway.multiplex_executors import run_in_profile_write_executor
+    result = await run_in_profile_write_executor(
+        authority,
+        persist_tracked,
+        authority_persistence(authority),
+        _flight_key(authority.profile_id, params, params['sequence']),
         epoch=params['epoch'], **scope, sequence=params['sequence'], operation=params['operation'],
-        payload=params['payload'])
+        payload=params['payload'],
+    )
     if params['operation'] == 'execution.finish':
         # Queued input parked behind this worker; nothing else would restart its FIFO.
         authority.wake_after_worker(params['session_id'])
