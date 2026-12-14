@@ -1079,7 +1079,11 @@ class SQLiteSessionRepository:
                     include_hidden=query.include_hidden,
                 ))
 
-        return memoized(holder, "count_sessions", _query_key(query), read, visible_only=_visible_listing(query))
+        return memoized(
+            holder, "count_sessions", _query_key(query), read,
+            visible_only=_visible_listing(query),
+            sessions_only=query.local_created_sources is None,
+        )
 
     def count_at_least(self, minimum: int = 1) -> bool:
         holder = self._store.holder()

@@ -244,14 +244,29 @@ def _cached_local_lineage_index(db, conn):
             cache.pop(conn, None)
         return local_lineage_index(conn)
     if _receipts_indexed(conn):
-        # The receipt pass is one seek over the few multi-segment receipts: nothing left worth keeping between
-        # listings (no Python receipt memo, no projection memo), and the answer is always this snapshot's.
+        # Reuse within an unchanged connection snapshot (e.g. list_sessions + count_sessions on the
+        # same pooled RO reader): avoids re-parsing ~100+ multi-segment JSON receipts (~10-15 ms GIL CPU)
+        # twice per sidebar refresh while preserving exact snapshot semantics on any commit.
+        cache, lock = db.__dict__['_local_lineage_cache']
+        version = _lineage_version(conn)
+        with lock:
+            saved = cache.get(conn)
+            if saved is not None and saved[0] == version:
+                cache.move_to_end(conn)
+                return _copy_lineage_index(saved[1])
         conn.execute('BEGIN')  # the receipts and the segments' end_reason: one snapshot
         try:
-            return local_lineage_index(conn)
+            value = local_lineage_index(conn)
         finally:
             if conn.in_transaction:
                 conn.execute('ROLLBACK')
+        if not conn.in_transaction and _lineage_version(conn) == version:
+            with lock:
+                cache[conn] = (version, value)
+                cache.move_to_end(conn)
+                if len(cache) > 8:
+                    cache.popitem(last=False)
+        return _copy_lineage_index(value)
     # Browse handles are opened per request, so their connection's cache below never hits twice: a
     # store that has not moved shares one projection across every read-only handle (``listing_memo``).
     from persistence.sqlite.conversation._store.listing_memo import memoized

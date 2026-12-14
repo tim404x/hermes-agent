@@ -200,22 +200,31 @@ _SQL_IN_WINDOW = f"BETWEEN {EPOCH_MIN!r} AND {EPOCH_MAX!r}"
 
 
 def _sql_in_window(expr: str) -> str:
-    """*expr* when it is inside the ``coerce_epoch`` window, else NULL."""
-    return f"(SELECT _win.v FROM (SELECT {expr} AS v) _win WHERE _win.v {_SQL_IN_WINDOW})"
+    """``expr`` if it is a numeric epoch in ``[EPOCH_MIN, EPOCH_MAX]``, else NULL.
+
+    Flat CASE expression (zero correlated subqueries or co-routines): in SQLite,
+    ``BETWEEN`` on TEXT/NULL/out-of-range evaluates false/NULL, matching the prior subquery."""
+    return (
+        f"(CASE WHEN typeof({expr}) IN ('integer', 'real') "
+        f"AND {expr} BETWEEN {EPOCH_MIN!r} AND {EPOCH_MAX!r} THEN {expr} END)"
+    )
 
 
 def _sql_freshest_of(activity: str, session_id_expr: str, started: str) -> str:
-    """Freshest of *activity* and the latest message timestamp for *session_id_expr*, else *started*.
-    Heartbeats are rate-limited (~60s) so ``last_activity_at`` can lag a newer message; never use it alone.
-    Cells outside the ``coerce_epoch`` window (garbage doubles salvaged from a damaged page, TEXT) are
-    skipped, fallback included, or one bad row pins the session's recency to ``5e+246`` (#91536); a
-    session with no trusted cell at all is NULL."""
+    """The newest valid timestamp of a session: max of its activity column and its messages,
+    falling back to ``started``. Heartbeats are rate-limited (~60s) so ``last_activity_at`` can
+    lag a newer message; never use it alone.
+
+    Evaluates ``msg_max`` once without UNION ALL co-routines (exact match to prior semantics)."""
     # Pinned for the same reason as _sql_preview_raw (#119403).
-    msg_max = (f"(SELECT MAX(_act_m.timestamp) FROM messages _act_m INDEXED BY idx_messages_session"
+    msg_max = (
+        f"(SELECT MAX(_act_m.timestamp) FROM messages _act_m INDEXED BY idx_messages_session"
         f" WHERE _act_m.session_id = {session_id_expr}"
-        f" AND _act_m.timestamp {_SQL_IN_WINDOW})")
-    return (f"COALESCE((SELECT MAX(_act_v.v) FROM (SELECT {activity} AS v UNION ALL SELECT {msg_max}) _act_v"
-        f" WHERE _act_v.v {_SQL_IN_WINDOW}), {_sql_in_window(started)})")
+        f" AND _act_m.timestamp {_SQL_IN_WINDOW})"
+    )
+    act_ok = _sql_in_window(activity)
+    st_ok = _sql_in_window(started)
+    return f"COALESCE(NULLIF(MAX(COALESCE({act_ok}, -1), COALESCE({msg_max}, -1)), -1), {st_ok})"
 
 
 def _sql_session_last_active(alias: str = "s") -> str:
