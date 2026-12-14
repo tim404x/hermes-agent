@@ -253,3 +253,249 @@ def test_plain_same_error_crashes_still_trip_the_systemic_breaker(kanban_home):
             _start_and_lose(conn, tid, host, i, reason=None, code=2)
         kbd.detect_crashed_workers(conn)
         assert sorted(getattr(kbd.detect_crashed_workers, "_last_auto_blocked", [])) == sorted(tids)
+
+
+@pytest.mark.parametrize("refusal_line", [
+    "Kanban owner refused: Gateway inaccessible: service_identity_unverified "
+    "(the unit can change its identity at start (DynamicUser, EnvironmentFiles, PAMName, "
+    "RootDirectory, RootImage, ExecStartPre or ExecCondition))",
+    "Kanban owner refused: Gateway draining: update_paused",
+    "Kanban owner refused: Gateway starting: deadline",
+    "Kanban owner refused: Gateway incompatible: runtime_protocol",
+    "Kanban owner refused: Gateway conflict: service_scope_conflict",
+    "Kanban owner refused: Gateway could not start: the gateway exited with status 1 before it could serve:\n"
+    "  RuntimeError: state.db did not open\n"
+    "Full log: tail -n 200 '/home/hermes/.hermes/logs/gateway.log'",
+    "Kanban owner refused: Gateway connection failed; no local fallback",
+], ids=[
+    "inaccessible", "draining", "starting", "incompatible", "conflict",
+    "could-not-start-multiline", "connection-failed",
+])
+@pytest.mark.parametrize("expired", [False, True], ids=["crash", "ttl"])
+def test_gateway_owner_unavailable_refusals_requeue_as_infra_loss(kanban_home, refusal_line, expired):
+    """Gateway downtime/restart refusals re-queue without spending failure budget or tripping gave_up,
+    both in the crash sweep and when the outage outlasted the claim TTL."""
+    with kbc.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        tids = [kb.create_task(conn, title=f"gw{i}", assignee="kepler") for i in range(4)]
+        for i, tid in enumerate(tids):
+            _log(tid, f"Session: local-abc\n{refusal_line}\n<EXIT>1\n")
+            _start_and_lose(conn, tid, host, i, reason=None)
+            if expired:
+                conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+        conn.commit()
+        if expired:
+            kbd.dispatch_once(conn, max_spawn=0, failure_limit=1)
+        else:
+            kbd.detect_crashed_workers(conn)
+            assert getattr(kbd.detect_crashed_workers, "_last_auto_blocked", []) == []
+        for tid in tids:
+            task = kb.get_task(conn, tid)
+            assert (task.status, task.consecutive_failures, _gave_up(conn, tid)) == ("ready", 0, 0)
+            kinds = [r[0] for r in conn.execute(
+                "SELECT kind FROM task_events WHERE task_id=?", (tid,)
+            ).fetchall()]
+            if not expired:
+                assert kbd.INFRA_REQUEUED_EVENT in kinds and "crashed" not in kinds
+            else:
+                meta = json.loads(conn.execute(
+                    "SELECT metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,)
+                ).fetchone()[0])
+                assert meta["infra_loss"] is True and meta["infra_losses"] == 1
+
+
+@pytest.mark.parametrize("exc_factory", [
+    lambda gce, gue: gue("Gateway incompatible: runtime_protocol", state="incompatible", reason_code="runtime_protocol"),
+    lambda gce, gue: gue("Gateway conflict: service_scope_conflict", state="conflict", reason_code="service_scope_conflict"),
+    lambda gce, gue: gue(
+        "Gateway could not start: " + ("diag line\n" * 400),
+        state="inaccessible",
+        reason_code="gateway_start_failed",
+    ),
+], ids=["incompatible", "conflict", "huge-could-not-start"])
+@pytest.mark.parametrize("expired", [False, True], ids=["crash", "ttl"])
+def test_worker_client_records_structured_gateway_unavailable_even_for_huge_diagnostics(
+    kanban_home, monkeypatch, exc_factory, expired,
+):
+    """kanban_worker_client writes a run-scoped worker_lost(reason='gateway_unavailable') event
+    so even 4KB+ startup diagnostics and incompatible/conflict states requeue cleanly."""
+    from hermes_cli import gateway_client as gc
+    from hermes_cli import kanban_worker_client as kwc
+
+    with kbc.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="client-structured-loss", assignee="kepler")
+        claimed = kb.claim_task(conn, tid, claimer=f"{host}:w0")
+        db_path = str(kbc.init_db())
+        exc = exc_factory(gc.GatewayClientError, gc.GatewayUnavailableError)
+
+        async def _boom(_params, _db):
+            raise exc
+
+        monkeypatch.setattr(kwc, "run", _boom)
+        monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(claimed.current_run_id))
+        monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", claimed.claim_lock)
+        monkeypatch.setenv("HERMES_KANBAN_DB", db_path)
+
+        rc = kwc._submit()
+        assert rc == 1
+        # _submit() strips HERMES_KANBAN_* from os.environ before connecting; restore the test's 0s grace.
+        monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+        # Verify run-scoped worker_lost event was written; simulate worker process exiting.
+        pid = 79123
+        conn.execute("UPDATE tasks SET worker_pid = ?, worker_started_at = NULL WHERE id = ?", (pid, tid))
+        if expired:
+            conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+        conn.commit()
+        kbd._record_worker_exit(pid, 1 << 8)
+
+        if expired:
+            kbd.dispatch_once(conn, max_spawn=0, failure_limit=1)
+        else:
+            kbd.detect_crashed_workers(conn)
+
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.consecutive_failures, _gave_up(conn, tid)) == ("ready", 0, 0)
+        meta = json.loads(conn.execute(
+            "SELECT metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,)
+        ).fetchone()[0])
+        assert meta["infra_loss"] is True and meta["infra_losses"] == 1
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["crash", "ttl"])
+def test_silent_second_spawn_does_not_reuse_prior_gateway_refusal_log(kanban_home, expired):
+    """After a gateway-refused attempt, a second spawned worker (non-null PID) that dies
+    silently without writing to the log must NOT inherit the earlier refusal."""
+    with kbc.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="silent-second-spawn", assignee="kepler")
+        _log(tid, "Session: local-abc\nKanban owner refused: Gateway inaccessible: service_identity_unverified\n<EXIT>1\n")
+        _start_and_lose(conn, tid, host, 0, reason=None)
+        kbd.detect_crashed_workers(conn)
+        assert kb.get_task(conn, tid).consecutive_failures == 0
+
+        # Attempt 2 spawns (non-null PID) and dies silently (0 bytes written to log).
+        _start_and_lose(conn, tid, host, 1, reason=None, code=2)
+        if expired:
+            conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+            conn.commit()
+            kb.release_stale_claims(conn, failure_limit=2)
+        else:
+            kbd.detect_crashed_workers(conn)
+
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.consecutive_failures) == ("ready", 1)
+        meta = json.loads(conn.execute(
+            "SELECT metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,)
+        ).fetchone()[0])
+        assert not meta.get("infra_loss")
+
+
+@pytest.mark.parametrize("exit_code", [2, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE], ids=["crash-2", "terminal-provider-78"])
+@pytest.mark.parametrize("expired", [False, True], ids=["crash", "ttl"])
+def test_authoritative_worker_result_cannot_be_spoofed_by_quoted_refusal_prose(kanban_home, exit_code, expired):
+    """When a bound interpreter recorded an authoritative worker_result (including exit 78
+    terminal-provider), quoting a gateway refusal in the worker's output must not spoof infra_loss."""
+    with kbc.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="spoofed-prose", assignee="kepler")
+        claimed = kb.claim_task(conn, tid, claimer=f"{host}:w0")
+        pid = 78456
+        conn.execute("UPDATE tasks SET worker_pid = ? WHERE id = ?", (pid, tid))
+        kb._append_event(
+            conn, tid, "worker_result",
+            {
+                "pid": pid,
+                "claim_lock": claimed.claim_lock,
+                "exit_code": exit_code,
+                "last_output": "Kanban owner refused: Gateway inaccessible: service_identity_unverified",
+            },
+            run_id=claimed.current_run_id,
+        )
+        if expired:
+            conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+        conn.commit()
+        _log(tid, "Session: local-abc\nKanban owner refused: Gateway inaccessible: service_identity_unverified\n<EXIT>1\n")
+        kbd._record_worker_exit(pid, exit_code << 8)
+
+        if expired:
+            kb.release_stale_claims(conn, failure_limit=2)
+            task = kb.get_task(conn, tid)
+            assert task.consecutive_failures == 1
+        else:
+            kbd.detect_crashed_workers(conn, failure_limit=2)
+            task = kb.get_task(conn, tid)
+            expected_status = "blocked" if exit_code == kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE else "ready"
+            assert (task.status, task.consecutive_failures) == (expected_status, 1)
+        meta = json.loads(conn.execute(
+            "SELECT metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,)
+        ).fetchone()[0])
+        assert not meta.get("infra_loss")
+
+
+def test_midline_prose_quoting_gateway_refusal_is_not_infra_loss(kanban_home):
+    """Mid-line prose quoting a gateway refusal string must not match the start-of-line regex."""
+    with kbc.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="midline-quote", assignee="kepler")
+        _log(tid, "Incident note: Kanban owner refused: Gateway starting: deadline\n<EXIT>1\n")
+        _start_and_lose(conn, tid, host, 0, reason=None, code=1)
+        kbd.detect_crashed_workers(conn)
+        assert kb.get_task(conn, tid).consecutive_failures == 1
+
+
+def test_ttl_reclaim_without_spawned_worker_does_not_inherit_prior_gateway_refusal(kanban_home):
+    """An unspawned claim (worker_pid IS NULL) that lapses after an earlier gateway-refusal attempt
+    must still charge failure budget rather than inheriting the earlier attempt's log segment."""
+    with kbc.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="unspawned-after-refusal", assignee="kepler")
+        _log(tid, "Session: local-abc\nKanban owner refused: Gateway inaccessible: service_identity_unverified\n<EXIT>1\n")
+        _start_and_lose(conn, tid, host, 0, reason=None)
+        conn.execute("UPDATE tasks SET worker_pid = NULL, claim_expires = 1 WHERE id = ?", (tid,))
+        conn.commit()
+        kb.release_stale_claims(conn, failure_limit=2)
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.consecutive_failures) == ("ready", 1)
+        meta = json.loads(conn.execute(
+            "SELECT metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,)
+        ).fetchone()[0])
+        assert not meta.get("infra_loss")
+
+
+def test_deterministic_unknown_skill_beats_gateway_refusal_on_ttl_reclaim(kanban_home):
+    """unknown_skill remains a deterministic card failure even if the log ends with a gateway refusal."""
+    with kbc.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="bad-skill-ttl", assignee="kepler")
+        _log(tid, "Session: local-abc\nKanban owner refused: Gateway draining: update_paused\n<EXIT>1\n")
+        _start_and_lose(conn, tid, host, 0, reason="unknown_skill")
+        conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+        conn.commit()
+        kb.release_stale_claims(conn, failure_limit=2)
+        task = kb.get_task(conn, tid)
+        assert (task.status, task.consecutive_failures) == ("ready", 1)
+        meta = json.loads(conn.execute(
+            "SELECT metadata FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1", (tid,)
+        ).fetchone()[0])
+        assert not meta.get("infra_loss")
+
+
+def test_gateway_refusal_streak_still_honors_infra_loss_limit(kanban_home):
+    """Repeated gateway refusals past _INFRA_LOSS_REQUEUE_LIMIT still surface as a real failure."""
+    with kbc.connect() as conn:
+        host = kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="gw-loop", assignee="kepler")
+        limit = kbd._INFRA_LOSS_REQUEUE_LIMIT
+        for n in range(limit):
+            _log(tid, f"attempt {n}\nKanban owner refused: Gateway starting: deadline\n<EXIT>1\n")
+            _start_and_lose(conn, tid, host, n, reason=None)
+            kbd.detect_crashed_workers(conn)
+            assert kb.get_task(conn, tid).consecutive_failures == 0
+        _log(tid, f"attempt {limit}\nKanban owner refused: Gateway starting: deadline\n<EXIT>1\n")
+        _start_and_lose(conn, tid, host, limit, reason=None)
+        kbd.detect_crashed_workers(conn)
+        assert kb.get_task(conn, tid).consecutive_failures == 1

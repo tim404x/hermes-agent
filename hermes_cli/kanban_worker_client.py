@@ -178,7 +178,50 @@ def main():
     return rc
 
 
+def _record_gateway_unavailable(params: dict, board_db: str, exc: BaseException) -> None:
+    """Record run-scoped ``worker_lost`` evidence when the submitter loses the gateway/owner.
+
+    Best-effort and fenced to ``(task_id, current_run_id, claim_lock)`` so a stale submitter
+    never tags a replacement run and a locked DB never masks the refusal stderr/exit code.
+    """
+    from hermes_cli.gateway_client import GatewayClientError, GatewayUnavailableError
+    msg = str(exc)
+    is_unavailable = isinstance(exc, GatewayUnavailableError) or (
+        isinstance(exc, GatewayClientError) and (
+            msg == "Gateway connection failed; no local fallback"
+            or msg == "Kanban execution unknown; retained by owner"
+            or msg.startswith("Kanban owner silent for ")
+        )
+    )
+    if not is_unavailable:
+        return
+    try:
+        from hermes_cli import kanban_db as _kb
+        from hermes_cli import kanban_db_connect as kbc
+        payload = {"reason": "gateway_unavailable"}
+        state = getattr(exc, "state", None)
+        if state:
+            payload["state"] = str(state)
+        reason_code = getattr(exc, "reason_code", None)
+        if reason_code:
+            payload["reason_code"] = str(reason_code)
+        path = Path(board_db).resolve(strict=True)
+        with kbc.connect_closing(path) as conn:
+            with _kb.write_txn(conn):
+                row = conn.execute(
+                    "SELECT 1 FROM tasks WHERE id = ? AND status = 'running' "
+                    "AND current_run_id = ? AND claim_lock = ?",
+                    (params["task_id"], params["run_id"], params["claim_lock"]),
+                ).fetchone()
+                if row is not None:
+                    _kb._append_event(conn, params["task_id"], "worker_lost", payload, run_id=params["run_id"])
+    except Exception:
+        pass
+
+
 def _submit() -> Optional[int]:
+    params: Optional[dict] = None
+    board_db: Optional[str] = None
     try:
         params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
             'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
@@ -196,6 +239,8 @@ def _submit() -> Optional[int]:
             os.environ.pop(key, None)
         return asyncio.run(run(params, board_db))
     except (KeyError, ValueError, OSError, sqlite3.Error) as exc:
+        if params is not None and board_db is not None:
+            _record_gateway_unavailable(params, board_db, exc)
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
         return 1
 

@@ -2295,6 +2295,7 @@ def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> O
 
 def release_stale_claims(
     conn: sqlite3.Connection, *, signal_fn=None, failure_limit: Optional[int] = None,
+    board: Optional[str] = None,
 ) -> int:
     """Reclaim ``running`` tasks whose claim expired; returns the count reclaimed.
 
@@ -2364,11 +2365,38 @@ def release_stale_claims(
             # changes neither claim_lock nor worker_pid, so the CAS below cannot see it.
             if recovery.owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
                 continue
-            _, lost_reason = recovery.run_loss_evidence(conn, row["id"], recovery.managed_run_result(conn, row))
+            worker_result = recovery.managed_run_result(conn, row)
+            _, lost_reason = recovery.run_loss_evidence(conn, row["id"], worker_result)
             retry_status = _retry_status_for_run(conn, row["id"])
             error = recovery.reclaim_error(conn, row["id"], row["claim_lock"], lost_reason)
             # A dead worker its owner lost (stall/restart) is a host event: no failure charged.
-            infra = infra_loss_booking(conn, row["id"], lost_reason)
+            # On outages exceeding the claim TTL, release_stale_claims runs before detect_crashed_workers;
+            # fall back to this attempt's local worker log only when a worker spawned, wrote new bytes
+            # since any prior log-matched infra loss, has no structured loss reason, and has no
+            # authoritative bound-interpreter worker_result (e.g. terminal-provider exit 78 or crash).
+            from hermes_cli.kanban_db_dispatch import (
+                _INFRA_LOSS_REASONS,
+                _current_attempt_output,
+                _log_file_fingerprint,
+                _prior_infra_log_fingerprint,
+                _worker_log_exit_code,
+            )
+            use_log = (
+                host_local
+                and row["worker_pid"] is not None
+                and worker_result.get("exit_code") is None
+                and lost_reason not in _INFRA_LOSS_REASONS
+                and _worker_log_exit_code(row["id"], board=board) in (None, 1)
+            )
+            output = (
+                _current_attempt_output(
+                    row["id"], board=board, prior_fingerprint=_prior_infra_log_fingerprint(conn, row["id"]),
+                )
+                if use_log
+                else ""
+            )
+            fp = _log_file_fingerprint(row["id"], board=board) if (use_log and output) else None
+            infra = infra_loss_booking(conn, row["id"], lost_reason, output, log_fingerprint=fp)
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
