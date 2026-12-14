@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from agent import chat_completion_wait_notice as wn
+from agent.errors import StaleStreamError
 from agent.process_transport import is_local_server
 from agent.proxy_bypass import is_loopback_host
 from agent.sleep_clock import SleepWatch
@@ -33,6 +34,7 @@ class StreamingWaitMonitor:
     _liveness_withheld_at = None
     _lifetime = StreamLifetime(0.0)  # opt-in agent.stream_max_lifetime; real clock set when the monitor starts
     _lifetime_kill = None  # (attempt id, elapsed s) of the latest cap kill
+    _stale_kill = None  # (attempt id, elapsed s) of the latest stale-stream kill
     _released_attempt = 0  # the attempt the worker's except path last caught (it let go of it)
 
     def _claims_liveness(self) -> bool:
@@ -106,9 +108,14 @@ class StreamingWaitMonitor:
             self.api_kwargs.get("model", "unknown"))
         self._request_cancelled["value"] = True
         if kind == "stale":
-            self._abandon_error = TimeoutError(
+            stale_attempts = getattr(getattr(self, "_stale_budget", None), "attempts", 0)
+            self._abandon_error = StaleStreamError(
                 f"Provider stream stalled: no chunks and the request worker did not unwind after "
-                f"{self._same_attempt_kills} stale-stream kills; request abandoned.")
+                f"{self._same_attempt_kills} stale-stream kills; request abandoned.",
+                elapsed=elapsed,
+                threshold=float(getattr(self, "_stream_stale_timeout", 0.0) or 0.0),
+                stale_attempts=stale_attempts,
+            )
         else:  # the copy names the setting, like a cap kill that did unwind
             self._abandon_error = StreamLifetimeExceeded(elapsed, self._lifetime.cap)
         self._call_done.set()
@@ -250,6 +257,46 @@ class StreamingWaitMonitor:
         err = StreamLifetimeExceeded(kill[1], self._lifetime.cap)
         err.__cause__ = e
         return err
+
+    def _as_stale_error(self, e: Exception) -> Exception:
+        """Tag a transport error from a stale-killed attempt (or a ReadTimeout that met or
+        exceeded the stale threshold) as :class:`StaleStreamError` so the unified stale-attempt
+        controller handles inner and outer loops identically."""
+        if isinstance(e, (StaleStreamError, StreamLifetimeExceeded)):
+            return e
+        budget = getattr(self, "_stale_budget", None)
+        threshold = float(getattr(self, "_stream_stale_timeout", 0.0) or 0.0)
+        kill = self._stale_kill
+        with self.stream_attempt_lock:
+            current_attempt = int(self.stream_attempt_state["current"])
+        if kill is not None and kill[0] == current_attempt:
+            elapsed = kill[1]
+            stale_attempts = getattr(budget, "attempts", 0)
+            err = StaleStreamError(
+                f"Provider stream stale for {int(elapsed)}s (threshold {int(threshold)}s): {e}",
+                elapsed=elapsed,
+                threshold=threshold,
+                stale_attempts=stale_attempts,
+            )
+            err.__cause__ = e
+            return err
+        import httpx as _httpx
+        if isinstance(e, _httpx.ReadTimeout) and threshold > 0 and threshold != float("inf"):
+            elapsed = max(0.0, time.time() - float(self.last_chunk_time["t"]))
+            if elapsed >= threshold:
+                count_fn = getattr(self, "_count_stale_attempt", None)
+                if callable(count_fn):
+                    count_fn(expected_attempt=current_attempt)
+                stale_attempts = getattr(budget, "attempts", 0)
+                err = StaleStreamError(
+                    f"Provider stream read timed out after {int(elapsed)}s (stale threshold {int(threshold)}s): {e}",
+                    elapsed=elapsed,
+                    threshold=threshold,
+                    stale_attempts=stale_attempts,
+                )
+                err.__cause__ = e
+                return err
+        return e
 
     def _monitor_loop(self) -> None:
         try:

@@ -76,6 +76,10 @@ class CanonicalUsage:
     # Messages wire) ``cache_creation.ephemeral_5m/1h_input_tokens``, OpenAI Responses
     # ``cache_write_tokens_details.ttl_30m/12h_tokens``. ``(("1h", 4096),)``; empty = not reported.
     cache_write_by_ttl: tuple[tuple[str, int], ...] = ()
+    # Served service tier / traffic type when reported by the provider: e.g. Vertex AI
+    # ``usage.extra_properties.google.traffic_type`` ("ON_DEMAND_PRIORITY" / "ON_DEMAND")
+    # or OpenAI ``response.service_tier`` ("priority" / "default" / "flex").
+    served_service_tier: Optional[str] = None
 
     @property
     def prompt_tokens(self) -> int:
@@ -86,9 +90,9 @@ class CanonicalUsage:
         return self.prompt_tokens + self.output_tokens
 
     def __add__(self, other: CanonicalUsage) -> CanonicalUsage:
-        """Sum two usage buckets. ``raw_usage`` and ``cache_write_by_ttl`` (single-response
-        detail) are dropped; ``request_count`` adds so callers see how many API calls a
-        combined figure covers."""
+        """Sum two usage buckets. ``raw_usage``, ``cache_write_by_ttl``, and
+        ``served_service_tier`` (single-response detail) are dropped; ``request_count``
+        adds so callers see how many API calls a combined figure covers."""
         if not isinstance(other, CanonicalUsage):
             return NotImplemented
         return CanonicalUsage(**{
@@ -97,7 +101,7 @@ class CanonicalUsage:
         })
 
 
-_PER_RESPONSE_FIELDS = frozenset({"raw_usage", "cache_write_by_ttl"})
+_PER_RESPONSE_FIELDS = frozenset({"raw_usage", "cache_write_by_ttl", "served_service_tier"})
 
 
 @dataclass(frozen=True)
@@ -535,12 +539,19 @@ def _lookup_official_docs_pricing(route: BillingRoute) -> Optional[PricingEntry]
 
 
 def with_served_service_tier(usage: CanonicalUsage, response: Any) -> CanonicalUsage:
-    """``usage`` with the response's served ``service_tier`` folded into ``raw_usage``. OpenAI reports
-    the tier on the response, not inside ``usage``, and pricing reads it from ``raw_usage``."""
+    """``usage`` with the response's served ``service_tier`` folded into ``raw_usage`` and
+    ``served_service_tier``. OpenAI reports the tier on the response, not inside ``usage``,
+    while Vertex reports ``usage.extra_properties.google.traffic_type`` (captured in
+    ``normalize_usage``)."""
     tier = getattr(response, "service_tier", None)
     if not isinstance(tier, str) or not tier.strip():
         return usage
-    return replace(usage, raw_usage={**(usage.raw_usage or {}), "service_tier": tier.strip().lower()})
+    norm_tier = tier.strip().lower()
+    return replace(
+        usage,
+        raw_usage={**(usage.raw_usage or {}), "service_tier": norm_tier},
+        served_service_tier=usage.served_service_tier or norm_tier,
+    )
 
 
 def _served_openai_tier(usage: CanonicalUsage) -> Optional[str]:
@@ -706,6 +717,24 @@ _CACHE_WRITE_TIER_PATHS = (
 )
 
 
+def _usage_str_field(obj: Any, *path: str) -> Optional[str]:
+    """Non-empty stripped string at ``obj.path[0].path[1]...`` (checks dicts, attributes,
+    and Pydantic ``model_extra``); ``None`` if any hop is missing or non-string."""
+    for hop in path:
+        if not obj:
+            return None
+        if isinstance(obj, dict):
+            obj = obj.get(hop)
+        else:
+            nxt = getattr(obj, hop, None)
+            if nxt is None and isinstance(getattr(obj, "model_extra", None), dict):
+                nxt = obj.model_extra.get(hop)
+            obj = nxt
+    if isinstance(obj, str) and obj.strip():
+        return obj.strip()
+    return None
+
+
 def cache_write_tiers(response_usage: Any) -> tuple[tuple[str, int], ...]:
     """Non-zero ``(tier, tokens)`` pairs the response proved for its cache writes."""
     return tuple((tier, n) for tier, path in _CACHE_WRITE_TIER_PATHS if (n := _usage_field(response_usage, *path)))
@@ -747,6 +776,32 @@ def normalize_usage(
         ("output_tokens_details", "thinking_tokens"),
     )
 
+    # Vertex AI OpenAI-compatible Chat Completions reports ``completion_tokens`` EXCLUDING
+    # ``completion_tokens_details.reasoning_tokens`` while ``total_tokens`` INCLUDES them
+    # (e.g. prompt=124, completion=40, reasoning=46, total=210). Fold ``reasoning_tokens`` into
+    # ``output_tokens`` strictly on Chat Completions wire (never Anthropic Messages where
+    # ``prompt_total`` excludes cache reads/writes, nor Codex Responses) when the reported total
+    # proves reasoning was excluded: on Vertex allow ``<=`` (e.g. tool_use_prompt_tokens); on
+    # unspecified provider require exact arithmetic equality (or ``extra_properties.google``) so
+    # non-Vertex proxies with unrelated ``total_tokens`` surpluses never double-count.
+    served_service_tier = _usage_str_field(u, "extra_properties", "google", "traffic_type")
+    reported_total = _usage_field(u, "total_tokens")
+    _is_vertex_usage = (
+        provider_name in {"vertex", "google-vertex", "vertex-ai", "gcp-vertex", "vertexai"}
+        or served_service_tier is not None
+    )
+    if (
+        shape is _CHAT_USAGE_SHAPE
+        and reasoning_tokens > 0
+        and reported_total > 0
+        and prompt_total + output_tokens < reported_total
+        and (
+            (_is_vertex_usage and output_tokens + reasoning_tokens <= reported_total - prompt_total)
+            or (provider_name == "" and prompt_total + output_tokens + reasoning_tokens == reported_total)
+        )
+    ):
+        output_tokens += reasoning_tokens
+
     # On MiniMax-M3's Anthropic wire, cache_read_input_tokens carries a constant
     # +128 floor and cache_creation is always 0, so cache_read is not a reliable
     # hit signal; the input_tokens drop between consecutive calls is.
@@ -767,6 +822,7 @@ def normalize_usage(
         cache_write_tokens=cache_write_tokens, reasoning_tokens=reasoning_tokens,
         raw_usage=dict(u) if isinstance(u, dict) else (u.model_dump() if callable(getattr(u, 'model_dump', None)) else None),
         cache_write_by_ttl=cache_write_tiers(u),
+        served_service_tier=served_service_tier,
     )
 
 

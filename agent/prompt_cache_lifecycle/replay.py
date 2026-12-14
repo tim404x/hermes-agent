@@ -78,7 +78,11 @@ _EXTRA_BODY_OUTPUT_CAPS = ("max_tokens", "max_completion_tokens", "max_output_to
 def bounded_chat_replay(api_kwargs: dict[str, Any], model: str) -> dict[str, Any]:
     """The Chat Completions keep-alive: the same prompt with the smallest output cap ``model`` accepts
     (:func:`replay_output_cap`), not streamed, and no ``extra_body`` field that could lift that cap."""
-    kwargs = {k: v for k, v in api_kwargs.items() if k not in ("stream", "stream_options")}
+    from agent.request_compat import strip_vertex_stream_function_call_arguments
+
+    kwargs = strip_vertex_stream_function_call_arguments(
+        {k: v for k, v in api_kwargs.items() if k not in ("stream", "stream_options")}
+    )
     kwargs["max_completion_tokens" if "max_completion_tokens" in kwargs else "max_tokens"] = replay_output_cap(model)
     extra = kwargs.get("extra_body")
     if isinstance(extra, dict) and any(k in extra for k in _EXTRA_BODY_OUTPUT_CAPS):

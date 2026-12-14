@@ -278,6 +278,9 @@ def record_response_usage(
     _upstream = getattr(response, "provider", None)
     if isinstance(_upstream, str) and _upstream:
         _ident += f" upstream={_upstream}"
+    _tier = aggregator_usage.served_service_tier or canonical_usage.served_service_tier
+    if isinstance(_tier, str) and _tier:
+        _ident += f" tier={_tier}"
     logger.info(
         "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s%s%s",
         agent.session_api_calls, agent.model, agent.provider or "unknown",
