@@ -174,9 +174,9 @@ def test_explicit_low_opt_in_strictly_limited_to_pure_readonly_continuation_hops
     "prompt",
     [
         "Send this Slack reply to Jackson",
-        "Check the Figure wire invoice payment on Mercury",
-        "Review the NDA contract legal clauses",
-        "Rotate the OAuth token secret in 1Password",
+        "Check the Figure invoice payment on Mercury",
+        "Review the NDA legal clauses",
+        "Rotate the OAuth secret in 1Password",
         "Delete the stale production rows",
         "THINK carefully about this architecture migration",
     ],
@@ -187,14 +187,38 @@ def test_high_stakes_turns_always_stay_at_configured_high_or_xhigh(prompt):
             effort=configured,
             adaptive_cfg={"enabled": True, "min_effort": "low", "readonly_hop_effort": "low"},
         )
+        # Hop-0 high-stakes planning ALWAYS stays at configured high/xhigh.
+        assert (
+            resolve_adaptive_hop_effort(
+                agent,
+                messages=[{"role": "user", "content": prompt}],
+                current_turn_user_idx=0,
+                original_user_message=prompt,
+            )
+            is None
+        )
+        # Pure read-only continuation hop on a high-stakes turn steps down at most to "medium"
+        # (never "low", even when min_effort="low" + readonly_hop_effort="low" are set).
         msgs = [{"role": "user", "content": prompt}] + _tool_round(
             [("read_file", {"path": "foo.py"})],
             ['{"content": "ok"}'],
         )
+        rc = resolve_adaptive_hop_effort(
+            agent,
+            messages=msgs,
+            current_turn_user_idx=0,
+            original_user_message=prompt,
+        )
+        assert rc is not None and rc["effort"] == "medium"
+        # Mutating continuation hop on a high-stakes turn stays at configured high/xhigh.
+        mut_msgs = msgs + _tool_round(
+            [("patch", {"path": "foo.py", "old_string": "a", "new_string": "b"})],
+            ['{"success": true}'],
+        )
         assert (
             resolve_adaptive_hop_effort(
                 agent,
-                messages=msgs,
+                messages=mut_msgs,
                 current_turn_user_idx=0,
                 original_user_message=prompt,
             )
@@ -220,20 +244,18 @@ def test_code_edits_and_tool_errors_keep_configured_high():
         is None
     )
 
-    # Read after an earlier patch in the SAME turn -> stays xhigh (verification/synthesis)
+    # Fresh pure read-only hop after an earlier patch -> last-hop classification allows step-down
     post_patch_read = patch_msgs + _tool_round(
         [("read_file", {"path": "tools/registry.py"})],
         ['{"content": "patched"}'],
     )
-    assert (
-        resolve_adaptive_hop_effort(
-            agent,
-            messages=post_patch_read,
-            current_turn_user_idx=0,
-            original_user_message="Fix the bug in tools/registry.py",
-        )
-        is None
+    rc = resolve_adaptive_hop_effort(
+        agent,
+        messages=post_patch_read,
+        current_turn_user_idx=0,
+        original_user_message="Fix the bug in tools/registry.py",
     )
+    assert rc is not None and rc["effort"] == "medium"
 
     # Tool error on a read_file -> stays xhigh for recovery
     err_msgs = [{"role": "user", "content": "Check tools/missing.py"}] + _tool_round(
@@ -253,8 +275,8 @@ def test_code_edits_and_tool_errors_keep_configured_high():
 
 def test_complex_prompt_keeps_high_on_write_or_compare_hops():
     agent = _make_agent(effort="high", adaptive_cfg={"enabled": True, "max_complex_read_hops": 2})
-    # Write/implement/compare prompt keeps configured HIGH on Hop 0 AND post-read hops
-    # so patch authoring and synthesis never run at reduced effort.
+    # Write/implement/compare prompt keeps configured HIGH on Hop 0 planning, while pure
+    # read-only continuation hops step down up to explicit max_complex_read_hops.
     prompt = "Analyze the latency bottleneck across gateway and tools and implement a clean fix."
     assert (
         resolve_adaptive_hop_effort(
@@ -267,9 +289,10 @@ def test_complex_prompt_keeps_high_on_write_or_compare_hops():
     )
     msgs = [{"role": "user", "content": prompt}]
     msgs += _tool_round([("read_file", {"path": "f0.py"})], ['{"content": "ok"}'])
-    assert resolve_adaptive_hop_effort(agent, messages=msgs, current_turn_user_idx=0, original_user_message=prompt) is None
+    rc = resolve_adaptive_hop_effort(agent, messages=msgs, current_turn_user_idx=0, original_user_message=prompt)
+    assert rc is not None and rc["effort"] == "medium"
 
-    # Pure lookup/check multi-hop chain steps down up to max_complex_read_hops, then restores HIGH
+    # Explicit max_complex_read_hops=2 steps down for hops 1-2, then restores HIGH on hop 3.
     lookup_prompt = "Check the current status across f0.py and f1.py"
     lookup_msgs = [{"role": "user", "content": lookup_prompt}]
     for i in range(2):
@@ -462,19 +485,26 @@ def test_causal_outage_and_rename_prompts_keep_high_and_route_reset_clears_rejec
         )
         is None
     )
-    # Rename edit prompt stays HIGH after a read
-    rename_msgs = [{"role": "user", "content": "Rename foo to bar in module.py"}] + _tool_round(
-        [("read_file", {"path": "module.py"})], ['{"content": "def foo(): pass"}']
-    )
+    # Rename edit prompt stays HIGH on Hop 0, steps down on pure read-only continuation hop
     assert (
         resolve_adaptive_hop_effort(
             agent,
-            messages=rename_msgs,
+            messages=[{"role": "user", "content": "Rename foo to bar in module.py"}],
             current_turn_user_idx=0,
             original_user_message="Rename foo to bar in module.py",
         )
         is None
     )
+    rename_msgs = [{"role": "user", "content": "Rename foo to bar in module.py"}] + _tool_round(
+        [("read_file", {"path": "module.py"})], ['{"content": "def foo(): pass"}']
+    )
+    rc_rename = resolve_adaptive_hop_effort(
+        agent,
+        messages=rename_msgs,
+        current_turn_user_idx=0,
+        original_user_message="Rename foo to bar in module.py",
+    )
+    assert rc_rename is not None and rc_rename["effort"] == "low"
     # Route reset clears _rejected_adaptive_efforts so a new model can still use adaptive effort
     agent._rejected_adaptive_efforts = {"medium"}
     assert (

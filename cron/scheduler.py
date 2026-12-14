@@ -563,6 +563,7 @@ def _is_cron_silence_response(text: str) -> bool:
 # Keyed by profile home: one host gateway multiplexes every profile, and ``max_parallel_jobs`` is a
 # per-profile config key — a single process-global pool is sized by whichever profile ticked first
 # and then imposes that limit on all the others.
+_parallel_pools_lock = threading.RLock()
 _parallel_pools: dict[str, concurrent.futures.ThreadPoolExecutor] = {}
 _parallel_pool_max_workers: dict[str, Optional[int]] = {}
 
@@ -1190,14 +1191,17 @@ def _get_parallel_pool(max_workers: Optional[int]) -> concurrent.futures.ThreadP
     first and then silently imposes that profile's limit on every other profile.
     """
     home = hermes_home_key(_remember_inflight_home(_get_hermes_home()))
-    pool = _parallel_pools.get(home)
-    if pool is None or _parallel_pool_max_workers.get(home) != max_workers:
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=False)
-        pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="cron-parallel")
-        _parallel_pools[home] = pool
-        _parallel_pool_max_workers[home] = max_workers
+    replaced: Optional[concurrent.futures.ThreadPoolExecutor] = None
+    with _parallel_pools_lock:
+        pool = _parallel_pools.get(home)
+        if pool is None or _parallel_pool_max_workers.get(home) != max_workers:
+            replaced = pool
+            pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix="cron-parallel")
+            _parallel_pools[home] = pool
+            _parallel_pool_max_workers[home] = max_workers
+    if replaced is not None:
+        replaced.shutdown(wait=False, cancel_futures=False)
     return pool
 
 
@@ -1209,19 +1213,25 @@ def discard_parallel_pools(home_keys) -> None:
     home ever ticked, and a deleted profile's pool was never reclaimed. ``wait=False`` so the
     ticker is never blocked; queued work still drains before the executor dies.
     """
-    for key in list(home_keys):
-        pool = _parallel_pools.pop(key, None)
-        _parallel_pool_max_workers.pop(key, None)
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=False)
+    dropped: list[concurrent.futures.ThreadPoolExecutor] = []
+    with _parallel_pools_lock:
+        for key in list(home_keys):
+            pool = _parallel_pools.pop(key, None)
+            _parallel_pool_max_workers.pop(key, None)
+            if pool is not None:
+                dropped.append(pool)
+    for pool in dropped:
+        pool.shutdown(wait=False, cancel_futures=False)
 
 
 def _shutdown_parallel_pool() -> None:
     """Shut down every profile's persistent pool on process exit."""
-    for pool in list(_parallel_pools.values()):
+    with _parallel_pools_lock:
+        pools = list(_parallel_pools.values())
+        _parallel_pools.clear()
+        _parallel_pool_max_workers.clear()
+    for pool in pools:
         pool.shutdown(wait=True, cancel_futures=False)
-    _parallel_pools.clear()
-    _parallel_pool_max_workers.clear()
 
 
 atexit.register(_shutdown_parallel_pool)
@@ -3330,6 +3340,9 @@ def _run_one_job_body(
             reset_terminal_scope(_terminal_scope_token)
 
 
+_EXTERNAL_WORKER_WAIT_BACKSTOP_SECONDS = 30.0
+
+
 def _wait_for_external_cron_worker_body(
     process: subprocess.Popen,
     *,
@@ -3348,13 +3361,12 @@ def _wait_for_external_cron_worker_body(
         current = get_execution(execution_id)
         return bool(current and current.get("status") in _TERMINAL_STATES)
 
-    # The worker commits its terminal row before its process exits, so exit is
-    # the correct wakeup.  Each ledger read opens a connection and re-runs
-    # schema init; polling it at 50ms for an hours-long agent run is ~72k
-    # opens/hour of pure contention with the worker's own writes.
+    # The worker commits its terminal row before its process exits, so process exit
+    # (blocking waitpid) is the primary wakeup; a 30s backstop catches workers that
+    # terminalize in the ledger without exiting, avoiding 1Hz SQLite polling.
     while True:
         try:
-            returncode = process.wait(timeout=1.0)
+            returncode = process.wait(timeout=_EXTERNAL_WORKER_WAIT_BACKSTOP_SECONDS)
         except subprocess.TimeoutExpired:
             if not _is_terminal():
                 continue
@@ -4183,16 +4195,36 @@ def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor, p
             release_running_job(j["id"], home=home, owner=registration_owner)
 
     try:
-        fut = pool.submit(_run_and_release)
+        with _parallel_pools_lock:
+            fut = pool.submit(_run_and_release)
+    except RuntimeError as submit_err:
+        if not _interpreter_shutting_down(submit_err):
+            # Pool may have been concurrently replaced/discarded between lookup and submit;
+            # retry once on a fresh pool under _parallel_pools_lock before failing dispatch.
+            try:
+                with _parallel_pools_lock:
+                    fresh_pool = _get_parallel_pool(getattr(pool, "_max_workers", None))
+                    fut = fresh_pool.submit(_run_and_release)
+            except Exception as retry_err:
+                release_running_job(job_id, home=_claim_home, owner=registration_owner)
+                _clear_run_claim_best_effort()
+                finish_execution(
+                    execution["id"], success=False, error=f"Executor dispatch failed: {retry_err}")
+                logger.error("Job '%s' not dispatched: %s", job_label, retry_err)
+                return None
+        else:
+            release_running_job(job_id, home=_claim_home, owner=registration_owner)
+            _clear_run_claim_best_effort()
+            finish_execution(
+                execution["id"], success=False, error=f"Executor dispatch failed: {submit_err}")
+            _not_dispatched_shutdown()
+            return None
     except Exception as submit_err:
         release_running_job(job_id, home=_claim_home, owner=registration_owner)
         _clear_run_claim_best_effort()
         finish_execution(
             execution["id"], success=False, error=f"Executor dispatch failed: {submit_err}")
-        if isinstance(submit_err, RuntimeError) and _interpreter_shutting_down(submit_err):
-            _not_dispatched_shutdown()
-        else:
-            logger.error("Job '%s' not dispatched: %s", job_label, submit_err)
+        logger.error("Job '%s' not dispatched: %s", job_label, submit_err)
         return None
 
     with _running_lock:

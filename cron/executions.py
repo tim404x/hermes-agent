@@ -7,14 +7,17 @@ to match the claim-time fingerprint is not proof of death. Terminal states are i
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import math
 import os
 import sqlite3
+import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -51,11 +54,110 @@ LEDGER_BUSY_TIMEOUT_MS = int(HANDOFF_ADOPTION_GRACE_SECONDS * 1000)
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
 
+# Per-(resolved path, dev, inode) connection pool and one-time schema initialization cache.
+# Eliminates 14 DDL statements + fresh open/close per ledger check while staying safe across
+# file deletion/replacement (inode rotation invalidates both the pooled connection and the
+# schema-initialized marker).
+_POOLED_CONNECTIONS_MAX = 16
+_pooled_conns: OrderedDict[str, tuple[int, int, sqlite3.Connection]] = OrderedDict()
+_pooled_conn_ids: set[int] = set()
+_initialized_schemas: set[tuple[str, int, int]] = set()
+_ledger_write_seq: int = 0
+
 
 # --- executions ledger --------------------------------------------------------------------------
 
 def _executions_db_path() -> Path:
     return EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
+
+
+def _stat_identity(path: Path) -> Optional[tuple[int, int]]:
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _file_stamp(path: Path) -> Optional[tuple[int, int, int, int]]:
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def executions_db_stamp() -> tuple[Optional[tuple[int, int, int, int]], Optional[tuple[int, int, int, int]]]:
+    """Return a cheap ``(db_stamp, wal_stamp)`` tuple for file-level observation."""
+    path = _executions_db_path()
+    return (_file_stamp(path), _file_stamp(Path(f"{path}-wal")))
+
+
+def executions_db_generation() -> Optional[tuple[str, Optional[tuple[int, int]], int, int]]:
+    """Transactionally linearizable change token for ``executions.db``.
+
+    Combines ``(resolved_path, (dev, ino), in_process_write_seq, PRAGMA data_version)``:
+    - ``PRAGMA data_version`` detects EVERY cross-process commit (including WAL frame reuse within
+      the same filesystem mtime quantum, where stat mtime+size is unchanged).
+    - ``_ledger_write_seq`` detects EVERY in-process commit on the same pooled connection (which
+      does not bump its own ``data_version``).
+    - ``(dev, ino)`` detects file creation, unlink, or atomic replacement.
+    Returns ``None`` if the ledger does not yet exist or cannot be probed.
+    """
+    path = _executions_db_path()
+    ident = _stat_identity(path)
+    if ident is None:
+        return (str(path.resolve()), None, _ledger_write_seq, 0)
+    try:
+        with _lock:
+            conn = _connect()
+            is_pooled = id(conn) in _pooled_conn_ids
+            try:
+                row = conn.execute("PRAGMA data_version").fetchone()
+                dv = int(row[0]) if row is not None else 0
+            finally:
+                if not is_pooled:
+                    _close_quiet(conn)
+            return (str(path.resolve()), _stat_identity(path), _ledger_write_seq, dv)
+    except Exception:
+        return None
+
+
+def _close_quiet(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _evict_pooled_connection(conn: sqlite3.Connection) -> None:
+    with _lock:
+        _pooled_conn_ids.discard(id(conn))
+        target_key = None
+        for key, (_dev, _ino, pooled) in _pooled_conns.items():
+            if pooled is conn:
+                target_key = key
+                break
+        if target_key is not None:
+            dev, ino, pooled = _pooled_conns.pop(target_key)
+            _initialized_schemas.discard((target_key, dev, ino))
+            _close_quiet(pooled)
+        else:
+            _close_quiet(conn)
+
+
+def close_pooled_connections() -> None:
+    """Close and discard all pooled executions.db connections (atexit / tests)."""
+    with _lock:
+        entries = list(_pooled_conns.values())
+        _pooled_conns.clear()
+        _pooled_conn_ids.clear()
+        _initialized_schemas.clear()
+    for _dev, _ino, conn in entries:
+        _close_quiet(conn)
+
+
+atexit.register(close_pooled_connections)
 
 
 def _connect() -> sqlite3.Connection:
@@ -67,8 +169,75 @@ def _connect() -> sqlite3.Connection:
 
     path = _executions_db_path()
     _ensure_cron_dir(path.parent)
-    return open_db(path, db_label="cron/executions.db", busy_timeout_ms=LEDGER_BUSY_TIMEOUT_MS,
-                   synchronous_full=True, initialize=_initialize_schema)
+    resolved = str(path.resolve())
+
+    with _lock:
+        cached = _pooled_conns.get(resolved)
+        if cached is not None:
+            dev, ino, conn = cached
+            cur_id = _stat_identity(path)
+            if cur_id == (dev, ino):
+                try:
+                    # Lightweight liveness check: verify connection wasn't closed externally.
+                    _ = conn.in_transaction
+                    _pooled_conns.move_to_end(resolved)
+                    return conn
+                except sqlite3.ProgrammingError:
+                    pass
+            _pooled_conns.pop(resolved, None)
+            _pooled_conn_ids.discard(id(conn))
+            _initialized_schemas.discard((resolved, dev, ino))
+            _close_quiet(conn)
+
+        conn: Optional[sqlite3.Connection] = None
+        ident: Optional[tuple[int, int]] = None
+        # Verify inode stability across open_db() so we never pool an fd opened on an unlinked file.
+        for _attempt in range(2):
+            pre_ident = _stat_identity(path)
+            cand = open_db(
+                path,
+                db_label="cron/executions.db",
+                busy_timeout_ms=LEDGER_BUSY_TIMEOUT_MS,
+                synchronous_full=(sys.platform == "darwin"),
+                check_same_thread=False,
+                initialize=None,
+            )
+            try:
+                post_ident = _stat_identity(path)
+                if pre_ident is not None and post_ident is not None and pre_ident != post_ident and _attempt == 0:
+                    _close_quiet(cand)
+                    continue
+                # Only use synchronous=NORMAL on non-macOS WAL databases; keep FULL on macOS
+                # (where APFS F_FULLFSYNC is required) or non-WAL rollback-journal fallbacks.
+                jm_row = cand.execute("PRAGMA journal_mode").fetchone()
+                is_wal = jm_row is not None and str(jm_row[0]).lower() == "wal"
+                if is_wal and sys.platform != "darwin":
+                    cand.execute("PRAGMA synchronous=NORMAL")
+                else:
+                    cand.execute("PRAGMA synchronous=FULL")
+                schema_key = (resolved, post_ident[0], post_ident[1]) if post_ident is not None else None
+                if schema_key is None or schema_key not in _initialized_schemas:
+                    _initialize_schema(cand)
+                    cand.commit()
+                    if schema_key is not None:
+                        _initialized_schemas.add(schema_key)
+                conn = cand
+                ident = post_ident
+                break
+            except BaseException:
+                _close_quiet(cand)
+                raise
+
+        assert conn is not None
+        if ident is not None:
+            while len(_pooled_conns) >= _POOLED_CONNECTIONS_MAX:
+                old_key, (old_dev, old_ino, old_conn) = _pooled_conns.popitem(last=False)
+                _pooled_conn_ids.discard(id(old_conn))
+                _initialized_schemas.discard((old_key, old_dev, old_ino))
+                _close_quiet(old_conn)
+            _pooled_conns[resolved] = (ident[0], ident[1], conn)
+            _pooled_conn_ids.add(id(conn))
+        return conn
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
@@ -157,10 +326,30 @@ def _widen_status_check(conn: sqlite3.Connection) -> None:
 
 @contextmanager
 def _transaction() -> Iterator[sqlite3.Connection]:
-    from hermes_cli.sqlite_util import transaction
-
-    with _lock, transaction(_connect()) as conn:
-        yield conn
+    global _ledger_write_seq
+    with _lock:
+        conn = _connect()
+        is_pooled = id(conn) in _pooled_conn_ids
+        before_changes = conn.total_changes
+        try:
+            with conn:
+                yield conn
+            if conn.total_changes != before_changes:
+                _ledger_write_seq += 1
+        except sqlite3.OperationalError as exc:
+            # Transient SQLITE_BUSY / SQLITE_LOCKED leaves the pooled handle healthy;
+            # evict only on non-lock errors (e.g. disk I/O or schema/handle corruption).
+            code = getattr(exc, "sqlite_errorcode", None)
+            if is_pooled and code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                _evict_pooled_connection(conn)
+            raise
+        except (sqlite3.DatabaseError, sqlite3.ProgrammingError):
+            if is_pooled:
+                _evict_pooled_connection(conn)
+            raise
+        finally:
+            if not is_pooled:
+                conn.close()
 
 
 def _fetch(conn: sqlite3.Connection, execution_id: str) -> Optional[dict[str, Any]]:

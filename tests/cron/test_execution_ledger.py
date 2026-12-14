@@ -443,9 +443,10 @@ def _count_open_connections(executions, monkeypatch):
 
 
 def test_ledger_operations_close_every_connection(monkeypatch, tmp_path):
-    """Regression for #69567: every ledger call must close its connection
-    deterministically instead of relying on garbage collection."""
+    """Ledger operations reuse one pooled WAL connection per (path, inode) and close
+    deterministically on pool teardown without leaking descriptors."""
     executions = _point_ledger(monkeypatch, tmp_path)
+    executions.close_pooled_connections()
     opened, closed = _count_open_connections(executions, monkeypatch)
 
     record = executions.create_execution("leak-check", source="builtin")
@@ -455,20 +456,23 @@ def test_ledger_operations_close_every_connection(monkeypatch, tmp_path):
     executions.latest_executions(["leak-check"])
     executions.recover_interrupted_executions()
 
-    assert opened
+    # All 6 operations reused ONE pooled connection instead of opening 6 connections.
+    assert len(opened) == 1
+    executions.close_pooled_connections()
     assert sorted(opened) == sorted(closed)
 
 
 def test_early_return_still_closes_connection(monkeypatch, tmp_path):
-    """mark_execution_running returns None mid-block on a bad transition;
-    the connection must still be closed rather than leaked."""
+    """mark_execution_running returning None mid-block leaves the pooled connection
+    clean (no open transaction) and closes deterministically on teardown."""
     executions = _point_ledger(monkeypatch, tmp_path)
+    executions.close_pooled_connections()
     opened, closed = _count_open_connections(executions, monkeypatch)
 
     assert executions.mark_execution_running("does-not-exist") is None
-
     assert len(opened) == 1
-    assert len(closed) == 1
+    executions.close_pooled_connections()
+    assert sorted(opened) == sorted(closed)
 
 
 
