@@ -1813,6 +1813,9 @@ def _run_conversation_turn(
 
         s.api_start_time, s.retry_count, s.max_retries = time.time(), 0, agent._api_max_retries
         s._retry, s.finish_reason, s.response, s.api_kwargs = TurnRetryState(), "stop", None, None
+        from agent.errors import StaleAttemptBudget
+        from utils import env_int
+        s._retry.stale_budget = StaleAttemptBudget(max_attempts=env_int("HERMES_STREAM_STALE_MAX_ATTEMPTS", 2))
         s.api_request_id = agent._current_api_request_id = f"{s.turn_id}:api:{s.api_call_count}"
 
         from agent.adaptive_effort import resolve_adaptive_hop_effort
@@ -1823,9 +1826,12 @@ def _run_conversation_turn(
             original_user_message=s.original_user_message,
             approx_tokens=int(s.request_pressure_tokens or s.approx_tokens or 0),
         )
+        _prev_stale_budget = getattr(agent, "_active_stale_budget", None)
+        agent._active_stale_budget = s._retry.stale_budget
         try:
             early_result = _run_api_retry_loop(agent, s)
         finally:
+            agent._active_stale_budget = _prev_stale_budget
             agent._adaptive_hop_reasoning_override = None
         if early_result is not None:
             return early_result

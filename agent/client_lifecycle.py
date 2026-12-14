@@ -1318,9 +1318,18 @@ class ClientLifecycleMixin:
                         and (profile_headers := dict(profile.default_headers))):
                     self._client_kwargs["default_headers"] = profile_headers
         # User overrides win over URL/profile defaults for the same route; a swap to another endpoint must not
-        # inherit them.
+        # inherit global model.default_headers, though provider-scoped providers.<provider>.default_headers
+        # still belong to the target provider.
         if apply_user_headers:
             self._apply_user_default_headers()
+        elif self.api_mode not in ("anthropic_messages", "bedrock_converse"):
+            from agent.auxiliary_client import _provider_scoped_default_headers
+            scoped = _provider_scoped_default_headers(getattr(self, "provider", None), base_url)
+            if scoped:
+                self._client_kwargs["default_headers"] = {
+                    **(self._client_kwargs.get("default_headers") or {}),
+                    **scoped,
+                }
         # Per-provider extra_headers last so they survive swaps/rebuilds. SECURITY: may carry credentials; never log.
         if self.api_mode not in ("anthropic_messages", "bedrock_converse"):
             try:
@@ -1333,12 +1342,17 @@ class ClientLifecycleMixin:
                 logger.debug("custom-provider extra_headers skipped", exc_info=True)
 
     def _apply_user_default_headers(self) -> None:
-        """Merge config ``model.default_headers`` onto the OpenAI client (user wins; WAFs rejecting SDK headers).
-        Delegates to ``agent.auxiliary_client`` so main and aux clients cannot drift. No-op for Anthropic/Bedrock."""
+        """Merge config ``model.default_headers`` and provider-scoped ``providers.<provider>.default_headers``
+        onto the OpenAI client (user wins; WAFs rejecting SDK headers). Delegates to ``agent.auxiliary_client``
+        so main and aux clients cannot drift. No-op for Anthropic/Bedrock."""
         if self.api_mode in ("anthropic_messages", "bedrock_converse"):
             return
         from agent.auxiliary_client import _apply_user_default_headers as _merge_user_headers
-        merged = _merge_user_headers(self._client_kwargs.get("default_headers"))
+        merged = _merge_user_headers(
+            self._client_kwargs.get("default_headers"),
+            provider=getattr(self, "provider", None),
+            base_url=str(self._client_kwargs.get("base_url") or getattr(self, "base_url", "") or ""),
+        )
         if merged:
             self._client_kwargs["default_headers"] = merged
 
