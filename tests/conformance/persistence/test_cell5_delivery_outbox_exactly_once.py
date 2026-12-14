@@ -347,7 +347,8 @@ class Cell:
         return out
 
     def ledger(self) -> dict[str, tuple[str, int]]:
-        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        ledger_path = self.hermes_home / "delivery_ledger.db"
+        conn = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True)
         try:
             return {oid: (state, attempts) for oid, state, attempts in conn.execute(
                 "SELECT obligation_id, state, attempts FROM delivery_obligations")}

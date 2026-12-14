@@ -2110,6 +2110,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
             await GatewayRunner._stop_release_runtime_state(self, ctx)
             GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
+            from gateway.delivery_ledger import close_ledger_stores
+            from gateway.multiplex_executors import shutdown_multiplex_executors
+            close_ledger_stores()
+            shutdown_multiplex_executors(wait=False)
             await GatewayRunner._stop_persist_exit_state(self, ctx)
 
     async def stop(

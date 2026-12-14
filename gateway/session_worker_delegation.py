@@ -94,4 +94,5 @@ async def worker_delegation_request(connection, ref, params):
                 # token-guarded claims arbitrate delivery; never ACK at publication.
                 process_registry.completion_queue.put(dict(event) | {'restored': True})
         return result
-    return await store.aio.call(persist_and_publish)
+    from gateway.multiplex_executors import run_in_profile_write_executor
+    return await run_in_profile_write_executor(authority, persist_and_publish)
