@@ -372,8 +372,7 @@ CREATE TABLE IF NOT EXISTS worker_executions (
 -- inside the write transaction; without this each probe scanned the whole (only-growing) table.
 CREATE INDEX IF NOT EXISTS idx_worker_executions_session_status
     ON worker_executions(session_id, status);
-CREATE INDEX IF NOT EXISTS idx_worker_executions_terminal_at
-    ON worker_executions(terminal_at) WHERE status = 'terminal';
+-- idx_worker_executions_terminal_at lives in DEFERRED_INDEX_SQL: terminal_at is a v36 column.
 CREATE TABLE IF NOT EXISTS worker_receipts (
     execution_id TEXT NOT NULL REFERENCES worker_executions(execution_id) ON DELETE RESTRICT,
     sequence INTEGER NOT NULL CHECK (sequence > 0),
@@ -638,6 +637,8 @@ BEGIN
     -- recreates the trigger above with that build's column list, leaves this one in place.
     UPDATE sessions SET transcript_revision = transcript_revision + 1 WHERE id = new.session_id;
 END;
+CREATE INDEX IF NOT EXISTS idx_worker_executions_terminal_at
+    ON worker_executions(terminal_at) WHERE status = 'terminal';
 CREATE INDEX IF NOT EXISTS idx_messages_session_active
     ON messages(session_id, active, timestamp);
 CREATE INDEX IF NOT EXISTS idx_messages_session_active_compacted
