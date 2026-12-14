@@ -134,16 +134,94 @@ _EXIT_TRAILER_RE = re.compile(
 )
 
 
-def _worker_log_exit_code(task_id: str, board: Optional[str] = None) -> Optional[int]:
+def _capture_log_start_boundary(log_f) -> dict[str, int]:
+    """Capture the exact ``(log_ino, log_offset)`` byte boundary of a newly opened worker log
+    before the child process starts writing, so reclaim diagnostics only read THIS attempt's bytes."""
+    try:
+        st = os.fstat(log_f.fileno())
+        return {"log_ino": int(st.st_ino), "log_offset": int(st.st_size)}
+    except (AttributeError, OSError, ValueError):
+        return {}
+
+
+def _run_log_boundary(
+    conn: sqlite3.Connection,
+    task_id: str,
+    run_id: Optional[int],
+) -> Optional[tuple[Optional[int], int]]:
+    """Return ``(log_ino, log_offset)`` recorded on ``run_id``'s ``spawned`` event, or None."""
+    if run_id is None:
+        return None
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'spawned' "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id, run_id),
+    ).fetchone()
+    if row is None:
+        return None
+    payload = _kb._json_dict(row["payload"])
+    raw_offset = payload.get("log_offset")
+    if not isinstance(raw_offset, int) or isinstance(raw_offset, bool) or raw_offset < 0:
+        return None
+    raw_ino = payload.get("log_ino")
+    log_ino = int(raw_ino) if isinstance(raw_ino, int) and not isinstance(raw_ino, bool) else None
+    return (log_ino, int(raw_offset))
+
+
+def _read_attempt_worker_log(
+    task_id: str,
+    *,
+    board: Optional[str] = None,
+    tail_bytes: int = 4000,
+    log_boundary: Optional[tuple[Optional[int], int]] = None,
+) -> Optional[str]:
+    """Read at most ``tail_bytes`` from THIS attempt's slice of the per-task worker log.
+
+    When ``log_boundary`` ``(log_ino, log_offset)`` was recorded at spawn:
+      - If the log file rotated (inode changed), read the tail from offset 0.
+      - If ``st_size <= log_offset`` (this attempt wrote 0 bytes), return ``""`` so a silent
+        kill can never inherit the previous attempt's exit trailer or traceback.
+      - Otherwise read only bytes at or after ``log_offset`` (capped to the last ``tail_bytes``),
+        which also excludes any post-``finally`` uncaught traceback from the prior attempt.
+    When ``log_boundary`` is None (legacy runs without spawn boundary metadata), return None
+    so callers fall back to ``_kb.read_worker_log`` + trailer slicing.
+    """
+    if log_boundary is None:
+        return None
+    log_ino, log_offset = log_boundary
+    path = _kb.worker_log_path(task_id, board=board)
+    try:
+        with open(path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            size = int(st.st_size)
+            effective_start = 0 if (log_ino is not None and int(st.st_ino) != log_ino) else log_offset
+            if size <= effective_start:
+                return ""
+            read_start = max(effective_start, size - tail_bytes)
+            fh.seek(read_start)
+            data = fh.read(size - read_start)
+        return data.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _worker_log_exit_code(
+    task_id: str,
+    board: Optional[str] = None,
+    *,
+    log_boundary: Optional[tuple[Optional[int], int]] = None,
+) -> Optional[int]:
     """Exit code from the trailer the worker CLI wrote to its own log; None when absent.
 
     The durable twin of ``_recent_worker_exits``: written by the worker itself
     (``hermes_cli.quiet_single_query.exit_single_query``), so it is there whether
     or not the process running this sweep ever reaped the worker. Last trailer
-    wins — the log is append-mode across re-runs.
+    wins — scoped to ``log_boundary`` when available so a silent killed retry
+    never inherits a previous attempt's exit trailer.
     """
     try:
-        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
+        scoped = _read_attempt_worker_log(task_id, board=board, tail_bytes=4000, log_boundary=log_boundary)
+        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board) if scoped is None else scoped
     except Exception:
         return None
     matches = _EXIT_TRAILER_RE.findall(raw or "")
@@ -935,7 +1013,40 @@ def _log_noise_prefixes() -> tuple[str, ...]:
     return ("session_id:", "Query:", t("cli.chat.initializing_agent"))
 
 
-def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
+def _extract_current_attempt_log(raw: str, *, signaled: bool = False) -> str:
+    """Slice ``raw`` (tail of the append-only per-task log) to the current attempt's segment.
+
+    The per-card log appends across retries, so a short failure on attempt N (e.g. only
+    ``Session: local-...`` + ``[kanban-worker-exit] rc=1``) otherwise pulls in attempt N-1's
+    traceback or owner refusal.
+    - When the log ends with an exit trailer, that trailer belongs to the current attempt
+      unless ``signaled`` is True (a signal-killed worker never reaches its exit epilogue,
+      so a trailing trailer belongs to the previous attempt and the current attempt wrote
+      nothing).
+    - When text follows the last trailer, everything after that trailer is the current
+      attempt's output.
+    """
+    if not raw:
+        return ""
+    marks = list(_EXIT_TRAILER_RE.finditer(raw))
+    if not marks:
+        return raw
+    tail_after = raw[marks[-1].end():]
+    if tail_after.strip():
+        return tail_after
+    if signaled:
+        return ""
+    prev_end = marks[-2].end() if len(marks) > 1 else 0
+    return raw[prev_end:marks[-1].start()]
+
+
+def _worker_final_output(
+    task_id: str,
+    board: Optional[str] = None,
+    *,
+    signaled: bool = False,
+    log_boundary: Optional[tuple[Optional[int], int]] = None,
+) -> str:
     """Best-effort read of a dead worker's last printed text, for the board diagnostic.
 
     A ``chat -q`` worker's stdout/stderr are redirected to its per-task log
@@ -943,15 +1054,23 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
     reason is usually sitting there: the model's own explanation of why it could
     not comply (#88603), or the rendered provider error (#46593). The reap used to
     discard it in favour of a canned message on every retry. Trims the CLI exit
-    summary, rule lines and the ``session_id:`` trailer; returns "" (never raises)
-    on a missing/empty log.
+    summary, rule lines and the ``session_id:`` trailer; slices to the current
+    attempt's segment (via exact spawn ``log_boundary`` when recorded, else trailer
+    slicing) so prior attempts' tracebacks cannot bleed into a new crash; returns
+    "" (never raises) on a missing/empty log.
 
     ``board`` must come from the dispatching tick: ambient current-board resolution
     is wrong for every board but the one the dispatcher thread happens to call
     "current", so the log would silently not be found.
     """
     try:
-        raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
+        scoped = _read_attempt_worker_log(task_id, board=board, tail_bytes=4000, log_boundary=log_boundary)
+        if scoped is not None:
+            raw = scoped
+        else:
+            raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board)
+            if raw:
+                raw = _extract_current_attempt_log(raw, signaled=signaled)
     except Exception:
         return ""
     if not raw:
@@ -996,6 +1115,7 @@ class _DeadWorker:
 def _classify_dead_worker(
     pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None,
     board: Optional[str] = None,
+    log_boundary: Optional[tuple[Optional[int], int]] = None,
 ) -> _DeadWorker:
     """Map a dead worker's reaped exit status to its reclaim bookkeeping.
 
@@ -1003,9 +1123,13 @@ def _classify_dead_worker(
     in the event payload, appended to the error text) so the board and the retry
     worker see WHY instead of a bare label; a rate-limited requeue does not need it.
     """
-    dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
+    dead = _classify_dead_worker_exit(
+        pid, claimer, exit_code, task_id=task_id, board=board, log_boundary=log_boundary,
+    )
     if task_id and not dead.rate_limited:
-        worker_output = _worker_final_output(task_id, board=board)
+        worker_output = _worker_final_output(
+            task_id, board=board, signaled=(dead.kind == "signaled"), log_boundary=log_boundary,
+        )
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
@@ -1019,6 +1143,7 @@ def _classify_dead_worker_exit(
     *,
     task_id: Optional[str] = None,
     board: Optional[str] = None,
+    log_boundary: Optional[tuple[Optional[int], int]] = None,
 ) -> _DeadWorker:
     """Exit status -> reclaim bookkeeping, before the worker's own words are folded in.
 
@@ -1033,7 +1158,7 @@ def _classify_dead_worker_exit(
     if exit_code is not None:
         kind, code = _exit_code_kind(int(exit_code))
     elif kind == "unknown" and task_id:
-        logged = _worker_log_exit_code(task_id, board=board)
+        logged = _worker_log_exit_code(task_id, board=board, log_boundary=log_boundary)
         if logged is not None:
             kind, code = _exit_code_kind(logged)
     if kind == "clean_exit":
@@ -1117,21 +1242,25 @@ def _prior_infra_losses(conn: sqlite3.Connection, task_id: str) -> int:
     return 0
 
 
-def _current_attempt_output(task_id: str, board: Optional[str] = None) -> str:
-    """The dying attempt's own log text: after the previous attempt's exit trailer.
+def _current_attempt_output(
+    task_id: str,
+    board: Optional[str] = None,
+    *,
+    signaled: bool = False,
+    log_boundary: Optional[tuple[Optional[int], int]] = None,
+) -> str:
+    """The dying attempt's own log text: after the run's spawn log boundary (or prior exit trailer).
 
     The per-card log is append-only across attempts, so a tail read can still hold an
     EARLIER attempt's owner refusal; only this attempt's segment may classify it."""
     try:
+        scoped = _read_attempt_worker_log(task_id, board=board, tail_bytes=4000, log_boundary=log_boundary)
+        if scoped is not None:
+            return scoped
         raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board) or ""
     except Exception:
         return ""
-    marks = list(_EXIT_TRAILER_RE.finditer(raw))
-    if marks and not raw[marks[-1].end():].strip():
-        # This attempt wrote its trailer: its text sits between the previous trailer and it.
-        prev_end = marks[-2].end() if len(marks) > 1 else 0
-        return raw[prev_end:marks[-1].start()]
-    return raw[marks[-1].end():] if marks else raw
+    return _extract_current_attempt_log(raw, signaled=signaled)
 
 
 def infra_loss_booking(conn: sqlite3.Connection, task_id: str, lost_reason: str = "",
@@ -1150,14 +1279,17 @@ def infra_loss_booking(conn: sqlite3.Connection, task_id: str, lost_reason: str 
 
 
 def _mark_infra_loss(conn: sqlite3.Connection, task_id: str, dead: _DeadWorker, worker_result: dict,
-                     board: Optional[str] = None) -> None:
+                     board: Optional[str] = None,
+                     log_boundary: Optional[tuple[Optional[int], int]] = None) -> None:
     """Flag a dead worker the HOST lost (see ``_INFRA_LOSS_REASONS``), before its run closes."""
     from hermes_cli.kanban_owner_recovery import apply_attempt_note, run_loss_evidence
     lost, reason = run_loss_evidence(conn, task_id, worker_result)
     apply_attempt_note(conn, task_id, dead, lost, reason)
     if dead.rate_limited or dead.protocol_violation or dead.terminal_provider or reason in _DETERMINISTIC_LOSS_REASONS:
         return
-    output = "" if reason in _INFRA_LOSS_REASONS else _current_attempt_output(task_id, board)
+    output = "" if reason in _INFRA_LOSS_REASONS else _current_attempt_output(
+        task_id, board, signaled=(dead.kind == "signaled"), log_boundary=log_boundary,
+    )
     stamp = infra_loss_booking(conn, task_id, reason, output)
     dead.event_payload.update(stamp)
     if stamp.get("infra_loss"):
@@ -1206,8 +1338,12 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             worker_result = managed_run_result(conn, row)
-            dead = _classify_dead_worker(pid, lock, worker_result.get('exit_code'), task_id=row["id"], board=board)
-            _mark_infra_loss(conn, row["id"], dead, worker_result, board=board)
+            log_boundary = _run_log_boundary(conn, row["id"], row["current_run_id"])
+            dead = _classify_dead_worker(
+                pid, lock, worker_result.get('exit_code'),
+                task_id=row["id"], board=board, log_boundary=log_boundary,
+            )
+            _mark_infra_loss(conn, row["id"], dead, worker_result, board=board, log_boundary=log_boundary)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -2676,6 +2812,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
                 f"isolated_systemd Kanban worker plane requires a resolved profile home for assignee {profile_arg!r}"
             )
         log_f = _open_worker_log(task, board)
+        log_meta = _capture_log_start_boundary(log_f)
         log_f.close()
         receipt = launch_isolated_worker_service(
             task=task,
@@ -2686,7 +2823,9 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
             env=env,
             log_path=_kb.worker_log_path(task.id, board=board),
         )
-        return _SpawnedWorkerPid(receipt.pid, metadata=receipt.event_metadata())
+        spawn_meta = dict(receipt.event_metadata())
+        spawn_meta.update(log_meta)
+        return _SpawnedWorkerPid(receipt.pid, metadata=spawn_meta)
 
     cmd = _worker_argv(task, profile_arg, env.get("HERMES_HOME"))
     # A worker spawned by a managed systemd gateway must leave the gateway's
@@ -2696,6 +2835,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     from gateway.systemd_scope import systemd_user_bus_env
     env = systemd_user_bus_env(env)
     log_f = _open_worker_log(task, board)
+    log_meta = _capture_log_start_boundary(log_f)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -2717,7 +2857,7 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     # the OS-level FD stays open in the child until it exits.
     if _kb._IS_WINDOWS:
         _live_worker_procs[proc.pid] = proc
-    return proc.pid
+    return _SpawnedWorkerPid(proc.pid, metadata=log_meta) if log_meta else proc.pid
 
 
 # ---------------------------------------------------------------------------
