@@ -1085,12 +1085,16 @@ def _classify_dead_worker_exit(
 
 # One owner stall can kill many workers: requeue host losses without charging cards, waking
 # subscribers or tripping the systemic breaker. Bound the streak so a real crash loop surfaces.
-_INFRA_LOSS_REASONS = frozenset({"managed_worker_failed", "managed_worker_lost"})
+_INFRA_LOSS_REASONS = frozenset({"managed_worker_failed", "managed_worker_lost", "gateway_unavailable"})
 # A failed preload belongs to the card even when its submitter reports an owner refusal.
 _DETERMINISTIC_LOSS_REASONS = frozenset({"unknown_skill"})
 _INFRA_LOSS_OUTPUT_RE = re.compile(
-    r"Kanban owner (?:refused: Kanban execution unknown; retained by owner"
-    r"|silent for \d+s: [^\n]{0,240})\s*$"
+    r"^Kanban owner (?:refused: (?:Kanban execution unknown; retained by owner"
+    r"|Gateway (?:inaccessible|draining|starting|incompatible|conflict): [^\n]{0,600}"
+    r"|Gateway could not start: [\s\S]{0,2000}"
+    r"|Gateway connection failed; no local fallback)"
+    r"|silent for \d+s: [^\n]{0,600})\s*\Z",
+    re.MULTILINE,
 )
 _INFRA_LOSS_REQUEUE_LIMIT = 3
 INFRA_REQUEUED_EVENT = "infra_requeued"  # not a notifier wake kind: no ping per lost worker
@@ -1117,11 +1121,45 @@ def _prior_infra_losses(conn: sqlite3.Connection, task_id: str) -> int:
     return 0
 
 
-def _current_attempt_output(task_id: str, board: Optional[str] = None) -> str:
+def _log_file_fingerprint(task_id: str, board: Optional[str] = None) -> Optional[tuple[int, int]]:
+    """``(st_ino, st_size)`` of the per-card worker log, or ``None`` when absent."""
+    try:
+        st = _kb.worker_log_path(task_id, board=board).stat()
+        return (int(st.st_ino), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _prior_infra_log_fingerprint(conn: sqlite3.Connection, task_id: str) -> Optional[tuple[int, int]]:
+    """The log ``(st_ino, st_size)`` stamped by the previous closed run's log-regex infra booking."""
+    row = conn.execute(
+        "SELECT metadata FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    meta = _kb._json_dict(row["metadata"])
+    ino, size = meta.get("infra_log_ino"), meta.get("infra_log_size")
+    if isinstance(ino, int) and isinstance(size, int):
+        return (ino, size)
+    return None
+
+
+def _current_attempt_output(
+    task_id: str,
+    board: Optional[str] = None,
+    *,
+    prior_fingerprint: Optional[tuple[int, int]] = None,
+) -> str:
     """The dying attempt's own log text: after the previous attempt's exit trailer.
 
     The per-card log is append-only across attempts, so a tail read can still hold an
-    EARLIER attempt's owner refusal; only this attempt's segment may classify it."""
+    EARLIER attempt's owner refusal; only this attempt's segment may classify it.
+    If ``prior_fingerprint`` matches the current ``(st_ino, st_size)``, this attempt
+    wrote zero bytes and must not inherit the previous attempt's refusal segment."""
+    if prior_fingerprint is not None and _log_file_fingerprint(task_id, board=board) == prior_fingerprint:
+        return ""
     try:
         raw = _kb.read_worker_log(task_id, tail_bytes=4000, board=board) or ""
     except Exception:
@@ -1135,18 +1173,22 @@ def _current_attempt_output(task_id: str, board: Optional[str] = None) -> str:
 
 
 def infra_loss_booking(conn: sqlite3.Connection, task_id: str, lost_reason: str = "",
-                       output: str = "") -> dict:
+                       output: str = "", *, log_fingerprint: Optional[tuple[int, int]] = None) -> dict:
     """``{}`` when this death is not a host loss, else the run-metadata stamp:
     ``{"infra_loss": True, "infra_losses": n}`` within budget, or
     ``{"infra_loss_limit_reached": n}`` once the streak is over the limit (books as a crash)."""
     if lost_reason in _DETERMINISTIC_LOSS_REASONS:
         return {}
-    if lost_reason not in _INFRA_LOSS_REASONS and not _INFRA_LOSS_OUTPUT_RE.search(output or ""):
+    matched_by_output = lost_reason not in _INFRA_LOSS_REASONS and bool(_INFRA_LOSS_OUTPUT_RE.search(output or ""))
+    if lost_reason not in _INFRA_LOSS_REASONS and not matched_by_output:
         return {}
     n = _prior_infra_losses(conn, task_id) + 1
     if n > _INFRA_LOSS_REQUEUE_LIMIT:
         return {"infra_loss_limit_reached": n}
-    return {"infra_loss": True, "infra_losses": n}
+    stamp: dict = {"infra_loss": True, "infra_losses": n}
+    if matched_by_output and log_fingerprint is not None:
+        stamp["infra_log_ino"], stamp["infra_log_size"] = log_fingerprint
+    return stamp
 
 
 def _mark_infra_loss(conn: sqlite3.Connection, task_id: str, dead: _DeadWorker, worker_result: dict,
@@ -1157,8 +1199,20 @@ def _mark_infra_loss(conn: sqlite3.Connection, task_id: str, dead: _DeadWorker, 
     apply_attempt_note(conn, task_id, dead, lost, reason)
     if dead.rate_limited or dead.protocol_violation or dead.terminal_provider or reason in _DETERMINISTIC_LOSS_REASONS:
         return
-    output = "" if reason in _INFRA_LOSS_REASONS else _current_attempt_output(task_id, board)
-    stamp = infra_loss_booking(conn, task_id, reason, output)
+    # Only fall back to log-regex when no structured loss reason AND no authoritative bound-interpreter
+    # worker_result exist, and the submitter exited with code 1 (or unknown): a bound interpreter with
+    # its own worker_result or a non-1 exit code was never a kanban_worker_client gateway refusal.
+    use_log = (
+        reason not in _INFRA_LOSS_REASONS
+        and worker_result.get("exit_code") is None
+        and dead.code in (None, 1)
+    )
+    output = (
+        _current_attempt_output(task_id, board, prior_fingerprint=_prior_infra_log_fingerprint(conn, task_id))
+        if use_log else ""
+    )
+    fp = _log_file_fingerprint(task_id, board=board) if (use_log and output) else None
+    stamp = infra_loss_booking(conn, task_id, reason, output, log_fingerprint=fp)
     dead.event_payload.update(stamp)
     if stamp.get("infra_loss"):
         dead.infra_loss = True
@@ -2109,7 +2163,7 @@ def _run_reclaim_phase(
         result.retried_workspace_cleanups = _kbw.retry_deferred_workspace_cleanups(conn)
     except Exception:
         logging.getLogger(__name__).exception("Cannot retry deferred kanban workspace cleanups")
-    result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit)
+    result.reclaimed = _kb.release_stale_claims(conn, failure_limit=failure_limit, board=board)
     if reconcile_orphans:
         result.reconciled_orphans = reconcile_orphaned_running(conn)
     result.stale = detect_stale_running(conn, stale_timeout_seconds=stale_timeout_seconds)
