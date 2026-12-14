@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
+from agent.errors import StaleStreamError
 from agent.route_verdicts import route_visit
 from agent.turn_overflow import recover_from_overflow
 from agent.turn_failure_copy import _NONRETRYABLE_LABELS
@@ -412,17 +413,50 @@ def settle_unrecovered_error(
         logger.info("%sFree-tier cooldown outlasts the attended wait — ending retries after attempt %s",
                     agent.log_prefix, retry_count)
         retry_count = max_retries
+    # Unified stale-stream controller: once the logical stale-attempt budget is spent (or a
+    # partial tool action stalled), do NOT burn outer retries or primary-client rebuilds on
+    # the same stalled route — fail over immediately.
+    from utils import env_int
+    _stale_budget = getattr(_retry, "stale_budget", None) or getattr(agent, "_active_stale_budget", None)
+    _stale_budget_exhausted = isinstance(api_error, StaleStreamError) and (
+        bool(getattr(api_error, "partial_tool_in_flight", False))
+        or (_stale_budget is not None and _stale_budget.exhausted)
+        or (
+            _stale_budget is None
+            and getattr(api_error, "stale_attempts", 0) >= env_int("HERMES_STREAM_STALE_MAX_ATTEMPTS", 2)
+        )
+    )
+    if _stale_budget_exhausted:
+        logger.warning(
+            "%sStale-stream budget exhausted (%s); skipping outer retries and failing over immediately.",
+            agent.log_prefix, api_error,
+        )
+        retry_count = max_retries
     if retry_count >= max_retries:
         # Before fallback, rebuild the primary client once per API call block for transient
         # transport errors (stale pool, TCP reset). A socket that never opened defers the rebuild
         # behind a pending fallback chain; it is still owed when no fallback activates.
-        defer_rebuild = not _retry.primary_recovery_attempted and not rebuild_primary_before_fallback(agent, api_error)
-        if not defer_rebuild and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries):
+        # Stale-budget exhaustion skips primary rebuild because streaming already used fresh
+        # request-local clients on each stale attempt.
+        defer_rebuild = (
+            not _stale_budget_exhausted
+            and not _retry.primary_recovery_attempted
+            and not rebuild_primary_before_fallback(agent, api_error)
+        )
+        if (
+            not _stale_budget_exhausted
+            and not defer_rebuild
+            and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries)
+        ):
             retry_count = 0
             return _verdict("continue")
         if not _hook_declines_fallback:
             if agent._has_pending_fallback():
-                agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
+                agent._buffer_diagnostic_status(
+                    "⚠️ Provider stream stalled — trying fallback..."
+                    if _stale_budget_exhausted
+                    else f"⚠️ Max retries ({max_retries}) exhausted — trying fallback..."
+                )
             reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
             if agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at):
                 # Direct ``return _verdict("break")`` is load-bearing: the restart handler
@@ -430,20 +464,28 @@ def settle_unrecovered_error(
                 active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
                 retry_count = compression_attempts = 0
                 return _verdict("break")
-        if defer_rebuild and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries):
+        if (
+            not _stale_budget_exhausted
+            and defer_rebuild
+            and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries)
+        ):
             retry_count = 0
             return _verdict("continue")
         # Fallback first (above); only with nothing left to move to does the bounded auto-recovery
         # ladder park the turn on a transient outage instead of ending it (#85426, #107307).
-        from agent.turn_recovery_autorecover import auto_recover_after_exhaustion
-        _ladder = auto_recover_after_exhaustion(
-            agent, api_error, classified, _retry, messages=messages,
-            conversation_history=conversation_history, api_call_count=api_call_count,
-        )
-        if _ladder is not None:
-            if _ladder["action"] == "continue":
-                retry_count = 0
-            return _verdict(_ladder["action"], _ladder.get("result"))
+        # Skip auto-recovery when the unified stale-stream budget is already exhausted (or a
+        # partial tool action stalled): re-entering with a spent budget would sleep through
+        # every cycle without sending a request, and stalled partial tool actions must never replay.
+        if not _stale_budget_exhausted:
+            from agent.turn_recovery_autorecover import auto_recover_after_exhaustion
+            _ladder = auto_recover_after_exhaustion(
+                agent, api_error, classified, _retry, messages=messages,
+                conversation_history=conversation_history, api_call_count=api_call_count,
+            )
+            if _ladder is not None:
+                if _ladder["action"] == "continue":
+                    retry_count = 0
+                return _verdict(_ladder["action"], _ladder.get("result"))
         _delivered = settle_delivered_partial(agent, messages, current_turn_user_idx)
         return _verdict("return", max_retries_exhausted_result(
             agent, api_error, classified, attempts=attempts_made, is_rate_limited=is_rate_limited,

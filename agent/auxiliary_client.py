@@ -668,6 +668,52 @@ def remember_temperature_rejection(
     _TEMPERATURE_REJECTED_ROUTES.add((_route_key(provider, base_url), _bare_model(rejected_kwargs.get("model"))))
 
 
+# Process-local memory of ``(route_key, bare_model)`` pairs whose endpoint rejected reasoning wire
+# fields (``reasoning``, ``reasoning_effort``, etc.) with HTTP 400. Consulted in ``_build_call_kwargs``
+# so subsequent calls omit them up front instead of paying a guaranteed 400 round-trip every time.
+_REASONING_FIELD_REJECTED_ROUTES: set[tuple[str, str]] = set()
+_REASONING_CONFLICT_MARKERS = (
+    "both provided",
+    "conflicting",
+    "mutually exclusive",
+    "cannot be used together",
+)
+_REASONING_VALUE_OR_MODE_MARKERS = (
+    "unsupported_value",
+    "invalid_reasoning_effort",
+    "invalid value",
+    "is not a valid",
+    "allowed values",
+    "must be one of",
+    "function calling",
+    "when thinking is enabled",
+)
+
+
+def _reasoning_field_rejected_for_route(provider: Optional[str], base_url: Optional[str], model: Optional[str]) -> bool:
+    if not _REASONING_FIELD_REJECTED_ROUTES:
+        return False
+    return (_route_key(provider, base_url), _bare_model(model)) in _REASONING_FIELD_REJECTED_ROUTES
+
+
+def remember_reasoning_field_rejection(
+    provider: Optional[str], base_url: Optional[str], rejected_kwargs: dict[str, Any], error: BaseException,
+) -> None:
+    """Remember that ``(route, model)`` rejected reasoning wire controls with HTTP 400.
+
+    Skips dual-field conflicts and effort-value/tool-mode rejections (e.g. unsupported
+    ``reasoning_effort='none'`` or thinking+tools incompatibility) so a single value/mode
+    mismatch never poisons valid reasoning calls on the same route/model. Runs only after
+    the stripped retry succeeds.
+    """
+    msg = str(error).lower()
+    if any(marker in msg for marker in _REASONING_CONFLICT_MARKERS):
+        return
+    if any(marker in msg for marker in _REASONING_VALUE_OR_MODE_MARKERS):
+        return
+    _REASONING_FIELD_REJECTED_ROUTES.add((_route_key(provider, base_url), _bare_model(rejected_kwargs.get("model"))))
+
+
 def _fixed_temperature_for_model(
     model: Optional[str], base_url: Optional[str] = None, provider: Optional[str] = None,
 ) -> Optional[float] | object:
@@ -884,23 +930,131 @@ _OR_HEADERS_BASE = {
 }
 
 
-def _apply_user_default_headers(headers: dict | None) -> dict | None:
-    """Merge user ``model.default_headers`` onto resolved headers (user wins; ``model.extra_headers``
-    alias wins over both). Mirrors ``AIAgent._apply_user_default_headers`` so a custom endpoint behind a
-    WAF rejecting ``User-Agent`` / ``X-Stainless-*`` works for aux calls. SECURITY: never log values."""
+_VERTEX_PROVIDER_NAMES = frozenset({"vertex", "google-vertex", "vertex-ai", "gcp-vertex", "vertexai"})
+
+
+def _merge_headers_ci(base: dict[str, str], override: dict[str, str]) -> dict[str, str]:
+    """Merge HTTP headers case-insensitively (``override`` wins on header-name collisions)."""
+    merged = dict(base)
+    for k, v in override.items():
+        kl = k.lower()
+        for existing in [ek for ek in merged if ek.lower() == kl]:
+            del merged[existing]
+        merged[k] = v
+    return merged
+
+
+def _is_vertex_header_target(provider: str | None, base_url: str | None) -> bool:
+    raw_base = str(base_url or "").strip()
+    if raw_base:
+        # When an explicit base_url is present (including regional <region>-aiplatform.googleapis.com
+        # hosts, or a non-Vertex URL after credential-pool rotation), base_url is ground truth so
+        # Vertex headers never leak onto a non-Vertex endpoint under a stale provider label.
+        from agent.vertex_adapter import is_vertex_base_url
+        return is_vertex_base_url(raw_base)
+    name = str(provider or "").strip().lower()
+    return name in _VERTEX_PROVIDER_NAMES
+
+
+def _provider_scoped_default_headers(
+    provider: str | None, base_url: str | None = None, *, config: dict | None = None,
+) -> dict[str, str]:
+    """Read provider-scoped ``providers.<provider>.default_headers`` (and ``extra_headers`` alias)
+    from config. Strictly scoped to the resolved provider so Vertex headers never leak onto
+    OpenAI/Codex/Gemini clients. SECURITY: header values may carry credentials — never log them."""
+    raw_base = str(base_url or "").strip()
+    name = str(provider or "").strip().lower()
+    # If base_url explicitly points to a non-Vertex host while provider says Vertex (e.g. rotated
+    # credential), never attach Vertex's provider-scoped headers to the non-Vertex endpoint.
+    if raw_base and name in _VERTEX_PROVIDER_NAMES and not _is_vertex_header_target(name, raw_base):
+        name = ""
+    if not name and raw_base:
+        try:
+            from agent.model_metadata import _infer_provider_from_url
+            name = (_infer_provider_from_url(raw_base) or "").strip().lower()
+        except Exception:
+            name = ""
+    if not name and _is_vertex_header_target(None, raw_base):
+        name = "vertex"
+    if not name:
+        return {}
+    canonical = name
+    aliases: tuple[str, ...] = ()
+    with contextlib.suppress(Exception):
+        from providers import get_provider_profile
+        prof = get_provider_profile(name)
+        if prof is not None:
+            if prof.name:
+                canonical = str(prof.name).strip().lower()
+            if getattr(prof, "aliases", None):
+                aliases = tuple(str(a).strip().lower() for a in prof.aliases if a)
+    if config is None:
+        try:
+            from hermes_cli.config import load_config
+            config = load_config()
+        except Exception:
+            return {}
+    providers_cfg = config.get("providers") if isinstance(config, dict) else None
+    if not isinstance(providers_cfg, dict):
+        return {}
+    entry = None
+    seen: set[str] = set()
+    for candidate in (canonical, name, *aliases):
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        if isinstance(providers_cfg.get(candidate), dict):
+            entry = providers_cfg[candidate]
+            break
+    if not isinstance(entry, dict):
+        return {}
+    raw: dict[str, str] = {}
+    dh = entry.get("default_headers")
+    eh = entry.get("extra_headers")
+    if isinstance(dh, dict):
+        raw = _merge_headers_ci(raw, {str(k): str(v) for k, v in dh.items() if v is not None})
+    if isinstance(eh, dict):
+        raw = _merge_headers_ci(raw, {str(k): str(v) for k, v in eh.items() if v is not None})
+    return raw
+
+
+def _apply_user_default_headers(
+    headers: dict | None, *, provider: str | None = None, base_url: str | None = None,
+) -> dict | None:
+    """Merge user ``model.default_headers`` and provider-scoped ``providers.<provider>.default_headers``
+    onto resolved headers (provider-scoped wins over global ``model.default_headers``; ``extra_headers``
+    alias wins over ``default_headers`` at each level; all merges are case-insensitive). Vertex-specific
+    ``X-Vertex-AI-*`` headers in global ``model.default_headers`` are stripped when the target client
+    is known to be non-Vertex so they never leak onto OpenAI/Codex/Gemini clients. SECURITY: never log values."""
     try:
         from hermes_cli.config import cfg_get, load_config
         _cfg = load_config()
         user_headers = cfg_get(_cfg, "model", "default_headers")
         alias_headers = cfg_get(_cfg, "model", "extra_headers")
         if isinstance(alias_headers, dict) and alias_headers:
-            user_headers = {**(user_headers if isinstance(user_headers, dict) else {}), **alias_headers}
+            user_headers = _merge_headers_ci(
+                {str(k): str(v) for k, v in user_headers.items() if v is not None} if isinstance(user_headers, dict) else {},
+                {str(k): str(v) for k, v in alias_headers.items() if v is not None},
+            )
+        scoped_headers = _provider_scoped_default_headers(provider, base_url, config=_cfg)
     except Exception:
         return headers
-    if not isinstance(user_headers, dict) or not user_headers:
+    combined: dict[str, str] = {}
+    if isinstance(user_headers, dict) and user_headers:
+        target_known = bool((provider and str(provider).strip()) or (base_url and str(base_url).strip()))
+        target_is_vertex = _is_vertex_header_target(provider, base_url)
+        for k, v in user_headers.items():
+            if v is None:
+                continue
+            ks = str(k)
+            if target_known and not target_is_vertex and ks.lower().startswith("x-vertex-ai-"):
+                continue
+            combined = _merge_headers_ci(combined, {ks: str(v)})
+    if scoped_headers:
+        combined = _merge_headers_ci(combined, scoped_headers)
+    if not combined:
         return headers
-    merged = dict(headers or {})
-    merged.update({str(k): str(v) for k, v in user_headers.items() if v is not None})
+    merged = _merge_headers_ci({str(k): str(v) for k, v in (headers or {}).items()}, combined)
     return merged or headers
 
 
@@ -1436,6 +1590,12 @@ class _CodexCompletionsAdapter:
             if isinstance(service_tier, str) and service_tier.strip() and not is_xai:
                 resp_kwargs["service_tier"] = service_tier.strip()
             reasoning_cfg = extra_body.get("reasoning")
+            if not isinstance(reasoning_cfg, dict) and isinstance(kwargs.get("reasoning_effort"), str):
+                raw_effort = kwargs["reasoning_effort"].strip().lower()
+                if raw_effort == "none":
+                    reasoning_cfg = {"enabled": False}
+                elif raw_effort:
+                    reasoning_cfg = {"enabled": True, "effort": raw_effort}
             if isinstance(reasoning_cfg, dict):
                 # Shared per-model vocabulary with the main transport ("max" only where the model publishes it; "minimal"/"ultra"
                 # clamp to a listed level; ``()`` = the model takes no ``reasoning`` field at all — gpt-4o/4.1 on api.openai.com,
@@ -2151,7 +2311,7 @@ def _resolve_api_key_provider() -> tuple[Optional[OpenAI], Optional[str]]:
         else:
             headers = _route_client_headers(base_url, provider_id) or _profile_default_headers(provider_id)
         extra = {"default_headers": headers} if headers else {}
-        merged = _apply_user_default_headers(extra.get("default_headers"))
+        merged = _apply_user_default_headers(extra.get("default_headers"), provider=provider_id, base_url=base_url)
         if merged:
             extra["default_headers"] = merged
         client = _create_openai_client(api_key=api_key, base_url=base_url, **extra)
@@ -2191,7 +2351,7 @@ def _endpoint_default_headers(
         headers = {"User-Agent": hermes_user_agent("Hermes-Agent")}
     else:
         headers = _profile_default_headers(provider) or {}
-    return _apply_user_default_headers(headers or None) or None
+    return _apply_user_default_headers(headers or None, provider=provider, base_url=base_url) or None
 
 
 def _profile_default_headers(provider: str) -> Optional[dict]:
@@ -2840,7 +3000,7 @@ def _try_custom_endpoint() -> tuple[Optional[Any], Optional[str]]:
     _clean_base, _dq = _extract_url_query_params(custom_base)
     _extra = {"default_query": _dq} if _dq else {}
     # User model.default_headers override SDK fingerprint headers (as on the main client) for strict gateways/WAFs.
-    _custom_headers = _apply_user_default_headers(None)
+    _custom_headers = _apply_user_default_headers(None, provider="custom", base_url=_clean_base)
     if _custom_headers:
         _extra["default_headers"] = _custom_headers
     if custom_mode == "codex_responses":
@@ -4496,18 +4656,24 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     from agent.auxiliary_async_rebuild import async_api_key, configured_default_headers
     async_kwargs = {"api_key": async_api_key(sync_client), "base_url": sync_base_url}
     if base_url_host_matches(sync_base_url, "openrouter.ai"):
-        headers = _apply_user_default_headers(build_or_headers())
+        headers = _apply_user_default_headers(build_or_headers(), provider="openrouter", base_url=sync_base_url)
     elif _is_official_codex_base_url(sync_base_url):
-        headers = _apply_user_default_headers(_codex_cloudflare_headers(sync_client.api_key, base_url=sync_base_url))
+        headers = _apply_user_default_headers(
+            _codex_cloudflare_headers(sync_client.api_key, base_url=sync_base_url),
+            provider="openai-codex",
+            base_url=sync_base_url,
+        )
     else:
-        # Provider for the profile-header fallback is inferred from the hostname.
-        try:
-            from agent.model_metadata import _infer_provider_from_url
-            inferred = _infer_provider_from_url(sync_base_url) or ""
-        except Exception:
-            inferred = ""
+        # Provider for the profile-header fallback is inferred from the sync client tag or hostname.
+        inferred = str(getattr(sync_client, "_hermes_aux_effective_provider", "") or "").strip()
+        if not inferred:
+            try:
+                from agent.model_metadata import _infer_provider_from_url
+                inferred = _infer_provider_from_url(sync_base_url) or ""
+            except Exception:
+                inferred = ""
         headers = _endpoint_default_headers(sync_base_url, inferred, is_vision=is_vision, xai=True)
-    headers = {**(headers or {}), **configured_default_headers(sync_client)}
+    headers = _merge_headers_ci(headers or {}, configured_default_headers(sync_client))
     if headers:
         async_kwargs["default_headers"] = headers
     _apply_required_codex_headers(async_kwargs, access_token=sync_client.api_key, base_url=sync_base_url)
@@ -4613,7 +4779,11 @@ def _build_vertex_client(provider: str, model: Optional[str]) -> tuple[Optional[
     try:
         # Aliased import: a bare `from openai import OpenAI` would shadow the module-level lazy proxy.
         from openai import OpenAI as _VertexOpenAI
-        client = _VertexOpenAI(api_key=token, base_url=base_url)
+        vertex_headers = _apply_user_default_headers(None, provider="vertex", base_url=base_url)
+        client_kwargs: dict[str, Any] = {"api_key": token, "base_url": base_url}
+        if vertex_headers:
+            client_kwargs["default_headers"] = vertex_headers
+        client = _VertexOpenAI(**client_kwargs)
         client._hermes_aux_effective_provider = "vertex"
     except Exception as exc:
         logger.warning("resolve_provider_client: cannot create Vertex client: %s", exc)
@@ -4889,16 +5059,18 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
     return None, None
 
 
-def _named_custom_openai_wire_client(custom_base: str, custom_key: Any, extra_headers: Optional[dict[str, str]] = None):
+def _named_custom_openai_wire_client(
+    custom_base: str, custom_key: Any, extra_headers: Optional[dict[str, str]] = None, *, provider: str = "custom",
+):
     """Plain OpenAI client on the /v1 equivalent of a named custom entry's base URL.
 
     ``extra_headers`` is the entry's own header block (gateway routing tags, proxy auth): the main
     runtime lifts it onto every request, so aux must too (#109595). SECURITY: never log the values."""
     _clean_base, _dq = _extract_url_query_params(_to_openai_base_url(custom_base))
     _extra = {"default_query": _dq} if _dq else {}
-    _headers = _apply_user_default_headers(None)
+    _headers = _apply_user_default_headers(None, provider=provider, base_url=_clean_base)
     if extra_headers:
-        _headers = {**(_headers or {}), **extra_headers}
+        _headers = _merge_headers_ci(_headers or {}, extra_headers)
     if _headers:
         _extra["default_headers"] = _headers
     return _create_openai_client(api_key=custom_key, base_url=_clean_base, **_extra)
@@ -4970,11 +5142,13 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
         except ImportError:
             logger.warning("Named custom provider %r declares api_mode=anthropic_messages but the anthropic SDK "
                            "is not installed — falling back to OpenAI-wire.", provider)
-            return _route_client(req, _named_custom_openai_wire_client(custom_base, custom_key, entry_headers), final_model)
+            return _route_client(
+                req, _named_custom_openai_wire_client(custom_base, custom_key, entry_headers, provider=provider), final_model
+            )
         return _route_client(
             req, AnthropicAuxiliaryClient(real_client, final_model, custom_key, custom_base,
                                           is_oauth=anthropic_route_is_oauth(custom_base, custom_key)), final_model)
-    client = _named_custom_openai_wire_client(custom_base, custom_key, entry_headers)
+    client = _named_custom_openai_wire_client(custom_base, custom_key, entry_headers, provider=provider)
     # codex_responses, or auto-detect via _wrap_transport (which reads the task-level api_mode).
     if entry_api_mode == "codex_responses":
         client = CodexAuxiliaryClient(client, final_model)
@@ -6461,9 +6635,47 @@ def _project_provider_profile(
                 or contains_profile_reasoning_fields(reasoning_extra)
                 or contains_profile_reasoning_fields(top_level)
             )
+        elif _is_openai_api_chat_target(provider_norm, effective_base):
+            top_level, handles_reasoning = _project_openai_chat_reasoning(model, effective_base, reasoning_config)
     except Exception as exc:
         logger.debug("_build_call_kwargs: provider profile projection failed for %s: %s", provider, exc)
     return _ProfileProjection(body, reasoning_extra, top_level, handles_reasoning, messages_wire)
+
+
+def _is_openai_api_chat_target(provider_norm: str, effective_base: str) -> bool:
+    if provider_norm in {"openai-api", "openai"}:
+        return True
+    if not effective_base:
+        return False
+    return base_url_hostname(effective_base) in {"api.openai.com", "us.api.openai.com", "eu.api.openai.com"}
+
+
+def _project_openai_chat_reasoning(
+    model: str, effective_base: str, reasoning_config: Optional[dict],
+) -> tuple[dict[str, Any], bool]:
+    """Translate ``reasoning_config`` into OpenAI Chat Completions' top-level ``reasoning_effort``.
+
+    OpenAI's ``/v1/chat/completions`` rejects OpenRouter-style ``extra_body.reasoning`` with
+    HTTP 400 ``Unknown parameter: 'reasoning'``. Models that reject any reasoning parameter
+    (e.g. ``gpt-4o``, ``gpt-4.1`` on ``api.openai.com``) receive no reasoning field at all.
+    """
+    if not isinstance(reasoning_config, dict):
+        return {}, True
+    from agent.reasoning_effort import clamp_effort
+    from agent.transports.codex import _codex_efforts_for_route
+
+    route_base = effective_base or "https://api.openai.com/v1"
+    supported = _codex_efforts_for_route(model, route_base, is_codex_backend=False)
+    if not supported:
+        return {}, True
+    effort = str(reasoning_config.get("effort") or "").strip().lower()
+    disabled = reasoning_config.get("enabled") is False or effort == "none"
+    if disabled:
+        if "none" in supported:
+            return {"reasoning_effort": "none"}, True
+        return {}, True
+    clamped = clamp_effort(effort or "medium", supported)
+    return ({"reasoning_effort": clamped} if clamped else {}), True
 
 
 def _merge_aux_extra_body(
@@ -6544,12 +6756,24 @@ def _build_call_kwargs(
     from agent.auxiliary_reasoning_floor import known_reasoning_floor
     if isinstance(extra_body, dict):
         task_reasoning = extra_body.get("reasoning")
-        if isinstance(task_reasoning, dict) and "enabled" in task_reasoning:
+        if isinstance(task_reasoning, dict) and ("enabled" in task_reasoning or "effort" in task_reasoning):
             extra_body = dict(extra_body)
             extra_body.pop("reasoning")
             if reasoning_config is None:
                 reasoning_config = task_reasoning
     caller_disabled = isinstance(reasoning_config, dict) and reasoning_config.get("enabled") is False
+    if _reasoning_field_rejected_for_route(provider_norm, effective_base, model):
+        logger.debug(
+            "Auxiliary %s: omitting reasoning fields for %s (%s) (route rejected them earlier)",
+            task or "call", _route_key(provider_norm, effective_base) or "provider", model or "model",
+        )
+        reasoning_config = None
+        caller_disabled = False
+        if isinstance(extra_body, dict):
+            extra_body = {
+                k: v for k, v in extra_body.items()
+                if str(k).strip().lower() not in PROFILE_REASONING_KEYS
+            }
     reasoning_config = clamp_chat_reasoning(known_reasoning_floor(reasoning_config, provider_norm, effective_base, model, task), model, effective_base)
     projection = _project_provider_profile(provider, provider_norm, model, effective_base, reasoning_config, data_use_requirement(messages))
     kwargs.update(projection.top_level)
@@ -7456,7 +7680,8 @@ def _parameter_rungs(client: Any, max_tokens: Optional[int]) -> tuple:
         (_is_reasoning_required_rejection, with_reasoning_floor,
          "provider requires reasoning; retrying at the floor effort", remember_reasoning_floor),
         (_is_reasoning_field_rejection, _without_reasoning_fields,
-         "provider rejected the reasoning field; retrying without it (route default applies)", None),
+         "provider rejected the reasoning field; retrying without it (route default applies)",
+         remember_reasoning_field_rejection),
         (lambda exc: max_tokens is not None and _is_max_tokens_rejection(exc, client), _without_max_tokens,
          "provider rejected the output cap; retrying without it", None),
     )

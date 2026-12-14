@@ -600,6 +600,7 @@ class ChatCompletionsTransport(ProviderTransport):
             session_id=params.get("session_id"), provider_preferences=params.get("provider_preferences"), model=model,
             base_url=params.get("base_url"), reasoning_config=reasoning_config,
             openrouter_min_coding_score=params.get("openrouter_min_coding_score"), data_use=params.get("data_use"),
+            stream=bool(params.get("stream", False)),
         )
         for part in (profile_body, extra_body_from_profile, params.get("extra_body_additions")):
             if part:
