@@ -818,7 +818,7 @@ def test_prologue_names_a_subagent_run_after_its_goal_without_a_model_call():
             agent, [{"role": "user", "content": "Audit the billing module\n\nContext: ..."}])
     assert not titler.called
     agent._session_db.set_auto_title.assert_called_once_with(
-        "sess-1", "Subagent: Audit the billing module", source="derived")
+        "sess-1", "Subagent: Audit the billing module [sess-1]", source="derived")
 
 
 def test_prologue_leaves_cron_runs_untitled():
@@ -862,7 +862,7 @@ def test_prologue_names_a_subagent_run_through_the_writer_handle():
     agent.persistence.sessions.set_auto_title.return_value = True
     turn_context._maybe_title_session_at_turn_start(agent, [{"role": "user", "content": "Audit the billing module"}])
     agent.persistence.sessions.set_auto_title.assert_called_once_with(
-        "sess-1", "Subagent: Audit the billing module", source=TitleSource.DERIVED)
+        "sess-1", "Subagent: Audit the billing module [sess-1]", source=TitleSource.DERIVED)
     assert not agent._session_db.set_auto_title.called
 
 
