@@ -279,8 +279,15 @@ async def _host_terminals(app: FastAPI):
 @asynccontextmanager
 async def app_lifespan(app: FastAPI):
     if getattr(app.state, "gateway_runner", None) is not None:
+        # The gateway mounts the app directly, never through standalone start_server().
+        from hermes_cli.web_routers.status_snapshot import STATUS_SNAPSHOT
+
         async with http_lifespan(app):
-            yield
+            STATUS_SNAPSHOT.arm()
+            try:
+                yield
+            finally:
+                STATUS_SNAPSHOT.disarm()
         return
     async with standalone_lifespan(app), _host_terminals(app):
         yield

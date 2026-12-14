@@ -624,10 +624,12 @@ def _webapp_caller_signed_out(request: Request, verified: bool) -> bool:
 
 @router.get("/api/status")
 async def get_status(profile: Optional[str] = None,
-                     request: Request = None):  # type: ignore[assignment]  # None when awaited in-process
+                     request: Request = None,  # type: ignore[assignment]  # None when awaited in-process
+                     fresh: bool = False):
     """Public machine-level liveness probe (``PUBLIC_API_PATHS``): version, gateway state,
     active session count and the auth-gate shape — no bodies, no session content, no secrets.
 
+    ``?fresh=1`` waits for a new or already running status computation rather than a cached body.
     ``?profile=`` (dashboard management switcher) uses the config-only contextvar scope, NOT
     _profile_scope: this handler awaits the remote health probe, and _profile_scope holds a
     process-wide lock that must never be held across an await.
@@ -650,7 +652,7 @@ async def get_status(profile: Optional[str] = None,
         if requested_profile or request is None or _status_scoped_elsewhere(request):
             status = await _compute_status(requested_profile, profile_dir)
         else:
-            status = dict(await STATUS_SNAPSHOT.get(lambda: _compute_status("", None)))
+            status = dict(await STATUS_SNAPSHOT.get(lambda: _compute_status("", None), fresh=fresh))
 
         if verified:
             # False on a backend with no config.yaml (Remote Config): backup/import, which copy that
