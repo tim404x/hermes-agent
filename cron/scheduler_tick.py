@@ -71,9 +71,20 @@ def _advance_or_drop_recurring(_sched, due_jobs: list) -> list:
     """Persist the recurring jobs' advance before any runs; when the store refuses it, drop them
     (no durable advance -> a crash mid-run would re-fire them, so skipping is the at-most-once
     side). One-shots still go through their own fire claim."""
+    from cron.jobs import JobsLockTimeoutError
+
     try:
         _sched.advance_next_runs([job["id"] for job in due_jobs])
         return due_jobs
+    except JobsLockTimeoutError as exc:
+        # Lock contention is transient — skip recurring fires this tick without poisoning
+        # store_health as an unwritable filesystem.
+        skipped = [j for j in due_jobs if is_recurring(j)]
+        _sched.logger.warning(
+            "Cron jobs lock timed out advancing next_run_at (%s); deferring %d recurring job(s) to next tick",
+            exc, len(skipped),
+        )
+        return [j for j in due_jobs if not is_recurring(j)]
     except OSError as exc:
         skipped = [j for j in due_jobs if is_recurring(j)]
         store_health.note_unwritable(exc, f"skipped {len(skipped)} recurring job(s)", "advance", skipped)

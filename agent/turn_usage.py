@@ -392,9 +392,10 @@ def _record_usage_less_response(agent: Any, compressor: Any, api_duration: float
     """A response without ``usage``: consume a pending compaction verdict (accepted output only), log
     the call and count it in state.db like the in-memory counter."""
     unlatch_compressor_on_usage_less_response(compressor, accepted=accepted)
+    _effort = _format_effort_telemetry(agent)
     logger.info(
-        "API call #%d: model=%s provider=%s in=? out=? total=? latency=%.1fs usage=unavailable%s",
-        agent.session_api_calls, agent.model, agent.provider or "unknown", api_duration,
+        "API call #%d: model=%s provider=%s in=? out=? total=? latency=%.1fs%s usage=unavailable%s",
+        agent.session_api_calls, agent.model, agent.provider or "unknown", api_duration, _effort,
         api_timing_field(agent),
     )
     # The call still happened (and may be billed): state.db counts it like the in-memory counter.
@@ -471,6 +472,29 @@ def _resolve_aggregator_pricing_route(
     return model, provider, base_url
 
 
+_UNSET = object()
+
+
+def _format_effort_telemetry(agent) -> str:
+    """Format the effective wire reasoning effort for ``API call #N`` telemetry logs.
+
+    Distinguishes an explicitly omitted/rejected wire config (``_wire_reasoning_config = None``,
+    returns ``""``) from an unset attribute (falls back to ``agent.reasoning_config``).
+    """
+    wire_rc = getattr(agent, "_wire_reasoning_config", _UNSET)
+    if wire_rc is _UNSET:
+        wire_rc = getattr(agent, "reasoning_config", None)
+    if not isinstance(wire_rc, dict):
+        return ""
+    if wire_rc.get("enabled") is False:
+        return " effort=off"
+    effort = str(wire_rc.get("effort") or "").strip().lower()
+    if not effort:
+        return ""
+    override = getattr(agent, "_adaptive_hop_reasoning_override", None)
+    if isinstance(override, dict) and str(override.get("effort") or "").strip().lower() == effort:
+        return f" effort={effort}(adaptive)"
+    return f" effort={effort}"
 def record_response_usage(
     agent: Any, response: Any, *, messages: list[dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
@@ -625,6 +649,7 @@ def record_response_usage(
     # because none of the three were on this line.
     if canonical_usage.cache_write_tokens:
         _cache_pct += f" write={canonical_usage.cache_write_tokens}"
+    _effort = _format_effort_telemetry(agent)
     _rid = getattr(response, "id", None)
     _ident = f" id={_rid}" if isinstance(_rid, str) and _rid else ""
     _upstream = getattr(response, "provider", None)
@@ -634,10 +659,10 @@ def record_response_usage(
     if isinstance(_tier, str) and _tier:
         _ident += f" tier={_tier}"
     logger.info(
-        "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s%s%s",
+        "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s%s%s%s",
         agent.session_api_calls, model, provider or "unknown",
         prompt_tokens, completion_tokens, total_tokens,
-        api_duration, _cache_pct, _ident, api_timing_field(agent),
+        api_duration, _cache_pct, _effort, _ident, api_timing_field(agent),
     )
     # nous.anthropic_wire=auto: the session's wire is decided once, from a live first response (never historical receipts).
     if receipt_route is None and agent.session_api_calls == 1 and (agent.provider or "") == "nous":

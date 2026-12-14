@@ -64,8 +64,9 @@ _ledger_lock = threading.Lock()
 MAX_SKIP_ENV = "HERMES_CRON_MONITOR_PREADMIT_MAX_SKIP_MIN"
 DEFAULT_MAX_SKIP_MIN = 30.0
 STATE_NAME = "monitor_gate_state.json"
-DIVERGENCE_LATCH_COUNT = 2  # divergences within DIVERGENCE_WINDOW_S that switch a job's gate off for good
+DIVERGENCE_LATCH_COUNT = 2  # divergences within DIVERGENCE_WINDOW_S that put a job's gate in cooldown
 DIVERGENCE_WINDOW_S = 24 * 3600.0
+DIVERGENCE_COOLDOWN_S = 24 * 3600.0  # 24h auto-expiring cooldown (replaces permanent latch)
 PROBATION_S = 6 * 3600.0  # after one divergence: admit every tick (owner decides) and keep comparing
 
 
@@ -174,7 +175,7 @@ def _manual_reason(job: dict, extra_prompt: Optional[str]) -> Optional[str]:
 class Admission:
     """What the firer saw before an admission it let through, for the divergence latch."""
 
-    __slots__ = ("job_id", "stored_hash", "peek_unchanged")
+    __slots__ = ("job_id", "peek_unchanged", "stored_hash")
 
     def __init__(self, job_id: str, stored_hash: Optional[str], peek_unchanged: bool) -> None:
         self.job_id, self.stored_hash, self.peek_unchanged = job_id, stored_hash, peek_unchanged
@@ -200,15 +201,18 @@ class Admission:
                 recent.append(now)
                 fields["divergences"] = recent[-(DIVERGENCE_LATCH_COUNT * 2):]
                 if len(recent) >= DIVERGENCE_LATCH_COUNT:
+                    cooldown_until = now + DIVERGENCE_COOLDOWN_S
                     logger.warning("Job '%s': monitor pre-admission peek said unchanged but the owner saw a change "
-                                   "(%d times in 24 h); pre-admission gate disabled for this job",
-                                   self.job_id, len(recent))
+                                   "(%d times in 24 h); pre-admission gate paused for %d h cooldown",
+                                   self.job_id, len(recent), int(DIVERGENCE_COOLDOWN_S // 3600))
                     record_decision(self.job_id, "admit", reason="divergence_latched", output_hash=owner_hash)
                     fields["disabled"] = "divergence"
+                    fields["disabled_until"] = cooldown_until
+                    fields["probation_until"] = None
                 else:
                     logger.warning("Job '%s': monitor pre-admission peek said unchanged but the owner saw a change "
                                    "(1st in 24 h, a flapping source?); every tick admits for the next %d min "
-                                   "(probation), a second miss disables the gate for this job",
+                                   "(probation), a second miss pauses the gate for 24 h",
                                    self.job_id, int(PROBATION_S // 60))
                     record_decision(self.job_id, "admit", reason="divergence_observed", output_hash=owner_hash)
                     fields["probation_until"] = now + PROBATION_S
@@ -236,8 +240,24 @@ def preadmit_monitor_decision(job: dict, *, extra_prompt: Optional[str] = None,
     job_id = str(job.get("id") or "")
     state = _load_state().get(job_id)
     state = state if isinstance(state, dict) else {}
-    if state.get("disabled"):
-        record_decision(job_id, "admit", reason=f"disabled:{state['disabled']}")
+    disabled_reason = state.get("disabled")
+    if disabled_reason == "divergence":
+        now = time.time()
+        disabled_until = state.get("disabled_until")
+        if not isinstance(disabled_until, (int, float)):
+            # Legacy permanent latch on disk (no disabled_until): expire 24h after its latest
+            # recorded divergence timestamp (or immediately if none recorded).
+            divs = state.get("divergences")
+            valid_divs = [t for t in (divs if isinstance(divs, list) else []) if isinstance(t, (int, float))]
+            disabled_until = (max(valid_divs) + DIVERGENCE_COOLDOWN_S) if valid_divs else 0.0
+        if now < disabled_until:
+            record_decision(job_id, "admit", reason="disabled:divergence")
+            return None, None
+        logger.info("Job '%s': monitor pre-admission 24 h divergence cooldown expired; re-arming gate", job_id)
+        _update_state(job_id, disabled=None, disabled_until=None, divergences=[], probation_until=None)
+        state = {**state, "disabled": None, "disabled_until": None, "divergences": [], "probation_until": None}
+    elif disabled_reason:
+        record_decision(job_id, "admit", reason=f"disabled:{disabled_reason}")
         return None, None
     manual = _manual_reason(job, extra_prompt)
     if manual is not None:
