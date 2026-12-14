@@ -144,3 +144,118 @@ def test_exit_single_query_writes_trailer_only_for_kanban_workers(monkeypatch, c
         exit_single_query(kb.KANBAN_RATE_LIMIT_EXIT_CODE)
     assert exc.value.code == kb.KANBAN_RATE_LIMIT_EXIT_CODE
     assert f"{KANBAN_WORKER_EXIT_TRAILER}{kb.KANBAN_RATE_LIMIT_EXIT_CODE}" in capsys.readouterr().err
+
+
+def test_worker_final_output_slices_to_current_attempt_no_prior_traceback_bleed(kanban_home):
+    """14 Dec 2026 (t_c0ebcebc): attempt 1 died with an ImportError traceback and trailer; attempt 2
+    wrote only its Session line and exit trailer. _worker_final_output must report ONLY attempt 2's
+    output, never bleeding attempt 1's stale traceback into attempt 2's crash diagnostic."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="retry-bleed", assignee="a")
+        log = kb.worker_log_path(tid)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(
+            "Session: local-attempt1\n"
+            "Traceback (most recent call last):\n"
+            "  File \"/home/hermes/.hermes/hermes-agent/gateway/status.py\", line 29, in <module>\n"
+            "ImportError: cannot import name 'profile_layout_name' from 'hermes_constants'\n"
+            f"\n{KANBAN_WORKER_EXIT_TRAILER}1\n"
+            "Session: local-attempt2\n"
+            f"\n{KANBAN_WORKER_EXIT_TRAILER}1\n",
+            encoding="utf-8",
+        )
+        out = kbd._worker_final_output(tid)
+        assert out == "Session: local-attempt2"
+        assert "profile_layout_name" not in out
+        assert "local-attempt1" not in out
+
+        # Attempt 3 wrote partial output and was SIGKILLed before writing its trailer.
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write("Session: local-attempt3\nrunning step 2\n")
+        out_killed_with_output = kbd._worker_final_output(tid, signaled=True)
+        assert out_killed_with_output == "Session: local-attempt3 running step 2"
+        assert "local-attempt2" not in out_killed_with_output
+
+        # Attempt 4 died via SIGKILL before writing a single byte after attempt 2's trailer.
+        log.write_text(
+            "ImportError: stale attempt 1 error\n"
+            f"\n{KANBAN_WORKER_EXIT_TRAILER}1\n",
+            encoding="utf-8",
+        )
+        assert kbd._worker_final_output(tid, signaled=True) == ""
+        assert kbd._current_attempt_output(tid, signaled=True) == ""
+        # Non-signaled attempt 1 that DID write the trailer still reports its own output.
+        assert kbd._worker_final_output(tid, signaled=False) == "ImportError: stale attempt 1 error"
+
+
+def test_spawn_log_boundary_excludes_post_finally_traceback_and_silent_killed_retry(kanban_home):
+    """Exact 14 Dec 2026 (t_c0ebcebc) reproduction: kanban_worker_client prints
+    [kanban-worker-exit] rc=1 in finally BEFORE Python prints an uncaught ImportError traceback.
+    With the spawn (log_ino, log_offset) boundary recorded on the spawned event:
+      1. Attempt 2's worker_output excludes Attempt 1's post-finally ImportError completely.
+      2. A silent killed retry (0 bytes written, empty reap registry) inherits NEITHER the prior
+         attempt's exit code NOR its output."""
+    import os
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="post-finally-bleed", assignee="a")
+        log = kb.worker_log_path(tid)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        # Attempt 1 emitted trailer in finally, THEN Python printed uncaught ImportError.
+        log.write_text(
+            "Session: local-attempt1\n"
+            f"\n{KANBAN_WORKER_EXIT_TRAILER}1\n"
+            "Traceback (most recent call last):\n"
+            "  File \"/home/hermes/.hermes/hermes-agent/gateway/status.py\", line 29, in <module>\n"
+            "ImportError: cannot import name 'profile_layout_name' from 'hermes_constants'\n",
+            encoding="utf-8",
+        )
+        # Record Attempt 2's exact spawn boundary before Attempt 2 writes anything.
+        with open(log, "ab") as fh:
+            boundary_meta = kbd._capture_log_start_boundary(fh)
+        host = kb._claimer_id().split(":", 1)[0]
+        kb.claim_task(conn, tid, claimer=f"{host}:w72002")
+        run_id = kb._current_run_id(conn, tid)
+        kbd._set_worker_pid(conn, tid, 72002, run_id=run_id, claim_lock=f"{host}:w72002",
+                            spawn_metadata=boundary_meta)
+        conn.execute("UPDATE tasks SET started_at=? WHERE id=?", (int(time.time()) - 120, tid))
+        conn.commit()
+        # Attempt 2 writes only its Session line and exit trailer.
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(f"Session: local-attempt2\n\n{KANBAN_WORKER_EXIT_TRAILER}1\n")
+
+        kbd.detect_crashed_workers(conn)
+        run2 = conn.execute("SELECT outcome, error, metadata FROM task_runs WHERE id=?", (run_id,)).fetchone()
+        meta2 = kb._json_dict(run2["metadata"])
+        assert meta2.get("worker_output") == "Session: local-attempt2"
+        assert "profile_layout_name" not in (run2["error"] or "")
+        assert "local-attempt1" not in (run2["error"] or "")
+
+        # Attempt 3: silent kill (0 bytes written after Attempt 2's rc=0 trailer, empty reap registry).
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(f"prior clean exit\n{KANBAN_WORKER_EXIT_TRAILER}0\n")
+        with open(log, "ab") as fh:
+            boundary3 = kbd._capture_log_start_boundary(fh)
+        kb.unblock_task(conn, tid)
+        kb.claim_task(conn, tid, claimer=f"{host}:w72003")
+        run3_id = kb._current_run_id(conn, tid)
+        kbd._set_worker_pid(conn, tid, 72003, run_id=run3_id, claim_lock=f"{host}:w72003",
+                            spawn_metadata=boundary3)
+        conn.execute("UPDATE tasks SET started_at=? WHERE id=?", (int(time.time()) - 120, tid))
+        conn.commit()
+        # Attempt 3 writes 0 bytes and dies!
+        kbd.detect_crashed_workers(conn)
+        run3 = conn.execute("SELECT outcome, error, metadata FROM task_runs WHERE id=?", (run3_id,)).fetchone()
+        meta3 = kb._json_dict(run3["metadata"])
+        assert "protocol_violation" not in meta3
+        assert meta3.get("exit_code") is None
+        assert "not alive" in (run3["error"] or "")
+        assert "worker_output" not in meta3
+        assert "prior clean exit" not in (run3["error"] or "")
+
+        # Rotation handling: if inode changes after spawn, read from offset 0 of new file.
+        old_ino = os.stat(log).st_ino
+        log.unlink()
+        log.write_text(f"fresh rotated log\n{KANBAN_WORKER_EXIT_TRAILER}1\n", encoding="utf-8")
+        new_ino = os.stat(log).st_ino
+        if new_ino != old_ino:
+            assert kbd._worker_final_output(tid, log_boundary=(old_ino, 999999)) == "fresh rotated log"
