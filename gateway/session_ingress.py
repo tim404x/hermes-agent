@@ -85,6 +85,7 @@ async def admit_message(authority, event):
     if receipt.status == 'terminal':
         return None
     # Only the delivery waiter is process-local; execution reads the committed snapshot.
+    claimed_set = _native_claimed(authority)
     authority.native_waiters.add(receipt.admission_id)
     waiter = authority.waiters.setdefault(receipt.admission_id, asyncio.get_running_loop().create_future())
     adopters = _marker_adopters(authority)
@@ -94,11 +95,38 @@ async def admit_message(authority, event):
         adopters[receipt.admission_id] = event
     # A drain already running can claim, run and settle the row before this caller resumes; one
     # that settled it already sent (or owes) the reply itself and resolves no waiter registered now.
+    from gateway.multiplex_executors import run_in_profile_read_executor
     admissions = authority_persistence(authority).admissions
-    row = admissions.get(admission_id=receipt.admission_id)
+    try:
+        row = await run_in_profile_read_executor(authority, admissions.get, admission_id=receipt.admission_id)
+    except Exception:
+        # If the drain already claimed native-waiter delivery while the offloaded read failed,
+        # never abandon the sole sender — fall through and await the waiter directly.
+        if waiter.done() or receipt.admission_id in claimed_set:
+            row = None
+        else:
+            authority.native_waiters.discard(receipt.admission_id)
+            if authority.waiters.get(receipt.admission_id) is waiter:
+                del authority.waiters[receipt.admission_id]
+            if adopters.get(receipt.admission_id) is event:
+                del adopters[receipt.admission_id]
+            raise
+    except BaseException:
+        # Cancelled during offloaded read: clean up claim/adopter state cleanly.
+        if not waiter.done() and receipt.admission_id not in claimed_set:
+            authority.native_waiters.discard(receipt.admission_id)
+            if authority.waiters.get(receipt.admission_id) is waiter:
+                del authority.waiters[receipt.admission_id]
+        claimed_set.discard(receipt.admission_id)
+        if adopters.get(receipt.admission_id) is event:
+            del adopters[receipt.admission_id]
+        raise
     status = 'terminal' if row is None else row.status  # None: deleted with its chat, nothing owed
     note_busy_admitted(event, receipt.admission_id, status, None if row is None else row.outcome)
-    if status in ('terminal', 'unknown'):
+    # If the drain already claimed native-waiter delivery while admissions.get() ran off-loop,
+    # it suppressed its own direct delivery and handed the reply to *waiter* — never discard it.
+    drain_handed_to_waiter = waiter.done() or receipt.admission_id in claimed_set
+    if status in ('terminal', 'unknown') and not drain_handed_to_waiter:
         authority.native_waiters.discard(receipt.admission_id)
         if authority.waiters.get(receipt.admission_id) is waiter:
             del authority.waiters[receipt.admission_id]
@@ -110,7 +138,7 @@ async def admit_message(authority, event):
     try:
         return await asyncio.shield(waiter)
     except AuthorityRefusal as exc:
-        row = admissions.get(admission_id=receipt.admission_id)
+        row = await run_in_profile_read_executor(authority, admissions.get, admission_id=receipt.admission_id)
         if row is not None and row.status == 'terminal':
             # The drain refused this head (``_refuse_head``): cancelled, not saved behind a pause.
             return (f'⚠️ Hermes did not answer this message ({exc.reason}): the conversation it was '
@@ -119,8 +147,16 @@ async def admit_message(authority, event):
             note_busy_parked(event)  # still queued (saved): answered after the pause, not dropped
         return pause_notice(authority, receipt.ref, exc.reason)
     finally:
+        claimed_set.discard(receipt.admission_id)
         if adopters.get(receipt.admission_id) is event:
             del adopters[receipt.admission_id]
+
+
+def _native_claimed(authority) -> set:
+    claimed = getattr(authority, 'native_claimed', None)
+    if claimed is None:
+        claimed = authority.native_claimed = set()
+    return claimed
 
 
 def _marker_adopters(authority):
@@ -342,6 +378,8 @@ async def _execute_claimed(authority, ref, row):
     # The key the turn registers its post-delivery slot under; a rebind mid-turn must not move the take.
     route = live.route
     native = row['admission_id'] in authority.native_waiters
+    if native:
+        _native_claimed(authority).add(row['admission_id'])
     authority.native_waiters.discard(row['admission_id'])
     if 'native_text_v1' in row['payload']:
         event = restore_native(row['payload'], authority.runner)
@@ -535,6 +573,7 @@ async def deliver_settled(authority, admission_id):
     if delivery is not None and admission_id in authority.native_waiters:
         # ``admit_message`` registered its delivery waiter after this turn started: the drain
         # hands that waiter the reply and its adapter lifecycle sends it, so this send is not owed.
+        _native_claimed(authority).add(admission_id)
         authority.native_waiters.discard(admission_id)
         _hand_back_post_delivery(authority, admission_id)
         authority.pending_deliveries.pop(admission_id)

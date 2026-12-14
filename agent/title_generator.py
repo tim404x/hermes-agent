@@ -733,19 +733,29 @@ def _has_upgraded_title(session_db, session_id: str, *, persistence=None) -> boo
 def _persist_session_title(session_db, session_id, title, *, source, dedupe=True, persistence=None):
     """Persist at *source* authority via ``set_auto_title`` (precedence check + write in one
     transaction, so a manual ``/title`` is never overwritten); None when a higher authority held the row.
-    ``ValueError`` = unique-title index collision → append ``#N`` via ``get_next_title_in_lineage``;
-    ``dedupe=False`` re-raises instead (the derived title is on the critical path, collides constantly
-    on "hi", and the model replaces it a second later anyway).
-
-    ``ValueError`` means the name is taken by an unrelated session (the unique-title index); rather than
-    leave the session untitled (#50537), append a ``#N`` suffix via ``get_next_title_in_lineage``.
+    When ``dedupe=True`` and the store implements ``set_auto_title_deduped``, conflict resolution
+    and covering-index lineage allocation happen atomically inside ONE write transaction (retrying
+    ``sqlite3.IntegrityError``) so parallel callers never race or drop to ``title=NULL``.
     """
+    import sqlite3
+
     if persistence is not None:
         from persistence.conversation.sessions import TitleSource
+        sessions_repo = persistence.sessions
+        if dedupe and hasattr(type(sessions_repo), "set_auto_title_deduped"):
+            persisted = sessions_repo.set_auto_title_deduped(session_id, title, source=TitleSource(source))
+            if persisted is None:
+                logger.debug("Skipping %s title: a higher-authority title already holds session %s", source, session_id)
+            return persisted
 
         def auto_fn(sid, candidate, *, source):
-            return persistence.sessions.set_auto_title(sid, candidate, source=TitleSource(source))
+            return sessions_repo.set_auto_title(sid, candidate, source=TitleSource(source))
     else:
+        if dedupe and session_db is not None and hasattr(type(session_db), "set_auto_title_deduped"):
+            persisted = session_db.set_auto_title_deduped(session_id, title, source=source)
+            if persisted is None:
+                logger.debug("Skipping %s title: a higher-authority title already holds session %s", source, session_id)
+            return persisted
         auto_fn = getattr(session_db, "set_auto_title", None)
 
     def _set(candidate):
@@ -758,29 +768,197 @@ def _persist_session_title(session_db, session_id, title, *, source, dedupe=True
             raise RuntimeError(f"session {session_id} not found when storing title")
         return candidate
 
-    try:
-        return _set(title)
-    except ValueError:
-        next_title_fn = (persistence.sessions.next_title_in_lineage if persistence is not None
-                         else getattr(session_db, "get_next_title_in_lineage", None))
-        deduped = next_title_fn(title) if dedupe and next_title_fn is not None else None
-        if not deduped or deduped == title:
-            raise
-        return _set(deduped)
+    candidate = title
+    for attempt in range(5 if dedupe else 1):
+        try:
+            return _set(candidate)
+        except (ValueError, sqlite3.IntegrityError):
+            if not dedupe or attempt == 4:
+                raise
+            next_title_fn = (persistence.sessions.next_title_in_lineage if persistence is not None
+                             else getattr(session_db, "get_next_title_in_lineage", None))
+            deduped = next_title_fn(candidate) if next_title_fn is not None else None
+            if not deduped or deduped == candidate:
+                raise
+            candidate = deduped
+    return None
+
+
+_SUBAGENT_BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:#{1,6}\s*)?(?:context|workspace|working\s+directory|workdir|repo|repository|"
+    r"branch|background|environment|constraints?|rules?|instructions?)\s*:?\s*$",
+    re.IGNORECASE,
+)
+_SUBAGENT_KV_SKIP_LINE_RE = re.compile(
+    r"^(?:[-*]\s*)?(?:workspace|working\s+directory|workdir|repo|repository|branch|cwd|"
+    r"profile|home|hermes_home|task_id|board)\s*:\s*\S.*$",
+    re.IGNORECASE,
+)
+_SUBAGENT_INLINE_LABEL_RE = re.compile(
+    r"^(?:#{1,6}\s*)?(?:context|goal|task|objective|mission|prompt|request)\s*:\s*",
+    re.IGNORECASE,
+)
+_SUBAGENT_RULE_LINE_RE = re.compile(r"^\s*[-=_*]{3,}\s*$")
+
+
+_SUBAGENT_TASK_SECTION_RE = re.compile(
+    r"^(?:#{1,6}\s*)?(?:task|goal|objective|mission)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def _strip_subagent_boilerplate(goal: str) -> str:
+    """Drop leading boilerplate headers/paths (``CONTEXT:``, ``Workspace: ...``, ``---``)
+    from a subagent prompt so the derived title reflects the actual goal instead of colliding
+    thousands of times on ``Subagent: CONTEXT:``.
+
+    When a prompt carries an explicit ``TASK:`` / ``GOAL:`` section after ``CONTEXT:`` prose
+    (the format emitted by ``agent/subagents/progress.py``), prefer that task line over the
+    shared background text.
+    """
+    text = strip_control_wrappers(goal or "")
+    lines = [ln.strip() for ln in text.splitlines()]
+    # Pass 0: if there is an explicit TASK:/GOAL: section, start from its first substantive text.
+    for idx, ln in enumerate(lines):
+        m = _SUBAGENT_TASK_SECTION_RE.match(ln)
+        if m:
+            inline = m.group(1).strip()
+            if inline and not _SUBAGENT_KV_SKIP_LINE_RE.match(inline):
+                return inline
+            for follow in lines[idx + 1 :]:
+                if (
+                    not follow
+                    or _SUBAGENT_RULE_LINE_RE.match(follow)
+                    or _SUBAGENT_BOILERPLATE_LINE_RE.match(follow)
+                    or _SUBAGENT_KV_SKIP_LINE_RE.match(follow)
+                ):
+                    continue
+                cleaned_follow = _SUBAGENT_INLINE_LABEL_RE.sub("", follow).strip()
+                if cleaned_follow:
+                    return cleaned_follow
+    # Pass 1: pick the first substantive line after skipping header-only and metadata lines.
+    kept: list[str] = []
+    for ln in lines:
+        if not ln or _SUBAGENT_RULE_LINE_RE.match(ln):
+            continue
+        if _SUBAGENT_BOILERPLATE_LINE_RE.match(ln):
+            continue
+        if _SUBAGENT_KV_SKIP_LINE_RE.match(ln):
+            continue
+        cleaned = _SUBAGENT_INLINE_LABEL_RE.sub("", ln).strip()
+        if cleaned:
+            kept.append(cleaned)
+    if kept:
+        return "\n".join(kept)
+    return text
+
+
+def _short_session_suffix(session_id: str) -> str:
+    """Short deterministic suffix (up to 6 chars) making subagent titles unique per session."""
+    raw = str(session_id or "").strip()
+    if not raw:
+        return ""
+    tail = raw.rsplit("_", 1)[-1]
+    cleaned = re.sub(r"[^A-Za-z0-9-]", "", tail) or re.sub(r"[^A-Za-z0-9-]", "", raw)
+    return cleaned[-6:].lower() if cleaned else ""
 
 
 def apply_subagent_title(session_db, session_id: str, goal: str, *, persistence=None) -> Optional[str]:
-    """Title a delegate run ``Subagent: <goal's first line>`` at ``derived`` authority. No model call:
+    """Title a delegate run ``Subagent: <goal> [<short-id>]`` at ``derived`` authority. No model call:
     runs fan out in bulk, and the prefix alone is what tells them apart from conversations wherever
-    ``sessions.show_subagents`` lists them (#97202). Collisions get ``#N``. Never raises."""
+    ``sessions.show_subagents`` lists them (#97202). Leading boilerplate (``CONTEXT:`` / ``Workspace:``)
+    is stripped and a short session suffix ``[xxxxxx]`` is appended so parallel subagents do not
+    collide; any remaining collision is resolved atomically inside one write transaction. Never raises."""
     try:
-        derived = derive_title(goal) if is_titleable_user_message(goal) else None
+        cleaned_goal = _strip_subagent_boilerplate(goal)
+        derived = derive_title(cleaned_goal) if is_titleable_user_message(cleaned_goal) else None
+        if not derived:
+            return None
+        suffix = _short_session_suffix(session_id)
+        if suffix:
+            from persistence.conversation.sessions import MAX_TITLE_LENGTH
+            tag = f" [{suffix}]"
+            prefix = "Subagent: "
+            max_body = MAX_TITLE_LENGTH - len(prefix) - len(tag) - 4  # headroom for rare " #2"
+            body = derived
+            if len(body) > max_body:
+                body = body[: max_body - 1].rstrip(" ,.;:—-") + "…"
+            candidate = f"{prefix}{body}{tag}"
+        else:
+            candidate = f"Subagent: {derived}"
         return _persist_session_title(
-            session_db, session_id, f"Subagent: {derived}", source="derived", persistence=persistence,
-        ) if derived else None
+            session_db, session_id, candidate, source="derived", dedupe=True, persistence=persistence,
+        )
     except Exception:
         logger.debug("Subagent title failed for %s", session_id, exc_info=True)
         return None
+
+
+def _run_subagent_title_holding_store(hold, session_db, session_id: str, goal: str) -> None:
+    try:
+        apply_subagent_title(session_db, session_id, goal, persistence=hold)
+    finally:
+        hold.close()
+
+
+def schedule_subagent_title(
+    session_db, session_id: str, goal: str, *, persistence=None,
+) -> Optional[threading.Thread]:
+    """Persist a subagent title off the pre-API blocking path when backed by a real store.
+
+    Opens a thread-owned ``Persistence`` reference (so caller teardown never races a contended
+    write) and registers the daemon thread via :func:`start_title_upgrade` so
+    :func:`wait_for_title_upgrades` joins it cleanly before process/worker exit. Lightweight
+    test doubles / mocks execute inline for deterministic tests.
+    """
+    if not session_id or not goal:
+        return None
+    if (
+        persistence is not None
+        and getattr(persistence, "scope", None) is not None
+        and hasattr(type(getattr(persistence, "sessions", None)), "set_auto_title_deduped")
+    ):
+        try:
+            from agent.memory_provider import spawn_context_thread
+            from persistence_assembly import open_persistence
+            hold = open_persistence(persistence.scope)
+            t = spawn_context_thread(
+                _run_subagent_title_holding_store,
+                name="subagent-title",
+                args=(hold, session_db, session_id, goal),
+            )
+            weakref.finalize(t, hold.close)
+            start_title_upgrade(t)
+            return t
+        except Exception:
+            logger.debug("Async subagent title dispatch failed for %s; falling back inline", session_id, exc_info=True)
+    if session_db is not None and hasattr(type(session_db), "set_auto_title_deduped"):
+        try:
+            from pathlib import Path
+            from agent.memory_provider import spawn_context_thread
+            db_path = getattr(session_db, "db_path", None)
+            if isinstance(db_path, (str, Path)) and str(db_path).strip() and str(db_path) != ":memory:":
+                from persistence_assembly import open_persistence, profile_scope
+                hold = open_persistence(profile_scope(home=Path(db_path).parent))
+                t = spawn_context_thread(
+                    _run_subagent_title_holding_store,
+                    name="subagent-title",
+                    args=(hold, session_db, session_id, goal),
+                )
+                weakref.finalize(t, hold.close)
+                start_title_upgrade(t)
+                return t
+            t = spawn_context_thread(
+                apply_subagent_title,
+                name="subagent-title",
+                args=(session_db, session_id, goal),
+            )
+            start_title_upgrade(t)
+            return t
+        except Exception:
+            logger.debug("Async subagent title dispatch failed for %s; falling back inline", session_id, exc_info=True)
+    apply_subagent_title(session_db, session_id, goal, persistence=persistence)
+    return None
 
 
 _ONESHOT_HEADING_RE = re.compile(r"^\s{0,3}#\s+(\S.*)$")

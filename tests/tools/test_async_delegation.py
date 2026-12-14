@@ -1176,10 +1176,11 @@ def test_ledger_write_creates_state_db_0o600_under_permissive_umask(tmp_path, mo
 
 
 def test_persist_failure_still_delivers_result_and_frees_slot(monkeypatch):
-    """A failing terminal durable write (locked/full state.db) must not eat the completion
-    event or park the record on ``finalizing`` (#76605, #112030): the event is the only delivery
-    path and ``finalizing`` counts against ``max_concurrent_children`` forever."""
-    def boom(event, result):
+    """A failing terminal durable write (locked/full state.db) must NOT enqueue an
+    externally deliverable completion notification (preventing P0
+    ``state='running' / delivery_state='delivered'`` contradictions), while still
+    unwinding ``finalizing`` and freeing the concurrency slot."""
+    def boom(event, result, *, delivery="pending"):
         raise RuntimeError("database is locked")
 
     monkeypatch.setattr(ad, "_persist_completion", boom)
@@ -1187,15 +1188,15 @@ def test_persist_failure_still_delivers_result_and_frees_slot(monkeypatch):
         goal="g", context=None, toolsets=None, role="leaf", model="m", session_key="",
         runner=lambda: {"status": "completed", "summary": "done"}, max_async_children=1,
     )
-    evt = _drain_for(res["delegation_id"])
-
-    assert evt is not None and evt["status"] == "completed" and evt["summary"] == "done"
     deadline = time.monotonic() + 2.0
     while ad.active_count() and time.monotonic() < deadline:
         time.sleep(0.02)
     assert ad.active_count() == 0
     with ad._records_lock:
         assert ad._records[res["delegation_id"]]["status"] == "completed"
+    # Durable terminal commit failed -> completion event must NOT be enqueued for delivery.
+    evt = _drain_for(res["delegation_id"], timeout=0.2)
+    assert evt is None
 
 
 def test_prune_never_evicts_live_records():

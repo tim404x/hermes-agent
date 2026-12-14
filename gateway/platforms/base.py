@@ -3801,11 +3801,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         if self._drop_unresolved(event):
             return
         expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
-        # Explicitly routed events already name their destination; recovering a
-        # different topic would redirect them and yield before the session claim.
-        if (not expected_session_key and getattr(self, "_topic_recovery_fn", None) is not None
-                and event.source.platform == Platform.TELEGRAM and event.source.chat_type == "dm"):
-            await asyncio.to_thread(self._apply_topic_recovery, event)
         session_key = self._event_session_key(event)
         if expected_session_key and session_key != expected_session_key:
             logger.warning("Dropping internally routed event: expected session=%s derived=%s",
@@ -4238,11 +4233,63 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             self._cleanup_finished_session_task(session_key, interrupt_event)
 
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
-        """Background task that actually processes the message. The profile scopes it binds on the
-        event loop (authorization, media delivery) are prepared off the loop first (#153063)."""
-        from gateway.profile_scope_prefetch import prefetched_delivery_scopes
-        async with prefetched_delivery_scopes(self, event):
-            await self._process_message_in_task(event, session_key)
+        """Background task that actually processes the message. Topic recovery (skipped for 1:1
+        DMs where ``thread_id is None``) and profile scope prefetch run off the event loop on the
+        fast ingress executor so SQLite write contention never stalls inbound polling (#153063)."""
+        expected_session_key = str((event.metadata or {}).get("gateway_session_key") or "").strip()
+        entered_in_task = False
+        try:
+            if (
+                not expected_session_key
+                and getattr(self, "_topic_recovery_fn", None) is not None
+                and event.source.platform == Platform.TELEGRAM
+                and event.source.chat_type == "dm"
+                and event.source.thread_id is not None
+            ):
+                from gateway.multiplex_executors import run_in_ingress_executor
+                await run_in_ingress_executor(self._apply_topic_recovery, event)
+                recovered_key = self._event_session_key(event)
+                if recovered_key != session_key:
+                    if recovered_key in self._active_sessions:
+                        self._heal_stale_session_lock(recovered_key)
+                    # Migrate any follow-up queued under the provisional pre-recovery lobby key
+                    # WITHOUT calling _discard_text_debounce (which would destroy media albums or
+                    # busy bursts on TelegramAdapter). Rewrite its thread_id to the recovered topic.
+                    orphaned_pending = self._pending_messages.pop(session_key, None)
+                    if orphaned_pending is not None and orphaned_pending.source.thread_id != event.source.thread_id:
+                        from gateway.session_identity import replace_source
+                        orphaned_pending.source = replace_source(
+                            orphaned_pending.source, thread_id=event.source.thread_id
+                        )
+                    old_guard = self._active_sessions.pop(session_key, None)
+                    current_task = asyncio.current_task()
+                    if current_task is not None and self._session_tasks.get(session_key) is current_task:
+                        self._session_tasks.pop(session_key, None)
+                    if recovered_key in self._active_sessions:
+                        await self._handle_message_while_active(event, recovered_key)
+                        if orphaned_pending is not None:
+                            await self._handle_message_while_active(orphaned_pending, recovered_key)
+                        entered_in_task = True
+                        return
+                    self._active_sessions[recovered_key] = old_guard or asyncio.Event()
+                    if current_task is not None:
+                        self._session_tasks[recovered_key] = current_task
+                    if orphaned_pending is not None:
+                        merge_pending_message_event(
+                            self._pending_messages, recovered_key, orphaned_pending, merge_text=True
+                        )
+                    session_key = recovered_key
+            from gateway.profile_scope_prefetch import prefetched_delivery_scopes
+            async with prefetched_delivery_scopes(self, event):
+                entered_in_task = True
+                await self._process_message_in_task(event, session_key)
+        except BaseException:
+            if not entered_in_task:
+                self._active_sessions.pop(session_key, None)
+                current_task = asyncio.current_task()
+                if current_task is not None and self._session_tasks.get(session_key) is current_task:
+                    self._session_tasks.pop(session_key, None)
+            raise
 
     async def _process_message_in_task(self, event: MessageEvent, session_key: str) -> None:
         """Body of ``_process_message_background``."""

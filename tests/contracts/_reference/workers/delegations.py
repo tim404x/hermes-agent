@@ -13,12 +13,13 @@ from typing import Any, Literal, Mapping, Optional
 from persistence.authority.coordination import (
     COMPLETION_DELIVERIES,
     DELEGATION_CLAIM_STALE_SECONDS,
-    DELEGATION_COMPLETION_STATUSES,
+    DELEGATION_COMPLETION_STATUSES, DELEGATION_DELIVERABLE_STATES,
     DELEGATION_EVENT_KEYS,
     DELEGATION_MAX_DELIVERY_ATTEMPTS,
     DELEGATION_ORIGIN_SOURCES,
     DELEGATION_ROUTE_KEYS,
     DELEGATION_TASK_KEYS,
+    cancelled_delegation_payload,
 )
 from persistence.core.fences import AuthorityEpoch, ExecutionGeneration
 from persistence.core.identity import JsonValue, SessionId
@@ -128,7 +129,14 @@ def _complete(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
     _number(event.get("completed_at"))
     if row["state"] != "running":
         refuse("admission_conflict")
-    row.update(state=event["status"], completed_at=event["completed_at"], updated_at=time.time(), event=event, result=payload["result"], delivery_state=delivery)
+    result = payload["result"]
+    if row["delivery_state"] == "dropped":
+        delivery = "dropped"
+        event, result = cancelled_delegation_payload(event, result)
+    now = time.time()
+    row.update(state=event["status"], completed_at=event["completed_at"], updated_at=now, event=event,
+               result=result, delivery_state=delivery, delivered_at=now if delivery == "delivered" else None,
+               delivery_claim=None, delivery_claimed_at=None)
     return {"value": None}
 
 
@@ -157,7 +165,7 @@ def _claim(step: Step, payload: dict[str, Any]) -> dict[str, Any]:
     row = _owned(_ledger(step), step.session_id, step.worker["execution_id"], payload["delegation_id"])
     _text(payload["claim_id"])
     now = time.time()
-    if row["state"] == "running":
+    if row["state"] not in DELEGATION_DELIVERABLE_STATES or row["event"] is None:
         return {"value": False}
     if row["delivery_state"] != "pending" or not (row["delivery_claim"] is None or row["delivery_claimed_at"] < now - DELEGATION_CLAIM_STALE_SECONDS):
         return {"value": False}
@@ -192,6 +200,8 @@ def _delivery(action: str) -> Handler:
         row = _owned(_ledger(step), step.session_id, step.worker["execution_id"], payload["delegation_id"])
         _text(payload["claim_id"])
         if row["delivery_state"] != "pending" or row["delivery_claim"] != payload["claim_id"]:
+            return {"value": False}
+        if action == "ack" and (row["state"] not in DELEGATION_DELIVERABLE_STATES or row["event"] is None):
             return {"value": False}
         now = time.time()
         _DELIVERY[action](row, now)

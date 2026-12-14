@@ -22,7 +22,8 @@ from persistence import (
 from persistence.core.errors import HandoffUnsettled
 from persistence.sqlite._state.write import write_site, writer_mutex_until
 from persistence.authority.coordination import (
-    COMPLETION_DELIVERIES, DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_FAILURE_WINDOW_SECONDS,
+    COMPLETION_DELIVERIES, DELEGATION_CLAIM_STALE_SECONDS, DELEGATION_COMPLETION_STATUSES, DELEGATION_DELIVERABLE_STATES,
+    DELEGATION_FAILURE_WINDOW_SECONDS,
     DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_MAX_DURABLE_PENDING, DELEGATION_MAX_RETAINED_TERMINAL,
     DELEGATION_ORPHAN_STALE_SECONDS, DELEGATION_REPLAY_MAX_AGE_SECONDS, DELEGATION_RETENTION_SECONDS,
     TURN_LEASE_SWEEP_GRACE_SECONDS, DelegationRecord, DelegationRecovery, DeliveryState, FinishedDelegationRow,
@@ -521,13 +522,20 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
                                      delivery: Literal["pending", "delivered"] = "pending") -> Optional[DeliveryState]:
         if delivery not in COMPLETION_DELIVERIES:
             raise AuthorityRefusal("invalid_params", field="delivery")
+        if state not in DELEGATION_COMPLETION_STATUSES:
+            raise AuthorityRefusal("invalid_params", field="state")
+        if event is None:
+            raise AuthorityRefusal("invalid_params", field="event")
         now = time.time()
         def _do(conn):
-            payload = _completion_payload(conn, delegation_id, event, result, delivery)
+            event_json, result_json, effective = _completion_payload(conn, delegation_id, event, result, delivery)
             cursor = conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
-                   event_json=?, result_json=?, delivery_state=?
-                   WHERE delegation_id=?""", (state, completed_at, now, *payload, delegation_id))
-            return DeliveryState(payload[2]) if cursor.rowcount else None
+                   event_json=?, result_json=?, delivery_state=?, delivered_at=?,
+                   delivery_claim=NULL, delivery_claimed_at=NULL
+                   WHERE delegation_id=? AND state='running'""",
+                (state, completed_at, now, event_json, result_json, effective,
+                 now if effective == DeliveryState.DELIVERED else None, delegation_id))
+            return DeliveryState(effective) if cursor.rowcount else None
         with translated():
             return self._ledger_write(_do)
 
@@ -625,21 +633,29 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
 
     def mark_delegation_delivered(self, *, delegation_id: DelegationId) -> bool:
         now = time.time()
+        statuses = ", ".join(f"'{s}'" for s in DELEGATION_DELIVERABLE_STATES)
         return self._update_delivery(
-            """UPDATE async_delegations SET delivery_state='delivered', delivered_at=?, updated_at=?
-               WHERE delegation_id=? AND delivery_state!='delivered'""", (now, now, delegation_id))
+            f"""UPDATE async_delegations SET delivery_state='delivered', delivered_at=?, updated_at=?,
+                      delivery_claim=NULL, delivery_claimed_at=NULL
+               WHERE delegation_id=? AND state IN ({statuses}) AND event_json IS NOT NULL
+                 AND delivery_state!='delivered'""", (now, now, delegation_id))
 
     # Claim a pending completion for delivery (a stale claim is taken over); each claim spends one attempt.
     def claim_delivery(self, *, delegation_id: DelegationId, claim_id: str) -> bool:
         now = time.time()
+        statuses = ", ".join(f"'{s}'" for s in DELEGATION_DELIVERABLE_STATES)
         def _do(conn):
             row = conn.execute(
-                "SELECT delivery_state FROM async_delegations WHERE delegation_id=?", (delegation_id,)).fetchone()
+                "SELECT state, event_json, delivery_state FROM async_delegations WHERE delegation_id=?",
+                (delegation_id,)).fetchone()
             if row is None:
                 return True  # legacy event created before durable dispatch
-            cur = conn.execute("""UPDATE async_delegations SET delivery_claim=?, delivery_claimed_at=?,
+            if row[0] not in DELEGATION_DELIVERABLE_STATES or row[1] is None:
+                return False  # never claim delivery before terminal state & event are committed
+            cur = conn.execute(f"""UPDATE async_delegations SET delivery_claim=?, delivery_claimed_at=?,
                           delivery_attempts=delivery_attempts+1, updated_at=?
-                   WHERE delegation_id=? AND delivery_state='pending'
+                   WHERE delegation_id=? AND state IN ({statuses}) AND event_json IS NOT NULL
+                     AND delivery_state='pending'
                      AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
                 (claim_id, now, now, delegation_id, now - DELEGATION_CLAIM_STALE_SECONDS))
             return cur.rowcount == 1
@@ -683,10 +699,12 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
 
     def complete_delivery(self, *, delegation_id: DelegationId, claim_id: str) -> bool:
         now = time.time()
-        return self._update_delivery("""UPDATE async_delegations SET delivery_state='delivered',
+        statuses = ", ".join(f"'{s}'" for s in DELEGATION_DELIVERABLE_STATES)
+        return self._update_delivery(f"""UPDATE async_delegations SET delivery_state='delivered',
                       delivered_at=?, updated_at=?, delivery_claim=NULL,
                       delivery_claimed_at=NULL
-               WHERE delegation_id=? AND delivery_state='pending'
+               WHERE delegation_id=? AND state IN ({statuses}) AND event_json IS NOT NULL
+                 AND delivery_state='pending'
                  AND delivery_claim=?""", (now, now, delegation_id, claim_id))
 
     # A delivered completion goes back to pending (dropped once its attempts are spent); the caller offers the

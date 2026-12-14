@@ -14,8 +14,9 @@ import time
 from typing import Any, Callable
 
 from persistence.authority.coordination import (
-    COMPLETION_DELIVERIES, DELEGATION_COMPLETION_STATUSES, DELEGATION_EVENT_KEYS,
+    COMPLETION_DELIVERIES, DELEGATION_COMPLETION_STATUSES, DELEGATION_DELIVERABLE_STATES, DELEGATION_EVENT_KEYS,
     DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_ORIGIN_SOURCES, DELEGATION_ROUTE_KEYS, DELEGATION_TASK_KEYS,
+    cancelled_delegation_payload,
 )
 from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal
@@ -256,9 +257,15 @@ def _complete(holder, conn, session_id, payload, *, execution_id):
     _number(event.get('completed_at'))
     if row['state'] != 'running':
         raise AuthorityRefusal('admission_conflict')
+    result = payload['result']
+    if row['delivery_state'] == 'dropped':
+        delivery = 'dropped'
+        event, result = cancelled_delegation_payload(event, result)
+    now = time.time()
     conn.execute('''UPDATE async_delegations SET state=?,completed_at=?,updated_at=?,event_json=?,result_json=?,
-        delivery_state=? WHERE delegation_id=?''', (event['status'], event['completed_at'], time.time(),
-        json.dumps(event), json.dumps(payload['result']), delivery, event['delegation_id']))
+        delivery_state=?,delivered_at=?,delivery_claim=NULL,delivery_claimed_at=NULL WHERE delegation_id=?''',
+        (event['status'], event['completed_at'], now, json.dumps(event), json.dumps(result), delivery,
+         now if delivery == 'delivered' else None, event['delegation_id']))
     return {'value': None}
 
 
@@ -294,10 +301,13 @@ def _claim(holder, conn, session_id, payload, *, execution_id):
     row = _owned(conn, session_id, execution_id, payload['delegation_id'])
     _text(payload['claim_id'])
     now = time.time()
-    if row['state'] == 'running':
+    statuses = ", ".join(f"'{s}'" for s in DELEGATION_DELIVERABLE_STATES)
+    if row['state'] not in DELEGATION_DELIVERABLE_STATES or row['event_json'] is None:
         return {'value': False}
-    changed = conn.execute('''UPDATE async_delegations SET delivery_claim=?,delivery_claimed_at=?,
-        delivery_attempts=delivery_attempts+1,updated_at=? WHERE delegation_id=? AND delivery_state='pending'
+    changed = conn.execute(f'''UPDATE async_delegations SET delivery_claim=?,delivery_claimed_at=?,
+        delivery_attempts=delivery_attempts+1,updated_at=? WHERE delegation_id=?
+        AND state IN ({statuses}) AND event_json IS NOT NULL
+        AND delivery_state='pending'
         AND (delivery_claim IS NULL OR delivery_claimed_at < ?)''',
         (payload['claim_id'], now, now, payload['delegation_id'], now - 300)).rowcount
     return {'value': changed == 1}
@@ -317,10 +327,15 @@ def _delivery(holder, conn, session_id, payload, *, execution_id, action):
     _shape(payload, {'delegation_id', 'claim_id'})
     _owned(conn, session_id, execution_id, payload['delegation_id'])
     _text(payload['claim_id'])
+    statuses = ", ".join(f"'{s}'" for s in DELEGATION_DELIVERABLE_STATES)
+    terminal_guard = (
+        f" AND state IN ({statuses}) AND event_json IS NOT NULL"
+        if action == 'ack' else ""
+    )
     # Only constant, closed statement fragments enter this query.
     changed = conn.execute('UPDATE async_delegations SET ' + _DELIVERY_UPDATES[action] +
         ",updated_at=:now,delivery_claim=NULL,delivery_claimed_at=NULL WHERE delegation_id=:delegation_id "
-        "AND delivery_state='pending' AND delivery_claim=:claim_id",
+        "AND delivery_state='pending' AND delivery_claim=:claim_id" + terminal_guard,
         payload | {'now': time.time(), 'cap': DELEGATION_MAX_DELIVERY_ATTEMPTS}).rowcount
     return {'value': changed == 1}
 

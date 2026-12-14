@@ -16,6 +16,7 @@ from persistence import AuthorityRefusal, DelegationId, JsonValue, SessionId
 from persistence.authority.coordination import (
     COMPLETION_DELIVERIES,
     DELEGATION_CLAIM_STALE_SECONDS,
+    DELEGATION_COMPLETION_STATUSES, DELEGATION_DELIVERABLE_STATES,
     DELEGATION_FAILURE_WINDOW_SECONDS,
     DELEGATION_MAX_DELIVERY_ATTEMPTS,
     DELEGATION_MAX_DURABLE_PENDING,
@@ -128,16 +129,23 @@ class DelegationLedger:
     def record_delegation_completion(self, *, delegation_id: DelegationId, state: str, completed_at: float, event: JsonValue, result: JsonValue, delivery: Literal["pending", "delivered"] = "pending") -> Optional[DeliveryState]:
         if delivery not in COMPLETION_DELIVERIES:
             raise AuthorityRefusal("invalid_params", field="delivery")
+        if state not in DELEGATION_COMPLETION_STATUSES:
+            raise AuthorityRefusal("invalid_params", field="state")
+        if event is None:
+            raise AuthorityRefusal("invalid_params", field="event")
         stored_event, stored_result = _json_value(event), _json_value(result)
         row = self._ledger().get(str(delegation_id))
-        if row is None:
+        if row is None or row["state"] != "running":
             return None
         effective = DeliveryState(delivery)
         if row["delivery_state"] == DeliveryState.DROPPED:
             effective = DeliveryState.DROPPED
             stored_event, stored_result = cancelled_delegation_payload(stored_event, stored_result)
-        row.update(state=state, completed_at=completed_at, updated_at=time.time(), event=stored_event,
-                   result=stored_result, delivery_state=effective)
+        now = time.time()
+        row.update(state=state, completed_at=completed_at, updated_at=now, event=stored_event,
+                   result=stored_result, delivery_state=effective,
+                   delivered_at=now if effective == DeliveryState.DELIVERED else None,
+                   delivery_claim=None, delivery_claimed_at=None)
         return effective
 
     def record_unit_child(self, *, delegation_id: DelegationId, entry: JsonValue) -> Optional[DeliveryState]:
@@ -242,6 +250,8 @@ class DelegationLedger:
         row = self._ledger().get(str(delegation_id))
         if row is None:
             return True
+        if row["state"] not in DELEGATION_DELIVERABLE_STATES or row["event"] is None:
+            return False
         claimed_at = row["delivery_claimed_at"]
         if row["delivery_state"] != DeliveryState.PENDING or not (
                 row["delivery_claim"] is None or (claimed_at is not None and claimed_at < now - DELEGATION_CLAIM_STALE_SECONDS)):
@@ -278,7 +288,7 @@ class DelegationLedger:
 
     def complete_delivery(self, *, delegation_id: DelegationId, claim_id: str) -> bool:
         row = self._claimed(delegation_id, claim_id)
-        if row is None:
+        if row is None or row["state"] not in DELEGATION_DELIVERABLE_STATES or row["event"] is None:
             return False
         now = time.time()
         row.update(delivery_state=DeliveryState.DELIVERED.value, delivered_at=now, updated_at=now, delivery_claim=None, delivery_claimed_at=None)
@@ -286,10 +296,13 @@ class DelegationLedger:
 
     def mark_delegation_delivered(self, *, delegation_id: DelegationId) -> bool:
         row = self._ledger().get(str(delegation_id))
-        if row is None or row["delivery_state"] == DeliveryState.DELIVERED.value:
+        if (row is None or row["state"] not in DELEGATION_DELIVERABLE_STATES
+                or row["event"] is None
+                or row["delivery_state"] == DeliveryState.DELIVERED.value):
             return False
         now = time.time()
-        row.update(delivery_state=DeliveryState.DELIVERED.value, delivered_at=now, updated_at=now)
+        row.update(delivery_state=DeliveryState.DELIVERED.value, delivered_at=now, updated_at=now,
+                   delivery_claim=None, delivery_claimed_at=None)
         return True
 
     def reopen_admitted_completion(self, *, delegation_id: DelegationId) -> Optional[PendingCompletion]:
