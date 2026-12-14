@@ -1,9 +1,13 @@
 """Read-only session browsing, latest-descendant lookup and owner maintenance.
 """
 
+import atexit
 import logging
 import asyncio
+import os
+import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Optional
@@ -481,6 +485,266 @@ def _open_session_db_for_profile(profile: Optional[str], *, read_only: bool):
     return _open_session_db_at_path(_session_db_path_for_profile(profile), read_only=read_only)
 
 
+# Sentinel references so tests that monkeypatch ``_open_session_db_at_path`` or
+# ``_open_session_db_for_profile`` bypass the read-only reader pool automatically.
+_REAL_OPEN_SESSION_DB_AT_PATH = _open_session_db_at_path
+_REAL_OPEN_SESSION_DB_FOR_PROFILE = _open_session_db_for_profile
+
+# Bounded per-path read-only reader pool. Eliminates 5-385 ms cold/warm StoreHolder +
+# drift-probe open/close overhead on repeated foreign-profile RPCs and REST reads while
+# keeping every handle disposable on file replacement, error, idle expiry, forensic
+# offline_file_access, profile delete (close_all_under), or shutdown (close_all).
+_RO_POOL_LOCK = threading.Lock()
+_RO_POOL_HOOKS_LOCK = threading.Lock()
+_RO_POOL_MAX_PER_PATH = 2
+_RO_POOL_MAX_TOTAL = 16
+_RO_POOL_IDLE_TTL_S = 60.0
+# canonical path -> list of (file_ident, store, returned_at_monotonic)
+_RO_POOL: "OrderedDict[str, list[tuple[tuple[int, int], object, float]]]" = OrderedDict()
+_RO_POOL_GENERATION = 0
+_RO_POOL_HOOKS_REGISTERED = False
+
+
+def _ro_file_ident(db_path: Path) -> Optional[tuple[int, int]]:
+    """``(st_dev, st_ino)`` for *db_path*, or None if missing/empty/unidentified.
+
+    Rejects zero ``st_dev`` / ``st_ino`` (matching ``stat_db_file_identity``) so platforms
+    without real inode numbers never pool. Stays stable across SQLite WAL commits and
+    checkpoints, while POSIX guarantees any replacement file gets a distinct ``st_ino`` as
+    long as a pooled handle holds the old inode open.
+    """
+    try:
+        st = os.stat(db_path)
+    except OSError:
+        return None
+    if st.st_size <= 0 or not st.st_dev or not st.st_ino:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _ro_canonical(db_path: Path | str) -> str:
+    try:
+        return str(Path(db_path).expanduser().resolve())
+    except OSError:
+        return str(db_path)
+
+
+def _ro_close_quietly(stores: list) -> None:
+    for store in stores:
+        try:
+            store.close()
+        except Exception as exc:
+            _log.debug("read-only pool close failed: %s", exc)
+
+
+def _ro_store_reusable(store) -> bool:
+    """True only when *store*'s underlying read-only holder is open, clean, and idle.
+
+    Uses ``holder(reacquire=False)`` so checking reusability under ``_RO_POOL_LOCK`` can
+    never open a new ``StoreHolder`` or acquire ``sqlite_safe_read._live_lock``.
+    """
+    try:
+        holder = store.sessions._store.holder(reacquire=False)
+    except Exception:
+        return False
+    if holder is None or not getattr(holder, "read_only", False) or getattr(holder, "_read_conns_closed", False):
+        return False
+    conn = getattr(holder, "_conn", None)
+    if conn is None:
+        return False
+    try:
+        if conn.in_transaction:
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _ro_holder_file_ident(store) -> Optional[tuple[int, int]]:
+    try:
+        holder = store.sessions._store.holder(reacquire=False)
+    except Exception:
+        return None
+    ident = getattr(holder, "_db_file_identity", None) if holder is not None else None
+    if (
+        isinstance(ident, tuple)
+        and len(ident) == 2
+        and ident[0]
+        and ident[1]
+    ):
+        return ident
+    return None
+
+
+def clear_ro_reader_pool(under: Optional[Path] = None) -> int:
+    """Close idle pooled read-only session stores (all, or those under *under*)."""
+    global _RO_POOL_GENERATION
+    root_str: Optional[str] = None
+    if under is not None:
+        root_str = _ro_canonical(under)
+    to_close: list = []
+    with _RO_POOL_LOCK:
+        _RO_POOL_GENERATION += 1
+        if root_str is None:
+            for entries in _RO_POOL.values():
+                to_close.extend(store for _, store, _ in entries)
+            _RO_POOL.clear()
+        else:
+            prefix = root_str.rstrip(os.sep) + os.sep
+            for key in list(_RO_POOL.keys()):
+                if key == root_str or key.startswith(prefix):
+                    to_close.extend(store for _, store, _ in _RO_POOL.pop(key, ()))
+    _ro_close_quietly(to_close)
+    return len(to_close)
+
+
+def _drain_ro_pool_for_path(canonical_path: str) -> None:
+    """Release idle pooled readers for *canonical_path* (or its main DB if *canonical_path* is a sidecar)."""
+    target = canonical_path
+    for suffix in ("-wal", "-shm", "-journal"):
+        if target.endswith(suffix):
+            target = target[: -len(suffix)]
+            break
+    to_close: list = []
+    with _RO_POOL_LOCK:
+        entries = _RO_POOL.pop(target, None)
+        if entries:
+            to_close.extend(store for _, store, _ in entries)
+    _ro_close_quietly(to_close)
+
+
+def _ensure_ro_pool_hooks() -> None:
+    global _RO_POOL_HOOKS_REGISTERED
+    if _RO_POOL_HOOKS_REGISTERED:
+        return
+    with _RO_POOL_HOOKS_LOCK:
+        if _RO_POOL_HOOKS_REGISTERED:
+            return
+        try:
+            from persistence.sqlite import _registry
+            _registry.register_close_hook(clear_ro_reader_pool)
+        except Exception as exc:
+            _log.debug("failed to register _registry close hook: %s", exc)
+        try:
+            from hermes_cli.sqlite_safe_read import register_idle_release_hook
+            register_idle_release_hook(_drain_ro_pool_for_path)
+        except Exception as exc:
+            _log.debug("failed to register sqlite_safe_read idle hook: %s", exc)
+        atexit.register(clear_ro_reader_pool)
+        _RO_POOL_HOOKS_REGISTERED = True
+
+
+@contextmanager
+def _borrow_ro_session_db(db_path: Path):
+    """Borrow an exclusive, inode-verified read-only session store for *db_path*.
+
+    Falls back to a direct ``_open_session_db_at_path(..., read_only=True)`` + close
+    whenever ``_open_session_db_at_path`` is monkeypatched (unit tests), or when the
+    store fails identity/health checks on checkout or release.
+
+    Lock-ordering invariant: never acquire ``sqlite_safe_read._live_lock`` (i.e. never call
+    ``_open_session_db_at_path`` or ``store.close()``) while holding ``_RO_POOL_LOCK``.
+    """
+    if _open_session_db_at_path is not _REAL_OPEN_SESSION_DB_AT_PATH:
+        store = _open_session_db_at_path(db_path, read_only=True)
+        try:
+            yield store
+        finally:
+            store.close()
+        return
+
+    _ensure_ro_pool_hooks()
+    key = _ro_canonical(db_path)
+    pre_ident = _ro_file_ident(db_path)
+    ident: Optional[tuple[int, int]] = pre_ident
+    store = None
+    stale_to_close: list = []
+
+    with _RO_POOL_LOCK:
+        checkout_gen = _RO_POOL_GENERATION
+        if pre_ident is not None:
+            entries = _RO_POOL.get(key)
+            if entries:
+                now = time.monotonic()
+                while entries:
+                    e_ident, e_store, returned_at = entries.pop()
+                    if e_ident == pre_ident and (now - returned_at) < _RO_POOL_IDLE_TTL_S and _ro_store_reusable(e_store):
+                        store = e_store
+                        _RO_POOL.move_to_end(key)
+                        break
+                    stale_to_close.append(e_store)
+                if not entries:
+                    _RO_POOL.pop(key, None)
+    if stale_to_close:
+        _ro_close_quietly(stale_to_close)
+
+    if store is not None:
+        from persistence.sqlite._state.health import STORAGE_OK, storage_state
+        if storage_state(db_path) != STORAGE_OK or _ro_file_ident(db_path) != pre_ident:
+            _ro_close_quietly([store])
+            store = None
+
+    if store is None:
+        pre_open_ident = _ro_file_ident(db_path)
+        with _RO_POOL_LOCK:
+            checkout_gen = _RO_POOL_GENERATION
+        store = _open_session_db_at_path(db_path, read_only=True)
+        post_open_ident = _ro_file_ident(db_path)
+        holder_ident = _ro_holder_file_ident(store)
+        if (
+            pre_open_ident is not None
+            and post_open_ident == pre_open_ident
+            and holder_ident == pre_open_ident
+        ):
+            ident = pre_open_ident
+        else:
+            # File was replaced across open() or inode identity is unknown: use once and dispose.
+            ident = None
+
+    failed = False
+    try:
+        yield store
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        keep = False
+        if not failed and ident is not None and _ro_store_reusable(store):
+            from persistence.sqlite._state.health import STORAGE_OK, storage_state
+            if (
+                _ro_file_ident(db_path) == ident
+                and _ro_holder_file_ident(store) == ident
+                and storage_state(db_path) == STORAGE_OK
+            ):
+                keep = True
+        evicted: list = []
+        if keep and ident is not None:
+            now = time.monotonic()
+            with _RO_POOL_LOCK:
+                if _RO_POOL_GENERATION != checkout_gen:
+                    # A sweep (close_all_under / offline_file_access / clear) ran while checked out.
+                    evicted.append(store)
+                else:
+                    entries = _RO_POOL.setdefault(key, [])
+                    _RO_POOL.move_to_end(key)
+                    if len(entries) < _RO_POOL_MAX_PER_PATH:
+                        entries.append((ident, store, now))
+                        total = sum(len(v) for v in _RO_POOL.values())
+                        while total > _RO_POOL_MAX_TOTAL and _RO_POOL:
+                            oldest_key, oldest_entries = next(iter(_RO_POOL.items()))
+                            if oldest_entries:
+                                evicted.append(oldest_entries.pop(0)[1])
+                                total -= 1
+                            if not oldest_entries:
+                                _RO_POOL.pop(oldest_key, None)
+                    else:
+                        evicted.append(store)
+        else:
+            evicted.append(store)
+        if evicted:
+            _ro_close_quietly(evicted)
+
+
 def _listing_filters(*, source=None, sources=None, exclude_sources=None, cwd_prefix=None, min_message_count: int = 0,
                      include_archived: bool = False, archived_only: bool = False,
                      include_subagents: bool = False) -> dict:
@@ -497,8 +761,17 @@ def _session_rows(store, *, limit: Optional[int], offset: int = 0, order_by_last
     """The listing's row dicts on the storage handle ``store`` for :func:`_listing_filters`' ``filters``."""
     from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow
 
-    query = SessionQuery(**_listing_filters(**filters), include_pinned=include_pinned,
-                         order=SessionOrder.LAST_ACTIVE if order_by_last_active else SessionOrder.STARTED_AT)
+    recent_candidates = (
+        max(limit * 4, 256)
+        if (order_by_last_active and offset == 0 and limit is not None and limit > 0)
+        else None
+    )
+    query = SessionQuery(
+        **_listing_filters(**filters),
+        include_pinned=include_pinned,
+        order=SessionOrder.LAST_ACTIVE if order_by_last_active else SessionOrder.STARTED_AT,
+        recent_candidates=recent_candidates,
+    )
     entries = store.sessions.list_sessions(query, SessionWindow(limit=limit, offset=offset), compact_rows=compact_rows)
     return [entry.as_list_row() for entry in entries]
 

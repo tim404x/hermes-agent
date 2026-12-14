@@ -44,10 +44,13 @@ def db(tmp_path):
 
 
 def _changes(db):
-    """``total_changes`` less the visible list revision's own counter writes (``list_revision``: one per write of a
-    row a visible listing shows), so these counts stay the rows the display code itself rewrote."""
-    row = db._conn.execute("SELECT value FROM state_meta WHERE key = 'sessions_visible_list_revision'").fetchone()
-    return db._conn.total_changes - int(row[0] if row else 0)
+    """``total_changes`` less the visible-list and per-lineage revision triggers' own counter writes,
+    so these counts stay the rows the display code itself rewrote."""
+    vis = db._conn.execute("SELECT value FROM state_meta WHERE key = 'sessions_visible_list_revision'").fetchone()
+    lin = db._conn.execute(
+        "SELECT COALESCE(SUM(CAST(value AS INTEGER)), 0) FROM state_meta WHERE key GLOB 'lineage_rev:*'"
+    ).fetchone()
+    return db._conn.total_changes - int(vis[0] if vis else 0) - int(lin[0] if lin else 0)
 
 
 def _seed(db, sid="s1"):
