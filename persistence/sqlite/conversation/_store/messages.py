@@ -2,11 +2,15 @@
 
 
 from __future__ import annotations
+from collections import OrderedDict
 import hashlib
 import json
+import os
 import sqlite3
+import threading
 import time
 from contextlib import closing
+from pathlib import Path
 from typing import Any, Optional
 from session_rules.turns import (
     _DB_PERSISTED_MARKER as _DB_PERSISTED_MARKER_KEY, MODEL_ONLY_DISPLAY_METADATA_KEY, split_user_originated_turn,
@@ -1406,14 +1410,98 @@ def _display_rows_from_conn(conn, session_id: str, *, limit: Optional[int] = Non
     return rows
 
 
+_DISPLAY_COUNT_LOCK = threading.Lock()
+_DISPLAY_COUNT_MAX = 512
+_DISPLAY_COUNT_CACHE: OrderedDict[tuple[tuple[str, int, int], str], tuple[tuple[Any, ...], int]] = OrderedDict()
+
+
+def clear_display_count_cache() -> None:
+    """Clear the process-wide ``display_message_count`` revision cache (tests)."""
+    with _DISPLAY_COUNT_LOCK:
+        _DISPLAY_COUNT_CACHE.clear()
+
+
+def _display_count_store_ident(holder: StoreHolder) -> Optional[tuple[str, int, int]]:
+    """Verified ``(resolved_path, st_dev, st_ino)`` matching ``holder._db_file_identity``.
+
+    Returns ``None`` whenever the store has no known non-zero inode identity or the file at
+    ``holder.db_path`` has been replaced since *holder* opened it, so an unlinked holder can
+    never pollute or read the new file's cache slot.
+    """
+    path = getattr(holder, "db_path", None)
+    recorded = getattr(holder, "_db_file_identity", None)
+    if (
+        path is None
+        or not isinstance(recorded, tuple)
+        or len(recorded) != 2
+        or not recorded[0]
+        or not recorded[1]
+    ):
+        return None
+    try:
+        resolved = str(Path(path).expanduser().resolve())
+        st = os.stat(resolved)
+    except OSError:
+        return None
+    if not st.st_dev or not st.st_ino or (st.st_dev, st.st_ino) != recorded:
+        return None
+    return (resolved, st.st_dev, st.st_ino)
+
+
 def display_message_count(holder: StoreHolder, session_id: str) -> int:
     """Rows a display read of this segment paints: one per ``display_order`` group of
     ``_display_rows_from_conn``'s set. Unindexed legacy rows count as one group (the read
     backfills them), so the count is zero exactly when the read paints nothing."""
-    row = holder._read_one(
+    from persistence.sqlite.conversation._store.lineage_revision import lineage_revision_token
+
+    count_sql = (
         "SELECT COUNT(*) FROM (SELECT DISTINCT display_order FROM messages WHERE session_id = ?"
-        f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql('messages')})", (session_id,))
-    return int(row[0]) if row is not None else 0
+        f"{_DISPLAY_ACTIVE_CLAUSE}{DISPLAY_VISIBLE_SQL}{not_a_later_tool_copy_sql('messages')})"
+    )
+
+    def _read(conn: sqlite3.Connection) -> int:
+        store_ident = _display_count_store_ident(holder)
+        publishable = store_ident is not None and (not conn.in_transaction or getattr(holder, "read_only", False))
+        if not publishable:
+            row = conn.execute(count_sql, (session_id,)).fetchone()
+            return int(row[0]) if row is not None else 0
+
+        def _read_with_token(ident: tuple[str, int, int]) -> int:
+            # Per-session lineage revision token (~0.1 ms, zero messages scan). When triggers are
+            # absent or the session is internal, skip caching and run count_sql directly so every
+            # message_uid/display_metadata/active mutation stays exact.
+            lin_tok = lineage_revision_token(conn, (session_id,), holder=holder)
+            if lin_tok is None:
+                row = conn.execute(count_sql, (session_id,)).fetchone()
+                return int(row[0]) if row is not None else 0
+            cache_key = (ident, session_id)
+            with _DISPLAY_COUNT_LOCK:
+                hit = _DISPLAY_COUNT_CACHE.get(cache_key)
+                if hit is not None and hit[0] == lin_tok:
+                    _DISPLAY_COUNT_CACHE.move_to_end(cache_key)
+                    return hit[1]
+            row = conn.execute(count_sql, (session_id,)).fetchone()
+            count = int(row[0]) if row is not None else 0
+            # Re-verify path identity after read before publishing into the process cache.
+            if _display_count_store_ident(holder) == ident:
+                with _DISPLAY_COUNT_LOCK:
+                    _DISPLAY_COUNT_CACHE[cache_key] = (lin_tok, count)
+                    _DISPLAY_COUNT_CACHE.move_to_end(cache_key)
+                    while len(_DISPLAY_COUNT_CACHE) > _DISPLAY_COUNT_MAX:
+                        _DISPLAY_COUNT_CACHE.popitem(last=False)
+            return count
+
+        assert store_ident is not None
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+            try:
+                return _read_with_token(store_ident)
+            finally:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+        return _read_with_token(store_ident)
+
+    return holder._read_retrying_ioerr(_read)
 
 
 def _display_messages_from_conn(holder: StoreHolder, conn, session_id: str) -> Optional[list[dict[str, Any]]]:

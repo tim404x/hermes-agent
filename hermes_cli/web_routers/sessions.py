@@ -206,7 +206,14 @@ def _if_none_match_hits(request: Optional[Request], etag: str) -> bool:
 
 @contextlib.contextmanager
 def _profile_store(profile: Optional[str], *, read_only: bool):
-    """The profile's storage interface handle (a reader when ``read_only``), closed on exit."""
+    """The profile's storage interface handle (a pooled reader when ``read_only``), released on exit."""
+    if read_only:
+        from hermes_cli import web_server_sessions as _wss
+        if (_open_session_db_for_profile is _wss._REAL_OPEN_SESSION_DB_FOR_PROFILE
+                and _wss._open_session_db_for_profile is _wss._REAL_OPEN_SESSION_DB_FOR_PROFILE):
+            with _wss._borrow_ro_session_db(_wss._session_db_path_for_profile(profile)) as store:
+                yield store
+            return
     store = _open_session_db_for_profile(profile, read_only=read_only)
     try:
         yield store
@@ -1052,7 +1059,10 @@ def prewarm_bot_chat_page(profile: Optional[str]) -> bool:
         record = store.sessions.get_by_title(CANONICAL_BOT_CHAT_TITLE)
         if record is None:
             return False
-        store.messages.read_transcript(store.lineage.resolve_resume_target(record.session_id), _BOT_CHAT_PAGE)
+        tip = store.lineage.resolve_resume_target(record.session_id)
+        store.messages.read_transcript(tip, _BOT_CHAT_PAGE)
+        with contextlib.suppress(Exception):
+            store.messages.display_count(tip)
         return True
 
     return bool(_with_db(profile, _read, read_only=True))

@@ -10,6 +10,7 @@ from persistence.housekeeping.maintenance import (
     SESSIONS_LIST_REVISION_TRIGGERS,
 )
 from persistence.sqlite._state.keys import CRON_PRINCIPAL_ID
+from persistence.sqlite.conversation._store.lineage_revision import LINEAGE_REVISION_SQL
 from persistence.sqlite.conversation._store.list_revision import VISIBLE_LIST_REVISION_SQL
 from persistence.sqlite.gateway._revision import REVISION_TRIGGERS_SQL
 
@@ -797,7 +798,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_pinned
 -- The expression must stay structurally identical to local.LOCAL_LINEAGE_LEN_EXPR, or the planner silently
 -- falls back to scanning every state_meta row on the first open of a database.
 CREATE INDEX IF NOT EXISTS idx_state_meta_local_lineage ON state_meta({LOCAL_LINEAGE_LEN_EXPR});
-""" + VISIBLE_LIST_REVISION_SQL + REVISION_TRIGGERS_SQL
+""" + VISIBLE_LIST_REVISION_SQL + LINEAGE_REVISION_SQL + REVISION_TRIGGERS_SQL
 
 
 # ── Deferred FTS rebuild bookkeeping (schema v23) ──

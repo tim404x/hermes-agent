@@ -235,10 +235,17 @@ def _read_profile_db(name: str, home, errors: Optional[list[dict[str, str]]],
         return None
     if not db_path.exists():
         return None
-    store = None
     try:
+        from hermes_cli import web_server_sessions as _wss
+        if (_open_session_db_at_path is _wss._REAL_OPEN_SESSION_DB_AT_PATH
+                and _wss._open_session_db_at_path is _wss._REAL_OPEN_SESSION_DB_AT_PATH):
+            with _wss._borrow_ro_session_db(db_path) as store:
+                return fn(store)
         store = _open_session_db_at_path(db_path, read_only=True)
-        return fn(store)
+        try:
+            return fn(store)
+        finally:
+            store.close()
     except Exception as exc:
         _warn_profile_read_error(name, exc)
         if errors is not None:
@@ -250,9 +257,6 @@ def _read_profile_db(name: str, home, errors: Optional[list[dict[str, str]]],
                             else "Check the server logs for recovery instructions.")
             errors.append({"profile": name, "error": message})
         return None
-    finally:
-        if store is not None:
-            store.close()
 
 
 def _corrupt_profile_stores(targets) -> dict[str, str]:
@@ -581,31 +585,98 @@ class _ListRowFilter:
                 and not (pinned is not None and pinned(row)))
 
 
-@sessions_router.get("/api/profiles/sessions")
-def get_profiles_sessions(
-    request: Request,
-    # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
-    # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
-    # over-fetches ``limit + offset``.
-    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
+def _profile_visible_db_fingerprint(home: Path, db_path: Path, arguments: dict[str, Any]) -> Any:
+    """For visible-only queries (not ``exclude_pinned``), key on ``visible_list_revision`` so
+    internal worker/cron WAL commits every ~0.7 s never bust the Desktop sidebar cache."""
+    if arguments.get("exclude_pinned"):
+        return _sidebar_db_fingerprint(db_path)
+    from hermes_cli import web_server_sessions as _wss
+    if (_open_session_db_at_path is not _wss._REAL_OPEN_SESSION_DB_AT_PATH
+            or _wss._open_session_db_at_path is not _wss._REAL_OPEN_SESSION_DB_AT_PATH):
+        return _sidebar_db_fingerprint(db_path)
+    source = arguments.get("source") or None
+    sources_list = _csv_list(arguments.get("sources")) or None
+    exclude_list = _csv_list(arguments.get("exclude_sources")) or None
+    include_subagents, exclude = subagent_listing_scope(
+        home, source=source, sources=sources_list, exclude_sources=exclude_list,
+    )
+    if not exclude_list:
+        exclude = with_internal_listing_excludes(exclude, source=source, sources=sources_list)
+    if include_subagents:
+        return _sidebar_db_fingerprint(db_path)
+    from persistence.sqlite.conversation._store.list_revision import INTERNAL_SOURCES, visible_list_revision
+    internal = set(INTERNAL_SOURCES)
+    sources_in = [source] if source else (sources_list or [])
+    is_visible = (not (set(sources_in) & internal)) if sources_in else (internal <= set(exclude or ()))
+    if not is_visible or not db_path.exists():
+        return _sidebar_db_fingerprint(db_path)
+    ident = _wss._ro_file_ident(db_path)
+    if ident is None:
+        return _sidebar_db_fingerprint(db_path)
+    try:
+        from persistence.sqlite._state.health import STORAGE_OK, storage_state
+        if storage_state(db_path) != STORAGE_OK:
+            return _sidebar_db_fingerprint(db_path)
+        with _wss._borrow_ro_session_db(db_path) as store:
+            holder = store.sessions._store.holder()
+            with holder._read_ctx() as conn:
+                rev = visible_list_revision(conn)
+        if rev is not None:
+            return ("vrev", ident, rev)
+    except Exception:
+        pass
+    return _sidebar_db_fingerprint(db_path)
+
+
+def _profiles_sessions_fingerprint(arguments: dict[str, Any]) -> tuple[Any, ...]:
+    profile = arguments.get("profile")
+    exclude_pinned = bool(arguments.get("exclude_pinned"))
+    owner = owner_rule() if exclude_pinned else None
+    targets = ([_cron_profile_home(profile)] if profile and profile != "all"
+               else _profile_targets("GET /api/profiles/sessions"))
+    entries = []
+    for name, home in targets:
+        home_path = Path(home)
+        scope = profile_scope(home=home_path)
+        db_path = store_location(scope)
+        db_fp = (str(db_path), _profile_visible_db_fingerprint(home_path, db_path, arguments)) if db_path is not None else None
+        storage_fp = storage_health(scope).storage_state().value
+        entries.append((
+            name, str(home_path), db_fp, _stat_fingerprint(home_path / "config.yaml"),
+            storage_fp,
+        ))
+    from hermes_cli import web_server_sessions as _wss
+    return (
+        (_managed_config_fingerprint(), tuple(entries)),
+        owner,
+        id(_open_session_db_at_path),
+        id(_wss._open_session_db_at_path),
+        id(_session_rows),
+    )
+
+
+@_sidebar_singleflight_cache(fingerprint=_profiles_sessions_fingerprint)
+def _profiles_sessions_payload(
+    limit: int = 20, offset: int = 0, min_messages: int = 0,
     archived: str = "exclude", order: str = "recent", profile: str = "all",
-    source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
-    search: str | None = None, active_before: float | None = None, max_messages: int | None = Query(None, ge=0),
-    exclude_pinned: bool = False):
-    """Unified, read-only session list aggregated across ALL profiles: opens each profile's
-    ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
-    ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
-    projection as ``/api/sessions``. ``search`` / ``active_before`` / ``max_messages`` /
-    ``exclude_pinned`` filter rows server-side (:class:`_ListRowFilter`); the answer echoes the applied ``search``.
+    source: str | None = None, sources: str | None = None, exclude_sources: str | None = None,
+    search: str | None = None, active_before: float | None = None, max_messages: int | None = None,
+    exclude_pinned: bool = False,
+) -> dict[str, Any]:
+    return _build_profiles_sessions_payload(
+        limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
+        profile=profile, source=source, sources=sources, exclude_sources=exclude_sources,
+        full=False, search=search, active_before=active_before, max_messages=max_messages,
+        exclude_pinned=exclude_pinned,
+    )
 
-    Clients revalidate this aggregate with If-None-Match, so it gets the same conditional
-    treatment as ``/api/sessions`` (#165247): content ETag + no-cache, and a matching
-    validator answered 304 with zero bytes."""
-    if archived not in ("exclude", "only", "include"):
-        raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
-    if order not in ("created", "recent"):
-        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
 
+def _build_profiles_sessions_payload(
+    *,
+    limit: int, offset: int, min_messages: int, archived: str, order: str, profile: str,
+    source: str | None, sources: str | None, exclude_sources: str | None, full: bool,
+    search: str | None, active_before: float | None, max_messages: int | None, exclude_pinned: bool,
+) -> dict[str, Any]:
     targets = ([_cron_profile_home(profile)] if profile and profile != "all"
                else _profile_targets("GET /api/profiles/sessions"))
 
@@ -669,16 +740,60 @@ def get_profiles_sessions(
         window = _pinned_window(merged, offset, limit)
     if not full:
         _strip_session_list_rows(window)
+    return {
+        "sessions": window, "total": sum(totals.values()), "profile_totals": totals,
+        "limit": limit, "offset": offset, "errors": errors,
+        "storage": _corrupt_profile_stores(targets),
+        **({"search": row_filter.search} if row_filter.search else {}),
+    }
+
+
+@sessions_router.get("/api/profiles/sessions")
+def get_profiles_sessions(
+    request: Request,
+    # ``le=500`` caps the page size — this endpoint fans out across EVERY profile's state.db.
+    # 500 (not 100) because desktop callers use limit=200 and the electron remote-merge
+    # over-fetches ``limit + offset``.
+    limit: int = Query(20, ge=0, le=500), offset: int = Query(0, ge=0), min_messages: int = 0,
+    archived: str = "exclude", order: str = "recent", profile: str = "all",
+    source: str | None = None, sources: str | None = None, exclude_sources: str | None = None, full: bool = False,
+    search: str | None = None, active_before: float | None = None, max_messages: int | None = Query(None, ge=0),
+    exclude_pinned: bool = False):
+    """Unified, read-only session list aggregated across ALL profiles: opens each profile's
+    ``state.db`` directly (no dashboard backend per profile) and tags rows with their owning
+    ``profile``. Rows omit ``system_prompt`` / ``model_config`` unless ``full=1`` — same
+    projection as ``/api/sessions``. ``search`` / ``active_before`` / ``max_messages`` /
+    ``exclude_pinned`` filter rows server-side (:class:`_ListRowFilter`); the answer echoes the applied ``search``.
+
+    Clients revalidate this aggregate with If-None-Match, so it gets the same conditional
+    treatment as ``/api/sessions`` (#165247): content ETag + no-cache, and a matching
+    validator answered 304 with zero bytes."""
+    if archived not in ("exclude", "only", "include"):
+        raise HTTPException(status_code=400, detail="archived must be one of: exclude, only, include")
+    if order not in ("created", "recent"):
+        raise HTTPException(status_code=400, detail="order must be one of: created, recent")
+    if profile and profile != "all":
+        _cron_profile_home(profile)
+
+    if full:
+        payload = _build_profiles_sessions_payload(
+            limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
+            profile=profile, source=source, sources=sources, exclude_sources=exclude_sources,
+            full=True, search=search, active_before=active_before, max_messages=max_messages,
+            exclude_pinned=exclude_pinned,
+        )
+    else:
+        payload = _profiles_sessions_payload(
+            limit=limit, offset=offset, min_messages=min_messages, archived=archived, order=order,
+            profile=profile, source=source, sources=sources, exclude_sources=exclude_sources,
+            search=search, active_before=active_before, max_messages=max_messages,
+            exclude_pinned=exclude_pinned,
+        )
     # Function-level import: the same sibling-router pattern files.py uses for
     # sessions.py (no module-level edge between the two routers).
     from hermes_cli.web_routers.sessions import _conditional_list_response
 
-    return _conditional_list_response(
-        request,
-        {"sessions": window, "total": sum(totals.values()), "profile_totals": totals,
-         "limit": limit, "offset": offset, "errors": errors,
-         "storage": _corrupt_profile_stores(targets),
-         **({"search": row_filter.search} if row_filter.search else {})})
+    return _conditional_list_response(request, payload)
 
 
 @_sidebar_singleflight_cache(fingerprint=_sidebar_sessions_fingerprint)
