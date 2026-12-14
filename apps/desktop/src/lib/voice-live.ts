@@ -1121,7 +1121,9 @@ export class VoiceLiveSession implements VoiceLiveTransport {
   /** Terminal for what the user hears and what the call hears; safe to repeat. */
   private stopMedia(): void {
     this.hangingUp = true
-    this.microphone?.getTracks?.().forEach(track => track.stop())
+    const microphone = this.microphone
+    this.microphone = null
+    microphone?.getTracks?.().forEach(track => track.stop())
     this.talkOverTap?.close()
     this.talkOverTap = null
     this.talkOver.release()
@@ -1188,7 +1190,6 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     this.commentary.dispose()
     this.stopMedia()
     void this.audioContext?.close().catch(() => undefined)
-    this.microphone?.getTracks?.().forEach(track => track.stop())
     this.events?.close?.()
     this.peer?.close?.()
     this.audio.srcObject = null
