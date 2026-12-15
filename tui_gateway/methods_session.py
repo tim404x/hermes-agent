@@ -1211,8 +1211,9 @@ def _(rid, params: dict) -> dict:
             return _err(rid, 5007, str(e))
 
 
-@_session_method("message.react")
-def _(rid, params: dict, session: dict) -> dict:
+@method("message.react")
+@_profile_scoped
+def _(rid, params: dict) -> dict:
     """Set/clear one author's emoji reaction (Tapback semantics: one per author, same emoji retracts, null
     clears). ``row_id`` is ``messages.id``; a not-yet-persisted live message names ``newest_role`` instead."""
     newest_role = _str_param(params, "newest_role")
@@ -1223,25 +1224,36 @@ def _(rid, params: dict, session: dict) -> dict:
         return _err(rid, 4024, "emoji must be a non-empty string or null")
     if (author := str(params.get("author") or "user").strip()) not in {"user", "agent"}:
         return _err(rid, 4025, "author must be 'user' or 'agent'")
-    with _session_db(session) as db, _persistence_for(db) as persistence:
+    target = _str_param(params, "session_id")
+    if not target:
+        return _err(rid, 4001, "session not found")
+    session = _sessions.get(target)
+    if session is not None and (profile := _str_param(params, "profile")):
+        if not _live_profile_matches(session, _profile_home(profile)):
+            return _err(rid, 4001, "session not found")
+    with (_profile_db(params, writer=True) if session is None else _session_db(session)) as db, \
+            _persistence_for(db) as persistence:
         if persistence is None:
             return _db_unavailable_error(rid, code=5007)
-        # The row lookup and the reaction are both session-qualified, and the newest live row lives in
-        # the session the agent writes to — which a compression rotation moves off session_key mid-session
-        # (#123545). Same stale-key hazard as the submit row.
-        row_session = _submit_row_target_key(session)
         try:
+            if session is not None:
+                row_session = _submit_row_target_key(session)  # the agent can rotate mid-turn (#123545)
+            else:
+                # Desktop can send the durable id before resume attaches. Never guess a stale runtime
+                # id's prefix, or look outside the selected profile for a matching SQLite row id.
+                if not persistence.sessions.owns_session(target):
+                    return _err(rid, 4001, "session not found")
+                row_session = target if row_id is not None else persistence.lineage.tip(target)
+            from gateway.session_reactions import write_reaction
+            row_id, reactions = write_reaction(
+                persistence, row_session, int(row_id) if row_id is not None else None, newest_role, emoji, author)
             if row_id is None:
-                row_id = persistence.messages.latest_row_id(row_session, role=newest_role)
-                if row_id is None:
-                    return _err(rid, 4040, "no message to react to yet")
-            reactions = persistence.messages.set_reaction(row_session, int(row_id), emoji, author=author)
+                return _err(rid, 4040, "no message to react to yet")
         except Exception as e:
             return _err(rid, 5007, str(e))
     if reactions is None:
         return _err(rid, 4040, "message not found in this session")
-    return _ok(rid, {"row_id": int(row_id), "reactions": [
-        {"emoji": r.emoji, "author": r.author, "at": r.at, **({"seen": True} if r.seen else {})} for r in reactions]})
+    return _ok(rid, {"row_id": int(row_id), "reactions": reactions})
 
 
 @method("llm.oneshot")
