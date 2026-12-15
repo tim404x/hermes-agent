@@ -382,6 +382,36 @@ async def test_a_compression_child_is_never_mounted_under_its_physical_id(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_react_mounts_cold_telegram_owner_and_writes_its_current_transcript(tmp_path):
+    from gateway.session_controls import AuthorityConnection
+    from tests.fixtures.storage_read import message_reactions
+    _compressed_lane(tmp_path)
+    cold = await _cold(tmp_path)
+    db = cold.authority.persistence
+    [row] = seed_messages(db, 'lane-tip', {'role': 'assistant', 'content': 'after compression'})
+    other = seed_session(db, 'elsewhere', 'telegram')
+    [foreign] = seed_messages(db, other, {'role': 'user', 'content': 'another conversation'})
+    connection = AuthorityConnection(cold.authority, object(), {
+        'provider': 'local', 'user_id': 'viewer', 'profile_id': 'fixture', 'instance_id': 'cold',
+        'capabilities': ['session:read', 'session:submit']})
+
+    async def react(sid, **target):
+        return await connection.dispatch({'id': 1, 'method': 'message.react', 'params': {
+            'session_id': sid, 'author': 'user', 'emoji': '❤️', **target}})
+
+    assert 'lane-root' not in cold.authority.sessions
+    added = await react('lane-tip', row_id=row)
+    assert added.get('result', {}).get('row_id') == row, added
+    assert [r.emoji for r in message_reactions(db, 'lane-tip', row)] == ['❤️']
+    assert 'lane-tip' not in cold.authority.sessions
+    cleared = await react('lane-root', newest_role='assistant')
+    assert cleared.get('result', {}).get('reactions') == [], cleared
+    denied = await react('lane-root', row_id=foreign)
+    assert denied['error']['message'] == 'not_found'
+    assert not message_reactions(db, other, foreign)
+
+
+@pytest.mark.asyncio
 async def test_resume_of_a_compression_child_attaches_to_its_logical_owner(tmp_path):
     from gateway.session_controls import AuthorityConnection
     _compressed_lane(tmp_path)
