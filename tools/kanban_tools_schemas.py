@@ -213,7 +213,7 @@ KANBAN_BLOCK_SCHEMA = _schema(
 KANBAN_SCHEDULE_SCHEMA = _schema(
     "kanban_schedule",
     (
-        "Park your task as 'scheduled' for a maintenance/quiet window or while it waits for a time or external event. "
+        "Park your task until a deadline or external event. Use this for maintenance or quiet windows. "
         "This ends the current run and makes the task non-dispatchable, and unlike kanban_block never counts toward "
         "the unblock-loop limit: repeated parks never send the task to triage. With an ``until`` deadline (or a "
         "``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``) the dispatcher wakes it automatically once the deadline "
