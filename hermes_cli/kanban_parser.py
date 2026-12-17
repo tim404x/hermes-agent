@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 
 from hermes_cli import kanban_constants as kc
-from hermes_cli.kanban_admission.claims import RESOURCE_CLASSES
 
 
 def _arg(*flags: str, **kw):
@@ -83,7 +82,7 @@ _SLUG = _arg("slug")
 _TENANT = _arg("--tenant", help="Tenant namespace")
 _PRIORITY = _arg("--priority", type=int, default=0, help="Priority tiebreaker")
 _ADMISSION = (
-    _arg("--resource-class", choices=RESOURCE_CLASSES, help="Resource lane for guarded admission"),
+    _arg("--resource-class", choices=kc.RESOURCE_CLASSES, help="Resource lane for guarded admission"),
     _arg("--write-scope", action="append", metavar="PATH", help="Project write path (repeatable)"),
     _arg("--read-only", action="store_true", help="Explicitly declare no project writes"),
 )
@@ -288,8 +287,8 @@ _SPECS = [
         _arg("--author", help="Author name (default: $HERMES_PROFILE or 'user')"),
         _arg(
             "--kind",
-            choices=sorted(kb.VALID_COMMENT_KINDS),
-            default=kb.DEFAULT_COMMENT_KIND,
+            choices=sorted(kc.VALID_COMMENT_KINDS),
+            default=kc.DEFAULT_COMMENT_KIND,
             help="Comment kind: note (default), steer (instructional), or telemetry (non-instructional status note)",
         ),
         _arg("--max-len", type=int, help="Trim the stored comment body to this many characters"),
