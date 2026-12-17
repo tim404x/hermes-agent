@@ -38,7 +38,9 @@ from hermes_cli.kanban_dispatch.resume import (
 from hermes_cli.kanban_admission.declarations import _normalize_task_skills, _validate_model_override
 from hermes_cli.kanban_constants import (
     DEFAULT_CLAIM_TTL_SECONDS,
+    DEFAULT_COMMENT_KIND,
     VALID_BLOCK_KINDS,
+    VALID_COMMENT_KINDS,
     VALID_INITIAL_STATUSES,
     VALID_SORT_ORDERS,
     VALID_STATUSES,
@@ -715,10 +717,6 @@ class Run:
             id=int(row["id"]), started_at=_to_epoch(row["started_at"]) or 0,
             metadata=_json_or(_lossy_text(row["metadata"])),
         )
-
-
-VALID_COMMENT_KINDS = frozenset({"note", "steer", "telemetry"})
-DEFAULT_COMMENT_KIND = "note"
 
 
 def _normalize_comment_kind(kind: Optional[str]) -> str:

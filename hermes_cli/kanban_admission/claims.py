@@ -10,9 +10,9 @@ from itertools import islice
 from pathlib import Path
 
 from hermes_cli.kanban_admission.policy import Project, Refused, board_home, implicit_workspace, load_projects, ranked, real_path
+from hermes_cli.kanban_constants import RESOURCE_CLASSES
 
 
-RESOURCE_CLASSES = ('cpu', 'data', 'gpu')
 _CLASS_CAP = {'gpu': 3, 'data': 1}
 _FIELDS = 'id, project_id, workspace_kind, workspace_path, resource_class, write_scopes'
 
