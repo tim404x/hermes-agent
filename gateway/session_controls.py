@@ -815,19 +815,29 @@ class AuthorityConnection:
                 return {'sessions': [], 'scope': 'stored'}
             found, row, root = resolved
             root = root or row
-            store = authority_persistence(self.authority)
             # Count the segment a resume serves: after a /new reset, the receipt's fresh child, not the ended row.
+            # Run off the owner event loop on the dedicated read executor, re-verifying owner liveness if it moved.
             sid = found.session_id
-            if params['title'] == 'Bot Chat':
-                from bots.live_delivery import bot_chat_target
-                head = bot_chat_target(store, sid)
-                session_id, resolved = head.owner, head.tip
-                served = row if head.tip == sid else (store.sessions.get(head.tip) or row)
-            else:
-                session_id = root.session_id if root else sid
-                resolved = sid
+            live_before = self.authority.sessions.get(sid)
+            from gateway.read_executor import read_to_thread
+
+            def _served_segment_row():
+                store = authority_persistence(self.authority)
+                if params['title'] == 'Bot Chat':
+                    from bots.live_delivery import bot_chat_target
+                    head = bot_chat_target(store, sid)
+                    served_row = row if head.tip == sid else (store.sessions.get(head.tip) or row)
+                    return head.owner, head.tip, served_row
                 segment_id = store.lineage.current_segments([sid]).get(sid, sid)
-                served = row if segment_id == sid else (store.sessions.get(segment_id) or row)
+                served_row = row if segment_id == sid else (store.sessions.get(segment_id) or row)
+                return (root.session_id if root else sid), sid, served_row
+
+            session_id, resolved, served = await read_to_thread(_served_segment_row)
+            if (
+                sid in getattr(self.authority, 'retired_local', ())
+                or self.authority.sessions.get(sid) is not live_before
+            ):
+                session_id, resolved, served = await read_to_thread(_served_segment_row)
             return {'sessions': [{'session_id': found.session_id,
                                   'id': session_id,
                                   'resolved_id': resolved,
