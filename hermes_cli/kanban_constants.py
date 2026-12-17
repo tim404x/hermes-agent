@@ -10,6 +10,9 @@ from __future__ import annotations
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 
 VALID_INITIAL_STATUSES = {"running", "blocked"}
+VALID_COMMENT_KINDS = frozenset({"note", "steer", "telemetry"})
+DEFAULT_COMMENT_KIND = "note"
+RESOURCE_CLASSES = ("cpu", "data", "gpu")
 
 # Typed block reasons (routing in ``_route_block``); ``None`` = legacy un-typed.
 VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
@@ -42,9 +45,12 @@ NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake")
 
 __all__ = [
     "DEFAULT_CLAIM_TTL_SECONDS",
+    "DEFAULT_COMMENT_KIND",
     "DEFAULT_FAILURE_LIMIT",
     "NOTIFY_DELIVERY_MODES",
+    "RESOURCE_CLASSES",
     "VALID_BLOCK_KINDS",
+    "VALID_COMMENT_KINDS",
     "VALID_INITIAL_STATUSES",
     "VALID_SORT_ORDERS",
     "VALID_STATUSES",
