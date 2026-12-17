@@ -1647,17 +1647,86 @@ def _recent_window(conn, n: int, exclude_sources: Sequence[str] | None) -> Optio
     return sorted(sid for (sid,) in walked if sid is not None), bound
 
 
-def _windowed_page(conn, n: int, exclude_sources, limit: int, ranked) -> Optional[list]:
+_RECENT_WINDOW_CACHE_LOCK = threading.Lock()
+_RECENT_WINDOW_CACHE_MAX = 32
+_RECENT_WINDOW_CACHE: "OrderedDict[tuple, tuple[tuple[str, ...], Any]]" = OrderedDict()
+
+
+def _recent_window_store_ident(holder: Any) -> Optional[tuple[str, int, int]]:
+    """``(canonical_path, st_dev, st_ino)`` when *holder* is a read-only file-backed store on an
+    unreplaced inode, else None (never cache across writable handles or replaced files)."""
+    if holder is None or not getattr(holder, "read_only", False):
+        return None
+    db_path = getattr(holder, "db_path", None)
+    if not db_path:
+        return None
+    holder_ident = getattr(holder, "_db_file_identity", None)
+    if not isinstance(holder_ident, tuple) or len(holder_ident) != 2:
+        return None
+    try:
+        st = os.stat(db_path)
+    except OSError:
+        return None
+    if st.st_size <= 0 or not st.st_dev or not st.st_ino or (st.st_dev, st.st_ino) != holder_ident:
+        return None
+    return (str(db_path), st.st_dev, st.st_ino)
+
+
+def _windowed_page(
+    conn,
+    n: int,
+    exclude_sources,
+    limit: int,
+    ranked,
+    *,
+    holder: Any = None,
+    include_subagents: bool = False,
+    include_children: bool = False,
+) -> Optional[list]:
     """The first page ranked over ``_recent_window``'s roots, in one read snapshot with the window, when it provably
     equals the full ranking's page: full, and its last row strictly newer than any row outside the window can be.
-    None otherwise (the caller ranks every row)."""
+    None otherwise (the caller ranks every row).
+
+    Caches ``_recent_window``'s ``(ids, bound)`` per ``(store_ident, visible_list_revision, n, exclude_sources)``
+    ONLY on read-only handles when ``not include_subagents`` and ``not include_children`` and ``exclude_sources``
+    covers ``INTERNAL_SOURCES``, where ``visible_list_revision`` provably tracks every row and message timestamp
+    that can shape the window."""
+    if os.environ.get(_RECENT_WINDOW_DISABLE_ENV, "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    from persistence.sqlite.conversation._store.list_revision import INTERNAL_SOURCES, visible_list_revision
+
     own = not conn.in_transaction
     if own:
         conn.execute("BEGIN")
     try:
-        window = _recent_window(conn, n, exclude_sources)
+        cache_key = None
+        window = None
+        if (
+            not include_subagents
+            and not include_children
+            and exclude_sources
+            and set(INTERNAL_SOURCES).issubset(exclude_sources)
+            and (store_ident := _recent_window_store_ident(holder)) is not None
+        ):
+            vrev = visible_list_revision(conn)
+            if vrev is not None:
+                excl_key = tuple(sorted(set(exclude_sources)))
+                cache_key = (store_ident, vrev, max(1, min(int(n), 2048)), excl_key)
+                with _RECENT_WINDOW_CACHE_LOCK:
+                    cached = _RECENT_WINDOW_CACHE.get(cache_key)
+                    if cached is not None:
+                        _RECENT_WINDOW_CACHE.move_to_end(cache_key)
+                        window = (list(cached[0]), cached[1])
         if window is None:
-            return None
+            window = _recent_window(conn, n, exclude_sources)
+            if window is None:
+                return None
+            if cache_key is not None and _recent_window_store_ident(holder) == cache_key[0]:
+                with _RECENT_WINDOW_CACHE_LOCK:
+                    _RECENT_WINDOW_CACHE[cache_key] = (tuple(window[0]), window[1])
+                    _RECENT_WINDOW_CACHE.move_to_end(cache_key)
+                    while len(_RECENT_WINDOW_CACHE) > _RECENT_WINDOW_CACHE_MAX:
+                        _RECENT_WINDOW_CACHE.popitem(last=False)
         ids, bound = window
         query, ranked_params = ranked(ids)
         try:
@@ -1824,7 +1893,10 @@ def list_sessions_rich(
             window_rows = holder._read_retrying_ioerr(lambda conn: _windowed_page(
                 conn, int(recent_candidates), exclude_sources, limit,
                 lambda ids: ranked_query(where_clauses + ["s.id IN (SELECT value FROM json_each(?))"],
-                                         params + [json.dumps(ids)])))
+                                         params + [json.dumps(ids)]),
+                holder=holder,
+                include_subagents=include_subagents,
+                include_children=include_children))
         if window_rows is None:
             query, ranked_params = ranked_query(where_clauses, params)
             try:
