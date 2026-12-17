@@ -52,6 +52,7 @@ __all__ = [
     "transcript_write_patience_s",
     "watcher_probe_data_version",
     "watcher_room_change_rows",
+    "watcher_running_counts_digest",
     "watcher_session_change_digests",
 ]
 
@@ -146,6 +147,24 @@ def watcher_room_change_rows(
     return _read(db_path, identity, statuses=statuses)
 
 
+def watcher_running_counts_digest(
+    db_path: Path,
+    identity: tuple[int, int],
+    *,
+    include_subagents: bool = False,
+    running_ids: tuple[str, ...] | list[str] = (),
+):
+    """Primary-key tracked watcher read for ``running_counts`` only."""
+    from persistence.sqlite.housekeeping.maintenance import watcher_running_counts_digest as _read
+
+    return _read(
+        db_path,
+        identity,
+        include_subagents=include_subagents,
+        running_ids=running_ids,
+    )
+
+
 def watcher_session_change_digests(
     db_path: Path,
     identity: tuple[int, int],
@@ -154,6 +173,8 @@ def watcher_session_change_digests(
     running_ids: tuple[str, ...] | list[str] = (),
     cached_rev_cookie: Optional[tuple[int, int]] = None,
     cached_digests: Any = None,
+    internal_churn_cooldown_s: float = 0.0,
+    now_monotonic: Optional[float] = None,
 ):
     """Single-snapshot tracked watcher read for ``session_change_digests``."""
     from persistence.sqlite.housekeeping.maintenance import watcher_session_change_digests as _read
@@ -165,6 +186,8 @@ def watcher_session_change_digests(
         running_ids=running_ids,
         cached_rev_cookie=cached_rev_cookie,
         cached_digests=cached_digests,
+        internal_churn_cooldown_s=internal_churn_cooldown_s,
+        now_monotonic=now_monotonic,
     )
 
 # The names a handle forwards to its bound store: the storage interface's attributes and the eager open.

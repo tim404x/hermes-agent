@@ -496,13 +496,31 @@ _REAL_OPEN_SESSION_DB_FOR_PROFILE = _open_session_db_for_profile
 # offline_file_access, profile delete (close_all_under), or shutdown (close_all).
 _RO_POOL_LOCK = threading.Lock()
 _RO_POOL_HOOKS_LOCK = threading.Lock()
-_RO_POOL_MAX_PER_PATH = 2
-_RO_POOL_MAX_TOTAL = 16
-_RO_POOL_IDLE_TTL_S = 60.0
+_RO_POOL_MAX_PER_PATH = 3
+_RO_POOL_MAX_TOTAL = 24
+_RO_POOL_IDLE_TTL_S = 1800.0
 # canonical path -> list of (file_ident, store, returned_at_monotonic)
 _RO_POOL: "OrderedDict[str, list[tuple[tuple[int, int], object, float]]]" = OrderedDict()
 _RO_POOL_GENERATION = 0
 _RO_POOL_HOOKS_REGISTERED = False
+_RO_POOL_CLEAR_HOOKS: list = []
+
+
+def register_ro_pool_clear_hook(hook) -> None:
+    """Register a callback ``hook(under_canonical: Optional[str])`` invoked when the RO pool clears."""
+    with _RO_POOL_HOOKS_LOCK:
+        if hook not in _RO_POOL_CLEAR_HOOKS:
+            _RO_POOL_CLEAR_HOOKS.append(hook)
+
+
+def _run_ro_pool_clear_hooks(under_canonical: Optional[str]) -> None:
+    with _RO_POOL_HOOKS_LOCK:
+        hooks = list(_RO_POOL_CLEAR_HOOKS)
+    for hook in hooks:
+        try:
+            hook(under_canonical)
+        except Exception:
+            _log.debug("RO pool clear hook failed", exc_info=True)
 
 
 def _ro_file_ident(db_path: Path) -> Optional[tuple[int, int]]:
@@ -595,6 +613,7 @@ def clear_ro_reader_pool(under: Optional[Path] = None) -> int:
                 if key == root_str or key.startswith(prefix):
                     to_close.extend(store for _, store, _ in _RO_POOL.pop(key, ()))
     _ro_close_quietly(to_close)
+    _run_ro_pool_clear_hooks(root_str)
     return len(to_close)
 
 
@@ -611,6 +630,7 @@ def _drain_ro_pool_for_path(canonical_path: str) -> None:
         if entries:
             to_close.extend(store for _, store, _ in entries)
     _ro_close_quietly(to_close)
+    _run_ro_pool_clear_hooks(target)
 
 
 def _ensure_ro_pool_hooks() -> None:
@@ -731,12 +751,19 @@ def _borrow_ro_session_db(db_path: Path):
                         entries.append((ident, store, now))
                         total = sum(len(v) for v in _RO_POOL.values())
                         while total > _RO_POOL_MAX_TOTAL and _RO_POOL:
-                            oldest_key, oldest_entries = next(iter(_RO_POOL.items()))
-                            if oldest_entries:
-                                evicted.append(oldest_entries.pop(0)[1])
+                            # Prefer evicting surplus handles from paths with >1 pooled reader so a
+                            # concurrent burst on one profile never evicts another active profile's
+                            # sole warm reader.
+                            victim_key = next(
+                                (k for k, v in _RO_POOL.items() if len(v) > 1),
+                                next(iter(_RO_POOL)),
+                            )
+                            victim_entries = _RO_POOL[victim_key]
+                            if victim_entries:
+                                evicted.append(victim_entries.pop(0)[1])
                                 total -= 1
-                            if not oldest_entries:
-                                _RO_POOL.pop(oldest_key, None)
+                            if not victim_entries:
+                                _RO_POOL.pop(victim_key, None)
                     else:
                         evicted.append(store)
         else:

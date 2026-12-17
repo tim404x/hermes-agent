@@ -489,6 +489,8 @@ _watcher_conn_gen = itertools.count(1)
 _watcher_path_locks: weakref.WeakValueDictionary[str, _WatcherPathLock] = weakref.WeakValueDictionary()
 # path_str -> (identity, conn_gen, tracked_sqlite_conn)
 _watcher_ro_conns: dict[str, tuple[tuple[int, int], int, sqlite3.Connection]] = {}
+# path_str -> (identity, (include_subagents, sorted_running_ids), visible_list_revision, full_scan_monotonic)
+_watcher_last_full_vrev: dict[str, tuple[tuple[int, int], tuple[bool, tuple[str, ...]], tuple[int, int], float]] = {}
 
 
 def _watcher_path_lock(db_path: Path | str) -> _WatcherPathLock:
@@ -501,10 +503,16 @@ def _watcher_path_lock(db_path: Path | str) -> _WatcherPathLock:
         return lock
 
 
+# path_str -> (identity, has_sessions_table)
+_watcher_has_sessions_table: dict[str, tuple[tuple[int, int], bool]] = {}
+
+
 def _close_watcher_ro_conn_locked(key: str) -> None:
     """Close and evict *key*'s cached watcher connection. Caller MUST hold ``_watcher_path_lock(key)``."""
     with _watcher_conn_lock:
         entry = _watcher_ro_conns.pop(key, None)
+        _watcher_last_full_vrev.pop(key, None)
+        _watcher_has_sessions_table.pop(key, None)
     if entry is not None:
         try:
             entry[2].close()
@@ -647,6 +655,73 @@ def watcher_room_change_rows(
             raise
 
 
+_EMPTY_DIGEST = hashlib.blake2b(b"", digest_size=16).digest()
+
+
+def watcher_running_counts_digest(
+    db_path: Path,
+    identity: tuple[int, int],
+    *,
+    include_subagents: bool = False,
+    running_ids: Sequence[str] = (),
+) -> Optional[bytes]:
+    """Compute ONLY ``SessionChangeDigests.running_counts`` via primary-key lookup on the
+    tracked watcher RO connection, ordered by ``s.rowid`` so it matches ``session_change_digests_on_conn``
+    byte-for-byte for any number of active sessions."""
+    sorted_ids = tuple(sorted(str(sid) for sid in running_ids))
+    key = str(db_path)
+    if not sorted_ids:
+        with _watcher_conn_lock:
+            has_tbl = _watcher_has_sessions_table.get(key)
+        if has_tbl is not None and has_tbl[0] == identity:
+            return _EMPTY_DIGEST if has_tbl[1] else None
+    with _watcher_path_lock(key):
+        try:
+            _gen, conn = _get_tracked_watcher_conn_locked(db_path, identity)
+            conn.execute("BEGIN")
+            try:
+                declared = {row[1]: str(row[2] or "").upper() for row in conn.execute("PRAGMA table_info(sessions)")}
+                available = set(declared)
+                fields = tuple(field for field in SESSION_PROJECTION_FIELDS if field in available)
+                valid_table = bool(fields) and "id" in available
+                with _watcher_conn_lock:
+                    _watcher_has_sessions_table[key] = (identity, valid_table)
+                if not valid_table:
+                    return None
+                if not sorted_ids:
+                    return _EMPTY_DIGEST
+                _with_sql, listed, _watched, _running = _change_partition_sql(available, include_subagents)
+                _listed_cells, count_cells, _all_cells = _change_digest_columns(fields, declared)
+                params = {"running": json.dumps(list(sorted_ids))}
+                if sqlite3.sqlite_version_info >= _CONCAT_WS_SQLITE:
+                    # Order by s.rowid to match session_change_digests_on_conn's full-table scan order.
+                    cell_expr = f"concat_ws(char(31), {', '.join(count_cells)})"
+                    row = conn.execute(
+                        "SELECT CAST(group_concat(cell, char(30)) AS BLOB) FROM ("
+                        f"SELECT CASE WHEN ({listed}) THEN {cell_expr} END AS cell "
+                        "FROM sessions s WHERE s.id IN (SELECT value FROM json_each(:running)) "
+                        "ORDER BY s.rowid)",
+                        params,
+                    ).fetchone()
+                    return hashlib.blake2b((row[0] if row else None) or b"", digest_size=16).digest()
+                select = ", ".join(count_cells)
+                hasher = hashlib.blake2b(digest_size=16)
+                for row in conn.execute(
+                    f"SELECT {select} FROM sessions s WHERE s.id IN (SELECT value FROM json_each(:running)) "
+                    f"AND ({listed}) ORDER BY s.rowid",
+                    params,
+                ):
+                    hasher.update(repr(tuple(row)).encode("utf-8", "backslashreplace"))
+                    hasher.update(b"\0")
+                return hasher.digest()
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
+        except Exception:
+            _close_watcher_ro_conn_locked(key)
+            raise
+
+
 def watcher_session_change_digests(
     db_path: Path,
     identity: tuple[int, int],
@@ -655,12 +730,23 @@ def watcher_session_change_digests(
     running_ids: Sequence[str] = (),
     cached_rev_cookie: Optional[tuple[int, int]] = None,
     cached_digests: Optional[SessionChangeDigests] = None,
+    internal_churn_cooldown_s: float = 0.0,
+    now_monotonic: Optional[float] = None,
 ) -> tuple[Optional[SessionChangeDigests], Optional[tuple[int, int]], Optional[tuple[int, int]]]:
     """Single-snapshot watcher read: inside ONE ``BEGIN`` read transaction, reads
     ``(conn_gen, data_version)`` and ``sessions_list_revision`` BEFORE running
     ``session_change_digests_on_conn``, eliminating both cross-commit version races and
-    reopen overhead. Returns ``(digests, (conn_gen, data_version), rev_cookie)``."""
+    reopen overhead. Returns ``(digests, (conn_gen, data_version), rev_cookie)``.
+
+    When ``internal_churn_cooldown_s > 0`` and ``sessions_list_revision`` moved ONLY because
+    of internal worker writes (``visible_list_revision`` unchanged within the cooldown window),
+    reuses ``cached_digests`` without scanning the whole ``sessions`` table, while still
+    reacting immediately (<1 s) to any human-visible session change."""
+    from persistence.sqlite.conversation._store.list_revision import visible_list_revision
+
     key = str(db_path)
+    salt_key = (bool(include_subagents), tuple(sorted(str(sid) for sid in running_ids)))
+    now = time.monotonic() if now_monotonic is None else float(now_monotonic)
     with _watcher_path_lock(key):
         try:
             gen, conn = _get_tracked_watcher_conn_locked(db_path, identity)
@@ -676,9 +762,35 @@ def watcher_session_change_digests(
                     and cached_digests is not None
                 ):
                     return cached_digests, dv_token, rev_cookie
+                if (
+                    internal_churn_cooldown_s > 0.0
+                    and not include_subagents
+                    and cached_digests is not None
+                ):
+                    with _watcher_conn_lock:
+                        prev_vrev = _watcher_last_full_vrev.get(key)
+                    if (
+                        prev_vrev is not None
+                        and prev_vrev[0] == identity
+                        and prev_vrev[1] == salt_key
+                        and 0.0 <= (now - prev_vrev[3]) < internal_churn_cooldown_s
+                    ):
+                        vrev_now = visible_list_revision(conn)
+                        if vrev_now is not None and vrev_now == prev_vrev[2]:
+                            # Return dv_token=None so the caller marks this pass deferred/racy and
+                            # does NOT freeze file_sig/data_version on stale digests: trailing-edge
+                            # internal/cron/watched-subagent changes will be scanned once cooldown ends.
+                            return cached_digests, None, cached_rev_cookie
                 digests = session_change_digests_on_conn(
                     conn, include_subagents=include_subagents, running_ids=running_ids,
                 )
+                if digests is not None and not include_subagents:
+                    vrev_full = visible_list_revision(conn)
+                    with _watcher_conn_lock:
+                        if vrev_full is not None:
+                            _watcher_last_full_vrev[key] = (identity, salt_key, vrev_full, now)
+                        else:
+                            _watcher_last_full_vrev.pop(key, None)
                 return digests, dv_token, rev_cookie
             finally:
                 if conn.in_transaction:

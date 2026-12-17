@@ -135,10 +135,11 @@ async def _verify_durable_fence(authority, owner_id: str | None, fence: _Durable
     """Verify durable fence off-loop and confirm owner-loop liveness/retirement did not change."""
     if fence is None or owner_id is None:
         return True
+    from gateway.read_executor import read_to_thread
     live_before = authority.sessions.get(owner_id)
     retired_local_before = owner_id in getattr(authority, 'retired_local', ())
     retired_route_before = getattr(authority, 'retired_routes', {}).get(owner_id)
-    if not await asyncio.to_thread(_durable_fence_matches, authority, fence):
+    if not await read_to_thread(_durable_fence_matches, authority, fence):
         return False
     if authority.sessions.get(owner_id) is not live_before:
         return False
@@ -474,8 +475,9 @@ async def _finalize_local_target(authority, actor, local: _PreparedLocalTarget, 
 
 
 async def _finish_adopted_local(authority, actor, sid: str, *, catch_up_tried: set[str]):
+    from gateway.read_executor import read_to_thread
     for _ in range(_MAX_PREPARE_ATTEMPTS):
-        adopted = await asyncio.to_thread(_prepare_local_target, authority, sid)
+        adopted = await read_to_thread(_prepare_local_target, authority, sid)
         if adopted.kind == 'legacy':
             raise AuthorityRefusal('storage_unavailable')
         done = await _finalize_local_target(authority, actor, adopted, catch_up_tried=catch_up_tried)
@@ -486,13 +488,15 @@ async def _finish_adopted_local(authority, actor, sid: str, *, catch_up_tried: s
 
 
 async def async_resolve_titled_session(authority, actor, name, *, missing_ok=False, with_rows=False):
-    """Async twin of :func:`resolve_titled_session`: storage and lineage reads run off the owner loop,
-    while authority/route publication, live-session checks and final authorization stay on the owner loop."""
+    """Async twin of :func:`resolve_titled_session`: storage and lineage reads run off the owner loop
+    on the dedicated read executor, while authority/route publication, live-session checks and final
+    authorization stay on the owner loop."""
     if not isinstance(name, str) or not name.strip():
         raise AuthorityRefusal('invalid_params')
+    from gateway.read_executor import read_to_thread
     catch_up_tried: set[str] = set()
     for _ in range(_MAX_PREPARE_ATTEMPTS):
-        prepared = await asyncio.to_thread(_prepare_titled_lookup, authority, name, include_root=with_rows)
+        prepared = await read_to_thread(_prepare_titled_lookup, authority, name, include_root=with_rows)
         if prepared is None:
             if missing_ok:
                 return None
@@ -535,16 +539,17 @@ async def async_resolve_latest_session(authority, actor, family, workspace=None)
     """Async twin of :func:`resolve_latest_session` with lazy workspace-first off-loop lookup."""
     if family not in ('cli', 'tui') or (workspace is not None and (not isinstance(workspace, str) or not workspace)):
         raise AuthorityRefusal('invalid_params')
+    from gateway.read_executor import read_to_thread
     seen: set[str] = set()
     for scope in ([workspace] if workspace else []) + [None]:
-        candidates = await asyncio.to_thread(_search_latest_scope, authority, family, scope)
+        candidates = await read_to_thread(_search_latest_scope, authority, family, scope)
         for sid in candidates:
             if sid in seen:
                 continue
             seen.add(sid)
             catch_up_tried: set[str] = set()
             for _ in range(_MAX_PREPARE_ATTEMPTS):
-                local = await asyncio.to_thread(_prepare_local_target, authority, sid, resolve_tip=True)
+                local = await read_to_thread(_prepare_local_target, authority, sid, resolve_tip=True)
                 try:
                     done = await _finalize_local_target(authority, actor, local, catch_up_tried=catch_up_tried)
                 except AuthorityRefusal as exc:

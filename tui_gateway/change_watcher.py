@@ -160,14 +160,72 @@ def _files_sig(paths) -> tuple:
     return tuple(sorted(entries))
 
 
+_skin_name_cache: dict[str, tuple[object, object, str | None, str]] = {}
+_SKIN_NAME_CACHE_MAX = 64
+
+
 def _skin_sig() -> tuple[str, float | None]:
     """(active skin name, its user-file mtime). Built-ins have no file, so only
-    their name moves; a user skin's mtime lets an in-place color edit repaint too."""
+    their name moves; a user skin's mtime lets an in-place color edit repaint too.
+
+    Stat-caches the resolved skin name behind ``config.yaml`` (and managed config)
+    file versions when using the file config backend and ``display.skin`` has no
+    ``${VAR}`` reference, avoiding re-parsing every profile's ``.env`` file twice
+    per second on the watcher loop."""
+    from hermes_cli.config import read_user_config_raw
+    from hermes_cli.config_backend import config_cache_version_or_none, supports_file_tooling
+    from hermes_cli.managed_scope import get_managed_dir
     from hermes_cli.skin_engine import configured_skin_name
 
-    name = configured_skin_name(_load_cfg())
+    home = _watcher_home()
+    name: str | None = None
+    can_cache = (
+        supports_file_tooling()
+        and getattr(_load_cfg, "__module__", "") == "tui_gateway.server"
+        and getattr(_load_cfg, "__name__", "") == "_load_cfg"
+    )
+    user_cfg = home / "config.yaml"
+    managed_dir = get_managed_dir()
+    managed_cfg = (managed_dir / "config.yaml") if managed_dir is not None else None
+    cache_key: str | None = None
+    ver_tuple: tuple[object, object, str | None] | None = None
+
+    if can_cache:
+        # FileBackend.cache_version already embeds a content digest in element 4 whenever
+        # mtime or ctime is inside the 2s racy window, so comparing the full tuple is exact.
+        user_ver = config_cache_version_or_none(user_cfg)
+        managed_ver = config_cache_version_or_none(managed_cfg) if managed_cfg is not None else None
+        cache_key = str(_resolve_path_cached(home))
+        env_skin = os.environ.get("HERMES_SKIN")
+        ver_tuple = (user_ver, managed_ver, env_skin)
+        cached = _skin_name_cache.get(cache_key)
+        if cached is not None and cached[:3] == ver_tuple:
+            name = cached[3]
+
+    if name is None:
+        name = configured_skin_name(_load_cfg())
+        if cache_key is not None and ver_tuple is not None:
+            has_env = False
+            for cfg_path in (user_cfg, managed_cfg):
+                if cfg_path is None:
+                    continue
+                try:
+                    raw = read_user_config_raw(cfg_path)
+                except Exception:
+                    has_env = True
+                    break
+                raw_display = raw.get("display") if isinstance(raw, dict) else None
+                raw_skin = raw_display.get("skin") if isinstance(raw_display, dict) else None
+                if isinstance(raw_skin, str) and "${" in raw_skin:
+                    has_env = True
+                    break
+            if not has_env:
+                if len(_skin_name_cache) >= _SKIN_NAME_CACHE_MAX:
+                    _skin_name_cache.clear()
+                _skin_name_cache[cache_key] = (*ver_tuple, name)
+
     try:
-        return name, (_watcher_home() / "skins" / f"{name}.yaml").stat().st_mtime
+        return name, (home / "skins" / f"{name}.yaml").stat().st_mtime
     except OSError:
         return name, None
 
@@ -440,7 +498,7 @@ _sessions_db_sig_cache: dict[str, tuple[object, tuple | None, bool]] = {}
 # Per-cache, per-path version tracking: (identity, (conn_gen, data_version), rev_cookie, salt).
 # Actual tracked sqlite3 connections live in persistence_assembly (sqlite_safe_read.connect_tracked)
 # so POSIX lock tracking and backend-import boundaries remain intact.
-_watcher_dv_cache: dict[tuple[int, str], tuple[tuple[int, int], tuple[int, int], object, object]] = {}
+_watcher_dv_cache: dict[tuple[int, str], tuple[tuple[int, int], tuple[int, int] | None, object, object]] = {}
 
 
 _MTIME_FALLBACK = "mtime-fallback"
@@ -515,9 +573,15 @@ def _db_content_sig(db_path: Path, cache: dict, read, *, fallback=lambda mtime: 
         if cached is not None and not cached[2]:
             return cached[1]
         signature, is_fallback = fallback(mtime), True
-    cache[cache_key] = (settled_key, signature, is_fallback)
+    recorded = _watcher_dv_cache.get(dv_key)
+    deferred = not is_fallback and recorded is not None and recorded[1] is None
+    cache_entry_key = (
+        ((identity, _RACY_MTIME) if salt is None else (identity, _RACY_MTIME, salt))
+        if deferred
+        else settled_key
+    )
+    cache[cache_key] = (cache_entry_key, signature, is_fallback)
     if not is_fallback:
-        recorded = _watcher_dv_cache.get(dv_key)
         if recorded is prev_dv:
             # Non-session readers (e.g. rooms): record dv_before only if it did not advance during read().
             dv_after = watcher_probe_data_version(db_path, identity) if dv_before is not None else None
@@ -544,10 +608,36 @@ def _running_session_ids() -> frozenset:
     return frozenset(ids)
 
 
+def _running_session_ids_by_home() -> dict[str, frozenset[str]]:
+    """Running session ids grouped by resolved profile home so a turn starting or ending on one
+    profile never invalidates the revision-cookie cache of sibling profiles."""
+    with _sessions_lock:
+        live = list(_sessions.items())
+    if not live:
+        return {}
+    launch_key = str(_resolve_path_cached(_watcher_home()))
+    grouped: dict[str, set[str]] = {}
+    for sid, session in live:
+        with contextlib.suppress(Exception):  # health: allow BLE001 -- a half-built session must not stop the watcher
+            if not session.get("running"):
+                continue
+            key = _session_lookup_key(session, fallback=sid)
+            if not key:
+                continue
+            raw_home = session.get("profile_home")
+            home_key = str(_resolve_path_cached(Path(raw_home))) if raw_home else launch_key
+            grouped.setdefault(home_key, set()).add(str(key))
+    return {home_key: frozenset(ids) for home_key, ids in grouped.items()}
+
+
+_SESSION_INTERNAL_CHURN_COOLDOWN_S = 8.0
+
+
 def _session_rows_sig(db_path: Path, mtime, *, include_subagents=False, running_ids=frozenset()):
     """``session_change_digests`` of one store: uses a single-snapshot tracked read-only connection
-    through ``persistence_assembly`` to verify ``(conn_gen, PRAGMA data_version)`` and
-    ``sessions_list_revision`` (including ``model_config`` trigger) before running the full digest."""
+    through ``persistence_assembly`` to verify ``(conn_gen, PRAGMA data_version)``,
+    ``sessions_list_revision`` (including ``model_config`` trigger), and ``visible_list_revision``
+    before running the full digest."""
     from persistence_assembly import open_persistence_reader, watcher_session_change_digests
 
     identity = _db_identity(db_path)
@@ -568,10 +658,17 @@ def _session_rows_sig(db_path: Path, mtime, *, include_subagents=False, running_
                 running_ids=sorted(running_ids),
                 cached_rev_cookie=cached_rev,
                 cached_digests=cached_digests,
+                internal_churn_cooldown_s=_SESSION_INTERNAL_CHURN_COOLDOWN_S,
+                now_monotonic=_watch_pass_now[0],
             )
             if digests is None:
                 return (_MTIME_FALLBACK, mtime), True
-            if dv_token is not None:
+            if dv_token is None:
+                # Deferred by internal-churn cooldown: keep rev_cookie for next check, set
+                # dv_token=None so _db_content_sig stores _RACY_MTIME and guarantees a
+                # trailing-edge full scan once the cooldown expires even with no new writes.
+                _watcher_dv_cache[dv_key] = (identity, None, rev_cookie, salt)
+            else:
                 _watcher_dv_cache[dv_key] = (identity, dv_token, rev_cookie, salt)
             return digests, False
         except Exception:
@@ -683,12 +780,30 @@ def _watched_profile_homes() -> dict[str, Path]:
     return dict(homes)
 
 
+_watched_store_locations: dict[tuple[int, str], Path | None] = {}
+
+
+def _watched_store_location(root: Path) -> Path | None:
+    """Cached ``store_location(profile_scope(home=root))`` keyed by ``(id(store_location), resolved_home)``."""
+    from persistence_assembly import profile_scope, store_location
+    key = (id(store_location), str(_resolve_path_cached(root)))
+    if key in _watched_store_locations:
+        return _watched_store_locations[key]
+    loc = store_location(profile_scope(home=root))
+    if len(_watched_store_locations) >= _RESOLVED_PATHS_MAX:
+        _watched_store_locations.clear()
+    _watched_store_locations[key] = loc
+    return loc
+
+
 def _reset_change_notice_state() -> None:
     """Reset per-profile change-notice sequence counters and watcher caches (test isolation)."""
     global _watched_homes_cache
     _change_notice_log.reset()
     _change_backoff.clear()
     _resolved_paths_cache.clear()
+    _watched_store_locations.clear()
+    _skin_name_cache.clear()
     _watched_homes_cache = None
 
 
@@ -696,6 +811,8 @@ def _reset_change_notice_state() -> None:
 # events sign the same per-store read, so a pass reads each store at most once (a store that committed in the last
 # 2 s is re-read every pass: utils.RACY_MTIME_WINDOW_NS).
 _watch_pass: list = [None]
+_watch_pass_now: list[float | None] = [None]
+_watch_pass_live: list[bool] = [True]
 _watch_pass_seq = itertools.count(1)
 _session_store_sigs_memo: dict = {}
 
@@ -704,21 +821,30 @@ def _session_store_sigs() -> dict[str, tuple[Path | None, tuple[int, int] | None
     """One ``(location, db_identity, _session_db_content_sig)`` per watched profile store, once per watch pass."""
     pass_id = _watch_pass[0]
     if pass_id is not None and _session_store_sigs_memo.get("pass") == pass_id:
+        _session_store_sigs_memo["used_by_current"] = True
         return _session_store_sigs_memo["sigs"]
     from hermes_cli.session_listing import show_subagent_sessions
-    from persistence_assembly import profile_scope, store_location
-    running = _running_session_ids()
+    read_started = time.monotonic() if _watch_pass_live[0] else 0.0
+    running_by_home = _running_session_ids_by_home()
     sigs: dict[str, tuple[Path | None, tuple[int, int] | None, Any]] = {}
     for profile, root in _watched_profile_homes().items():
-        location = store_location(profile_scope(home=root))
+        location = _watched_store_location(root)
         db_identity = None if location is None else _db_identity(location)
+        home_key = str(_resolve_path_cached(root))
+        running = running_by_home.get(home_key, frozenset())
         content_sig = (
             None if location is None
             else _session_db_content_sig(location, show_subagent_sessions(root), running)
         )
         sigs[profile] = (location, db_identity, content_sig)
+    read_elapsed = max(0.0, time.monotonic() - read_started) if _watch_pass_live[0] else 0.0
     if pass_id is not None:
-        _session_store_sigs_memo.update({"pass": pass_id, "sigs": sigs})
+        _session_store_sigs_memo.update({
+            "pass": pass_id,
+            "sigs": sigs,
+            "elapsed": read_elapsed,
+            "used_by_current": True,
+        })
     return sigs
 
 
@@ -815,8 +941,40 @@ def _sessions_changed_payload(before: dict, after: dict) -> dict | None:
 
 
 def _sessions_activity_sig():
-    """``sessions.activity``: message/tool counters of listed rows whose turn runs in this process."""
-    return tuple(_session_sig_part(sig, "running_counts") for _, _, sig in _session_store_sigs().values())
+    """``sessions.activity``: message/tool counters of listed rows whose turn runs in this process.
+
+    Reuses the pass memo when ``sessions.changed`` already read the stores on this pass;
+    otherwise evaluates ONLY the running session ids via primary-key lookup (0 ms when idle,
+    ~0.05 ms when a turn is active) so ``sessions.activity`` never triggers a full table scan."""
+    pass_id = _watch_pass[0]
+    if pass_id is not None and _session_store_sigs_memo.get("pass") == pass_id:
+        return tuple(_session_sig_part(sig, "running_counts") for _, _, sig in _session_store_sigs_memo["sigs"].values())
+    from hermes_cli.session_listing import show_subagent_sessions
+    from persistence_assembly import watcher_running_counts_digest
+
+    running_by_home = _running_session_ids_by_home()
+    out = []
+    for _profile, root in _watched_profile_homes().items():
+        location = _watched_store_location(root)
+        if location is None:
+            out.append(None)
+            continue
+        db_identity = _db_identity(location)
+        if db_identity is None:
+            out.append(None)
+            continue
+        home_key = str(_resolve_path_cached(root))
+        running = running_by_home.get(home_key, frozenset())
+        try:
+            out.append(watcher_running_counts_digest(
+                location,
+                db_identity,
+                include_subagents=show_subagent_sessions(root),
+                running_ids=sorted(running),
+            ))
+        except Exception:
+            out.append(None)
+    return tuple(out)
 
 
 def _jobs_sig():
@@ -1100,7 +1258,7 @@ _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]]
     # The same store reads (one per pass, cached behind each store's mtime), split: counter moves of turns running
     # here, and the rows only workers write. Neither makes a window re-pull its lists.
     "sessions.activity": (1.0, _sessions_activity_sig, dict),
-    "jobs.changed": (1.0, _jobs_sig, dict),
+    "jobs.changed": (5.0, _jobs_sig, dict),
     # Projects created/switched by CLI or agent tooling write projects.db without any
     # state.db movement, so sessions.changed never fires and the desktop Projects
     # sidebar goes stale until a manual refresh (#56757).
@@ -1209,6 +1367,7 @@ def _due_watch_interval(event: str, interval: float) -> float:
 def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_fn, *, clock) -> None:
     """Evaluate one due change watch, update backoff/timestamps, and broadcast if changed.
     *clock* returns the current monotonic time (the probe's cost is ``finish - start``)."""
+    _session_store_sigs_memo["used_by_current"] = False
     started = clock()
     try:
         sig = sig_fn()
@@ -1219,6 +1378,8 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
         return
     finished = clock()
     elapsed = max(0.0, finished - started)
+    if _session_store_sigs_memo.get("used_by_current"):
+        elapsed = max(elapsed, float(_session_store_sigs_memo.get("elapsed", 0.0)))
     _change_checked_at[event] = finished
 
     def _finish(changed: bool) -> None:
@@ -1264,17 +1425,27 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
     clock for the whole pass (same due/backoff rules as the live ``time.monotonic()`` loop)."""
     clock = time.monotonic if now is None else (lambda: now)
     _watch_pass[0] = next(_watch_pass_seq)
+    _watch_pass_now[0] = clock()
+    _watch_pass_live[0] = now is None
     try:
         for event, (interval, sig_fn, payload_fn, *diff_slot) in _CHANGE_WATCHES.items():
             check_now = clock()
             due_interval = _due_watch_interval(event, interval)
             if check_now - _change_checked_at.get(event, -due_interval) < due_interval:
                 continue
+            # Fixed-floor watches (no dynamic floor fn) cannot emit again while inside their
+            # broadcast floor once seeded; skipping the probe avoids wasted DB/FS scans.
+            if event not in _CHANGE_BROADCAST_FLOOR_FN and event in _change_sigs and event in _change_broadcast_at:
+                fixed_floor = _CHANGE_BROADCAST_FLOOR_S.get(event, 0.0)
+                if fixed_floor and (check_now - _change_broadcast_at[event]) < fixed_floor:
+                    continue
             _process_watch_event(
                 event, interval, sig_fn, payload_fn, diff_slot[0] if diff_slot else None, clock=clock,
             )
     finally:
         _watch_pass[0] = None
+        _watch_pass_now[0] = None
+        _watch_pass_live[0] = True
         _session_store_sigs_memo.clear()
     with contextlib.suppress(Exception):  # health: allow BLE001 -- a failed poll must never end the watcher thread
         _push_approval_mode_changes()
