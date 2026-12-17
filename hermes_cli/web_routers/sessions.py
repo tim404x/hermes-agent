@@ -10,15 +10,20 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import gzip
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import threading
 import time
+import weakref
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Callable, Optional
+from typing import Annotated, Any, Callable, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
@@ -55,6 +60,8 @@ _cron_default_profile = late("_cron_default_profile", "hermes_cli.web_server_cro
 _cron_profile_home = late("_cron_profile_home", "hermes_cli.web_server_cron")
 _open_session_db_for_profile = late("_open_session_db_for_profile", "hermes_cli.web_server_sessions")
 _session_db_path_for_profile = late("_session_db_path_for_profile", "hermes_cli.web_server_sessions")
+_REAL_LATE_OPEN_SESSION_DB_FOR_PROFILE = _open_session_db_for_profile
+_REAL_LATE_SESSION_DB_PATH_FOR_PROFILE = _session_db_path_for_profile
 
 _NOT_FOUND = "Session not found"
 
@@ -204,16 +211,24 @@ def _if_none_match_hits(request: Optional[Request], etag: str) -> bool:
     return any(token.strip().removeprefix("W/") == etag for token in header.split(","))
 
 
+def _can_use_ro_pool() -> bool:
+    from hermes_cli import web_server_sessions as _wss
+    return (
+        _open_session_db_for_profile is _REAL_LATE_OPEN_SESSION_DB_FOR_PROFILE
+        and _session_db_path_for_profile is _REAL_LATE_SESSION_DB_PATH_FOR_PROFILE
+        and _wss._open_session_db_for_profile is _wss._REAL_OPEN_SESSION_DB_FOR_PROFILE
+        and _wss._open_session_db_at_path is _wss._REAL_OPEN_SESSION_DB_AT_PATH
+    )
+
+
 @contextlib.contextmanager
 def _profile_store(profile: Optional[str], *, read_only: bool):
     """The profile's storage interface handle (a pooled reader when ``read_only``), released on exit."""
-    if read_only:
+    if read_only and _can_use_ro_pool():
         from hermes_cli import web_server_sessions as _wss
-        if (_open_session_db_for_profile is _wss._REAL_OPEN_SESSION_DB_FOR_PROFILE
-                and _wss._open_session_db_for_profile is _wss._REAL_OPEN_SESSION_DB_FOR_PROFILE):
-            with _wss._borrow_ro_session_db(_wss._session_db_path_for_profile(profile)) as store:
-                yield store
-            return
+        with _wss._borrow_ro_session_db(_wss._session_db_path_for_profile(profile)) as store:
+            yield store
+        return
     store = _open_session_db_for_profile(profile, read_only=read_only)
     try:
         yield store
@@ -997,7 +1012,27 @@ def _bound_local_target(store, sid: str, owner: str) -> Optional[str]:
     except (AuthorityRefusal, ValueError, KeyError, TypeError) as exc:
         _log.warning("invalid local-owner receipt for session %s: %s", sid, exc)
         raise HTTPException(status_code=503, detail="storage_unavailable") from exc
-    for segment in store.lineage.resume_lineage_ids(target):
+    segments = tuple(dict.fromkeys(store.lineage.resume_lineage_ids(target)))
+    if not segments:
+        return target
+    holder_fn = getattr(getattr(store.sessions, "_store", None), "holder", None)
+    if callable(holder_fn):
+        try:
+            holder = holder_fn()
+            marks = ",".join("?" * len(segments))
+            with holder._read_ctx() as conn:
+                rows = conn.execute(
+                    f"SELECT id, profile_name FROM sessions WHERE id IN ({marks})",
+                    segments,
+                ).fetchall()
+            if len(rows) != len(segments) or any(row[1] not in (None, owner) for row in rows):
+                raise HTTPException(status_code=404, detail=_NOT_FOUND)
+            return target
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+    for segment in segments:
         row = store.sessions.get(segment)
         if row is None or row.profile_name not in (None, owner):
             raise HTTPException(status_code=404, detail=_NOT_FOUND)
@@ -1045,27 +1080,905 @@ def _page_opener(store, sid: str, page: list, read, *, next_cursor: Optional[Tra
     return next((row for row in reversed(rows) if row.get("role") == "user"), None)
 
 
-# The Desktop's Bot Chat page: GET /api/sessions/<id>/messages?limit=120&order=latest&include_compacted=true.
-_BOT_CHAT_PAGE = TranscriptRead(view=TranscriptView.DISPLAY, limit=120, offset=0, latest=True, include_lineage=True)
+# The Desktop's Bot Chat page: GET /api/sessions/<id>/messages?limit=120&order=latest&include_compacted=true&tool_preview_chars=2048.
+_BOT_CHAT_PAGE = TranscriptRead(
+    view=TranscriptView.DISPLAY, limit=120, offset=0, latest=True,
+    include_lineage=True, tool_preview_chars=2048,
+)
+_GZIP_MIN_BYTES = 500
+
+
+@dataclass
+class _MessagesCacheEntry:
+    validator: tuple
+    raw_json: bytes
+    gz_json: Optional[bytes]
+    depends_on_config: bool
+    config_ver: Any
+    pinned: bool
+    sid: str
+    read_sid: str
+    ids: tuple[str, ...]
+    segment_meta: tuple
+    receipt_raw: Optional[str]
+    page_msg_ids: tuple[int, ...]
+    aux_digest: bytes
+    verified_vrev: Any
+    verified_conn_ref: Any = None
+    verified_dv: Optional[int] = None
+
+    def byte_size(self) -> int:
+        return len(self.raw_json) + (len(self.gz_json) if self.gz_json is not None else 0)
+
+
+_MESSAGES_CACHE_LOCK = threading.Lock()
+_MESSAGES_CACHE_MAX_ENTRIES = 64
+_MESSAGES_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_MESSAGES_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024
+_MESSAGES_CACHE: "OrderedDict[tuple, _MessagesCacheEntry]" = OrderedDict()
+_MESSAGES_CACHE_TOTAL_BYTES = 0
+_MESSAGES_CACHE_EPOCH = 0
+_MESSAGES_INFLIGHT: dict[tuple, threading.Event] = {}
+_MESSAGES_CACHE_HOOK_REGISTERED = False
+_MSG_AUX_COLS_CACHE: dict[int, tuple[str, ...]] = {}
+_MSG_AUX_CANDIDATES = (
+    "token_count",
+    "finish_reason",
+    "observed",
+    "effect_disposition",
+    "platform_message_id",
+    "tool_call_id",
+    "tool_name",
+)
+
+
+def _message_aux_columns(conn: sqlite3.Connection, holder: Any) -> tuple[str, ...]:
+    """Non-trigger-covered wire columns on ``messages`` (cached per holder id)."""
+    key = id(holder)
+    cached = _MSG_AUX_COLS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    present = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    cols = tuple(c for c in _MSG_AUX_CANDIDATES if c in present)
+    if len(_MSG_AUX_COLS_CACHE) >= 128:
+        _MSG_AUX_COLS_CACHE.clear()
+    _MSG_AUX_COLS_CACHE[key] = cols
+    return cols
+
+
+def _page_rows_aux_digest(conn: sqlite3.Connection, holder: Any, msg_ids: tuple[int, ...]) -> bytes:
+    """Compact digest of non-triggered ``messages`` wire columns for the page's exact row ids (~0.3 ms)."""
+    if not msg_ids:
+        return b""
+    cols = _message_aux_columns(conn, holder)
+    if not cols:
+        return b""
+    marks = ",".join("?" * len(msg_ids))
+    sel = ", ".join(cols)
+    rows = conn.execute(
+        f"SELECT id, {sel} FROM messages WHERE id IN ({marks}) ORDER BY id",
+        msg_ids,
+    ).fetchall()
+    hasher = hashlib.blake2b(digest_size=16)
+    for row in rows:
+        hasher.update(repr(tuple(row)).encode("utf-8", "backslashreplace"))
+        hasher.update(b"\0")
+    return hasher.digest()
+
+
+def _sessions_segment_meta(
+    conn: sqlite3.Connection,
+    holder: Any,
+    check_ids: tuple[str, ...],
+) -> Optional[tuple]:
+    """Read authoritative segment metadata across every segment in *check_ids* inside an active snapshot."""
+    from persistence.sqlite.conversation._store.side_windows import has_side_window_cell
+
+    if not check_ids:
+        return None
+    sw_col = "side_window_json" if has_side_window_cell(holder, conn=conn) else "NULL"
+    marks = ",".join("?" * len(check_ids))
+    rows = conn.execute(
+        f"SELECT id, profile_name, parent_session_id, end_reason, user_id, title, origin_json, {sw_col} "
+        f"FROM sessions WHERE id IN ({marks})",
+        check_ids,
+    ).fetchall()
+    if len(rows) != len(check_ids):
+        return None
+    by_id = {
+        r[0]: (r[0], r[1], r[2], r[3], r[4], r[5] or "", r[6] or "", r[7] or "")
+        for r in rows
+    }
+    return tuple(by_id[sid] for sid in check_ids if sid in by_id)
+
+
+def _has_side_window_stamp_meta(meta_row: tuple) -> bool:
+    """True if ``meta_row`` carries a side-window stamp in ``side_window_json`` or legacy ``origin_json``."""
+    origin_raw = meta_row[6]
+    sw_raw = meta_row[7]
+    return bool(sw_raw) or ("side_window" in origin_raw)
+
+
+def _messages_config_version(profile_home: Path) -> Optional[tuple[Any, Any]]:
+    from hermes_cli.config_backend import config_cache_version_or_none, supports_file_tooling
+    from hermes_cli.managed_scope import get_managed_dir
+    if not supports_file_tooling():
+        return None
+    user_ver = config_cache_version_or_none(profile_home / "config.yaml")
+    managed_dir = get_managed_dir()
+    managed_ver = config_cache_version_or_none(managed_dir / "config.yaml") if managed_dir is not None else None
+    return (user_ver, managed_ver)
+
+
+def _display_policy_has_env_ref(profile_home: Path) -> bool:
+    """True if ``display.show_commentary`` or ``display.interim_assistant_messages`` uses ``${VAR}``."""
+    from hermes_cli.config import read_user_config_raw
+    from hermes_cli.managed_scope import get_managed_dir
+    managed_dir = get_managed_dir()
+    paths = [profile_home / "config.yaml"]
+    if managed_dir is not None:
+        paths.append(managed_dir / "config.yaml")
+    for cfg_path in paths:
+        try:
+            raw = read_user_config_raw(cfg_path)
+        except Exception:
+            return True
+        display = raw.get("display") if isinstance(raw, dict) else None
+        if isinstance(display, dict):
+            for key in ("show_commentary", "interim_assistant_messages"):
+                val = display.get(key)
+                if isinstance(val, str) and "${" in val:
+                    return True
+    return False
+
+
+def _fast_validate_messages_entry(
+    conn: sqlite3.Connection,
+    holder: Any,
+    entry: _MessagesCacheEntry,
+    *,
+    serving_profile: str,
+) -> bool:
+    """Validate a cached entry inside ONE atomic ``BEGIN ... ROLLBACK`` RO SQLite snapshot (~1.5 ms)."""
+    from persistence.sqlite.conversation._store.lineage_revision import lineage_revision_token
+    from persistence.sqlite.conversation._store.list_revision import POLICY_PREFIX, visible_list_revision
+
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        # Ultra-fast exact check (~0.05 ms): on a read-only SQLite connection, PRAGMA data_version
+        # is guaranteed by SQLite to advance whenever ANY other connection commits ANY write to
+        # the database. Paired with weakref.ref(conn) identity (no ABA reuse), an unchanged
+        # data_version proves zero rows in any table changed since this entry was last validated.
+        dv_row = conn.execute("PRAGMA data_version").fetchone()
+        dv_now = int(dv_row[0]) if dv_row is not None else None
+        if (
+            dv_now is not None
+            and entry.verified_dv == dv_now
+            and entry.verified_conn_ref is not None
+            and entry.verified_conn_ref() is conn
+        ):
+            return True
+
+        lin_tok = lineage_revision_token(conn, entry.ids, holder=holder)
+        if lin_tok is None or lin_tok != entry.validator[0]:
+            return False
+        # Exact local-policy receipt check for entry.sid (1 PK lookup in state_meta).
+        rrow = conn.execute(
+            "SELECT value FROM state_meta WHERE key = ?",
+            (f"{POLICY_PREFIX}{entry.sid}",),
+        ).fetchone()
+        receipt_now = rrow[0] if rrow is not None else None
+        if receipt_now != entry.receipt_raw:
+            return False
+        # Verify authoritative metadata across every segment in entry.ids + sid + read_sid
+        # (profile_name, parent_session_id, end_reason, user_id, title, origin_json, side_window_json).
+        check_ids = tuple(dict.fromkeys((*entry.ids, entry.sid, entry.read_sid)))
+        seg_meta = _sessions_segment_meta(conn, holder, check_ids)
+        if seg_meta is None or seg_meta != entry.segment_meta:
+            return False
+        if any(row[1] not in (None, serving_profile) for row in seg_meta):
+            return False
+        # Ensure no compression continuation child was attached to read_sid (ignoring known
+        # non-continuation tool/delegate/branch/reset children, fail-closed on \u escapes).
+        if conn.execute(
+            "SELECT 1 FROM sessions WHERE parent_session_id = ? "
+            "AND COALESCE(source, '') != 'tool' "
+            "AND COALESCE(model_config, '') NOT LIKE '%\"_delegate_from\"%' "
+            "AND COALESCE(model_config, '') NOT LIKE '%\"_branched_from\"%' "
+            "AND COALESCE(model_config, '') NOT LIKE '%\"_reset_from\"%' "
+            "LIMIT 1",
+            (entry.read_sid,),
+        ).fetchone() is not None:
+            return False
+        # Non-triggered message wire columns (token_count, finish_reason, observed, etc.):
+        # messages_visible_list_rev_v1_update is an unqualified AFTER UPDATE ON messages for
+        # every non-internal session, so if visible_list_revision is unchanged (0.03 ms),
+        # NO message column was modified in place. Only scan the 120 page rows when vrev moved.
+        vrev_now = visible_list_revision(conn)
+        if vrev_now is None or entry.verified_vrev is None or vrev_now != entry.verified_vrev:
+            if _page_rows_aux_digest(conn, holder, entry.page_msg_ids) != entry.aux_digest:
+                return False
+            if vrev_now is not None:
+                with _MESSAGES_CACHE_LOCK:
+                    entry.verified_vrev = vrev_now
+        if dv_now is not None:
+            with contextlib.suppress(TypeError):
+                conn_ref = weakref.ref(conn)
+                with _MESSAGES_CACHE_LOCK:
+                    entry.verified_conn_ref = conn_ref
+                    entry.verified_dv = dv_now
+        return True
+    finally:
+        if own and conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+def clear_messages_response_cache(under_canonical: Optional[str] = None) -> int:
+    """Clear cached ``GET /api/sessions/{sid}/messages`` responses (all, or under *under_canonical*)."""
+    global _MESSAGES_CACHE_TOTAL_BYTES, _MESSAGES_CACHE_EPOCH
+    with _MESSAGES_CACHE_LOCK:
+        _MESSAGES_CACHE_EPOCH += 1
+        if under_canonical is None:
+            removed = len(_MESSAGES_CACHE)
+            _MESSAGES_CACHE.clear()
+            _MESSAGES_CACHE_TOTAL_BYTES = 0
+            return removed
+        prefix = under_canonical.rstrip(os.sep) + os.sep
+        removed = 0
+        for key in list(_MESSAGES_CACHE.keys()):
+            db_canon = key[0][0]
+            if db_canon == under_canonical or db_canon.startswith(prefix):
+                evicted = _MESSAGES_CACHE.pop(key, None)
+                if evicted is not None:
+                    _MESSAGES_CACHE_TOTAL_BYTES = max(0, _MESSAGES_CACHE_TOTAL_BYTES - evicted.byte_size())
+                    removed += 1
+        return removed
+
+
+def _ensure_messages_cache_hook() -> None:
+    global _MESSAGES_CACHE_HOOK_REGISTERED
+    if _MESSAGES_CACHE_HOOK_REGISTERED:
+        return
+    with _MESSAGES_CACHE_LOCK:
+        if _MESSAGES_CACHE_HOOK_REGISTERED:
+            return
+        from hermes_cli.web_server_sessions import register_ro_pool_clear_hook
+        register_ro_pool_clear_hook(clear_messages_response_cache)
+        _MESSAGES_CACHE_HOOK_REGISTERED = True
+
+
+def _encode_messages_json(payload: dict) -> bytes:
+    try:
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        import math
+
+        def _sanitize_nonfinite(val):
+            if isinstance(val, float) and not math.isfinite(val):
+                return None
+            if isinstance(val, dict):
+                return {k: _sanitize_nonfinite(v) for k, v in val.items()}
+            if isinstance(val, list):
+                return [_sanitize_nonfinite(v) for v in val]
+            return val
+
+        safe_payload = _sanitize_nonfinite(jsonable_encoder(payload))
+        return json.dumps(safe_payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _entry_response_bytes(entry: _MessagesCacheEntry, *, wants_gzip: bool) -> tuple[bytes, bool]:
+    global _MESSAGES_CACHE_TOTAL_BYTES
+    if wants_gzip and len(entry.raw_json) >= _GZIP_MIN_BYTES:
+        gz = entry.gz_json
+        if gz is None:
+            gz = gzip.compress(entry.raw_json, compresslevel=1)
+            with _MESSAGES_CACHE_LOCK:
+                if entry.gz_json is None:
+                    entry.gz_json = gz
+                    _MESSAGES_CACHE_TOTAL_BYTES += len(gz)
+        return gz, True
+    return entry.raw_json, False
+
+
+def _cache_put_messages_entry(slot_key: tuple, entry: _MessagesCacheEntry, *, expected_epoch: int) -> None:
+    global _MESSAGES_CACHE_TOTAL_BYTES
+    entry_bytes = entry.byte_size()
+    if entry_bytes > _MESSAGES_CACHE_MAX_ENTRY_BYTES:
+        return
+    with _MESSAGES_CACHE_LOCK:
+        if _MESSAGES_CACHE_EPOCH != expected_epoch:
+            return
+        old = _MESSAGES_CACHE.pop(slot_key, None)
+        if old is not None:
+            _MESSAGES_CACHE_TOTAL_BYTES = max(0, _MESSAGES_CACHE_TOTAL_BYTES - old.byte_size())
+        _MESSAGES_CACHE[slot_key] = entry
+        _MESSAGES_CACHE.move_to_end(slot_key)
+        _MESSAGES_CACHE_TOTAL_BYTES += entry_bytes
+        while (
+            (len(_MESSAGES_CACHE) > _MESSAGES_CACHE_MAX_ENTRIES or _MESSAGES_CACHE_TOTAL_BYTES > _MESSAGES_CACHE_MAX_BYTES)
+            and len(_MESSAGES_CACHE) > 1
+        ):
+            victim = next(
+                (k for k, v in _MESSAGES_CACHE.items() if not v.pinned and k != slot_key),
+                next((k for k in _MESSAGES_CACHE if k != slot_key), None),
+            )
+            if victim is None:
+                break
+            evicted = _MESSAGES_CACHE.pop(victim, None)
+            if evicted is not None:
+                _MESSAGES_CACHE_TOTAL_BYTES = max(0, _MESSAGES_CACHE_TOTAL_BYTES - evicted.byte_size())
+
+
+def _cache_get_messages_entry(
+    slot_key: tuple,
+    validator: tuple,
+    profile_home: Path,
+    *,
+    vrev_now: Any,
+) -> Optional[_MessagesCacheEntry]:
+    with _MESSAGES_CACHE_LOCK:
+        entry = _MESSAGES_CACHE.get(slot_key)
+        if entry is None or entry.validator != validator:
+            return None
+        if vrev_now is None or entry.verified_vrev is None or entry.verified_vrev != vrev_now:
+            return None
+        if entry.depends_on_config:
+            cfg_ver = _messages_config_version(profile_home)
+            if cfg_ver is None or entry.config_ver != cfg_ver:
+                return None
+        _MESSAGES_CACHE.move_to_end(slot_key)
+        return entry
+
+
+def _read_validator_fields(
+    store,
+    holder,
+    sid: str,
+    read_sid: str,
+    *,
+    serving_profile: str,
+    ids: Optional[tuple[str, ...]] = None,
+):
+    """Read atomic snapshot metadata for ``(sid, read_sid)``.
+
+    Returns ``None`` if the session is uncacheable (e.g., triggerless store, side-window stamped
+    session whose bot brief depends on ``session_admissions``, or missing/unauthorized segment).
+    """
+    from bots.roster_probe import BOT_CHAT_TITLE
+    from persistence.sqlite.conversation._store.lineage_revision import lineage_revision_token
+    from persistence.sqlite.conversation._store.list_revision import POLICY_PREFIX, visible_list_revision
+
+    if ids is None:
+        ids = tuple(dict.fromkeys(store.lineage.resume_lineage_ids(read_sid)))
+    check_ids = tuple(dict.fromkeys((*ids, sid, read_sid)))
+    with holder._read_ctx() as conn:
+        own = not conn.in_transaction
+        if own:
+            conn.execute("BEGIN")
+        try:
+            dv_row = conn.execute("PRAGMA data_version").fetchone()
+            dv_now = int(dv_row[0]) if dv_row is not None else None
+            conn_ref = None
+            if dv_now is not None:
+                with contextlib.suppress(TypeError):
+                    conn_ref = weakref.ref(conn)
+            lin_tok = lineage_revision_token(conn, ids, holder=holder)
+            if lin_tok is None:
+                return None
+            rrow = conn.execute(
+                "SELECT value FROM state_meta WHERE key = ?",
+                (f"{POLICY_PREFIX}{sid}",),
+            ).fetchone()
+            receipt_raw = rrow[0] if rrow is not None else None
+            seg_meta = _sessions_segment_meta(conn, holder, check_ids)
+            vrev_now = visible_list_revision(conn)
+        finally:
+            if own and conn.in_transaction:
+                conn.execute("ROLLBACK")
+    if seg_meta is None:
+        return None
+    if any(row[1] not in (None, serving_profile) for row in seg_meta):
+        return None
+    sid_meta = next((row for row in seg_meta if row[0] == sid), None)
+    if sid_meta is None:
+        return None
+    # Side-window stamped tabs depend on session_admissions and author profiles: bypass cache.
+    if _has_side_window_stamp_meta(sid_meta):
+        return None
+    bot_chat = sid_meta[5].strip() == BOT_CHAT_TITLE
+    return (lin_tok, bot_chat, ids, seg_meta, receipt_raw, vrev_now, conn_ref, dv_now)
+
+
+def _messages_slot_key(
+    *,
+    canonical: str,
+    file_ident: tuple[int, int],
+    sid: str,
+    serving_profile: str,
+    profile_home: Path,
+    view: TranscriptView,
+    _limit: int,
+    offset: int,
+    order_norm: str,
+    before_cursor_norm: Optional[str],
+    inline_images: bool,
+    tool_preview_chars: Optional[int],
+    image_refs: bool,
+    replay_fields: bool,
+) -> tuple:
+    return (
+        (canonical, file_ident),
+        sid,
+        serving_profile,
+        str(profile_home),
+        view.value,
+        _limit,
+        offset,
+        order_norm,
+        before_cursor_norm,
+        inline_images,
+        tool_preview_chars,
+        image_refs,
+        replay_fields,
+    )
+
+
+def _resolve_messages_snapshot(
+    store,
+    *,
+    db_path: Path,
+    session_id: str,
+    serving_profile: str,
+    profile_home: Path,
+    view: TranscriptView,
+    _limit: int,
+    offset: int,
+    order_norm: str,
+    before_cursor_norm: Optional[str],
+    inline_images: bool,
+    tool_preview_chars: Optional[int],
+    image_refs: bool,
+    replay_fields: bool,
+):
+    """Resolve session + compute exact lineage validator on the borrowed RO store.
+
+    Checks exact-id cache hits in ONE atomic ~1.5 ms SQLite snapshot before falling back to
+    full lineage resolution.
+    """
+    from hermes_cli import web_server_sessions as _wss
+    from persistence.sqlite._state.health import STORAGE_OK, storage_state
+
+    holder_fn = getattr(getattr(store.sessions, "_store", None), "holder", None)
+    if not callable(holder_fn):
+        return ("uncacheable",)
+    file_ident = _wss._ro_file_ident(db_path)
+    holder_ident = _wss._ro_holder_file_ident(store)
+    if file_ident is None or holder_ident != file_ident or storage_state(db_path) != STORAGE_OK:
+        return ("uncacheable",)
+    holder = holder_fn()
+    canonical = _wss._ro_canonical(db_path)
+
+    # Fast path for exact-id requests already warm in _MESSAGES_CACHE: 1 atomic RO snapshot (~1.5 ms).
+    fast_key = _messages_slot_key(
+        canonical=canonical,
+        file_ident=file_ident,
+        sid=session_id,
+        serving_profile=serving_profile,
+        profile_home=profile_home,
+        view=view,
+        _limit=_limit,
+        offset=offset,
+        order_norm=order_norm,
+        before_cursor_norm=before_cursor_norm,
+        inline_images=inline_images,
+        tool_preview_chars=tool_preview_chars,
+        image_refs=image_refs,
+        replay_fields=replay_fields,
+    )
+    with _MESSAGES_CACHE_LOCK:
+        candidate = _MESSAGES_CACHE.get(fast_key)
+    if candidate is not None and candidate.sid == session_id:
+        cfg_ok = True
+        if candidate.depends_on_config:
+            cfg_ver = _messages_config_version(profile_home)
+            cfg_ok = cfg_ver is not None and candidate.config_ver == cfg_ver
+        if cfg_ok:
+            try:
+                with holder._read_ctx() as conn:
+                    if _fast_validate_messages_entry(conn, holder, candidate, serving_profile=serving_profile):
+                        with _MESSAGES_CACHE_LOCK:
+                            if _MESSAGES_CACHE.get(fast_key) is candidate:
+                                _MESSAGES_CACHE.move_to_end(fast_key)
+                        return ("hit", candidate)
+            except Exception:
+                pass
+        # Stale or config-invalidated candidate: evict immediately so slow path cannot reuse it.
+        global _MESSAGES_CACHE_TOTAL_BYTES
+        with _MESSAGES_CACHE_LOCK:
+            if _MESSAGES_CACHE.get(fast_key) is candidate:
+                _MESSAGES_CACHE.pop(fast_key, None)
+                _MESSAGES_CACHE_TOTAL_BYTES = max(0, _MESSAGES_CACHE_TOTAL_BYTES - candidate.byte_size())
+
+    sid = _resolve_session_id(store, session_id)
+    if not sid:
+        return ("not_found",)
+    sid, read_sid = _history_session_id(store, sid, serving_profile)
+    fields = _read_validator_fields(store, holder, sid, read_sid, serving_profile=serving_profile)
+    if fields is None:
+        return ("uncacheable",)
+    lin_tok, bot_chat, _ids, seg_meta, receipt_raw, vrev_now, _cref, _dv = fields
+    slot_key = _messages_slot_key(
+        canonical=canonical,
+        file_ident=file_ident,
+        sid=sid,
+        serving_profile=serving_profile,
+        profile_home=profile_home,
+        view=view,
+        _limit=_limit,
+        offset=offset,
+        order_norm=order_norm,
+        before_cursor_norm=before_cursor_norm,
+        inline_images=inline_images,
+        tool_preview_chars=tool_preview_chars,
+        image_refs=image_refs,
+        replay_fields=replay_fields,
+    )
+    validator = (lin_tok, bot_chat, seg_meta, receipt_raw)
+    return ("cacheable", slot_key, validator, sid, read_sid, bot_chat, file_ident, vrev_now)
+
+
+def _load_session_messages_cached(
+    *,
+    profile: Optional[str],
+    session_id: str,
+    view: TranscriptView,
+    limit: Optional[int],
+    offset: int,
+    order: Optional[str],
+    parsed_cursor: Optional[TranscriptCursor],
+    before_cursor_raw: Optional[str],
+    inline_images: bool,
+    tool_preview_chars: Optional[int],
+    image_refs: bool,
+    replay_fields: bool,
+    encode_http: bool,
+    wants_gzip: bool,
+):
+    """Cached, single-flight loader for ``GET /api/sessions/{sid}/messages``."""
+    from bots.roster_probe import BOT_CHAT_TITLE
+    from hermes_cli import web_server_sessions as _wss
+    from persistence.sqlite._state.health import STORAGE_OK, storage_state
+
+    profile_home = _history_profile_home(profile)
+    serving_profile = _serving_profile(profile)
+    default_page = limit is None and parsed_cursor is None
+    latest_page = order == "latest" or parsed_cursor is not None or (order is None and default_page)
+    _limit = 500 if limit is None else min(limit, 500)
+    order_norm = order or ("latest" if latest_page else "oldest")
+    before_cursor_norm = parsed_cursor.encode() if parsed_cursor is not None else before_cursor_raw
+
+    def _build_payload_uncached():
+        def _read(store):
+            sid = _resolve_session_id(store, session_id)
+            if not sid:
+                return None
+            sid, read_sid = _history_session_id(store, sid, serving_profile)
+            read_req = TranscriptRead(
+                view=view, limit=_limit, offset=offset, latest=latest_page,
+                before_cursor=parsed_cursor, include_lineage=True,
+                tool_preview_chars=tool_preview_chars)
+            page = store.messages.read_transcript_page(read_sid, read_req)
+            bot_chat = (store.sessions.get_title(sid) or "").strip() == BOT_CHAT_TITLE
+            wire = [row.as_wire_row() for row in page.rows]
+            opener = None if bot_chat else _page_opener(
+                store, read_sid, wire, read_req, next_cursor=page.next_cursor,
+            )
+            return (
+                sid, _limit, latest_page, wire,
+                page.has_more, page.next_cursor, find_bot_brief(store, sid), bot_chat, opener,
+            )
+
+        result = _with_db(profile, _read, read_only=True)
+        if result is None:
+            return None
+        sid, lim, is_latest, messages, has_more, next_cursor, brief, bot_chat, opener = result
+        projected_messages = _project_for_display(
+            messages, home=profile_home,
+            inline_images=inline_images, bot_brief=brief, silence_ok_session=bot_chat, opener=opener,
+            image_refs=image_refs, replay_fields=replay_fields,
+        )
+        pagination = {
+            "limit": lim,
+            "offset": offset,
+            "order": order_norm,
+            "returned": len(projected_messages),
+        }
+        if is_latest:
+            pagination["has_more"] = has_more
+            pagination["next_cursor"] = next_cursor.encode() if next_cursor is not None else None
+        payload = {
+            "session_id": sid,
+            "profile": serving_profile,
+            "messages": projected_messages,
+            "pagination": pagination,
+        }
+        if not encode_http:
+            return payload
+        return (_encode_messages_json(payload), False)
+
+    if not _can_use_ro_pool():
+        return _build_payload_uncached()
+
+    _ensure_messages_cache_hook()
+    db_path = _wss._session_db_path_for_profile(profile)
+
+    for _attempt in range(3):
+        with _MESSAGES_CACHE_LOCK:
+            epoch_before = _MESSAGES_CACHE_EPOCH
+        with _wss._borrow_ro_session_db(db_path) as store:
+            probe = _resolve_messages_snapshot(
+                store,
+                db_path=db_path,
+                session_id=session_id,
+                serving_profile=serving_profile,
+                profile_home=profile_home,
+                view=view,
+                _limit=_limit,
+                offset=offset,
+                order_norm=order_norm,
+                before_cursor_norm=before_cursor_norm,
+                inline_images=inline_images,
+                tool_preview_chars=tool_preview_chars,
+                image_refs=image_refs,
+                replay_fields=replay_fields,
+            )
+        status = probe[0]
+        if status == "not_found":
+            return None
+        if status == "uncacheable":
+            return _build_payload_uncached()
+        if status == "hit":
+            hit = probe[1]
+            if not encode_http:
+                return json.loads(hit.raw_json)
+            return _entry_response_bytes(hit, wants_gzip=wants_gzip)
+
+        _, slot_key, validator, sid, read_sid, bot_chat, file_ident, vrev_now = probe
+        hit = _cache_get_messages_entry(slot_key, validator, profile_home, vrev_now=vrev_now)
+        if hit is not None:
+            if not encode_http:
+                return json.loads(hit.raw_json)
+            return _entry_response_bytes(hit, wants_gzip=wants_gzip)
+
+        # Single-flight coordination OUTSIDE any SQLite transaction or RO pool borrow.
+        wait_event: Optional[threading.Event] = None
+        own_event: Optional[threading.Event] = None
+        with _MESSAGES_CACHE_LOCK:
+            wait_event = _MESSAGES_INFLIGHT.get(slot_key)
+            if wait_event is None:
+                own_event = threading.Event()
+                _MESSAGES_INFLIGHT[slot_key] = own_event
+        if wait_event is not None:
+            wait_event.wait(timeout=30.0)
+            continue
+
+        retry_after_drift = False
+        try:
+            # Re-check cache once we own the single-flight slot.
+            hit = _cache_get_messages_entry(slot_key, validator, profile_home, vrev_now=vrev_now)
+            if hit is not None:
+                if not encode_http:
+                    return json.loads(hit.raw_json)
+                return _entry_response_bytes(hit, wants_gzip=wants_gzip)
+
+            read_req = TranscriptRead(
+                view=view, limit=_limit, offset=offset, latest=latest_page,
+                before_cursor=parsed_cursor, include_lineage=True,
+                tool_preview_chars=tool_preview_chars,
+            )
+            publishable = True
+            verified_vrev = None
+            verified_conn_ref = None
+            verified_dv = None
+            with _wss._borrow_ro_session_db(db_path) as store:
+                # Revalidate file identity AND re-resolve/authorize ownership on the ACTUAL borrow-2
+                # handle so a DB replacement or receipt/ownership change between borrows can NEVER
+                # deliver cross-profile or unauthorized history.
+                if (
+                    _wss._ro_file_ident(db_path) != file_ident
+                    or _wss._ro_holder_file_ident(store) != file_ident
+                    or storage_state(db_path) != STORAGE_OK
+                ):
+                    retry_after_drift = True
+                else:
+                    sid2 = _resolve_session_id(store, session_id)
+                    if not sid2:
+                        return None
+                    sid2, read_sid2 = _history_session_id(store, sid2, serving_profile)
+                    holder = store.sessions._store.holder()
+                    fields_before = _read_validator_fields(
+                        store, holder, sid2, read_sid2, serving_profile=serving_profile,
+                    )
+                    if fields_before is None or sid2 != sid or read_sid2 != read_sid:
+                        publishable = False
+                        sid, read_sid = sid2, read_sid2
+                        bot_chat = (store.sessions.get_title(sid) or "").strip() == BOT_CHAT_TITLE
+                        brief = find_bot_brief(store, sid)
+                        ids = ()
+                        seg_meta = ()
+                        receipt_raw = None
+                    else:
+                        lin_tok_before, bot_chat, ids, seg_meta, receipt_raw, verified_vrev, _cref0, _dv0 = fields_before
+                        validator = (lin_tok_before, bot_chat, seg_meta, receipt_raw)
+                        brief = None
+                    page = store.messages.read_transcript_page(read_sid, read_req)
+                    wire = [row.as_wire_row() for row in page.rows]
+                    opener = None if bot_chat else _page_opener(
+                        store, read_sid, wire, read_req, next_cursor=page.next_cursor,
+                    )
+                    page_msg_ids = tuple(
+                        int(row["id"])
+                        for row in wire
+                        if isinstance(row, dict) and isinstance(row.get("id"), int)
+                    )
+                    aux_digest = b""
+                    if publishable:
+                        fields_after = _read_validator_fields(
+                            store, holder, sid, read_sid, serving_profile=serving_profile, ids=ids,
+                        )
+                        if (
+                            fields_after is None
+                            or (fields_after[0], fields_after[1], fields_after[3], fields_after[4]) != validator
+                        ):
+                            publishable = False
+                        else:
+                            with holder._read_ctx() as conn:
+                                aux_digest = _page_rows_aux_digest(conn, holder, page_msg_ids)
+                            fields_final = _read_validator_fields(
+                                store, holder, sid, read_sid, serving_profile=serving_profile, ids=ids,
+                            )
+                            if (
+                                fields_final is None
+                                or (fields_final[0], fields_final[1], fields_final[3], fields_final[4]) != validator
+                            ):
+                                publishable = False
+                            else:
+                                verified_vrev = fields_final[5]
+                                verified_conn_ref = fields_final[6]
+                                verified_dv = fields_final[7]
+                    if (
+                        _wss._ro_file_ident(db_path) != file_ident
+                        or _wss._ro_holder_file_ident(store) != file_ident
+                        or storage_state(db_path) != STORAGE_OK
+                    ):
+                        publishable = False
+
+            if retry_after_drift:
+                continue
+
+            # Codex commentary pages depend on config.yaml display policy: cache with file-version
+            # validation unless display.show_commentary / interim_assistant_messages uses ${VAR}.
+            has_codex_items = any(
+                isinstance(msg, dict) and bool(msg.get("codex_message_items"))
+                for msg in wire
+            )
+            config_ver = None
+            if has_codex_items and publishable:
+                config_ver = _messages_config_version(profile_home)
+                if config_ver is None or _display_policy_has_env_ref(profile_home):
+                    publishable = False
+
+            projected_messages = _project_for_display(
+                wire, home=profile_home,
+                inline_images=inline_images, bot_brief=brief, silence_ok_session=bot_chat, opener=opener,
+                image_refs=image_refs, replay_fields=replay_fields,
+            )
+            pagination = {
+                "limit": _limit,
+                "offset": offset,
+                "order": order_norm,
+                "returned": len(projected_messages),
+            }
+            if latest_page:
+                pagination["has_more"] = page.has_more
+                pagination["next_cursor"] = page.next_cursor.encode() if page.next_cursor is not None else None
+            payload = {
+                "session_id": sid,
+                "profile": serving_profile,
+                "messages": projected_messages,
+                "pagination": pagination,
+            }
+            raw_json = _encode_messages_json(payload)
+            gz_json = (
+                gzip.compress(raw_json, compresslevel=1)
+                if wants_gzip and len(raw_json) >= _GZIP_MIN_BYTES
+                else None
+            )
+            if publishable and _wss._ro_file_ident(db_path) == file_ident and storage_state(db_path) == STORAGE_OK:
+                canonical_bot_switch = (
+                    bot_chat
+                    and view == TranscriptView.DISPLAY
+                    and _limit == 120
+                    and offset == 0
+                    and order_norm == "latest"
+                    and before_cursor_norm is None
+                )
+                entry = _MessagesCacheEntry(
+                    validator=validator,
+                    raw_json=raw_json,
+                    gz_json=gz_json,
+                    depends_on_config=has_codex_items,
+                    config_ver=config_ver,
+                    pinned=canonical_bot_switch,
+                    sid=sid,
+                    read_sid=read_sid,
+                    ids=ids,
+                    segment_meta=seg_meta,
+                    receipt_raw=receipt_raw,
+                    page_msg_ids=page_msg_ids,
+                    aux_digest=aux_digest,
+                    verified_vrev=verified_vrev,
+                    verified_conn_ref=verified_conn_ref,
+                    verified_dv=verified_dv,
+                )
+                _cache_put_messages_entry(slot_key, entry, expected_epoch=epoch_before)
+            if not encode_http:
+                return payload
+            if gz_json is not None:
+                return (gz_json, True)
+            return (raw_json, False)
+        finally:
+            if own_event is not None:
+                with _MESSAGES_CACHE_LOCK:
+                    _MESSAGES_INFLIGHT.pop(slot_key, None)
+                own_event.set()
+
+    return _build_payload_uncached()
 
 
 def prewarm_bot_chat_page(profile: Optional[str]) -> bool:
-    """Read *profile*'s canonical Bot Chat page once, off any request, so its display projection is built.
-
-    The first message page of a lineage in a process dedupes the whole lineage (``lineage_page.py``): 0.14 to
-    1.1 s of GIL-held CPU on Tim's Bot Chats, paid by the first bot switch after every update or restart. Every
-    later page reuses the projection (9 to 23 ms). True when a page was read."""
-    def _read(store):
+    """Read *profile*'s canonical Bot Chat page once, off any request, so both its display
+    projection and its HTTP response cache (raw + gzip) are warm before the first switch."""
+    def _find_bot_chat(store):
         record = store.sessions.get_by_title(CANONICAL_BOT_CHAT_TITLE)
         if record is None:
-            return False
+            return None
         tip = store.lineage.resolve_resume_target(record.session_id)
-        store.messages.read_transcript(tip, _BOT_CHAT_PAGE)
         with contextlib.suppress(Exception):
             store.messages.display_count(tip)
-        return True
+        return record.session_id
 
-    return bool(_with_db(profile, _read, read_only=True))
+    sid = _with_db(profile, _find_bot_chat, read_only=True)
+    if not sid:
+        return False
+    outcome = None
+    with contextlib.suppress(Exception):
+        outcome = _load_session_messages_cached(
+            profile=profile,
+            session_id=sid,
+            view=TranscriptView.DISPLAY,
+            limit=120,
+            offset=0,
+            order="latest",
+            parsed_cursor=None,
+            before_cursor_raw=None,
+            inline_images=True,
+            tool_preview_chars=2048,
+            image_refs=False,
+            replay_fields=True,
+            encode_http=True,
+            wants_gzip=True,
+        )
+    if outcome is None:
+        # Fallback for monkeypatched/mock stores where _load_session_messages_cached cannot run.
+        def _warm_projection(store):
+            tip = store.lineage.resolve_resume_target(sid)
+            store.messages.read_transcript(tip, _BOT_CHAT_PAGE)
+        with contextlib.suppress(Exception):
+            _with_db(profile, _warm_projection, read_only=True)
+    return True
 
 
 @manage_router.get("/api/sessions/{session_id}/messages")
@@ -1082,101 +1995,45 @@ async def get_session_messages(
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
     view = TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
     parsed_cursor = _parse_before_cursor(before_cursor, order=order, offset=offset, view=view)
-
-    from bots.roster_probe import BOT_CHAT_TITLE
-
-    def _read(store):
-        sid = _resolve_session_id(store, session_id)
-        if not sid:
-            return None
-        # Keep the logical owner in responses while reading its current transcript.
-        sid, read_sid = _history_session_id(store, sid, _serving_profile(profile))
-        # Always page (an omitted limit used to load whole transcripts). Explicit
-        # pagination anchors at the start; the default view is the latest page.
-        default_page = limit is None and parsed_cursor is None
-        latest_page = order == "latest" or parsed_cursor is not None or (order is None and default_page)
-        _limit = 500 if limit is None else min(limit, 500)
-        # Include compression-ancestor messages so the REST transcript
-        # matches the gateway's session.resume (which uses
-        # include_ancestors=True). Without this, the desktop's REST
-        # prefetch only shows the child continuation's messages after a
-        # compression rotation, hiding the pre-compaction transcript
-        # (#51058).
-        read_req = TranscriptRead(
-            view=view, limit=_limit, offset=offset, latest=latest_page,
-            before_cursor=parsed_cursor, include_lineage=True,
-            tool_preview_chars=tool_preview_chars)
-        page = store.messages.read_transcript_page(read_sid, read_req)
-        # The Bot Chat may end any turn silent, like its live delivery (tui_gateway/prompt_turn.py).
-        bot_chat = (store.sessions.get_title(sid) or "").strip() == BOT_CHAT_TITLE
-        wire = [row.as_wire_row() for row in page.rows]
-        opener = None if bot_chat else _page_opener(
-            store, read_sid, wire, read_req, next_cursor=page.next_cursor,
-        )
-        return (
-            sid, _limit, latest_page, wire,
-            page.has_more, page.next_cursor, find_bot_brief(store, sid), bot_chat, opener,
-        )
-
     encode_http = request is not None
-    profile_home = _history_profile_home(profile)
-    serving_profile = _serving_profile(profile)
+    wants_gzip = False
+    if encode_http and not request.headers.get("range"):
+        from hermes_cli.web_server_gzip import _accepts_gzip
+        wants_gzip = _accepts_gzip(request.headers.get("accept-encoding", ""))
 
-    def _load_project_and_encode():
-        result = _with_db(profile, _read, read_only=True)
-        if result is None:
-            return None
-        sid, _limit, latest_page, messages, has_more, next_cursor, brief, bot_chat, opener = result
-        projected_messages = _project_for_display(
-            messages, home=profile_home,
-            inline_images=inline_images, bot_brief=brief, silence_ok_session=bot_chat, opener=opener,
-            image_refs=image_refs, replay_fields=replay_fields,
+    def _run():
+        return _load_session_messages_cached(
+            profile=profile,
+            session_id=session_id,
+            view=view,
+            limit=limit,
+            offset=offset,
+            order=order,
+            parsed_cursor=parsed_cursor,
+            before_cursor_raw=before_cursor,
+            inline_images=inline_images,
+            tool_preview_chars=tool_preview_chars,
+            image_refs=image_refs,
+            replay_fields=replay_fields,
+            encode_http=encode_http,
+            wants_gzip=wants_gzip,
         )
-        pagination = {
-            "limit": _limit,
-            "offset": offset,
-            "order": order or ("latest" if latest_page else "oldest"),
-            "returned": len(projected_messages),
-        }
-        if latest_page:
-            pagination["has_more"] = has_more
-            pagination["next_cursor"] = next_cursor.encode() if next_cursor is not None else None
-        payload = {
-            "session_id": sid,
-            # The same stamp list rows carry, so the Desktop keys a page under the
-            # owner it already routes the session by.
-            "profile": serving_profile,
-            "messages": projected_messages,
-            "pagination": pagination,
-        }
-        if not encode_http:
-            return payload
-        try:
-            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        except (TypeError, ValueError):
-            import math
-
-            def _sanitize_nonfinite(val):
-                if isinstance(val, float) and not math.isfinite(val):
-                    return None
-                if isinstance(val, dict):
-                    return {k: _sanitize_nonfinite(v) for k, v in val.items()}
-                if isinstance(val, list):
-                    return [_sanitize_nonfinite(v) for v in val]
-                return val
-
-            safe_payload = _sanitize_nonfinite(jsonable_encoder(payload))
-            body = json.dumps(safe_payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        return body
 
     try:
-        outcome = await _on_transcript_pool(_load_project_and_encode)
+        outcome = await _on_transcript_pool(_run)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     if outcome is None:
         raise HTTPException(status_code=404, detail=_NOT_FOUND)
     if encode_http:
-        return Response(content=outcome, media_type="application/json")
+        body, is_gzip = outcome
+        if is_gzip:
+            return Response(
+                content=body,
+                media_type="application/json",
+                headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+            )
+        return Response(content=body, media_type="application/json")
     return outcome
 
 

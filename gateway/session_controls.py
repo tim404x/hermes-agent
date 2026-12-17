@@ -770,11 +770,23 @@ class AuthorityConnection:
                 return {'sessions': [], 'scope': 'stored'}
             found, row, root = resolved
             root = root or row
-            store = authority_persistence(self.authority)
             # Count the segment a resume serves: after a /new reset, the receipt's fresh child, not the ended row.
+            # Run off the owner event loop on the dedicated read executor, re-verifying owner liveness if it moved.
             sid = found.session_id
-            segment_id = store.lineage.current_segments([sid]).get(sid, sid)
-            served = row if segment_id == sid else (store.sessions.get(segment_id) or row)
+            live_before = self.authority.sessions.get(sid)
+            from gateway.read_executor import read_to_thread
+
+            def _served_segment_row():
+                store = authority_persistence(self.authority)
+                segment_id = store.lineage.current_segments([sid]).get(sid, sid)
+                return row if segment_id == sid else (store.sessions.get(segment_id) or row)
+
+            served = await read_to_thread(_served_segment_row)
+            if (
+                sid in getattr(self.authority, 'retired_local', ())
+                or self.authority.sessions.get(sid) is not live_before
+            ):
+                served = await read_to_thread(_served_segment_row)
             return {'sessions': [{'session_id': found.session_id,
                                   'id': (root.session_id if root is not None else None) or found.session_id,
                                   'resolved_id': found.session_id, 'title': (row.title if row is not None else None) or '',
