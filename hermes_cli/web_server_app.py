@@ -189,6 +189,11 @@ async def standalone_lifespan(app: "FastAPI"):
         pty_reaper_task.cancel()
         selftest_task.cancel()
         auto_archive_task.cancel()
+        try:
+            from hermes_cli.web_routers.sessions import stop_bot_chat_refresh
+            stop_bot_chat_refresh()
+        except Exception:
+            logger.debug("Bot Chat cache refresh stop skipped", exc_info=True)
         eager_reconcile_thread.join()
         await PTY_REGISTRY.close_all()
 
@@ -253,6 +258,11 @@ async def http_lifespan(app: FastAPI):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            from hermes_cli.web_routers.sessions import stop_bot_chat_refresh
+            stop_bot_chat_refresh()
+        except Exception:
+            logger.debug("Bot Chat cache refresh stop skipped", exc_info=True)
         await PTY_REGISTRY.close_all()
         _unlink_pty_markers(app)
 

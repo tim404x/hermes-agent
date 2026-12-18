@@ -80,12 +80,18 @@ def _is_durably_retired(store, session_id: str) -> bool:
     return bool(callable(retired_fn) and retired_fn(session_id))
 
 
+def _get_session_meta(store, session_id: str):
+    """Read scalar session metadata without flushing queued token counts or fetching prompt blobs."""
+    getter = getattr(store.sessions, 'get_metadata', None)
+    return getter(session_id) if callable(getter) else store.sessions.get(session_id)
+
+
 def _build_durable_fence(
     store, *, owner_id: str, owner_row, matched_sid: str, matched_row, tip_id: str, tip_row,
     receipt_state: tuple | None = None,
 ) -> _DurableFence:
     if matched_row is None and matched_sid != owner_id:
-        matched_row = tip_row if matched_sid == tip_id else store.sessions.get(matched_sid)
+        matched_row = tip_row if matched_sid == tip_id else _get_session_meta(store, matched_sid)
     return _DurableFence(
         owner_id=owner_id,
         matched_sid=matched_sid,
@@ -104,19 +110,19 @@ def _durable_fence_matches(authority, fence: _DurableFence) -> bool:
     store = authority_persistence(authority)
     if _is_durably_retired(store, fence.owner_id):
         return False
-    cur_owner = store.sessions.get(fence.owner_id)
+    cur_owner = _get_session_meta(store, fence.owner_id)
     if cur_owner is None or _row_fence_state(cur_owner) != fence.owner_state:
         return False
     if fence.matched_sid != fence.owner_id:
         if _is_durably_retired(store, fence.matched_sid):
             return False
-        cur_matched = store.sessions.get(fence.matched_sid)
+        cur_matched = _get_session_meta(store, fence.matched_sid)
         if cur_matched is None or _row_fence_state(cur_matched) != fence.matched_state:
             return False
     if fence.tip_id not in (fence.owner_id, fence.matched_sid):
         if _is_durably_retired(store, fence.tip_id):
             return False
-        cur_tip = store.sessions.get(fence.tip_id)
+        cur_tip = _get_session_meta(store, fence.tip_id)
         if cur_tip is None or _row_fence_state(cur_tip) != fence.tip_state:
             return False
     if store.lineage.tip(fence.matched_sid) != fence.tip_id:
@@ -202,14 +208,14 @@ def _prepare_local_target(
     if resolve_tip:
         sid = store.lineage.tip(sid)
         tip_row = None
-    row = tip_row if tip_row is not None else store.sessions.get(sid)
+    row = tip_row if tip_row is not None else _get_session_meta(store, sid)
     if row is None or _is_durably_retired(store, sid):
         return _PreparedLocalTarget(kind='missing')
     marks = store.bindings.binding_marks(row.chat_id or sid, lineage_of=sid if row.chat_id else None)
     bound = marks.policy or marks.legacy
     if bound and row.chat_id and marks.lineage_owner != row.chat_id:
         adoptable, subject = _adoptable_untracked_compression(authority, store, row.chat_id, sid)
-        owner_row = row if row.chat_id == sid else store.sessions.get(row.chat_id)
+        owner_row = row if row.chat_id == sid else _get_session_meta(store, row.chat_id)
         if adoptable:
             return _PreparedLocalTarget(
                 kind='catch_up', owner_id=row.chat_id, owner_row=owner_row, owner_subject=subject,
@@ -223,7 +229,7 @@ def _prepare_local_target(
         owner_id = row.chat_id
         if _is_durably_retired(store, owner_id):
             return _PreparedLocalTarget(kind='missing')
-        owner_row = row if owner_id == sid else store.sessions.get(owner_id)
+        owner_row = row if owner_id == sid else _get_session_meta(store, owner_id)
         if not bound:
             fence = _build_durable_fence(
                 store, owner_id=owner_id, owner_row=owner_row,
@@ -275,11 +281,17 @@ def _prepare_local_target(
             kind='bound', owner_id=owner_id, owner_row=owner_row,
             prepared=item, route_snapshot=snapshot, route_stray=stray, fence=fence,
         )
+    # Unbound rows still fall back to legacy adoption; load the full flushed record ONLY on
+    # this cold adoption branch so model_config, billing_provider and billing_base_url are
+    # preserved into durable policy. Hot bound-session switches stay on get_metadata above.
+    full_row = store.sessions.get(row.session_id)
+    if full_row is None or _is_durably_retired(store, full_row.session_id):
+        return _PreparedLocalTarget(kind='missing')
     fence = _build_durable_fence(
-        store, owner_id=row.session_id, owner_row=row,
-        matched_sid=orig_sid, matched_row=matched_row, tip_id=sid, tip_row=row,
+        store, owner_id=full_row.session_id, owner_row=full_row,
+        matched_sid=orig_sid, matched_row=matched_row, tip_id=sid, tip_row=full_row,
     )
-    return _PreparedLocalTarget(kind='legacy', owner_id=row.session_id, owner_row=row, legacy_row=row, fence=fence)
+    return _PreparedLocalTarget(kind='legacy', owner_id=full_row.session_id, owner_row=full_row, legacy_row=full_row, fence=fence)
 
 
 def _resolve_root_row(store, *, direct, sid, tip_row, owner_id, owner_row):
@@ -291,19 +303,19 @@ def _resolve_root_row(store, *, direct, sid, tip_row, owner_id, owner_row):
         return owner_row
     if tip_row is not None and root_id == tip_row.session_id:
         return tip_row
-    return store.sessions.get(root_id) if root_id else owner_row
+    return _get_session_meta(store, root_id) if root_id else owner_row
 
 
 def _prepare_titled_lookup(authority, name, *, include_root=False) -> _PreparedTitleLookup | None:
     """Off-loop read-only preparation for title-based session lookup."""
     from gateway.session_persistence import authority_persistence
     store = authority_persistence(authority)
-    direct = store.sessions.get(name)
+    direct = _get_session_meta(store, name)
     sid = direct.session_id if direct is not None else store.sessions.resolve_by_title(name)
     if not sid or _is_durably_retired(store, sid):
         return None
     tip_id = store.lineage.tip(sid)
-    tip_row = direct if (direct is not None and tip_id == direct.session_id) else store.sessions.get(tip_id)
+    tip_row = direct if (direct is not None and tip_id == direct.session_id) else _get_session_meta(store, tip_id)
     if tip_row is None or _is_durably_retired(store, tip_id):
         return None
     from gateway.session_route_recovery import prepare_handed_off_mount

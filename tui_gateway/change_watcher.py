@@ -854,6 +854,8 @@ def _reset_change_notice_state() -> None:
     _watched_scopes.clear()
     _watched_store_locations.clear()
     _skin_name_cache.clear()
+    _bot_chat_refresh_sigs.clear()
+    _bot_chat_activity_sigs.clear()
     _watched_homes_cache = None
 
 
@@ -908,6 +910,22 @@ def _session_sig_part(signature, part: str):
     return signature if part == "listed" else None
 
 
+_bot_chat_refresh_sigs: dict[str, Any] = {}
+_bot_chat_activity_sigs: dict[str, Any] = {}
+
+
+def _maybe_schedule_bot_chat_refresh(store: dict[str, Any], profile: str, sig: Any) -> None:
+    if sig is None:
+        return
+    prev = store.get(profile)
+    store[profile] = sig
+    if prev is None or prev == sig:
+        return
+    with contextlib.suppress(Exception):
+        from hermes_cli.web_routers.sessions import schedule_bot_chat_refresh
+        schedule_bot_chat_refresh(profile)
+
+
 def _sessions_sig():
     """``sessions.changed``: per-profile signatures for what a human session list shows, across the active and served profile stores.
 
@@ -926,11 +944,13 @@ def _sessions_sig():
 
     sigs: dict[str, ProfileSessionSig] = {}
     for profile, (location, db_identity, content_sig) in _session_store_sigs().items():
+        listed_sig = _session_sig_part(content_sig, "listed")
         sigs[profile] = ProfileSessionSig(
             db_path=location,
             db_identity=db_identity,
-            sig=_session_sig_part(content_sig, "listed"),
+            sig=listed_sig,
         )
+        _maybe_schedule_bot_chat_refresh(_bot_chat_refresh_sigs, profile, listed_sig)
     return sigs
 
 
@@ -1016,12 +1036,15 @@ def _sessions_activity_sig():
         home_key = str(_resolve_path_cached(root))
         running = running_by_home.get(home_key, frozenset())
         try:
-            out.append(watcher_running_counts_digest(
+            digest = watcher_running_counts_digest(
                 location,
                 db_identity,
                 include_subagents=show_subagent_sessions(root),
                 running_ids=sorted(running),
-            ))
+            )
+            out.append(digest)
+            if running or _profile in _bot_chat_activity_sigs:
+                _maybe_schedule_bot_chat_refresh(_bot_chat_activity_sigs, _profile, digest)
         except Exception:
             out.append(None)
     return tuple(out)
@@ -1366,9 +1389,11 @@ def _sessions_changed_floor(before, after) -> float:
             return _CHANGE_BROADCAST_FLOOR_S.get("sessions.changed", 0.0)
         b_sigs = tuple(before[k].sig for k in sorted(before))
         a_sigs = tuple(after[k].sig for k in sorted(after))
+    elif isinstance(before, tuple) and isinstance(after, tuple):
+        b_sigs = before
+        a_sigs = after
     else:
-        b_sigs = before or ()
-        a_sigs = after or ()
+        return _CHANGE_BROADCAST_FLOOR_S.get("sessions.changed", 0.0)
     def part(signature, index):
         return tuple(store[index] if isinstance(store, tuple) and len(store) == 4 else store
                      for store in signature)
@@ -1513,12 +1538,6 @@ def _broadcast_watched_changes(now: float | None = None, *, attended: bool = Tru
             due_interval = _due_watch_interval(event, interval)
             if check_now - _change_checked_at.get(event, -due_interval) < due_interval:
                 continue
-            # Fixed-floor watches (no dynamic floor fn) cannot emit again while inside their
-            # broadcast floor once seeded; skipping the probe avoids wasted DB/FS scans.
-            if event not in _CHANGE_BROADCAST_FLOOR_FN and event in _change_sigs and event in _change_broadcast_at:
-                fixed_floor = _CHANGE_BROADCAST_FLOOR_S.get(event, 0.0)
-                if fixed_floor and (check_now - _change_broadcast_at[event]) < fixed_floor:
-                    continue
             _process_watch_event(
                 event, interval, sig_fn, payload_fn, diff_slot[0] if diff_slot else None, clock=clock,
             )
