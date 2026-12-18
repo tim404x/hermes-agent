@@ -67,6 +67,16 @@ def _build_runner(monkeypatch, tmp_path, mode: str) -> GatewayRunner:
     return runner
 
 
+def _watch_entry(key, *, origin):
+    """A real pre-load route: the startup reconciliation snapshots every entry before I/O."""
+    from datetime import datetime
+    from gateway.session import SessionEntry
+
+    now = datetime.now()
+    return SessionEntry(session_key=key, session_id="watch-parent", created_at=now, updated_at=now,
+                        origin=origin, platform=origin.platform, chat_type=origin.chat_type)
+
+
 def _watcher_dict(session_id="proc_test", thread_id=""):
     d = {
         "session_id": session_id,
@@ -247,7 +257,9 @@ async def test_inject_watch_notification_routes_from_session_store_origin(monkey
 
     runner = _build_runner(monkeypatch, tmp_path, "all")
     adapter = runner.adapters[Platform.TELEGRAM]
-    runner.session_store._entries["agent:main:telegram:group:-100:42"] = SimpleNamespace(
+    key = "agent:main:telegram:group:-100:42"
+    runner.session_store._entries[key] = _watch_entry(
+        key,
         origin=SessionSource(
             platform=Platform.TELEGRAM,
             chat_id="-100",
@@ -299,7 +311,9 @@ async def test_post_turn_watch_drain_all_injects_from_queued_event_origin(monkey
 
     runner = _build_runner(monkeypatch, tmp_path, "all")
     adapter = runner.adapters[Platform.TELEGRAM]
-    runner.session_store._entries["agent:main:telegram:dm:123:42"] = SimpleNamespace(
+    key = "agent:main:telegram:dm:123:42"
+    runner.session_store._entries[key] = _watch_entry(
+        key,
         origin=SessionSource(
             platform=Platform.TELEGRAM,
             chat_id="123",
@@ -340,7 +354,9 @@ async def test_inject_watch_notification_drops_stale_trigger_reply_anchor(monkey
 
     runner = _build_runner(monkeypatch, tmp_path, "all")
     adapter = runner.adapters[Platform.TELEGRAM]
-    runner.session_store._entries["agent:main:telegram:dm:123:24296"] = SimpleNamespace(
+    key = "agent:main:telegram:dm:123:24296"
+    runner.session_store._entries[key] = _watch_entry(
+        key,
         origin=SessionSource(
             platform=Platform.TELEGRAM,
             chat_id="123",
@@ -385,7 +401,9 @@ async def test_inject_watch_notification_loads_session_store_off_loop(monkeypatc
 
     runner = _build_runner(monkeypatch, tmp_path, "all")
     adapter = runner.adapters[Platform.TELEGRAM]
-    runner.session_store._entries["agent:main:telegram:dm:123:24296"] = SimpleNamespace(
+    key = "agent:main:telegram:dm:123:24296"
+    runner.session_store._entries[key] = _watch_entry(
+        key,
         origin=SessionSource(
             platform=Platform.TELEGRAM,
             chat_id="123",
@@ -428,7 +446,9 @@ async def test_inject_watch_notification_ignores_foreground_event_source(monkeyp
     adapter = runner.adapters[Platform.TELEGRAM]
 
     # Session store has the process's original thread (thread 42)
-    runner.session_store._entries["agent:main:telegram:group:-100:42"] = SimpleNamespace(
+    key = "agent:main:telegram:group:-100:42"
+    runner.session_store._entries[key] = _watch_entry(
+        key,
         origin=SessionSource(
             platform=Platform.TELEGRAM,
             chat_id="-100",
