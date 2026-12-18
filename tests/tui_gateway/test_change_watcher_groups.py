@@ -361,10 +361,20 @@ def test_a_failed_read_keeps_a_good_answer_but_not_a_fallback(tmp_path, monkeypa
     db = tmp_path / "state.db"
     db.write_bytes(b"")
     cache, mtimes, answers = {}, iter((1, 2, 3, 4)), iter(("good", RuntimeError("busy")))
-    monkeypatch.setattr(server, "_newest_mtime_ns", lambda _paths: next(mtimes))
+    reads = []
+
+    def stat_sig(_path):
+        stamp = next(mtimes)
+        return stamp, ((stamp, 0), None)
+
+    # Advance the stat signature with the SQLite version probe unavailable.
+    # An unchanged version would bypass the busy read under test.
+    monkeypatch.setattr(server, "_db_stat_sig", stat_sig)
+    monkeypatch.setattr("persistence_assembly.watcher_probe_data_version", lambda *_: None)
     monkeypatch.setattr(server, "_settled_mtime", lambda mtime: mtime)
 
     def read(_conn, _mtime):
+        reads.append(_mtime)
         answer = next(answers, RuntimeError("busy"))
         if isinstance(answer, Exception):
             raise answer
@@ -378,6 +388,7 @@ def test_a_failed_read_keeps_a_good_answer_but_not_a_fallback(tmp_path, monkeypa
     cache[str(db)] = (2, ("fallback", 2), True)
     assert sig() == ("fallback", 3)
     assert sig() == ("fallback", 4), "after a fallback, a newer one replaces it"
+    assert reads == [1, 2, 3, 4]
 
 
 def test_finished_attempts_fencing_entries_move_no_room(room_watch):
