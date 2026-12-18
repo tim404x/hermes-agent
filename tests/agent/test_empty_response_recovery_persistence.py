@@ -262,6 +262,8 @@ def test_stop_during_empty_response_recovery_keeps_the_executed_tool_call_live(r
     _assert_saved_tool_pairs_stay_live(result, real_loop.db, real_loop.sid)
     # The Stop owner strips the nudge scaffold itself and closes with its own reason.
     assert result["messages"][-1]["content"] == result["final_response"]
+    assert result["messages"][-1]["display_kind"] == "hidden" and result["final_response"] == ""
+    assert result["interrupt_diagnostic"].startswith("Operation interrupted: retrying empty response from model")
 
 
 def test_housekeeping_fallback_names_its_final_a_reused_response(real_loop):
