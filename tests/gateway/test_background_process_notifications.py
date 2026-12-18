@@ -68,6 +68,16 @@ def _build_runner(monkeypatch, tmp_path, mode: str) -> GatewayRunner:
     return runner
 
 
+def _watch_entry(key, *, origin):
+    """A real pre-load route: the startup reconciliation snapshots every entry before I/O."""
+    from datetime import datetime
+    from gateway.session import SessionEntry
+
+    now = datetime.now()
+    return SessionEntry(session_key=key, session_id="watch-parent", created_at=now, updated_at=now,
+                        origin=origin, platform=origin.platform, chat_type=origin.chat_type)
+
+
 def _watcher_dict(session_id="proc_test", thread_id=""):
     d = {
         "session_id": session_id,
@@ -248,7 +258,9 @@ async def test_inject_watch_notification_routes_from_session_store_origin(monkey
 
     runner = _build_runner(monkeypatch, tmp_path, "all")
     adapter = runner.adapters[Platform.TELEGRAM]
-    runner.session_store._entries["agent:main:telegram:group:-100:42"] = SimpleNamespace(
+    key = "agent:main:telegram:group:-100:42"
+    runner.session_store._entries[key] = _watch_entry(
+        key,
         origin=SessionSource(
             platform=Platform.TELEGRAM,
             chat_id="-100",
@@ -300,7 +312,9 @@ async def test_post_turn_watch_drain_all_injects_from_queued_event_origin(monkey
 
     runner = _build_runner(monkeypatch, tmp_path, "all")
     adapter = runner.adapters[Platform.TELEGRAM]
-    runner.session_store._entries["agent:main:telegram:dm:123:42"] = SimpleNamespace(
+    key = "agent:main:telegram:dm:123:42"
+    runner.session_store._entries[key] = _watch_entry(
+        key,
         origin=SessionSource(
             platform=Platform.TELEGRAM,
             chat_id="123",
@@ -341,7 +355,9 @@ async def test_inject_watch_notification_drops_stale_trigger_reply_anchor(monkey
 
     runner = _build_runner(monkeypatch, tmp_path, "all")
     adapter = runner.adapters[Platform.TELEGRAM]
-    runner.session_store._entries["agent:main:telegram:dm:123:24296"] = SimpleNamespace(
+    key = "agent:main:telegram:dm:123:24296"
+    runner.session_store._entries[key] = _watch_entry(
+        key,
         origin=SessionSource(
             platform=Platform.TELEGRAM,
             chat_id="123",
@@ -386,7 +402,9 @@ async def test_inject_watch_notification_loads_session_store_off_loop(monkeypatc
 
     runner = _build_runner(monkeypatch, tmp_path, "all")
     adapter = runner.adapters[Platform.TELEGRAM]
-    runner.session_store._entries["agent:main:telegram:dm:123:24296"] = SimpleNamespace(
+    key = "agent:main:telegram:dm:123:24296"
+    runner.session_store._entries[key] = _watch_entry(
+        key,
         origin=SessionSource(
             platform=Platform.TELEGRAM,
             chat_id="123",
@@ -418,6 +436,43 @@ async def test_inject_watch_notification_loads_session_store_off_loop(monkeypatc
     adapter.handle_message.assert_awaited_once()
     assert load_threads
     assert all(thread_id != loop_thread for thread_id in load_threads)
+
+
+@pytest.mark.asyncio
+async def test_inject_watch_notification_ignores_foreground_event_source(monkeypatch, tmp_path):
+    """Negative test: watch notification must NOT route to the foreground thread."""
+    from gateway.session import SessionSource
+
+    runner = _build_runner(monkeypatch, tmp_path, "all")
+    adapter = runner.adapters[Platform.TELEGRAM]
+
+    # Session store has the process's original thread (thread 42)
+    key = "agent:main:telegram:group:-100:42"
+    runner.session_store._entries[key] = _watch_entry(
+        key,
+        origin=SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-100",
+            chat_type="group",
+            thread_id="42",
+            user_id="proc_owner",
+            user_name="alice",
+        )
+    )
+
+    # The evt dict carries the correct session_key — NOT a foreground event
+    evt = {
+        "session_id": "proc_cross_thread",
+        "session_key": "agent:main:telegram:group:-100:42",
+    }
+
+    await runner._inject_watch_notification("[SYSTEM: watch match]", evt)
+
+    adapter.handle_message.assert_awaited_once()
+    synth_event = adapter.handle_message.await_args.args[0]
+    # Must route to thread 42 (process origin), NOT some other thread
+    assert synth_event.source.thread_id == "42"
+    assert synth_event.source.user_id == "proc_owner"
 
 
 # ---------------------------------------------------------------------------
