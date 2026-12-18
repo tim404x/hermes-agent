@@ -214,3 +214,43 @@ def test_a_stored_surrogate_document_path_does_not_abort_the_prune_sweep(store):
     assert swept == ['s', 's2']
     assert holder._conn.execute('SELECT COUNT(*) FROM session_admissions').fetchone()[0] == 0
     assert [reference['path'] for _key, reference in retired_candidates(holder, 'media')] == [path]
+
+
+def test_resolve_unknown_and_close_discarded_turn_succeed_past_100_compressions(store):
+    from persistence.authority.admissions import TurnBoundary
+    from persistence.conversation.messages import NewMessage
+
+    depth = 105
+    store.sessions.create(NewSession(session_id='s0', source='telegram'))
+    for i in range(depth):
+        store.sessions.end(f's{i}', 'compression')
+        store.sessions.create(NewSession(session_id=f's{i + 1}', source='telegram', parent_session_id=f's{i}'))
+    tip = f's{depth}'
+
+    holder = store.holder()
+    epoch = begin_runtime_epoch(holder, instance_id='boot')
+    first, _ = admit_session_input(holder, epoch=epoch, principal_id='human', session_id='s0',
+                                   request_id='lost-turn', payload={'text': 'hello'})
+    queued, _ = admit_session_input(holder, epoch=epoch, principal_id='human', session_id='s0',
+                                    request_id='next-turn', payload={'text': 'follow-up'})
+    claimed = claim_session_input(holder, epoch=epoch, session_id='s0')
+    store.messages.append(tip, NewMessage(role='user', content='hello'))
+
+    next_epoch = begin_runtime_epoch(holder, instance_id='restarted')
+    assert recover_session_inputs(holder, epoch=next_epoch) == 1
+    resolved = resolve_unknown_session_input(holder, epoch=next_epoch, admission_id=first['admission_id'],
+                                             generation=claimed['generation'])
+    assert resolved['status'] == 'terminal' and resolved['outcome'] == 'interrupted'
+    tail = store.messages.read_transcript(tip)[-1]
+    assert (tail.role, tail.display_kind) == ('assistant', 'failed_turn')
+
+    # Follow-up work drains normally and settle(..., boundary=...) also reaches the tip past 100 hops.
+    second_claim = claim_session_input(holder, epoch=next_epoch, session_id='s0')
+    assert second_claim['admission_id'] == queued['admission_id']
+    store.messages.append(tip, NewMessage(role='user', content='follow-up'))
+    settled = settle_session_input(
+        holder, epoch=next_epoch, admission_id=queued['admission_id'], generation=second_claim['generation'],
+        outcome='interrupted', boundary=TurnBoundary('Stopped after compression.', replace_after=second_claim['transcript_mark']))
+    assert settled['status'] == 'terminal' and settled['outcome'] == 'interrupted'
+    tail2 = store.messages.read_transcript(tip)[-1]
+    assert (tail2.role, tail2.content, tail2.display_kind) == ('assistant', 'Stopped after compression.', 'failed_turn')
