@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from persistence import AuthorityRefusal, ExecutionGeneration, FenceStale, StaleFenceKind
+from persistence import AuthorityRefusal, ExecutionGeneration, FenceStale, SessionId, StaleFenceKind
 from persistence.authority.admissions import CapturedResult, GateRefusal, TurnBoundary
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
@@ -265,3 +265,24 @@ def test_resolve_unknown_of_another_owner_writes_the_notice(backend, scope_a):
     assert store.admissions.settled_result(admission_id=record.admission_id) is None
     tail = store.messages.read_transcript(SESSION)[-1]
     assert (tail.content, tail.display_kind) == ("An automated delivery was interrupted.", "failed_turn")
+
+
+def test_resolve_unknown_reaches_compression_tip_past_100_generations(backend, scope_a):
+    store = backend.open(scope_a)
+    depth = 105
+    store.sessions.create(NewSession(session_id=SessionId("chain-0"), source="contract"))
+    for i in range(depth):
+        store.sessions.end(SessionId(f"chain-{i}"), "compression")
+        store.sessions.create(NewSession(session_id=SessionId(f"chain-{i + 1}"), source="contract", parent_session_id=SessionId(f"chain-{i}")))
+    tip = SessionId(f"chain-{depth}")
+    epoch = store.runtime.begin_epoch(instance_id="instance-chain")
+    record = _admit(store, epoch, "r-deep", session_id="chain-0")
+    claimed = store.admissions.claim(epoch=epoch, session_id="chain-0")
+    store.messages.append(tip, NewMessage(role="user", content="lost on deep chain"))
+    rotated = store.runtime.begin_epoch(instance_id="instance-chain-next")
+    assert store.admissions.recover(epoch=rotated) == 1
+    # CONTRACT: resolve_unknown walks the full compression chain up to _CHAIN_CAP (1000) to close the live tip.
+    resolved = store.admissions.resolve_unknown(epoch=rotated, admission_id=record.admission_id, generation=claimed.generation)
+    assert (resolved.status, resolved.outcome) == ("terminal", "interrupted")
+    tail = store.messages.read_transcript(tip)[-1]
+    assert (tail.role, tail.display_kind) == ("assistant", "failed_turn")

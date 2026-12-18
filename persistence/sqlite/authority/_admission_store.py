@@ -470,15 +470,17 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
 
 def _canonical_chain(conn, session_id):
     # Same selector as the store's get_compression_chain, on OUR transaction connection.
-    from ..conversation._store.compression import _CHAIN_STEP_SQL
+    from ..conversation._store.compression import _CHAIN_CAP, _CHAIN_STEP_SQL
     _session(conn, session_id)
     chain = [session_id]
-    for _ in range(100):
+    seen = {session_id}
+    for _ in range(_CHAIN_CAP):
         child = conn.execute(_CHAIN_STEP_SQL, (chain[-1],)).fetchone()
         if child is None:
             return chain
-        if child['id'] in chain:
+        if child['id'] in seen:
             raise AuthorityRefusal('admission_conflict')
+        seen.add(child['id'])
         chain.append(child['id'])
     raise AuthorityRefusal('admission_conflict')
 
