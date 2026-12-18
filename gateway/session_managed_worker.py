@@ -1241,12 +1241,13 @@ async def _pump(authority, ref, row, worker, process, scope):
                                                session_id=authority.physical_target(ref))
             # Like in-process execution, settlement belongs to the drain's stream lock.
             live = authority.sessions.get(ref.session_id)
-            route = live.route if live is not None else None
+            route = getattr(live, 'route', None)
+            usage_kwargs = {'route': route} if route is not None else {}
             authority.pending_results[row['admission_id']] = {
                 'result': {**accepted, 'local_viewer': True}, 'usage': usage,
                 **await asyncio.to_thread(
                     _settled_session_usage, authority, scope['session_id'], accepted,
-                    scope['execution_id'], route=route)}
+                    scope['execution_id'], **usage_kwargs)}
             return response
         raise AuthorityRefusal('invalid_worker_frame')
 
