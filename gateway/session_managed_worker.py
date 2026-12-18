@@ -1398,8 +1398,9 @@ async def _pump(authority, ref, row, worker, process, scope):
                                                session_id=authority.physical_target(ref))
             # Like in-process execution, settlement belongs to the drain's stream lock.
             live = authority.sessions.get(ref.session_id)
-            route = live.route if live is not None else None
-            settled = await asyncio.to_thread(_settled_session_usage, authority, scope['session_id'], accepted, scope['execution_id'], route=route)
+            route = getattr(live, 'route', None)
+            usage_kwargs = {'route': route} if route is not None else {}
+            settled = await asyncio.to_thread(_settled_session_usage, authority, scope['session_id'], accepted, scope['execution_id'], **usage_kwargs)
             miss = await asyncio.to_thread(_hold_cache_miss, authority, scope, carried_miss)
             if miss is not None and isinstance(settled.get('session_usage'), dict):
                 settled['session_usage']['prompt_cache_miss'] = miss
