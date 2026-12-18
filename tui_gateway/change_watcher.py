@@ -649,7 +649,9 @@ def _session_rows_sig(db_path: Path, mtime, *, include_subagents=False, running_
     cached_rev = prev_dv[2] if (prev_dv is not None and prev_dv[0] == identity and prev_dv[3] == salt) else None
     cached_digests = cached[1] if (cached is not None and not cached[2]) else None
 
-    if identity is not None:
+    # One-shot reads without a cache timestamp must not pin an idle WAL reader.
+    # Only the polling path can reuse a tracked connection and its data_version.
+    if identity is not None and mtime is not None:
         try:
             digests, dv_token, rev_cookie = watcher_session_change_digests(
                 db_path,

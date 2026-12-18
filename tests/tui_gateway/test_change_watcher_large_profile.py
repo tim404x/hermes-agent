@@ -126,6 +126,18 @@ def test_leaving_overflow_at_the_threshold_forces_a_full_refresh(tmp_path):
     assert profile.notice() == {"profile": "default", "seq": 2, "full_refresh": True, "tree_changed": True}
 
 
+def test_digest_window_reseeds_on_schema_generation_change(large):
+    # Same inode and intact journal, but the schema cookie moved. The old
+    # baseline cannot prove continuity; the next stable window can again.
+    large.write("CREATE TABLE another_generation (id INTEGER)", _hot(large, 0))
+    assert large.notice() == {"profile": "default", "seq": 1, "full_refresh": True, "tree_changed": True}
+    large.write(_hot(large, 1))
+    assert large.notice() == {
+        "profile": "default", "seq": 2, "full_refresh": False, "tree_changed": False,
+        "session_ids": [f"s{MAX_TRACKED_ROWS + 499}"],
+    }
+
+
 def test_journal_gap_falls_back_to_full_refresh(large):
     large.write("UPDATE sessions SET title = 'renamed' WHERE id = 's1'", _hot(large, 0))
     large.write("DELETE FROM sessions_change_journal")  # e.g. pruned past, or an older build's trigger
