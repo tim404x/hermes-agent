@@ -41,7 +41,7 @@ def abort_turn_on_interrupt(
     agent._drop_trailing_empty_response_scaffolding(messages)
     from agent.interrupt_control import take_back_undispatched_steers
     take_back_undispatched_steers(agent, messages)
-    close_interrupted_tool_sequence(messages, interrupt_text, stopped=True)
+    closed = close_interrupted_tool_sequence(messages, interrupt_text, stopped=True)
     from agent.turn_usage import flush_pending_moa_usage
     flush_pending_moa_usage(agent, interrupt=True)
     agent._persist_session(messages, conversation_history)
@@ -49,6 +49,11 @@ def abort_turn_on_interrupt(
         "final_response": interrupt_text, "messages": messages, "api_calls": api_call_count,
         "completed": False, "interrupted": True,
     }
+    if closed and messages[-1].get("display_kind") == "hidden":
+        # A cancellation sentinel is diagnostic metadata, not assistant prose. Keep
+        # the immediate result consistent with what a reopened transcript shows.
+        result["interrupt_diagnostic"] = interrupt_text
+        result["final_response"] = messages[-1]["content"]
     # Only the user's own Stop drops a pending steer (hard-cancel semantics). Any other interrupt
     # (an incoming message, a watchdog) ends the turn the way the finalizer does: a ticketless
     # steer is handed back as the next user turn and a ticketed transfer stays buffered for its
