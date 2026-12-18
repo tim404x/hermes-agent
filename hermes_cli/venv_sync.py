@@ -435,6 +435,22 @@ def _is_tail_script(root: Path, argv0: str) -> bool:
     return script.name in _TAIL_SCRIPTS and script.resolve().parent == root / "hermes_cli"
 
 
+def _is_managed_worker_script(root: Path, argv0: str) -> bool:
+    """Private gateway-owned managed worker (``python -m agent.managed_worker``).
+
+    Spawned under the live owner's already-active dependency generation with binary framing on
+    stdin/stdout; it must bind its frozen worker policy before any env/config runtime import,
+    so launch-time source-update checks (which load ``hermes_cli.env_loader`` or re-exec) must
+    not run inside it.
+    """
+    if not argv0:
+        return False
+    try:
+        return Path(argv0).resolve() == (root / "agent" / "managed_worker.py").resolve()
+    except OSError:
+        return False
+
+
 def _supervised_child() -> bool:
     """A launcher-marked child: booted by a manager, not a user's shell.
 
@@ -646,7 +662,7 @@ def prepare_launch(project_root: Path, argv: list[str]) -> Path | None:
 
     root = Path(project_root).resolve()
     # sys.argv[0] is this process's script identity; *argv* carries only the command.
-    if _is_tail_script(root, sys.argv[0]):
+    if _is_tail_script(root, sys.argv[0]) or _is_managed_worker_script(root, sys.argv[0]):
         return None
 
     from hermes_cli._parser import command_argv
