@@ -28,6 +28,37 @@ def run_worker(tmp_path, body, mode="safe"):
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
+@pytest.mark.parametrize("mode", ["worker", "script"])
+def test_only_managed_worker_skips_pm_launch_before_policy_binding(tmp_path, mode):
+    result = run_worker(tmp_path, '''
+        import importlib.util, json, os, sys
+        from hermes_cli import _early_recovery, venv_sync
+        from pm import environments
+
+        # Exercise the PM backend check even in a checkout without a managed venv.
+        events = []
+        def prepare_launch(root, argv):
+            from hermes_cli.config_backend_selection import selected_backend_name
+            events.append("prepare")
+            selected_backend_name()
+        venv_sync.prepare_launch = prepare_launch
+        _early_recovery.recover_if_needed = lambda root: events.append("recover")
+        environments.activate_dependencies = lambda root: events.append("activate")
+
+        worker = os.environ["PROBE_MODE"] == "worker"
+        if worker:
+            # Match python -m without entering the worker's owner RPC loop.
+            sys.modules["__main__"].__spec__ = importlib.util.find_spec("agent.managed_worker")
+        from agent.managed_worker import bind_worker_policy
+        if worker:
+            bind_worker_policy({"policy": {"config_json": "{}"}, "safe_mode": True,
+                                "ignore_user_config": True})
+        print(json.dumps(events))
+    ''', mode)
+    expected = ["recover", "activate"]
+    assert result == (expected if mode == "worker" else ["prepare", *expected])
+
+
 @pytest.mark.parametrize("mode", ["safe", "config", "ordinary"])
 def test_worker_config_is_frozen_before_any_profile_read(tmp_path, mode):
     result = run_worker(tmp_path, '''
