@@ -5,6 +5,7 @@ outside the gateway cgroup, and the stop that reaps a scope's whole cgroup."""
 import logging
 import os
 import platform
+import re
 import stat
 import subprocess
 import threading
@@ -291,6 +292,53 @@ def _is_supervised_gateway_process() -> bool:
     except Exception as exc:
         logger.debug("Could not verify supervised gateway process identity: %s", exc)
         return False
+
+
+# Anchored segment pattern for gateway-owned managed worker transient scopes
+# (created by gateway.session_managed_worker as ``hermes-managed-<gw_pid>-<8hex>.scope``).
+MANAGED_SCOPE_PREFIX = "hermes-managed"
+_MANAGED_WORKER_SCOPE_RE = re.compile(rf"^{re.escape(MANAGED_SCOPE_PREFIX)}-([1-9][0-9]*)-[0-9a-f]{{8}}\.scope$")
+
+
+def managed_scope_pid(unit_name: str) -> Optional[int]:
+    """The gateway PID encoded in a managed-worker scope name, or ``None`` if not one."""
+    match = _MANAGED_WORKER_SCOPE_RE.match(unit_name)
+    return int(match.group(1)) if match else None
+
+
+class ManagedWorkerCgroupInfo(NamedTuple):
+    """Result of inspecting ``/proc/self/cgroup`` for a gateway-owned managed worker scope."""
+
+    in_managed_scope: bool
+    in_batch_slice: bool
+    gateway_pid: Optional[int]
+
+
+def _managed_worker_cgroup_info(
+    cgroup_path: Path = Path("/proc/self/cgroup"),
+) -> ManagedWorkerCgroupInfo:
+    """Inspect ``/proc/self/cgroup`` for a gateway-owned ``hermes-managed-<gw_pid>-*.scope``.
+
+    Returns ``ManagedWorkerCgroupInfo(in_managed_scope, in_batch_slice, gateway_pid)``.
+    Non-Linux hosts and unreadable cgroup files return ``(False, False, None)``.
+    """
+    if not _IS_LINUX:
+        return ManagedWorkerCgroupInfo(False, False, None)
+    try:
+        text = cgroup_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ManagedWorkerCgroupInfo(False, False, None)
+    for line in text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        cg_path = parts[2].strip()
+        for segment in cg_path.split("/"):
+            gw_pid = managed_scope_pid(segment)
+            if gw_pid is not None:
+                in_batch = f"/{HERMES_BATCH_SLICE}/" in cg_path
+                return ManagedWorkerCgroupInfo(True, in_batch, gw_pid)
+    return ManagedWorkerCgroupInfo(False, False, None)
 
 
 def _build_systemd_scope_argv(

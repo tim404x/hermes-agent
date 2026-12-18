@@ -575,6 +575,42 @@ def _read_script_for_guard(
     return None
 
 
+def _gateway_lifecycle_protection_target() -> tuple[bool, Optional[int]]:
+    """Return ``(protected, gateway_pid)`` for :func:`gateway_lifecycle_block`.
+
+    Protects both:
+    - the live supervised gateway process itself (``_is_supervised_gateway_process()`` ->
+      ``os.getpid()``), and
+    - gateway-owned managed workers running inside a ``hermes-managed-<gw_pid>-*.scope``
+      transient cgroup (-> owning gateway PID parsed from the scope name, falling back to
+      the live gateway PID file, never the worker's own ``os.getpid()``).
+
+    Keeps ``_is_supervised_gateway_process()`` unchanged so callers that specifically test
+    whether THIS process is the gateway itself are unaffected.
+    """
+    from gateway.systemd_scope import (
+        _is_supervised_gateway_process,
+        _managed_worker_cgroup_info,
+    )
+
+    if _is_supervised_gateway_process():
+        return True, os.getpid()
+    in_managed_scope, _, scope_gw_pid = _managed_worker_cgroup_info()
+    if not in_managed_scope:
+        return False, None
+    if scope_gw_pid is not None:
+        return True, scope_gw_pid
+    try:
+        from gateway.status import get_running_pid
+
+        live_pid = get_running_pid(cleanup_stale=False)
+        if isinstance(live_pid, int) and live_pid > 0 and live_pid != os.getpid():
+            return True, live_pid
+    except Exception:
+        pass
+    return True, None
+
+
 def gateway_lifecycle_block(
     *,
     command: str,
@@ -585,27 +621,31 @@ def gateway_lifecycle_block(
     session_key: str,
     cancel_event: Optional[Any] = None,
 ) -> Optional[str]:
-    """Refuse gateway lifecycle commands issued from inside the supervised gateway.
+    """Refuse gateway lifecycle commands issued from inside the supervised gateway
+    or a gateway-owned ``hermes-managed-<gw_pid>-*.scope`` managed worker.
 
     ``systemctl``/``launchctl``/``hermes gateway restart|stop|uninstall``
     targeting hermes-gateway would SIGTERM the gateway — and this very
-    subprocess — before completing, so the service may never come back.
+    subprocess (or drain/reap every active managed worker) — before completing,
+    so the service may never come back or active workers are killed mid-turn.
     Applies unconditionally (``force=True`` cannot bypass it). Gated on the
-    SUPERVISED-gateway probe, not the raw ``_HERMES_GATEWAY`` marker: that
-    marker leaks into every process that merely imports gateway.run (hermes
-    serve, CLI, web server), which must still be able to restart the gateway;
-    an unsupervised foreground ``hermes gateway run`` has no KeepAlive to turn
-    a self-restart into a respawn loop, so it passes too.
+    SUPERVISED-gateway probe or managed-worker scope cgroup, not the raw
+    ``_HERMES_GATEWAY`` marker: that marker leaks into every process that merely
+    imports gateway.run (hermes serve, CLI, web server), which must still be able
+    to restart the gateway; an unsupervised foreground ``hermes gateway run`` has
+    no KeepAlive to turn a self-restart into a respawn loop, so it passes too.
     Returns the JSON error string when blocked, else None.
     """
     from terminal_backends.environment import env_uses_host_filesystem
     from terminal_backends.hosted_scope import hosted_scope
-    from gateway.systemd_scope import _is_supervised_gateway_process
     from tools.terminal_tool import _resolve_command_cwd, get_session_cwd
 
     # A hosted command runs in the agent's remote sandbox, which cannot reach this gateway; the
     # scan below would read the scripts it names on this host.
-    if hosted_scope() is not None or not _is_supervised_gateway_process():
+    if hosted_scope() is not None:
+        return None
+    protected, protected_gateway_pid = _gateway_lifecycle_protection_target()
+    if not protected:
         return None
     from cron.lifecycle_guard import (
         _MAX_REFERENCED_SCRIPT_BYTES,
@@ -648,9 +688,11 @@ def gateway_lifecycle_block(
     unsafe, refusal = scan_gateway_lifecycle(
         command,
         cwd=guard_cwd,
-        # Local backend only: the command shares this process's PID namespace, and the probe above
-        # proved this process IS the supervised gateway (#149944).
-        gateway_pid=os.getpid() if env_type == "local" else None,
+        # Local backend only: the command shares this host's PID namespace. Pass the owning
+        # gateway's PID (this process when inside the gateway, or the owning gateway PID from
+        # hermes-managed-<gw_pid>-*.scope when inside a managed worker — never the worker's
+        # own PID) (#149944).
+        gateway_pid=protected_gateway_pid if env_type == "local" else None,
         read_remote_script=read_remote,
         cancel_event=cancel_event,
     )
