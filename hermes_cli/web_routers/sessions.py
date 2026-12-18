@@ -882,7 +882,8 @@ def _is_untyped_scaffold_notice(message) -> bool:
 
 def _project_for_display(messages: list, *, home=None, inline_images: bool = True, bot_brief=None,
                          silence_ok_session: bool = False, opener: Optional[dict] = None,
-                         image_refs: bool = False, replay_fields: bool = True) -> list:
+                         image_refs: bool = False, replay_fields: bool = True,
+                         tool_preview_chars: Optional[int] = None) -> list:
     """Replace compaction summaries with their display-only projection and hide untyped
     gateway-scaffold notices.
 
@@ -915,13 +916,11 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
                 return {**message, "content": _coerce_message_text(message["content"], image_urls=False)}
             return message
 
-    from hermes_cli.session_page_lean import lean_page_message
+    from hermes_cli.session_page_lean import lean_page_message, preview_web_search_result
 
     projected_messages = []
     for message in messages:
         message = _with_tool_call_labels(message)
-        # Opt-in lean page (the Desktop): no inline copy of a referenced image, no replay blobs.
-        message = lean_page_message(message, image_refs=image_refs, replay_fields=replay_fields)
         if coerce is not None:
             message = coerce(message)
         # Machine rows typed for display (job titles, cron deliveries, interrupt sentinels), as session.resume does;
@@ -935,14 +934,20 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
         if _is_untyped_scaffold_notice(message) or is_compression_continuation_marker(message):
             projected = message.copy()
             projected["display_kind"] = "hidden"
+            projected = lean_page_message(projected, image_refs=image_refs, replay_fields=replay_fields)
             projected_messages.append(projected)
             continue
-        # A compaction re-statement, or a row a continuation marker was merged into, shows what was sent,
-        # never the model-only text in front of it; the steer and withheld-prompt overrides below still win.
+        # Derive display overrides BEFORE stripping replay sidecars (api_content) or clearing large
+        # hidden compaction/continuation bodies: sidecar mid-turn steer rows (#132165) store the
+        # user's steer marker only in api_content, and continuation-merged steers may sit on a
+        # large merged user row.
+        elide_raw_content = False
         if message.get("role") == "user" and not is_compaction_summary_message(message):
             projected_compaction = project_compaction_message_for_display(message)
             if projected_compaction is not None and projected_compaction["content"] != message.get("content"):
                 message = {**message, "display_content": projected_compaction["content"]}
+                if not replay_fields and isinstance(message.get("content"), str) and len(message["content"]) > 2048:
+                    elide_raw_content = True
         # Mid-turn steer: the user's own words, not the model-facing marker (same as session.resume).
         if message.get("role") == "user" and message.get("display_kind") == STEER_DISPLAY_KIND and (
                 steer_text := steer_display_text(message)):
@@ -950,24 +955,29 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
         # A pre_llm_call veto stores a placeholder; the transcript shows what the user typed.
         if message.get("role") == "user" and (typed := withheld_prompt_text(message)) is not None:
             message = {**message, "display_content": typed}
-        if not is_compaction_summary_message(message):
-            projected_messages.append(message)
-            continue
-        display_view = project_compaction_message_for_display(message)
-        projected = message.copy()
-        if display_view is None:
-            if not projected.get("display_kind"):
-                projected["display_kind"] = "hidden"
-        else:
-            # Keep the physical content for inspection/export compatibility;
-            # Desktop consumes this display-only projection. A legacy hidden
-            # wrapper must not hide a successfully recovered live ask.
-            projected["display_content"] = display_view.get("content")
-            # A refused ask embedded in a carrier keeps its content_refused tag so the reopened
-            # transcript still renders the greyed refused block (#149708 review).
-            if projected.get("display_kind") != CONTENT_REFUSED_DISPLAY_KIND:
-                projected.pop("display_kind", None)
-        projected_messages.append(projected)
+        if is_compaction_summary_message(message):
+            display_view = project_compaction_message_for_display(message)
+            projected = message.copy()
+            if display_view is None:
+                if not projected.get("display_kind"):
+                    projected["display_kind"] = "hidden"
+            else:
+                projected["display_content"] = display_view.get("content")
+                # A refused ask embedded in a carrier keeps its content_refused tag so the reopened
+                # transcript still renders the greyed refused block (#149708 review).
+                if projected.get("display_kind") != CONTENT_REFUSED_DISPLAY_KIND:
+                    projected.pop("display_kind", None)
+            if not replay_fields and isinstance(projected.get("content"), str):
+                projected["content"] = ""
+            message = projected
+        elif elide_raw_content:
+            message = {**message, "content": ""}
+        # Opt-in lean page (the Desktop): no inline copy of a referenced image, no replay blobs,
+        # and bounded web_search preview cards — applied AFTER all display overrides are extracted.
+        message = lean_page_message(message, image_refs=image_refs, replay_fields=replay_fields)
+        if not replay_fields and tool_preview_chars is not None:
+            message = preview_web_search_result(message, tool_preview_chars)
+        projected_messages.append(message)
     return _mark_silent_turns(project_history_commentary(projected_messages, home=home), silence_ok_session, opener)
 
 
@@ -1336,6 +1346,8 @@ def _fast_validate_messages_entry(
 def clear_messages_response_cache(under_canonical: Optional[str] = None) -> int:
     """Clear cached ``GET /api/sessions/{sid}/messages`` responses (all, or under *under_canonical*)."""
     global _MESSAGES_CACHE_TOTAL_BYTES, _MESSAGES_CACHE_EPOCH
+    if under_canonical is None:
+        _cancel_pending_bot_chat_refresh_timers()
     with _MESSAGES_CACHE_LOCK:
         _MESSAGES_CACHE_EPOCH += 1
         if under_canonical is None:
@@ -1386,12 +1398,159 @@ def _encode_messages_json(payload: dict) -> bytes:
         return json.dumps(safe_payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
+_MESSAGES_CACHE_GZIP_LEVEL = 6
+_BOT_CHAT_REFRESH_DEBOUNCE_S = 1.5
+_BOT_CHAT_REFRESH_MAX_WAIT_S = 5.0
+_BOT_CHAT_REFRESH_MAX_QUEUED = 32
+_BOT_CHAT_REFRESH_LOCK = threading.Lock()
+_BOT_CHAT_REFRESH_ENABLED = False
+_BOT_CHAT_REFRESH_GEN = 0
+_BOT_CHAT_REFRESH_TOKEN_SEQ = 0
+_BOT_CHAT_REFRESH_POOL: Optional[ThreadPoolExecutor] = None
+_BOT_CHAT_REFRESH_TIMERS: dict[str, threading.Timer] = {}
+_BOT_CHAT_REFRESH_TOKENS: dict[str, int] = {}
+_BOT_CHAT_REFRESH_FIRST_SEEN: dict[str, float] = {}
+_BOT_CHAT_REFRESH_INFLIGHT: set[str] = set()
+_BOT_CHAT_REFRESH_RECHECK: set[str] = set()
+
+
+def _cancel_pending_bot_chat_refresh_timers() -> None:
+    with _BOT_CHAT_REFRESH_LOCK:
+        timers = list(_BOT_CHAT_REFRESH_TIMERS.values())
+        _BOT_CHAT_REFRESH_TIMERS.clear()
+        _BOT_CHAT_REFRESH_TOKENS.clear()
+        _BOT_CHAT_REFRESH_FIRST_SEEN.clear()
+        _BOT_CHAT_REFRESH_RECHECK.clear()
+    for timer in timers:
+        timer.cancel()
+
+
+def enable_bot_chat_auto_refresh() -> None:
+    """Enable debounced, single-flight background refresh of Bot Chat /messages cache."""
+    global _BOT_CHAT_REFRESH_ENABLED
+    with _BOT_CHAT_REFRESH_LOCK:
+        _BOT_CHAT_REFRESH_ENABLED = True
+
+
+def stop_bot_chat_refresh() -> None:
+    """Disable background Bot Chat cache refreshes and cancel pending timers/pool."""
+    global _BOT_CHAT_REFRESH_ENABLED, _BOT_CHAT_REFRESH_POOL, _BOT_CHAT_REFRESH_GEN
+    with _BOT_CHAT_REFRESH_LOCK:
+        _BOT_CHAT_REFRESH_ENABLED = False
+        _BOT_CHAT_REFRESH_GEN += 1
+        timers = list(_BOT_CHAT_REFRESH_TIMERS.values())
+        _BOT_CHAT_REFRESH_TIMERS.clear()
+        _BOT_CHAT_REFRESH_TOKENS.clear()
+        _BOT_CHAT_REFRESH_FIRST_SEEN.clear()
+        _BOT_CHAT_REFRESH_INFLIGHT.clear()
+        _BOT_CHAT_REFRESH_RECHECK.clear()
+        pool = _BOT_CHAT_REFRESH_POOL
+        _BOT_CHAT_REFRESH_POOL = None
+    for timer in timers:
+        timer.cancel()
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _run_bot_chat_refresh_worker(key: str, profile: Optional[str], gen: int) -> None:
+    try:
+        with contextlib.suppress(Exception):
+            prewarm_bot_chat_page(profile, warm_projection=False)
+    finally:
+        reschedule = False
+        with _BOT_CHAT_REFRESH_LOCK:
+            if gen == _BOT_CHAT_REFRESH_GEN:
+                _BOT_CHAT_REFRESH_INFLIGHT.discard(key)
+                if key in _BOT_CHAT_REFRESH_RECHECK:
+                    _BOT_CHAT_REFRESH_RECHECK.discard(key)
+                    reschedule = _BOT_CHAT_REFRESH_ENABLED
+        if reschedule:
+            schedule_bot_chat_refresh(profile)
+
+
+def _fire_bot_chat_refresh_timer(key: str, profile: Optional[str], gen: int, token: int) -> None:
+    global _BOT_CHAT_REFRESH_POOL
+    with _BOT_CHAT_REFRESH_LOCK:
+        # Stale/superseded timer callback: never touch a replacement timer or submit.
+        if (
+            not _BOT_CHAT_REFRESH_ENABLED
+            or gen != _BOT_CHAT_REFRESH_GEN
+            or _BOT_CHAT_REFRESH_TOKENS.get(key) != token
+        ):
+            return
+        _BOT_CHAT_REFRESH_TIMERS.pop(key, None)
+        _BOT_CHAT_REFRESH_TOKENS.pop(key, None)
+        _BOT_CHAT_REFRESH_FIRST_SEEN.pop(key, None)
+        if key in _BOT_CHAT_REFRESH_INFLIGHT:
+            _BOT_CHAT_REFRESH_RECHECK.add(key)
+            return
+        _BOT_CHAT_REFRESH_INFLIGHT.add(key)
+        pool = _BOT_CHAT_REFRESH_POOL
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hermes-bot-cache-refresh")
+            _BOT_CHAT_REFRESH_POOL = pool
+    try:
+        pool.submit(_run_bot_chat_refresh_worker, key, profile, gen)
+    except RuntimeError:
+        with _BOT_CHAT_REFRESH_LOCK:
+            if gen == _BOT_CHAT_REFRESH_GEN:
+                _BOT_CHAT_REFRESH_INFLIGHT.discard(key)
+
+
+def schedule_bot_chat_refresh(
+    profile: Optional[str],
+    *,
+    debounce_s: float = _BOT_CHAT_REFRESH_DEBOUNCE_S,
+    max_wait_s: float = _BOT_CHAT_REFRESH_MAX_WAIT_S,
+) -> bool:
+    """Coalesce and schedule an off-loop, single-flight Bot Chat /messages cache refresh.
+
+    Uses a dedicated 1-worker thread pool so refreshes never touch the asyncio event loop,
+    the WS RPC pool, or the live request ``_TRANSCRIPT_POOL``. Returns True when queued.
+    """
+    global _BOT_CHAT_REFRESH_TOKEN_SEQ
+    # Preserve explicit "default" rather than coercing to None so a server running under
+    # a named profile / custom HERMES_HOME still refreshes the requested profile's DB.
+    norm_profile = profile or None
+    key = norm_profile if norm_profile is not None else _cron_default_profile()
+    now = time.monotonic()
+    old_timer = None
+    with _BOT_CHAT_REFRESH_LOCK:
+        if not _BOT_CHAT_REFRESH_ENABLED:
+            return False
+        if key in _BOT_CHAT_REFRESH_INFLIGHT:
+            _BOT_CHAT_REFRESH_RECHECK.add(key)
+            return True
+        if key not in _BOT_CHAT_REFRESH_TIMERS and len(_BOT_CHAT_REFRESH_TIMERS) >= _BOT_CHAT_REFRESH_MAX_QUEUED:
+            return False
+        first = _BOT_CHAT_REFRESH_FIRST_SEEN.get(key)
+        if first is None:
+            first = now
+            _BOT_CHAT_REFRESH_FIRST_SEEN[key] = first
+        remaining_max = max(0.0, max_wait_s - (now - first))
+        delay = min(max(0.0, debounce_s), remaining_max)
+        gen = _BOT_CHAT_REFRESH_GEN
+        _BOT_CHAT_REFRESH_TOKEN_SEQ += 1
+        token = _BOT_CHAT_REFRESH_TOKEN_SEQ
+        old_timer = _BOT_CHAT_REFRESH_TIMERS.pop(key, None)
+        timer = threading.Timer(
+            delay, _fire_bot_chat_refresh_timer, args=(key, norm_profile, gen, token),
+        )
+        timer.daemon = True
+        _BOT_CHAT_REFRESH_TIMERS[key] = timer
+        _BOT_CHAT_REFRESH_TOKENS[key] = token
+        timer.start()
+    if old_timer is not None:
+        old_timer.cancel()
+    return True
+
+
 def _entry_response_bytes(entry: _MessagesCacheEntry, *, wants_gzip: bool) -> tuple[bytes, bool]:
     global _MESSAGES_CACHE_TOTAL_BYTES
     if wants_gzip and len(entry.raw_json) >= _GZIP_MIN_BYTES:
         gz = entry.gz_json
         if gz is None:
-            gz = gzip.compress(entry.raw_json, compresslevel=1)
+            gz = gzip.compress(entry.raw_json, compresslevel=_MESSAGES_CACHE_GZIP_LEVEL)
             with _MESSAGES_CACHE_LOCK:
                 if entry.gz_json is None:
                     entry.gz_json = gz
@@ -1705,7 +1864,7 @@ def _load_session_messages_cached(
         projected_messages = _project_for_display(
             messages, home=profile_home,
             inline_images=inline_images, bot_brief=brief, silence_ok_session=bot_chat, opener=opener,
-            image_refs=image_refs, replay_fields=replay_fields,
+            image_refs=image_refs, replay_fields=replay_fields, tool_preview_chars=tool_preview_chars,
         )
         pagination = {
             "limit": lim,
@@ -1891,7 +2050,7 @@ def _load_session_messages_cached(
             projected_messages = _project_for_display(
                 wire, home=profile_home,
                 inline_images=inline_images, bot_brief=brief, silence_ok_session=bot_chat, opener=opener,
-                image_refs=image_refs, replay_fields=replay_fields,
+                image_refs=image_refs, replay_fields=replay_fields, tool_preview_chars=tool_preview_chars,
             )
             pagination = {
                 "limit": _limit,
@@ -1910,7 +2069,7 @@ def _load_session_messages_cached(
             }
             raw_json = _encode_messages_json(payload)
             gz_json = (
-                gzip.compress(raw_json, compresslevel=1)
+                gzip.compress(raw_json, compresslevel=_MESSAGES_CACHE_GZIP_LEVEL)
                 if wants_gzip and len(raw_json) >= _GZIP_MIN_BYTES
                 else None
             )
@@ -1956,10 +2115,28 @@ def _load_session_messages_cached(
     return _build_payload_uncached()
 
 
-def prewarm_bot_chat_page(profile: Optional[str]) -> bool:
-    """Read *profile*'s canonical Bot Chat page once, off any request, so both its display
-    projection and its HTTP response cache (raw + gzip) are warm before the first switch."""
+def _effective_replay_fields(
+    replay_fields: Optional[bool],
+    tool_preview_chars: Optional[int],
+) -> bool:
+    """Default ``replay_fields`` to False on opt-in display preview pages (``tool_preview_chars``),
+    while keeping full verbatim replay fields on non-preview / export / explicit callers."""
+    if isinstance(replay_fields, bool):
+        return replay_fields
+    return tool_preview_chars is None
+
+
+def prewarm_bot_chat_page(profile: Optional[str], *, warm_projection: bool = True) -> bool:
+    """Read *profile*'s canonical Bot Chat page off any request so both its display
+    projection and its HTTP response cache (raw + gzip-6) are warm before a switch.
+
+    When ``warm_projection=False`` (background change-watcher refresh), resolves the
+    Bot Chat id cheaply and lets ``_load_session_messages_cached`` short-circuit via
+    ``_fast_validate_messages_entry`` (<0.5 ms) if the Bot Chat itself did not change.
+    """
     def _find_bot_chat(store):
+        if not warm_projection:
+            return store.sessions.resolve_by_title(CANONICAL_BOT_CHAT_TITLE)
         record = store.sessions.get_by_title(CANONICAL_BOT_CHAT_TITLE)
         if record is None:
             return None
@@ -1974,23 +2151,26 @@ def prewarm_bot_chat_page(profile: Optional[str]) -> bool:
     sid = _with_db(profile, _find_bot_chat, read_only=True)
     if not sid:
         return False
-    with contextlib.suppress(Exception):
-        _load_session_messages_cached(
-            profile=profile,
-            session_id=sid,
-            view=TranscriptView.DISPLAY,
-            limit=120,
-            offset=0,
-            order="latest",
-            parsed_cursor=None,
-            before_cursor_raw=None,
-            inline_images=True,
-            tool_preview_chars=2048,
-            image_refs=False,
-            replay_fields=True,
-            encode_http=True,
-            wants_gzip=True,
-        )
+    # Warm both the updated Desktop slot (image_refs=True) and the legacy/probe slot (image_refs=False),
+    # both with display-only replay_fields=False and pre-compressed gzip-6 bytes.
+    for _img_refs in (True, False):
+        with contextlib.suppress(Exception):
+            _load_session_messages_cached(
+                profile=profile,
+                session_id=sid,
+                view=TranscriptView.DISPLAY,
+                limit=120,
+                offset=0,
+                order="latest",
+                parsed_cursor=None,
+                before_cursor_raw=None,
+                inline_images=True,
+                tool_preview_chars=2048,
+                image_refs=_img_refs,
+                replay_fields=False,
+                encode_http=True,
+                wants_gzip=True,
+            )
     return True
 
 
@@ -2001,13 +2181,14 @@ async def get_session_messages(
     include_compacted: bool = Query(False), inline_images: bool = Query(True),
     tool_preview_chars: _ToolPreviewChars = None,
     before_cursor: Optional[str] = None,
-    image_refs: bool = Query(False), replay_fields: bool = Query(True),
+    image_refs: bool = Query(False), replay_fields: Optional[bool] = Query(None),
     request: Request = None,  # ty: ignore[invalid-parameter-default]
 ):
     if order not in (None, "oldest", "latest"):
         raise HTTPException(status_code=400, detail="order must be one of: oldest, latest")
     view = TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
     parsed_cursor = _parse_before_cursor(before_cursor, order=order, offset=offset, view=view)
+    effective_replay = _effective_replay_fields(replay_fields, tool_preview_chars)
     encode_http = request is not None
     wants_gzip = False
     if encode_http and not request.headers.get("range"):
@@ -2027,7 +2208,7 @@ async def get_session_messages(
             inline_images=inline_images,
             tool_preview_chars=tool_preview_chars,
             image_refs=image_refs,
-            replay_fields=replay_fields,
+            replay_fields=effective_replay,
             encode_http=encode_http,
             wants_gzip=wants_gzip,
         )
@@ -2101,10 +2282,11 @@ async def get_session_messages_around(
     session_id: str, row_id: int = Query(..., ge=1), profile: Optional[str] = None,
     limit: int = Query(120, ge=1, le=120),
     tool_preview_chars: _ToolPreviewChars = None,
-    image_refs: bool = Query(False), replay_fields: bool = Query(True),
+    image_refs: bool = Query(False), replay_fields: Optional[bool] = Query(None),
 ):
     """Bounded display page starting at a timeline prompt; no intervening payloads."""
     owner = _serving_profile(profile)
+    effective_replay = _effective_replay_fields(replay_fields, tool_preview_chars)
 
     def _read(store):
         sid, read_sid = _timeline_session_id(store, session_id, owner)
@@ -2123,7 +2305,7 @@ async def get_session_messages_around(
     brief = result.pop("bot_brief", None)
     result["messages"] = await _on_transcript_pool(
         _project_for_display, result["messages"], home=_history_profile_home(profile), bot_brief=brief,
-        image_refs=image_refs, replay_fields=replay_fields)
+        image_refs=image_refs, replay_fields=effective_replay, tool_preview_chars=tool_preview_chars)
     return result
 
 

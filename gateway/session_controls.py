@@ -779,7 +779,10 @@ class AuthorityConnection:
             def _served_segment_row():
                 store = authority_persistence(self.authority)
                 segment_id = store.lineage.current_segments([sid]).get(sid, sid)
-                return row if segment_id == sid else (store.sessions.get(segment_id) or row)
+                if segment_id == sid:
+                    return row
+                get_meta = getattr(store.sessions, 'get_metadata', store.sessions.get)
+                return get_meta(segment_id) or row
 
             served = await read_to_thread(_served_segment_row)
             if (

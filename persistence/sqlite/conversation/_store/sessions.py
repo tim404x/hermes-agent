@@ -1105,6 +1105,42 @@ def get_session(holder: ReadHolder, session_id: str) -> Optional[dict[str, Any]]
     return _session_row_dict(row) if row else None
 
 
+_SESSION_METADATA_COLUMNS = (
+    "id", "source", "user_id", "model", "started_at", "ended_at", "end_reason",
+    "message_count", "tool_call_count", "input_tokens", "output_tokens",
+    "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "api_call_count",
+    "title", "title_source", "parent_session_id", "hidden", "pinned", "archived",
+    "auto_archived", "chat_id", "chat_type", "thread_id", "display_name",
+    "session_key", "created_source", "profile_name", "transport_profile",
+    "runtime_revision", "runtime_generation", "transcript_revision",
+    "origin_json", "side_window_json", "cwd", "project_id",
+)
+
+
+def get_session_metadata(holder: ReadHolder, session_id: str) -> Optional[dict[str, Any]]:
+    """Lightweight session metadata read: skips ``flush_for_read()``, the ``system_prompts``
+    JOINs, and the multi-hundred-KB ``system_prompt``/``tool_names``/``model_config`` blobs.
+    Used by title/route/fence lookups that only inspect scalar identity and state columns."""
+    from .tool_preview import cached_table_columns
+
+    def _run(conn):
+        available = cached_table_columns(conn, "sessions", holder=holder)
+        cols = [c for c in _SESSION_METADATA_COLUMNS if c in available]
+        if not cols:
+            return None
+        row = conn.execute(
+            f"SELECT {', '.join(cols)} FROM sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    retry_read = getattr(holder, "_read_retrying_ioerr", None)
+    if callable(retry_read):
+        return retry_read(_run)
+    with holder._read_ctx() as conn:
+        return _run(conn)
+
+
 def get_session_list_row(holder: StoreHolder, session_id: str) -> Optional[dict[str, Any]]:
     """Picker columns only: the live listing skips ``get_session``'s prompt/tool JOIN and flush."""
     row = holder._read_one(
