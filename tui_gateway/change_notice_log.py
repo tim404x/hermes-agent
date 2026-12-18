@@ -50,9 +50,11 @@ class ProfileSessionSig:
     # no change journal) and whether they are only the recent window of a larger store.
     revision: int | None = field(default=None, compare=False)
     truncated: bool = field(default=False, compare=False)
+    schema_cookie: int | None = field(default=None, compare=False)
 
     def inherit_baseline(self, prev: ProfileSessionSig) -> None:
         self.fingerprints, self.revision, self.truncated = prev.fingerprints, prev.revision, prev.truncated
+        self.schema_cookie = prev.schema_cookie
 
 
 def read_session_fingerprints(
@@ -77,6 +79,7 @@ def seed_session_baseline(sig: ProfileSessionSig) -> None:
     sig.fingerprints = {} if sig.sig is None else None if window is None else window.rows
     sig.revision = None if window is None else window.revision
     sig.truncated = window is not None and window.overflow
+    sig.schema_cookie = None if window is None else window.schema_cookie
 
 
 def _read_session_window(
@@ -127,6 +130,10 @@ def _requires_full_refresh(before: ProfileSessionSig | None, after: ProfileSessi
         return True
     # File swap (different inode after a previously existing DB) or SQLite backup() cookie change.
     if before.db_identity is not None and after.db_identity != before.db_identity:
+        return True
+    # Digest signatures no longer include a revision tuple. Check the schema generation
+    # from the snapshots that actually supplied the two journal windows as well.
+    if before.schema_cookie is not None and after.schema_cookie is not None and before.schema_cookie != after.schema_cookie:
         return True
     before_cookie, after_cookie = _revision_cookie(before.sig), _revision_cookie(after.sig)
     if before_cookie is not None and after_cookie is not None and before_cookie != after_cookie:
@@ -202,6 +209,7 @@ def diff_profile_sessions(
         after.fingerprints = None if window is None else window.rows
         after.revision = None if window is None else window.revision
         after.truncated = window is not None and window.overflow
+        after.schema_cookie = None if window is None else window.schema_cookie
 
     full_refresh = {"profile": profile, "full_refresh": True, "tree_changed": True}
     if (
@@ -213,7 +221,7 @@ def diff_profile_sessions(
         # A window only sees what the journal names, so both sides need a trigger-kept revision; entering or
         # leaving the digest fallback (a missing trigger) cannot vouch for writes to older rows.
         or (window.overflow and (
-            window.touched is None or _revision_cookie(before.sig) is None or _revision_cookie(after.sig) is None
+            window.touched is None or before.schema_cookie is None or after.schema_cookie is None
         ))
         or window.overflow != before.truncated  # crossing the window size: the old baseline cannot vouch for it
     ):

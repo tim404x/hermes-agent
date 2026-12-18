@@ -1400,12 +1400,14 @@ def _change_window(
 ) -> Optional[SessionChangeWindow]:
     columns = ", ".join(fields)
     revision = _journal_revision(conn)
+    cookie = int(conn.execute("PRAGMA main.schema_version").fetchone()[0]) if revision is not None else None
     # Plain tuples for the fingerprinted reads: the pool's Row factory costs a conversion per row.
     tuples = conn.cursor()
     tuples.row_factory = None
     # Index-only existence probe at OFFSET max_rows: does the table outgrow the window?
     if conn.execute("SELECT 1 FROM sessions LIMIT 1 OFFSET ?", (max_rows,)).fetchone() is None:
-        return SessionChangeWindow(session_fingerprints(tuples.execute(f"SELECT {columns} FROM sessions"), fields), {}, False, revision)
+        rows = session_fingerprints(tuples.execute(f"SELECT {columns} FROM sessions"), fields)
+        return SessionChangeWindow(rows, {}, False, revision, schema_cookie=cookie)
     if not {"last_activity_at", "started_at"} <= available:
         return None  # Legacy store without the activity index columns: no stable window to diff.
     # Walks idx_sessions_effective_activity, so only the window's rows are read and hashed.
@@ -1418,14 +1420,14 @@ def _change_window(
     touched = _journaled_ids(conn, since_revision, revision)
     missing = sorted({sid for sid in (*named_ids, *(touched or ())) if sid not in rows})
     if len(missing) > max_outside:
-        return SessionChangeWindow(rows, None, True, revision, touched)
+        return SessionChangeWindow(rows, None, True, revision, touched, cookie)
     outside: dict[str, SessionFingerprint] = {}
     for start in range(0, len(missing), _OUTSIDE_IDS_PER_QUERY):
         chunk = missing[start:start + _OUTSIDE_IDS_PER_QUERY]
         outside.update(session_fingerprints(tuples.execute(
             f"SELECT {columns} FROM sessions WHERE id IN ({', '.join('?' * len(chunk))})", chunk,
         ), fields))
-    return SessionChangeWindow(rows, outside, True, revision, touched)
+    return SessionChangeWindow(rows, outside, True, revision, touched, cookie)
 
 
 register_repository("maintenance", SQLiteSessionMaintenance)

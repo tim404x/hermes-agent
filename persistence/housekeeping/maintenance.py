@@ -176,6 +176,8 @@ class SessionChangeWindow:
     overflow: bool
     revision: Optional[int] = None
     touched: Optional[frozenset[str]] = None
+    #: Schema generation read with the journal, for detecting in-place store replacement.
+    schema_cookie: Optional[int] = None
 
 
 #: The projected counters every appended message moves: ``session_change_digests`` keeps them out of ``listed`` (only
