@@ -48,7 +48,7 @@ def apply_tool_preview_python(
             or content.startswith(CONTENT_JSON_PREFIX)
             or not tool_name
             or tool_name in whole_names
-            or "MEDIA:" in content
+            or (tool_name not in generic_names and "MEDIA:" in content)
         ):
             out.append(msg)
             continue
