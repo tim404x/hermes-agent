@@ -8,7 +8,6 @@ import json
 import logging
 import os
 import queue
-import re
 import shutil
 import threading
 from types import SimpleNamespace
@@ -20,6 +19,11 @@ import uuid
 
 from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interval, encode_frame, read_frame
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
+from gateway.systemd_scope import (
+    MANAGED_SCOPE_PREFIX as _MANAGED_SCOPE_PREFIX,
+    _MANAGED_WORKER_SCOPE_RE as _MANAGED_SCOPE_RE,
+    managed_scope_pid,
+)
 from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
@@ -27,8 +31,6 @@ logger = logging.getLogger(__name__)
 # Distinct prefix from ``hermes-worker-*`` (restart-safe cron/kanban launchers) and
 # ``hermes-fg-*`` (foreground terminal commands) so host drop-ins on ``hermes-worker-.scope.d``
 # do not apply a MemoryMax ceiling and ExecStopPost can sweep dead gateway scopes safely.
-_MANAGED_SCOPE_PREFIX = 'hermes-managed'
-_MANAGED_SCOPE_RE = re.compile(rf'^{re.escape(_MANAGED_SCOPE_PREFIX)}-([1-9][0-9]*)-[0-9a-f]{{8}}\.scope$')
 _MANAGED_DEGRADED_CONSEQUENCE = (
     'managed workers are spawned directly inside the gateway cgroup without systemd scope '
     'isolation (heavy worker descendants can contend with gateway interactive serving). '
@@ -815,12 +817,6 @@ def _scoped_wrapper_lost_manager():
         systemd_scope._SYSTEMD_SCOPE_AVAILABLE = None
         systemd_scope._SYSTEMD_SCOPE_PROBED_AT = 0.0
     return not systemd_scope._systemd_run_user_scope_available()
-
-
-def managed_scope_pid(unit_name):
-    """The gateway PID encoded in a managed-worker scope name, or ``None`` if not one."""
-    match = _MANAGED_SCOPE_RE.match(unit_name)
-    return int(match.group(1)) if match else None
 
 
 def sweep_dead_managed_scopes():

@@ -527,6 +527,11 @@ class TestTerminalToolGatewayLifecycleGuard:
             systemd_scope, "_is_supervised_gateway_process",
             lambda: inside_gateway,
         )
+        if not inside_gateway:
+            monkeypatch.setattr(
+                systemd_scope, "_managed_worker_cgroup_info",
+                lambda *a, **k: systemd_scope.ManagedWorkerCgroupInfo(False, False, None),
+            )
 
     @pytest.mark.parametrize("cmd", [
         "systemctl restart hermes-gateway",
@@ -1672,6 +1677,11 @@ class TestTerminalToolGatewayLifecycleGuardRemote:
             systemd_scope, "_is_supervised_gateway_process",
             lambda: inside_gateway,
         )
+        if not inside_gateway:
+            monkeypatch.setattr(
+                systemd_scope, "_managed_worker_cgroup_info",
+                lambda *a, **k: systemd_scope.ManagedWorkerCgroupInfo(False, False, None),
+            )
 
     def test_remote_backend_script_read_uses_env_execute(self, monkeypatch, tmp_path):
         import tools.terminal_tool as tt

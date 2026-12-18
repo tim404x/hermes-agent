@@ -30,8 +30,9 @@ from agent.redaction.exact_stream import ExactValueStreamScrubber
 
 from gateway.systemd_scope import (
     HERMES_BATCH_SLICE, _DEFAULT_BATCH_CPU_WEIGHT, _DEFAULT_BATCH_IO_WEIGHT, _DEFAULT_BATCH_NICE,
-    _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process, _stop_systemd_unit,
-    _systemd_run_user_scope_available, systemd_user_bus_env)
+    _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process,
+    _managed_worker_cgroup_info as _systemd_managed_worker_cgroup_info,
+    _stop_systemd_unit, _systemd_run_user_scope_available, systemd_user_bus_env)
 
 from agent.completion_notices.rendering import (
     format_process_notification, heartbeat_output_tail, is_child_process_notification, should_surface_notification)
@@ -715,18 +716,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         the per-turn scope. Jobs launched from a batch managed worker inherit
         ``hermes-batch.slice`` priority so they never escape batch throttling.
         """
-        if not _IS_LINUX:
-            return False, False
-        try:
-            text = Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return False, False
-        for line in text.splitlines():
-            if line.startswith("0::"):
-                cg_path = line.partition("::")[2]
-                in_managed = "/hermes-managed-" in cg_path
-                return in_managed, in_managed and f"/{HERMES_BATCH_SLICE}/" in cg_path
-        return False, False
+        info = _systemd_managed_worker_cgroup_info()
+        return info.in_managed_scope, info.in_batch_slice
 
     def _scope_argv(self, session: ProcessSession, safe_command: str, unit_suffix: str, label: str) -> list[str]:
         """Login-shell argv for *safe_command* (parity with LocalEnvironment: rc files
