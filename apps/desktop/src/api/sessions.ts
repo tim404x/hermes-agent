@@ -732,6 +732,8 @@ export function getSessionMessages(
     includeCompacted?: boolean
     omitToolOutputs?: boolean
     toolPreviewChars?: number
+    imageRefs?: boolean
+    replayFields?: boolean
   } = {},
   options: { fresh?: boolean; passive?: boolean; skipOwnerPin?: boolean } = {}
 ): Promise<SessionMessagesResponse> {
@@ -778,6 +780,14 @@ export function getSessionMessages(
 
   if (page.omitToolOutputs) {
     query.set('omit_tool_outputs', 'true')
+  }
+
+  if (page.imageRefs !== undefined) {
+    query.set('image_refs', String(page.imageRefs))
+  }
+
+  if (page.replayFields !== undefined) {
+    query.set('replay_fields', String(page.replayFields))
   }
 
   if (page.beforeCursor) {
@@ -1008,7 +1018,9 @@ export function getLatestSessionMessages(
       limit: LATEST_SESSION_MESSAGES_LIMIT,
       order: 'latest',
       includeCompacted: true,
-      toolPreviewChars: TOOL_OUTPUT_PREVIEW_CHARS
+      toolPreviewChars: TOOL_OUTPUT_PREVIEW_CHARS,
+      imageRefs: true,
+      replayFields: false
     },
     requestOptions
   ).then(async page => {
@@ -1082,7 +1094,9 @@ export async function prefetchLatestSessionTail(
       limit: LATEST_SESSION_MESSAGES_LIMIT,
       order: 'latest',
       includeCompacted: true,
-      toolPreviewChars: TOOL_OUTPUT_PREVIEW_CHARS
+      toolPreviewChars: TOOL_OUTPUT_PREVIEW_CHARS,
+      imageRefs: true,
+      replayFields: false
     },
     options
   )
@@ -1189,7 +1203,9 @@ export function getOlderSessionMessages(
       limit,
       ...(beforeCursor ? { beforeCursor } : { offset }),
       order: 'latest',
-      toolPreviewChars: TOOL_OUTPUT_PREVIEW_CHARS
+      toolPreviewChars: TOOL_OUTPUT_PREVIEW_CHARS,
+      imageRefs: true,
+      replayFields: false
     },
     options
   )
