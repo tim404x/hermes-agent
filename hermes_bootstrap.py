@@ -704,8 +704,12 @@ from hermes_cli._early_recovery import recover_if_needed
 from hermes_cli._parser import command_argv
 
 # Repair needs only stdlib. Do not activate the damaged tree to reach it.
+# Managed workers are spawned by an already-booted owner and must freeze their worker policy
+# before any config/env_loader import; prepare_launch's backend check imports hermes_cli.env_loader
+# and would both break pre-import policy binding and leak user .env before ignore_user_config binds.
+_main_module_name = getattr(getattr(sys.modules.get("__main__"), "__spec__", None), "name", None)
 _pm_repair = command_argv(sys.argv[1:])[:2] == ["pm", "repair"]
-if not _pm_repair:
+if not _pm_repair and _main_module_name != "agent.managed_worker":
     from hermes_cli.venv_sync import prepare_launch, relaunch_command
 
     try:
@@ -733,6 +737,7 @@ if not _pm_repair:
         print(f"hermes: source-update completion failed: {exc}; "
               "running with the previous dependencies — run `hermes update` to finish it",
               file=sys.stderr)
+if not _pm_repair:
     try:
         recover_if_needed(_root)
         activate_dependencies(_root)
