@@ -33,12 +33,19 @@ def test_interpreter_kill_rejection_names_the_owned_process_route(tmp_path, monk
     image-name kill of the interpreter is refused with the ``proc_*`` / explicit-PID route named.
     Other images and explicit PIDs pass."""
     import os
+    from gateway import systemd_scope
 
     monkeypatch.setenv("_HERMES_GATEWAY", "1")
     monkeypatch.setenv("HERMES_SUPERVISED_CHILD", "1")
     for marker in ("INVOCATION_ID", "XPC_SERVICE_NAME", "HERMES_S6_SUPERVISED_CHILD", "HERMES_GATEWAY_EXTERNAL_SUPERVISOR"):
         monkeypatch.delenv(marker, raising=False)
     monkeypatch.setattr("gateway.status.get_running_pid", lambda *a, **k: os.getpid())
+    # Isolate from ambient managed-worker cgroup when pytest itself runs inside a Kanban worker.
+    monkeypatch.setattr(
+        systemd_scope,
+        "_managed_worker_cgroup_info",
+        lambda *a, **k: systemd_scope.ManagedWorkerCgroupInfo(False, False, None),
+    )
 
     def run(command):
         return gateway_lifecycle_block(
