@@ -175,7 +175,7 @@ def test_messages_response_cache_hit_gzip_invalidation_and_prewarm(
             inline_images=True,
             tool_preview_chars=2048,
             image_refs=False,
-            replay_fields=True,
+            replay_fields=None,
             request=_make_request("gzip"),
         )
     )
@@ -196,7 +196,7 @@ def test_messages_response_cache_hit_gzip_invalidation_and_prewarm(
             inline_images=True,
             tool_preview_chars=2048,
             image_refs=False,
-            replay_fields=True,
+            replay_fields=None,
             request=_make_request("gzip;q=0"),
         )
     )
@@ -215,7 +215,7 @@ def test_messages_response_cache_hit_gzip_invalidation_and_prewarm(
             inline_images=True,
             tool_preview_chars=2048,
             image_refs=False,
-            replay_fields=True,
+            replay_fields=None,
             request=None,
         )
     )
@@ -231,7 +231,7 @@ def test_messages_response_cache_hit_gzip_invalidation_and_prewarm(
             inline_images=True,
             tool_preview_chars=2048,
             image_refs=False,
-            replay_fields=True,
+            replay_fields=None,
             request=None,
         )
     )
@@ -254,7 +254,7 @@ def test_messages_response_cache_hit_gzip_invalidation_and_prewarm(
             inline_images=True,
             tool_preview_chars=2048,
             image_refs=False,
-            replay_fields=True,
+            replay_fields=None,
             request=_make_request("gzip"),
         )
     )
@@ -279,7 +279,7 @@ def test_messages_response_cache_hit_gzip_invalidation_and_prewarm(
             inline_images=True,
             tool_preview_chars=2048,
             image_refs=False,
-            replay_fields=True,
+            replay_fields=None,
             request=_make_request("gzip"),
         )
     )
@@ -305,7 +305,7 @@ def test_messages_response_cache_hit_gzip_invalidation_and_prewarm(
             inline_images=True,
             tool_preview_chars=2048,
             image_refs=False,
-            replay_fields=True,
+            replay_fields=None,
             request=_make_request("gzip"),
         )
     )
