@@ -893,13 +893,14 @@ class AuthorityConnection:
 
             def _served_segment_row():
                 store = authority_persistence(self.authority)
+                get_meta = getattr(store.sessions, 'get_metadata', store.sessions.get)
                 if params['title'] == 'Bot Chat':
                     from bots.live_delivery import bot_chat_target
                     head = bot_chat_target(store, sid)
-                    served_row = row if head.tip == sid else (store.sessions.get(head.tip) or row)
+                    served_row = row if head.tip == sid else (get_meta(head.tip) or row)
                     return head.owner, head.tip, served_row
                 segment_id = store.lineage.current_segments([sid]).get(sid, sid)
-                served_row = row if segment_id == sid else (store.sessions.get(segment_id) or row)
+                served_row = row if segment_id == sid else (get_meta(segment_id) or row)
                 return (root.session_id if root else sid), sid, served_row
 
             session_id, resolved, served = await read_to_thread(_served_segment_row)
