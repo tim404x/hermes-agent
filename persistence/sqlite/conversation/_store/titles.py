@@ -292,7 +292,22 @@ def get_session_by_title(holder: StoreHolder, title: str) -> Optional[dict[str, 
 
 def resolve_session_by_title(holder: StoreHolder, title: str) -> Optional[str]:
     """Resolve a title to a session ID, preferring the latest "title #N" continuation."""
-    exact = get_session_by_title(holder, title)
+    row = holder._read_one(
+        "SELECT id, archived, auto_archived, end_reason FROM sessions WHERE title = ?",
+        (title,),
+    )
+    exact_id: Optional[str] = None
+    if row is not None:
+        exact_id = row["id"]
+        if title == CANONICAL_BOT_CHAT_TITLE and row["archived"]:
+            tip_id = get_compression_tip(holder, exact_id) or exact_id
+            if tip_id != exact_id:
+                tip_row = holder._read_one("SELECT end_reason FROM sessions WHERE id = ?", (tip_id,))
+                tip_end_reason = tip_row["end_reason"] if tip_row is not None else row["end_reason"]
+            else:
+                tip_end_reason = row["end_reason"]
+            if bot_chat_title_released(row["archived"], row["auto_archived"], tip_end_reason):
+                exact_id = None
     # Exception to the "#N continuation" preference: the canonical Bot Chat's identity
     # IS its exact title (Bot Mode re-resolves it by name on every open, no id pointer).
     # A "<title> #N" sibling — a Desktop branch or a client-minted numbered row — is NOT
@@ -303,13 +318,13 @@ def resolve_session_by_title(holder: StoreHolder, title: str) -> Optional[str]:
     # A retired (deliberately archived) Bot Chat does not fall through to "#N" either:
     # the lookup returning None is what lets Desktop mint a fresh canonical chat.
     if title == CANONICAL_BOT_CHAT_TITLE:
-        return exact["id"] if exact is not None else None
+        return exact_id
     # Prefix range uses idx_sessions_title_unique instead of a case-insensitive LIKE scan.
     numbered = holder._read_all(
         "SELECT id, title, started_at FROM sessions "
         "WHERE title >= ? AND title < ? AND title IS NOT NULL ORDER BY started_at DESC",
         (f"{title} #", f"{title} $"))
-    return numbered[0]["id"] if numbered else (exact["id"] if exact else None)
+    return numbered[0]["id"] if numbered else exact_id
 
 
 def get_next_title_in_lineage(holder: StoreHolder, base_title: str) -> str:

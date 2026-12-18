@@ -1525,6 +1525,11 @@ class _PrewarmHandle:
     def cancel(self) -> bool:
         """Cancel the timer; returns True iff cancelled before the executor submission ran."""
         if self._dispatched[0]:
+            try:
+                from hermes_cli.web_routers.sessions import stop_bot_chat_refresh
+                stop_bot_chat_refresh()
+            except Exception:
+                pass
             return False
         self._timer.cancel()
         return True
@@ -1555,6 +1560,8 @@ def _start_bot_chat_prewarm(delay_s: float = 20.0) -> _PrewarmHandle:
 
     def _dispatch() -> None:
         dispatched[0] = True
+        from hermes_cli.web_routers.sessions import enable_bot_chat_auto_refresh
+        enable_bot_chat_auto_refresh()
         loop.run_in_executor(None, run)
 
     timer = loop.call_later(delay_s, _dispatch)

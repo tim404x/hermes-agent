@@ -203,11 +203,12 @@ def prepare_handed_off_mount(authority, session_id, *, tip_row=None, resolve_sou
     """
     from session_rules.legacy_local import client_label
     store = authority_persistence(authority)
-    row = tip_row if tip_row is not None else store.sessions.get(session_id)
+    get_meta = getattr(store.sessions, 'get_metadata', store.sessions.get)
+    row = tip_row if tip_row is not None else get_meta(session_id)
     if row is None or not row.session_key or _messaging_platform(row.source) is None:
         return None
     owner = authority.logical_owner(session_id)
-    owner_row = row if owner == session_id else store.sessions.get(owner)
+    owner_row = row if owner == session_id else get_meta(owner)
     created = owner_row.created_source if owner_row is not None else None
     # An adopted phone-app chat keeps the app's label as its created_source (bind_legacy_target).
     if created not in LEGACY_LOCAL_SOURCES and not client_label(created, owner_rule()):
