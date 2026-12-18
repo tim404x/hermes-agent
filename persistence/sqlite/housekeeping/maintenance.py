@@ -1412,6 +1412,7 @@ def _change_window(
     branch_idx = len(fields) if has_branch_col else None
     columns = ", ".join(fields) + branch_expr
     revision = _journal_revision(conn)
+    cookie = int(conn.execute("PRAGMA main.schema_version").fetchone()[0]) if revision is not None else None
     # Plain tuples for the fingerprinted reads: the pool's Row factory costs a conversion per row.
     tuples = conn.cursor()
     tuples.row_factory = None
@@ -1423,11 +1424,13 @@ def _change_window(
     if touched_only and touched is not None and len(touched) <= max_outside:
         # The journal proves every bump since the caller's revision: only the sessions it names can have changed.
         return SessionChangeWindow(
-            _fingerprints_by_id(tuples, columns, fields, sorted(touched), branch_idx), {}, overflow, revision, touched, True)
+            _fingerprints_by_id(tuples, columns, fields, sorted(touched), branch_idx),
+            {}, overflow, revision, touched, True, schema_cookie=cookie,
+        )
     if not overflow:
         return SessionChangeWindow(
             session_fingerprints(tuples.execute(f"SELECT {columns} FROM sessions"), fields, branch_idx=branch_idx),
-            {}, False, revision,
+            {}, False, revision, schema_cookie=cookie,
         )
     # Walks idx_sessions_effective_activity, so only the window's rows are read and hashed.
     rows = session_fingerprints(tuples.execute(
@@ -1438,8 +1441,8 @@ def _change_window(
     # row outside it is a write the window cannot see.
     missing = sorted({sid for sid in (*named_ids, *(touched or ())) if sid not in rows})
     if len(missing) > max_outside:
-        return SessionChangeWindow(rows, None, True, revision, touched)
+        return SessionChangeWindow(rows, None, True, revision, touched, schema_cookie=cookie)
     outside = _fingerprints_by_id(tuples, columns, fields, missing, branch_idx)
-    return SessionChangeWindow(rows, outside, True, revision, touched)
+    return SessionChangeWindow(rows, outside, True, revision, touched, schema_cookie=cookie)
 
 register_repository("maintenance", SQLiteSessionMaintenance)
