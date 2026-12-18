@@ -237,7 +237,6 @@ def _eligibility_sql(alias: str, limit_expr: str, whole_names_sql: str, generic_
         f"AND substr({col}, 1, 6) != (char(0) || 'json:') "
         # A row with no tool_name may be a card (a legacy patch diff), so it stays whole.
         f"AND COALESCE({alias}.tool_name, '') NOT IN ('', {whole_names_sql}) "
-        f"AND instr({col}, 'MEDIA:') = 0 "
         f"AND NOT ({alias}.tool_name = 'terminal' AND {alias}.tool_call_id IS NOT NULL AND EXISTS ("
         f"SELECT 1 FROM messages AS _ad "
         f"WHERE _ad.id = (SELECT _ap.id FROM messages AS _ap WHERE _ap.session_id = {alias}.session_id "
@@ -249,14 +248,18 @@ def _eligibility_sql(alias: str, limit_expr: str, whole_names_sql: str, generic_
         f"THEN EXISTS (SELECT 1 FROM json_each(_ad.tool_calls) AS _tc "
         f"WHERE {issued_by_call} "
         f"AND _tc.value LIKE '%-p %chat%-q%Message from%') ELSE 0 END)) "
-        f"AND NOT (COALESCE({alias}.tool_name, '') NOT IN ({generic_names_sql}) AND EXISTS ("
+        # Only non-generic tools (e.g. plugin media generators) are kept whole for MEDIA: lines
+        # (in their own result or a later assistant attachment in the same turn); generic text/doc
+        # tools routinely mention 'MEDIA:' in prose/code and must never bypass tool_preview_chars.
+        f"AND NOT (COALESCE({alias}.tool_name, '') NOT IN ({generic_names_sql}) AND ("
+        f"instr({col}, 'MEDIA:') > 0 OR EXISTS ("
         f"SELECT 1 FROM messages AS _pm "
         f"WHERE _pm.session_id = {alias}.session_id "
         f"AND _pm.id > {alias}.id AND _pm.id < COALESCE((SELECT _nu.id FROM messages AS _nu "
         f"WHERE _nu.session_id = {alias}.session_id AND _nu.id > {alias}.id AND _nu.role = 'user' "
         f"ORDER BY _nu.id LIMIT 1), 9223372036854775807) "
         f"AND _pm.role = 'assistant' AND _pm.content IS NOT NULL "
-        f"AND instr(_pm.content, 'MEDIA:') > 0)))"
+        f"AND instr(_pm.content, 'MEDIA:') > 0))))"
     )
 
 

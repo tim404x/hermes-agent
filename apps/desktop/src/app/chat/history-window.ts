@@ -72,7 +72,9 @@ export async function fetchHistoryWindow(
   const query = new URLSearchParams({
     row_id: String(rowId),
     limit: String(HISTORY_WINDOW_LIMIT),
-    tool_preview_chars: String(TOOL_OUTPUT_PREVIEW_CHARS)
+    tool_preview_chars: String(TOOL_OUTPUT_PREVIEW_CHARS),
+    image_refs: 'true',
+    replay_fields: 'false'
   })
 
   if (route.profile) {
@@ -134,7 +136,9 @@ async function fetchNewerHistoryPage(
     offset: String(endOffset - 1),
     limit: String(HISTORY_WINDOW_LIMIT),
     include_compacted: 'true',
-    tool_preview_chars: String(TOOL_OUTPUT_PREVIEW_CHARS)
+    tool_preview_chars: String(TOOL_OUTPUT_PREVIEW_CHARS),
+    image_refs: 'true',
+    replay_fields: 'false'
   })
 
   if (route.profile) {
