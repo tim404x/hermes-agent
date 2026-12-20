@@ -1081,7 +1081,20 @@ The keyword mode supports standard FTS5 query syntax:
 
 `session_search` reads the whole session store of the agent it runs in: every chat, from every platform and every user in that agent's allowlist. On a shared or family bot, anyone allowed to talk to it can ask the agent to find and read anyone else's conversations with it. Hermes does not separate users inside one agent (see `SECURITY.md` §2.6), and agents on one host are not isolated from each other either: the default agent reads every agent's sessions (below), and an agent with terminal or code-execution tools can read any agent's files. Give each person who needs private history their own instance, under a separate OS user or container (`SECURITY.md` §2.2).
 
-`profile=` (and an `@session:<profile>/<id>` link) reads another agent's store. When one process serves several agents (a multiplexed gateway, a dashboard or `hermes serve` backend on a host with more than one agent), only the **default** agent may do that, except in your own Desktop, TUI, CLI and editor (ACP) sessions; a call from any other agent that names a different agent is refused with an error. A process running a single agent on its own keeps cross-agent reads.
+By default, when one process serves several agents, only the **default** agent can search other agents' histories. Your own Desktop, TUI, CLI and editor (ACP) sessions and standalone single-agent processes keep cross-agent reads.
+
+For a **single trusted team only**, set the following in each **calling** agent's `config.yaml`:
+
+```yaml
+session_search:
+  allow_cross_profile_reads: true  # default: false
+  default_scope: all               # default: own
+  exclude_profiles: []             # e.g. [private]
+```
+
+This gives **every user and routed task of that agent** read-only access to conversations in all other non-excluded profiles, including the default profile, without requiring the target to opt in. Do not enable it across tenants. It does not grant access to files or attachments.
+
+`default_scope: all` and `profile="all"` select permitted stores for discovery; neither grants access. Exclusions apply to discovery and explicit cross-profile reads. Browse and bare session IDs stay local. To read a hit, pass its full `@session:profile/id` link as `session_id`, or pass the profile and ID separately. Add `around_message_id` to scroll.
 
 ### When It's Used
 

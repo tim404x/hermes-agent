@@ -183,8 +183,8 @@ async def attach_file(connection, ref, params):
 
     def stage():
         if policy is None:
-            from tools.session_search_tool import _cross_profile_reads_confined
-            if _cross_profile_reads_confined(None):
+            from tools.session_search_tool import _profile_access_confined
+            if _profile_access_confined(None):
                 session['attachment_own_home'] = Path(authority.profile_id)
         if staged_upload is not None:
             # Only the receipt is read: a supplied path/data_url never stands in for a missing upload.
