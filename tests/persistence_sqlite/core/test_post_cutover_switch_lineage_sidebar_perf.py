@@ -161,7 +161,7 @@ def test_display_message_count_stamp_cache_hits_and_invalidates(tmp_path):
             conn.set_trace_callback(sql_log.append)
 
         assert messages.display_message_count(holder, "bot-1") == 2
-        assert len([s for s in sql_log if "SELECT DISTINCT display_order" in s]) == 1
+        assert len([s for s in sql_log if "SELECT DISTINCT " in s and "display_order" in s and "FROM messages" in s]) == 1
 
         # Second call hits Tier 1 (lineage_revision_token): zero heap scan and zero messages index scan
         sql_log.clear()
@@ -201,10 +201,10 @@ def test_display_message_count_stamp_cache_hits_and_invalidates(tmp_path):
         messages.clear_display_count_cache()
         sql_log.clear()
         assert messages.display_message_count(holder, "bot-1") == 1
-        assert len([s for s in sql_log if "SELECT DISTINCT display_order" in s]) == 1
+        assert len([s for s in sql_log if "SELECT DISTINCT " in s and "display_order" in s and "FROM messages" in s]) == 1
         sql_log.clear()
         assert messages.display_message_count(holder, "bot-1") == 1
-        assert len([s for s in sql_log if "SELECT DISTINCT display_order" in s]) == 1
+        assert len([s for s in sql_log if "SELECT DISTINCT " in s and "display_order" in s and "FROM messages" in s]) == 1
     finally:
         holder.close()
 
