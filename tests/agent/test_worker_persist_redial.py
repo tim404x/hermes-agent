@@ -82,6 +82,7 @@ def owner(monkeypatch, tmp_path):
         monkeypatch.setattr(gateway_client, '_session_ticket', ticket)
         monkeypatch.setattr(store_module, 'RECONNECT_BUDGET_S', 5.0, raising=False)
         monkeypatch.setattr(store_module, 'RECEIPT_WAIT_S', 0.5, raising=False)
+        monkeypatch.setattr(store_module, '_worker_rpc_patience_s', lambda: 0.5, raising=False)
         monkeypatch.setattr(store_module, 'REFUSAL_CONFIRM_DELAY_S', 0.2, raising=False)
         try:
             yield state

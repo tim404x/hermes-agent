@@ -488,6 +488,10 @@ def test_signed_tool_call_in_same_chunk_as_buffered_public_update(tmp_path, monk
             "model_tools.handle_function_call",
             lambda name, args, *_a, **_kw: fake_execute_tool(name, args),
         )
+        monkeypatch.setattr(
+            "tools.calls.handle_function_call",
+            lambda name, args, *_a, **_kw: fake_execute_tool(name, args),
+        )
 
         result = agent.run_conversation(user_message="Run ping_tool")
     finally:
