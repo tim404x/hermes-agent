@@ -1028,6 +1028,15 @@ compression:
 #     model: ""
 
 # =============================================================================
+# Session history: only enable cross-profile reads for a single trusted team.
+# All users of this agent could then read the other profiles' conversations.
+# =============================================================================
+session_search:
+  allow_cross_profile_reads: false
+  default_scope: own  # all searches every permitted profile; does not grant access
+  exclude_profiles: []  # other profiles to omit from discovery and direct reads
+
+# =============================================================================
 # Persistent Memory
 # =============================================================================
 # Bounded curated memory injected into the system prompt every session.
@@ -1646,7 +1655,7 @@ platform_toolsets:
 #   skills       - Load skill documents (skills_list, skill_view)
 #   todo         - Task planning and tracking for multi-step work
 #   memory       - Persistent memory across sessions (personal notes + user profile)
-#   session_search - Search and recall past conversations (FTS5 + Gemini Flash summarization)
+#   session_search - Search and recall past conversations (FTS5)
 #   tts          - Text-to-speech (Edge TTS free, ElevenLabs, OpenAI, MiniMax, Mistral)
 #   cronjob      - Schedule and manage automated tasks (CLI-only)
 #

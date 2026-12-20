@@ -447,6 +447,19 @@ class SessionSection(SectionSchema):
     terminal_continue: bool
 
 
+class SessionSearchSection(SectionSchema):
+    SECTION_PATH = ("session_search",)
+    FIELDS = (
+        FieldSpec("allow_cross_profile_reads", False, FieldKind.BOOL,
+                  hint="Use true only for profiles in one trusted team; otherwise leave false."),
+        FieldSpec("default_scope", "own", FieldKind.STR, choices=frozenset({"own", "all", "team", "*"})),
+        FieldSpec("exclude_profiles", [], FieldKind.LIST),
+    )
+    allow_cross_profile_reads: bool
+    default_scope: str
+    exclude_profiles: tuple[Any, ...]
+
+
 class AttachmentsSection(SectionSchema):
     SECTION_PATH = ("attachments",)
     FIELDS = (

@@ -922,7 +922,7 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
         "session_search(session_id=<result session_id>, around_message_id=match_message_id)."))
 
 
-def _cross_profile_reads_confined(*policy) -> bool:
+def _profile_access_confined(*policy) -> bool:
     """True when the calling task may read only its own profile's store.
 
     One process serving several profiles (multiplexed gateway, a pooled or ``--isolated`` backend
@@ -945,6 +945,19 @@ def _cross_profile_reads_confined(*policy) -> bool:
     return hermes_home_key(get_hermes_home()) != hermes_home_key(get_profile_dir("default"))
 
 
+def _cross_profile_reads_confined(*policy, settings=None) -> bool:
+    """Only session history can opt out of the routed boundary, never files or attachments."""
+    if not _profile_access_confined(*policy):
+        return False
+    if settings is None:
+        settings = _search_settings()
+    return bool(settings.problems) or not settings.allow_cross_profile_reads
+
+
+def _excluded_profiles(settings) -> set[str]:
+    return {str(name).strip().lower() for name in settings.exclude_profiles}
+
+
 def _resolve_profile_db(profile: str, handles: ExitStack):
     """Another profile's store opened read-only (safe on a live DB) and closed with *handles*; None = current."""
     if profile is None or not str(profile).strip():
@@ -955,9 +968,13 @@ def _resolve_profile_db(profile: str, handles: ExitStack):
     canon = profiles_mod.normalize_profile_name(profile)
     profiles_mod.validate_profile_name(canon)
     target = profiles_mod.get_profile_dir(canon)
-    if hermes_home_key(target) != hermes_home_key(get_hermes_home()) and _cross_profile_reads_confined():
-        raise PermissionError("this profile may only search its own sessions; reading another "
-                              "profile's sessions is limited to the default profile")
+    if hermes_home_key(target) != hermes_home_key(get_hermes_home()):
+        settings = _search_settings()
+        if _cross_profile_reads_confined(settings=settings):
+            raise PermissionError("this profile may only search its own sessions; cross-profile "
+                                  "reads are limited to the default profile unless explicitly enabled")
+        if canon in _excluded_profiles(settings):
+            raise PermissionError("profile excluded by session_search.exclude_profiles")
     if not profiles_mod.profile_exists(canon):
         raise ValueError(f"profile '{canon}' does not exist")
     reader = handles.enter_context(open_persistence_reader(target))
@@ -983,10 +1000,14 @@ def _search_config() -> dict[str, Any]:
     return cfg if isinstance(cfg, dict) else {}
 
 
+def _search_settings():
+    from hermes_cli.config_schema import SessionSearchSection
+    return SessionSearchSection.parse(_search_config())
+
+
 def _default_scope() -> str:
     """'own' (upstream default) or 'all' from ``session_search.default_scope``."""
-    scope = str(_search_config().get("default_scope") or "own").strip().lower()
-    return "all" if scope in _TEAM_SCOPES else "own"
+    return "all" if _search_settings().default_scope in _TEAM_SCOPES else "own"
 
 
 def _team_stores(handles: ExitStack) -> tuple[Optional[str], list[tuple[str, Any]]]:
@@ -997,9 +1018,10 @@ def _team_stores(handles: ExitStack) -> tuple[Optional[str], list[tuple[str, Any
     from hermes_cli import profiles as profiles_mod
     from persistence_assembly import open_persistence_reader
     active = _quiet(profiles_mod.get_active_profile_name, None, "get_active_profile_name failed")
-    if not active or active == "custom" or _cross_profile_reads_confined():
+    settings = _search_settings()
+    if not active or active == "custom" or _cross_profile_reads_confined(settings=settings):
         return None, []
-    excluded = {str(p).strip().lower() for p in (_search_config().get("exclude_profiles") or []) if str(p).strip()}
+    excluded = _excluded_profiles(settings)
     homes = [("default", profiles_mod._get_default_hermes_home())]
     homes += [(d.name, d) for d in _quiet(profiles_mod._iter_named_profile_dirs, [], "profile scan failed")]
     stores = []
@@ -1190,7 +1212,7 @@ def _discover_team(persistence, query: str, role_filter, limit: int, sort: Optio
             "No session in any profile matched every term; showing sessions that match any term.")}
            if relaxed_from is not None else {}),
         link_hint=(
-            "Results come from every profile's history; `profile` names whose chat each one is. When "
+            "Results come from authorized profiles; `profile` names whose chat each one is. When "
             "two results disagree, the newer one wins (check `when`). Write a result's `link` value "
             "verbatim inline to cite it; to read more, scroll with session_id + around_message_id AND "
             "profile=<that result's profile>."
@@ -1422,7 +1444,7 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
     # A raw `@session:<profile>/<id>` link as session_id: ids never contain "/", so
     # split on it and adopt the embedded profile only when none was passed.
     if isinstance(session_id, str) and "/" in session_id:
-        emb_profile, _, emb_id = session_id.partition("/")
+        emb_profile, _, emb_id = session_id.removeprefix("@session:").partition("/")
         if emb_id:
             session_id = emb_id
             if emb_profile and (profile is None or not str(profile).strip()):
@@ -1623,7 +1645,7 @@ SESSION_SEARCH_SCHEMA = {
                     "Optional. Read sessions from another Hermes profile's database "
                     "(read-only). Use when resolving an `@session:<profile>/<id>` link: "
                     "pass the profile segment here with session_id as the id segment. "
-                    "'all' searches EVERY profile's history (discovery only); each result "
+                    "'all' searches allowed profiles only (discovery); each result "
                     "carries its `profile`, pass it back here to read or scroll that result. "
                     "Omit to use the configured default scope (own profile unless "
                     "session_search.default_scope is 'all')."
