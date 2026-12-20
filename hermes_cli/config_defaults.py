@@ -12,6 +12,7 @@ from hermes_cli.config_schema import (
     DatabaseSection,
     FallbackSection,
     RuntimeSection,
+    SessionSearchSection,
     SessionSection,
 )
 
@@ -48,6 +49,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 0/null disables.
     "max_live_sessions": 16,
     "session": SessionSection.defaults(),
+    # Only opt trusted single-owner teams into routed cross-profile conversation reads.
+    "session_search": SessionSearchSection.defaults(),
     # Where the TUI/desktop gateway stages session file attachments (uploads, pasted
     # text). "hermes-home" (default) keeps <profile home>/attachments — the dir
     # container backends bind-mount, so @file: refs resolve in the sandbox (#76577).
