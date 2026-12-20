@@ -48,14 +48,14 @@ def _inbound_cwd(runner, source):
 
 async def inbound_references(runner, source, session_key, text):
     """``expand_references`` for an inbound turn: a local session's policy cwd, else the terminal cwd.
-    A turn confined to its own profile (the ``session_search`` rule) cannot attach another profile's
+    A turn confined to its own profile cannot attach another profile's
     files (#157590). A local session's policy is not bound yet here, so its frozen one is judged."""
     try:
         from gateway.session_policy import policy_for_source
         from hermes_constants import get_hermes_home
-        from tools.session_search_tool import _cross_profile_reads_confined
+        from tools.session_search_tool import _profile_access_confined
         cwd = _inbound_cwd(runner, source)
-        own_home = get_hermes_home() if _cross_profile_reads_confined(policy_for_source(runner, source)) else None
+        own_home = get_hermes_home() if _profile_access_confined(policy_for_source(runner, source)) else None
         context_length = await runner._inbound_model_context_length(source, session_key)
     except Exception as exc:
         logger.warning("@ context reference expansion failed: %s", exc, exc_info=True)
@@ -122,10 +122,10 @@ def _managed_own_home(authority, policy):
     the owner's scope bound (its home only: no secrets, no terminal policy): nothing binds it this
     early, and the launch home would read as the default profile."""
     from agent.runtime_scope import bind_state, scope_for_profile
-    from tools.session_search_tool import _cross_profile_reads_confined
+    from tools.session_search_tool import _profile_access_confined
     owner = Path(str(authority.profile_id))
     with bind_state(scope_for_profile(owner), secrets={}, terminal=False):
-        return owner if _cross_profile_reads_confined(policy) else None
+        return owner if _profile_access_confined(policy) else None
 
 
 def refused_turn_result(row, refusal):

@@ -24,6 +24,14 @@ def test_usage_window_fallback_requires_explicit_opt_in():
     assert FallbackSection.parse({"on_usage_window": True}).on_usage_window is True
 
 
+def test_session_search_requires_an_explicit_boolean_opt_in():
+    assert DEFAULT_CONFIG["session_search"]["allow_cross_profile_reads"] is False
+    for value in (False, True):
+        assert not validate_registered_sections({"session_search": {"allow_cross_profile_reads": value}})
+    issues = validate_config_structure({"session_search": {"allow_cross_profile_reads": "maybe"}})
+    assert any("session_search.allow_cross_profile_reads" in issue.message for issue in issues)
+
+
 def test_parse_valid_coercions_and_nullable_false_as_none():
     """Valid YAML forms coerce cleanly with zero SchemaProblems."""
     db = DatabaseSection.parse(
