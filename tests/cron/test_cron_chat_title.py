@@ -76,8 +76,9 @@ def door(root, monkeypatch):
 
     def deliver(home, params):
         calls.append(params)
-        return dict(status="settled", delivery_id=params["id"], profile_home=str(home),
-                    session_id=params.get("session_id", ""), message=params["message"], reply="ok",
+        return dict(status="settled", delivery_id=params["id"], admission_id=f"adm-{params['id'][:8]}",
+                    profile_home=str(home), session_id=params.get("session_id", ""),
+                    message=params["message"], reply="ok",
                     **({"notification_category": params["notification_category"]}
                        if "notification_category" in params else {}))
 
@@ -173,6 +174,10 @@ def test_parked_delivery_keeps_the_job_pin_and_drains_into_its_chat(root, door, 
     assert by_job["digest payload"]["title"] == "Crons"
     assert sorted(lookups) == [(), ("Crons",)]
     assert {json.loads(p.read_text())["status"] for p in pending} == {"transferred"}
+    assert all(
+        (rec := json.loads(p.read_text()))["admission_id"] == f"adm-{rec['id'][:8]}"
+        for p in pending
+    )
 
 
 # ── Door guard: which titles a producer may name ─────────────────────────────────────────────────
