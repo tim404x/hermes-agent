@@ -508,6 +508,13 @@ def _in_scope(persistence, scope: Optional[SenderScope], session_id: Optional[st
     return meta is not None and scope.admits(meta.source, meta.user_id, meta.chat_id, meta.chat_type)
 
 
+def _visible_lineage_root(persistence, scope: Optional[SenderScope], session_id: str, root: str) -> str:
+    """Keep the real root for dedup and live-context checks, not as an unchecked metadata source."""
+    if root != session_id and not _in_scope(persistence, scope, root):
+        return session_id
+    return root
+
+
 def _title_match_result(persistence, query: str, current_lineage_root: Optional[str],
                         scope: Optional[SenderScope] = None, excluded_roots: Collection[str] = (),
                         after_ts: Optional[int] = None, before_ts: Optional[int] = None) -> Optional[dict[str, Any]]:
@@ -521,8 +528,9 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
     lineage_root = _resolve_lineage(persistence, session_id)
     if session_id in excluded_roots or lineage_root in excluded_roots:
         return None
+    visible_root = _visible_lineage_root(persistence, scope, session_id, lineage_root)
     if after_ts is not None or before_ts is not None:
-        root_meta = _get_session_meta(persistence, lineage_root) or _get_session_meta(persistence, session_id)
+        root_meta = _get_session_meta(persistence, visible_root) or _get_session_meta(persistence, session_id)
         if not _in_time_window(_coerce_started_ts(root_meta.started_at if root_meta else None), after_ts, before_ts):
             return None
     # Same-lineage title hits are in-context only while the session is live;
@@ -530,7 +538,7 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
     if current_lineage_root and lineage_root == current_lineage_root and not _session_left_live_context(persistence, session_id):
         return None
     # Title-hit metadata also comes from the matched session, not the lineage root (#103184).
-    session_meta = _quiet(lambda: persistence.sessions.get(session_id) or persistence.sessions.get(lineage_root), None,
+    session_meta = _quiet(lambda: persistence.sessions.get(session_id) or persistence.sessions.get(visible_root), None,
                           "get_session failed for title match %s", session_id)
     if session_meta is not None and session_meta.source in _HIDDEN_SESSION_SOURCES:
         return None
@@ -552,7 +560,7 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
         return [_shape_message(m, anchor_id=anchor, max_content_len=max_content_len, derived=True)
                 for m in (rows or fallback)]
     return {**_discovery_entry(
-        lineage_root, session_id=session_id,
+        visible_root, session_id=session_id,
         when=_format_timestamp(session_meta.started_at if session_meta else None),
         source=session_meta.source if session_meta else "unknown",
         model=(session_meta and session_meta.model) or "unknown",
@@ -641,9 +649,11 @@ def _derived_snippet(fts_snippet: Any, anchor: Optional[MessageRecord], redact: 
 
 
 def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: str,
-                 redact: Callable[[str], str]) -> Optional[dict[str, Any]]:
+                 redact: Callable[[str], str],
+                 scope: Optional[SenderScope] = None) -> Optional[dict[str, Any]]:
     """Discovery result from a surviving FTS row; None (dropped) if the view can't load."""
     hit_sid, msg_id, full = hit.session_id or lineage_root, hit.message_id, result_detail == "full"
+    lineage_root = _visible_lineage_root(persistence, scope, hit_sid, lineage_root)
     try:
         # A compact result returns no bookends, so it does not read them.
         view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5, bookend=3 if full else 0, exclude_rewound=True)
@@ -848,7 +858,8 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
             continue
         # Adaptive: only the top-ranked result is fully hydrated.
         first = not results
-        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or first else "compact", redact)
+        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or first else "compact",
+                             redact, scope=scope)
         if entry is not None:
             # A window with fewer than its 5 rows after the match reached the session's end. A sender-scoped search must
             # not list other senders' prompts.
@@ -964,7 +975,8 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
         hits.append(r)
     redact = DerivedTextCache()
     results = [entry for i, r in enumerate(hits) if (entry := _hydrate_hit(
-        persistence, scope[0], r, "full" if detail == "full" or i == 0 else "compact", redact)) is not None]
+        persistence, scope[0], r, "full" if detail == "full" or i == 0 else "compact",
+        redact, scope=recall_scope)) is not None]
     for entry in results:
         entry["link"] = _session_link(entry["session_id"], profile)
     extra: dict[str, Any] = {"session_id": session_id}
@@ -984,7 +996,7 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
         "session_search(session_id=<result session_id>, around_message_id=match_message_id)."))
 
 
-def _cross_profile_reads_confined(*policy) -> bool:
+def _profile_access_confined(*policy) -> bool:
     """True when the calling task may read only its own profile's store.
 
     One process serving several profiles (multiplexed gateway, a pooled or ``--isolated`` backend
@@ -1038,6 +1050,19 @@ def _allows_cross_profile(home: Path) -> bool:
     return isinstance(value, (bool, str)) and is_truthy_value(value)
 
 
+def _cross_profile_reads_confined(*policy, settings=None) -> bool:
+    """Only session history can opt out of the routed boundary, never files or attachments."""
+    if not _profile_access_confined(*policy):
+        return False
+    if settings is None:
+        settings = _search_settings()
+    return bool(settings.problems) or not settings.allow_cross_profile_reads
+
+
+def _excluded_profiles(settings) -> set[str]:
+    return {str(name).strip().lower() for name in settings.exclude_profiles}
+
+
 def _resolve_profile_db(profile: str, handles: ExitStack):
     """Another profile's store opened read-only (safe on a live DB) and closed with *handles*; None = current."""
     if profile is None or not str(profile).strip():
@@ -1049,10 +1074,13 @@ def _resolve_profile_db(profile: str, handles: ExitStack):
     profiles_mod.validate_profile_name(canon)
     target = profiles_mod.get_profile_dir(canon)
     cross_profile = hermes_home_key(target) != hermes_home_key(get_hermes_home())
-    if cross_profile and _cross_profile_reads_confined():
-        raise PermissionError("this profile may only search its own sessions; reading another "
-                              "profile's sessions is limited to the default profile")
-    # Before the configs: a remote config backend would fetch, retry and keep polling an unknown name.
+    if cross_profile:
+        settings = _search_settings()
+        if _cross_profile_reads_confined(settings=settings):
+            raise PermissionError("this profile may only search its own sessions; cross-profile "
+                                  "reads are limited to the default profile unless explicitly enabled")
+        if canon in _excluded_profiles(settings):
+            raise PermissionError("profile excluded by session_search.exclude_profiles")
     if not profiles_mod.profile_exists(canon):
         raise ValueError(f"profile '{canon}' does not exist")
     if cross_profile and not (_allows_cross_profile(get_hermes_home()) and _allows_cross_profile(target)):
@@ -1104,10 +1132,14 @@ def _search_config() -> dict[str, Any]:
     return cfg if isinstance(cfg, dict) else {}
 
 
+def _search_settings():
+    from hermes_cli.config_schema import SessionSearchSection
+    return SessionSearchSection.parse(_search_config())
+
+
 def _default_scope() -> str:
     """'own' (upstream default) or 'all' from ``session_search.default_scope``."""
-    scope = str(_search_config().get("default_scope") or "own").strip().lower()
-    return "all" if scope in _TEAM_SCOPES else "own"
+    return "all" if _search_settings().default_scope in _TEAM_SCOPES else "own"
 
 
 def _team_stores(handles: ExitStack) -> tuple[Optional[str], list[tuple[str, Any]]]:
@@ -1118,9 +1150,10 @@ def _team_stores(handles: ExitStack) -> tuple[Optional[str], list[tuple[str, Any
     from hermes_cli import profiles as profiles_mod
     from persistence_assembly import open_persistence_reader
     active = _quiet(profiles_mod.get_active_profile_name, None, "get_active_profile_name failed")
-    if not active or active == "custom" or _cross_profile_reads_confined():
+    settings = _search_settings()
+    if not active or active == "custom" or _cross_profile_reads_confined(settings=settings):
         return None, []
-    excluded = {str(p).strip().lower() for p in (_search_config().get("exclude_profiles") or []) if str(p).strip()}
+    excluded = _excluded_profiles(settings)
     homes = [("default", profiles_mod._get_default_hermes_home())]
     homes += [(d.name, d) for d in _quiet(profiles_mod._iter_named_profile_dirs, [], "profile scan failed")]
     stores = []
@@ -1314,7 +1347,7 @@ def _discover_team(persistence, query: str, role_filter, limit: int, sort: Optio
             "No session in any profile matched every term; showing sessions that match any term.")}
            if relaxed_from is not None else {}),
         link_hint=(
-            "Results come from every profile's history; `profile` names whose chat each one is. When "
+            "Results come from authorized profiles; `profile` names whose chat each one is. When "
             "two results disagree, the newer one wins (check `when`). Write a result's `link` value "
             "verbatim inline to cite it; to read more, scroll with session_id + around_message_id AND "
             "profile=<that result's profile>."
@@ -1541,7 +1574,7 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
     # A raw `@session:<profile>/<id>` link as session_id: ids never contain "/", so
     # split on it and adopt the embedded profile only when none was passed.
     if isinstance(session_id, str) and "/" in session_id:
-        emb_profile, _, emb_id = session_id.partition("/")
+        emb_profile, _, emb_id = session_id.removeprefix("@session:").partition("/")
         if emb_id:
             session_id = emb_id
             if emb_profile and (profile is None or not str(profile).strip()):
@@ -1576,8 +1609,8 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                     return tool_error(format_session_db_unavailable(), success=False)
             scope = _sender_recall_scope(config, persistence, current_session_id)
         if scope is not None:
-            if named in _TEAM_SCOPES:
-                return tool_error(f"profile '{named}': not available from this chat", success=False)
+            # Explicit team aliases were normalized to None above. Like the default
+            # team scope, narrow them to the sender's own store; never open peers.
             if profile and str(profile).strip():
                 return tool_error(f"profile '{profile}': not available from this chat", success=False)
             team = False
@@ -1746,7 +1779,7 @@ SESSION_SEARCH_SCHEMA = {
                     "Optional. Read sessions from another Hermes profile's database "
                     "(read-only). Use when resolving an `@session:<profile>/<id>` link: "
                     "pass the profile segment here with session_id as the id segment. "
-                    "'all' searches EVERY profile's history (discovery only); each result "
+                    "'all' searches allowed profiles only (discovery); each result "
                     "carries its `profile`, pass it back here to read or scroll that result. "
                     "Omit to use the configured default scope (own profile unless "
                     "session_search.default_scope is 'all')."

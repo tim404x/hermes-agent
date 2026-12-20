@@ -67,12 +67,15 @@ async def _expand(homes, profile, ref, source=MESSAGING):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("opt_in", [False, True])
 @pytest.mark.parametrize("source", [MESSAGING, A2A], ids=["messaging", "a2a-local-session"])
 @pytest.mark.parametrize("ref, secret", [
     ("~/.hermes/profiles/alice/memories/MEMORY.md", "ALICE-SECRET"),
     ("~/.hermes/SOUL.md", "DEFAULT-SOUL"),
 ])
-async def test_secondary_profile_turn_cannot_attach_another_profiles_files(homes, ref, secret, source):
+async def test_secondary_profile_turn_cannot_attach_another_profiles_files(homes, ref, secret, source, opt_in):
+    if opt_in:
+        (homes / "profiles" / "bob" / "config.yaml").write_text("session_search:\n  allow_cross_profile_reads: true\n")
     text = await _expand(homes, "bob", ref, source=source)
     assert secret not in text
     assert "another Hermes profile" in text
