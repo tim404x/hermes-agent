@@ -141,11 +141,12 @@ def diagnostic_event(ev) -> bool:
 # every 5 seconds forever. A genuinely dead chat still drops, just ~60s later — a fine trade for an
 # unattended gate where a false drop means silent work pileup.
 MAX_SEND_FAILURES = 12
+_REASON_LIMIT = 1000
 
 _LOCAL_PATH_RE = re.compile(r"(?<![\w:/])(?:/(?:Users|home|private|tmp|var|etc|workspace)/[^\s,;]+|" r"[A-Za-z]:\\[^\s,;]+)")
 
 
-def _safe_review_reason(value: Any, limit: int = 160) -> str:
+def _safe_review_reason(value: Any, limit: int = _REASON_LIMIT) -> str:
     """Return a mobile-friendly review reason safe for external delivery."""
     from agent.redact import redact_sensitive_text
 
@@ -498,13 +499,13 @@ def _clip(ev: Any, key: str, msg_key: str, limit: int) -> str:
 _NL = "\n{}"
 
 
-def _first_line(text: str, limit: int) -> str:
+def _first_line(text: str, limit: int = 600) -> str:
     lines = text.strip().splitlines()
     raw = lines[0] if lines else text
     return _clip_words(raw, limit)
 
 
-def _format_handoff_quote(text: str, limit: int = 280) -> str:
+def _format_handoff_quote(text: str, limit: int = 1800) -> str:
     """Format a user-facing handoff snippet as a clean separated paragraph (no blockquote box)."""
     clipped = _clip_words(text, limit)
     return f"\n\n{clipped}" if clipped else ""
@@ -517,11 +518,11 @@ def _fmt_completed(ev, n) -> tuple:
     payload_summary = _payload(ev, "summary")
     if payload_summary:
         raw = str(payload_summary)
-        wake_handoff = _first_line(raw, 200)
-        handoff = _format_handoff_quote(raw, 280)
+        wake_handoff = _first_line(raw)
+        handoff = _format_handoff_quote(raw)
     elif n.task and n.task.result:
-        wake_handoff = _first_line(n.task.result, 160)
-        handoff = _format_handoff_quote(n.task.result, 240)
+        wake_handoff = _first_line(n.task.result)
+        handoff = _format_handoff_quote(n.task.result)
     return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
 
@@ -533,8 +534,8 @@ def _fmt_review_requested(ev, n) -> tuple:
     summary = _payload(ev, "summary")
     if summary:
         summary = str(summary)
-        handoff = _format_handoff_quote(summary, 280)
-        wake_handoff = _first_line(summary, 200)
+        handoff = _format_handoff_quote(summary)
+        wake_handoff = _first_line(summary)
     return t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
 
@@ -568,7 +569,7 @@ def _fmt_block_loop_detected(ev, n) -> tuple:
         "gateway.kanban.ping.triage", head=n.head,
         why=t("gateway.kanban.ping.triage_decision" if decision else "gateway.kanban.ping.triage_attention"),
         recurrences=_clip(ev, "recurrences", "gateway.kanban.ping.triage_recurrences", 200),
-        reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160),
+        reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", _REASON_LIMIT),
     )
     return msg, None, None
 
@@ -579,7 +580,7 @@ def _fmt_gave_up(ev, n) -> tuple:
     failures = _payload(ev, "failures")
     count = (t("gateway.kanban.ping.failed_n_times", count=int(failures)) if failures
              else t("gateway.kanban.ping.kept_failing"))
-    last = _clip(ev, "error", "gateway.kanban.ping.last_error", 160)
+    last = _clip(ev, "error", "gateway.kanban.ping.last_error", _REASON_LIMIT)
     return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id), None, None
 
 
@@ -596,7 +597,8 @@ def _fmt_timed_out(ev, n) -> tuple:
 _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
     "completed": _fmt_completed,
     "blocked": lambda ev, n: (
-        t("gateway.kanban.ping.blocked", head=n.head, reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160)),
+        t("gateway.kanban.ping.blocked", head=n.head,
+          reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", _REASON_LIMIT)),
         None, None,
     ),
     "gave_up": _fmt_gave_up,
@@ -631,7 +633,7 @@ class _KanbanNotification:
         self.platform_str = (sub["platform"] or "").lower()
         self.task_id = sub["task_id"]
         self.sub_profile = sub.get("notifier_profile") or ""
-        self.title = _clip_words(task.title if task else sub["task_id"], 120)
+        self.title = _clip_words(task.title if task else sub["task_id"], 300)
         self.board_tag = (
             t("gateway.kanban.ping.board_tag", board=self.board_slug)
             if (self.board_slug and self.board_slug != "default")
