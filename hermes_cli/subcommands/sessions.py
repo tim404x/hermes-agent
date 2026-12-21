@@ -233,6 +233,19 @@ def build_sessions_parser(subparsers, *, cmd_sessions: Callable) -> None:
         help="Proceed when the holder scan itself fails (cannot prove the store is quiet) after stopping every "
             "Hermes process yourself; a process the scan does find is still refused")
 
+    sessions_build_uid_index = sessions_subparsers.add_parser(
+        "build-uid-index",
+        help="Build the transcript message-UID index offline on a drained store (every holder stopped)",
+        description="Backfill idx_messages_session_any_uid on a populated legacy state.db while no live "
+            "gateway, Desktop, dashboard, or cron process holds the store. Automatic gateway housekeeping "
+            "never runs this DDL on populated history so foreground writes are never stalled; until this "
+            "command runs, transcript and search reads use the grouped fallback.")
+    sessions_build_uid_index.add_argument("--db", default=None, metavar="PATH",
+        help="Index a specific state.db file instead of the active profile's store")
+    _flag(sessions_build_uid_index, "--force",
+        help="Proceed when the foreign-holder scan itself fails (cannot prove the store is quiet) after "
+            "stopping every Hermes process yourself; a confirmed live holder is still refused")
+
     sessions_repair_routing = sessions_subparsers.add_parser(
         "repair-routing", help="Re-stamp gateway sessions that lost their routing identity",
         description="Find gateway conversations stranded in session rows whose "
