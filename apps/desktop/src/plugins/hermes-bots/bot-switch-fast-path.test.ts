@@ -23,9 +23,10 @@ import { makeSessionInfo } from '@/test/session-info'
 
 import type { RosterRow } from './types'
 
-const { ackStoredSessionId, clearUnreadOnOpen } = vi.hoisted(() => ({
+const { ackStoredSessionId, clearUnreadOnOpen, markSessionUnreadFinished } = vi.hoisted(() => ({
   ackStoredSessionId: vi.fn(),
-  clearUnreadOnOpen: vi.fn().mockResolvedValue(undefined)
+  clearUnreadOnOpen: vi.fn().mockResolvedValue(undefined),
+  markSessionUnreadFinished: vi.fn()
 }))
 
 vi.mock('@/store/session-unread', async importOriginal => {
@@ -33,7 +34,8 @@ vi.mock('@/store/session-unread', async importOriginal => {
 
   return {
     ...actual,
-    ackStoredSessionId
+    ackStoredSessionId,
+    markSessionUnreadFinished
   }
 })
 
@@ -49,7 +51,8 @@ vi.mock('@/store/session-unread-remote', async importOriginal => {
 const { host, queryClient } = await import('@hermes/plugin-sdk')
 const { $openBotChat, $pendingBotOpen } = await import('./bot-state')
 const { $lastRoster, ROSTER_KEY, ROSTER_SNAPSHOT_FRESH_MAX_AGE_MS, rosterQueryOptions } = await import('./data')
-const { openRosterBot } = await import('./roster-actions')
+const { advanceRosterRevision, rosterWatermarks } = await import('./remote-roster')
+const { bindRosterReads, openRosterBot, trackInboundActivity } = await import('./roster-actions')
 
 function deferred<T = void>() {
   let resolve!: (value: T) => void
@@ -106,6 +109,7 @@ function seedFreshCurrentConnectionRoster(profiles: RosterRow[] = [BOT], connId 
 beforeEach(() => {
   vi.clearAllMocks()
   clearPerfTraces()
+  rosterWatermarks.clear()
   clearSessionOpenConfirmation()
   _resetSessionOwnerHintsForTests()
   queryClient.clear()
@@ -960,6 +964,162 @@ describe('paint-first in-place bot switch fast-path', () => {
       connectionId: 'remote',
       profile: 'actual-alpha'
     })
+  })
+
+  it('reconciles between-poll reply watermarks on paint-first open without firing false unread on leave, and leaves watermarks untouched when superseded', async () => {
+    const remoteBot: RosterRow = {
+      ...BOT,
+      canonical_session: {
+        id: 'bot-root-1',
+        last_active: 100,
+        message_count: 2,
+        preview: 'Old reply',
+        resolved_id: 'bot-tip-1',
+        title: 'Bot Chat'
+      },
+      remoteSource: true,
+      sourceReachable: true
+    }
+    $lastRoster.set([remoteBot])
+    seedFreshCurrentConnectionRoster([remoteBot])
+    const stop = bindRosterReads()
+
+    try {
+      trackInboundActivity([{ ...remoteBot, rosterRevision: advanceRosterRevision() }])
+      expect(markSessionUnreadFinished).not.toHaveBeenCalled()
+
+      host.openSession = vi.fn(async () => undefined) as never
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          return {
+            profiles: [
+              {
+                name: 'neo',
+                canonical_session: {
+                  id: 'bot-root-1',
+                  last_active: 200,
+                  message_count: 4,
+                  resolved_id: 'bot-tip-1',
+                  title: 'Bot Chat'
+                }
+              }
+            ]
+          }
+        }
+
+        if (method === 'session.list') {
+          return {
+            sessions: [{ id: 'bot-root-1', message_count: 4, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+          }
+        }
+
+        return {}
+      }) as never
+
+      await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+
+      setSelectedStoredSessionId('other-chat')
+      markSessionUnreadFinished.mockClear()
+
+      trackInboundActivity([
+        {
+          ...remoteBot,
+          canonical_session: {
+            id: 'bot-root-1',
+            last_active: 200,
+            message_count: 4,
+            preview: 'Reply already read',
+            resolved_id: 'bot-tip-1',
+            title: 'Bot Chat'
+          },
+          rosterRevision: advanceRosterRevision()
+        }
+      ])
+
+      expect(markSessionUnreadFinished).not.toHaveBeenCalled()
+
+      // Negative control: superseded paint-first open must NOT advance watermark.
+      const listGate = deferred<{ sessions: Array<Record<string, unknown>> }>()
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          return {
+            profiles: [
+              {
+                name: 'neo',
+                canonical_session: {
+                  id: 'bot-root-1',
+                  last_active: 300,
+                  message_count: 6,
+                  resolved_id: 'bot-tip-1',
+                  title: 'Bot Chat'
+                }
+              }
+            ]
+          }
+        }
+
+        if (method === 'session.list') {
+          return listGate.promise
+        }
+
+        return {}
+      }) as never
+
+      const supersededFlight = openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })
+      setSelectedStoredSessionId('side-chat-supersede')
+      listGate.resolve({
+        sessions: [{ id: 'bot-root-1', message_count: 6, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+      })
+      await expect(supersededFlight).resolves.toBe(false)
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(4)
+    } finally {
+      stop()
+    }
+  })
+
+  it('fronted tile clears a latched failed hold immediately on session.list confirmation even while profiles.list readThrough is still pending', async () => {
+    const failedGate = deferred<SessionOpenConfirmationVerdict>()
+    holdSubmitsUntilConfirmed('bot-tip-1', failedGate.promise, BOT_HOLD_SCOPE)
+    failedGate.resolve({ reason: 'prior confirmation failed', status: 'failed' })
+    await failedGate.promise
+    expect(hasSessionOpenConfirmationHold('bot-tip-1', BOT_HOLD_SCOPE)).toBe(true)
+
+    setSelectedStoredSessionId('bot-tip-1')
+    host.openSession = vi.fn(async () => undefined) as never
+    host.focusOpenWorkspaceSession = vi.fn(() => 'bot-tip-1') as never
+
+    const profilesGate = deferred<Record<string, unknown>>()
+    const listGate = deferred<{ sessions: Array<Record<string, unknown>> }>()
+    const callOrder: string[] = []
+    host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+      callOrder.push(method)
+
+      if (method === 'profiles.list') {
+        return profilesGate.promise
+      }
+
+      if (method === 'session.list') {
+        return listGate.promise
+      }
+
+      return {}
+    }) as never
+
+    await expect(openRosterBot(BOT, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+    expect(callOrder).toEqual(['profiles.list', 'session.list'])
+    expect(hasSessionOpenConfirmationHold('bot-tip-1', BOT_HOLD_SCOPE)).toBe(true)
+
+    // session.list confirms while profiles.list is STILL pending -> hold MUST clear right away!
+    listGate.resolve({
+      sessions: [{ id: 'bot-root-1', message_count: 10, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+    })
+    for (let i = 0; i < 8; i += 1) {
+      await Promise.resolve()
+    }
+    expect(hasSessionOpenConfirmationHold('bot-tip-1', BOT_HOLD_SCOPE)).toBe(false)
+
+    // Settle pending profiles.list cleanly so no timer/promise leaks
+    profilesGate.resolve({ profiles: [] })
   })
 })
 
