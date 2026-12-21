@@ -1988,12 +1988,6 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     return "ready"
 
 
-def release_due_scheduled(conn: sqlite3.Connection, now: Optional[int] = None) -> int:
-    """Wake due scheduled tasks without promoting unrelated tasks."""
-    with write_txn(conn):
-        return wake_due_scheduled(conn, int(time.time()) if now is None else now)
-
-
 def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
     """Wake due ``scheduled`` parks, then promote ``todo``/``blocked`` tasks whose
     parents are all done/archived; returns the count. Opens its own IMMEDIATE
@@ -3535,13 +3529,14 @@ def untriage_task(
 def unblock_task(
     conn: sqlite3.Connection, task_id: str, *,
     allow_loop_parked: bool = False, auto_release: Optional[dict] = None,
+    allow_nested: bool = False,
 ) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
     when that is where it left off), closing any leaked run first. A card the loop
     breaker parked (in ``triage``, or moved on by an older version) needs
     ``allow_loop_parked``: pass it for a person."""
     now = int(time.time())
-    with write_txn(conn):
+    with write_txn(conn, allow_nested=allow_nested):
         if auto_release is not None:
             status = parked_status(conn, task_id, auto_release)
             if status is None:

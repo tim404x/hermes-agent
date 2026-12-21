@@ -129,7 +129,7 @@ def test_the_gateway_loop_applies_a_cap_edit_and_stays_quiet_otherwise(tmp_path,
     runner._kanban_dispatcher_boot = lambda: (load_config, kb, kanban_cfg)
     runner._release_kanban_dispatcher_lock = lambda: None
 
-    async def _no_wait(interval):
+    async def _no_wait(interval, *, peer_epoch):
         return None
 
     runner._sleep_between_ticks = _no_wait
