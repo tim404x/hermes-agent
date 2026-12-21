@@ -91,7 +91,7 @@ def test_lazy_tables_zero_overhead_when_unused(env_board):
     assert peers.monitor(conn) == {"escalated": [], "retired": [], "finalized": []}
     tid = kb.create_task(conn, title="normal task", assignee="default")
     spawned = []
-    res = kbd.dispatch_once(conn, spawn_fn=lambda task, ws: (spawned.append(task.id) or 999999))
+    res = kbd.dispatch_once(conn, spawn_fn=lambda task, ws, *, board: (spawned.append(task.id) or 999999))
     assert tid in spawned and len(res.spawned) == 1
     assert not peers._tables_exist(conn)
 
@@ -213,7 +213,7 @@ def test_full_lifecycle_review_rework_verified_and_retirement(env_board):
     assert kb.complete_task(conn, c1.id, result=f"Verified {sha2}", expected_run_id=c1.current_run_id)
     assert kb.get_task(conn, ids["@coordinator"]).status == "done"
 
-    kbd.dispatch_once(conn, spawn_fn=lambda t, ws: 999999)
+    kbd.dispatch_once(conn, spawn_fn=lambda t, ws, *, board: 999999)
     assert kb.get_task(conn, ids["@builder"]).status == "archived"
     assert kb.get_task(conn, ids["@verifier"]).status == "archived"
     # Second monitor tick is a clean no-op.
@@ -365,7 +365,7 @@ def test_hot_swap_and_dispatch_pin_enforcement(env_board):
     # Tamper verifier directly in DB to same family (openai-api) as builder.
     kb.set_model_override(conn, ids["@verifier"], "gpt-6.3-astra", "openai-api")
     spawned = []
-    res = kbd.dispatch_once(conn, spawn_fn=lambda t, ws: (spawned.append(t.id) or 999999))
+    res = kbd.dispatch_once(conn, spawn_fn=lambda t, ws, *, board: (spawned.append(t.id) or 999999))
     assert ids["@builder"] not in spawned
     assert ids["@builder"] in res.auto_blocked
     assert kb.get_task(conn, ids["@builder"]).status == "blocked"
@@ -374,7 +374,7 @@ def test_hot_swap_and_dispatch_pin_enforcement(env_board):
     ids2 = peers.create(conn, goal="No fallback", project_id=project_id, members=_default_members())
     kb.set_model_override(conn, ids2["@builder"], None, None)
     spawned2 = []
-    res2 = kbd.dispatch_once(conn, spawn_fn=lambda t, ws: (spawned2.append(t.id) or 999999))
+    res2 = kbd.dispatch_once(conn, spawn_fn=lambda t, ws, *, board: (spawned2.append(t.id) or 999999))
     assert ids2["@builder"] not in spawned2
     assert ids2["@builder"] in res2.auto_blocked
 
@@ -614,7 +614,8 @@ def test_real_dispatch_reuses_worktrees_and_wakes_only_addressed_peer(env_board)
 
     def step(role):
         launched = []
-        def spawn(task, workspace):
+        def spawn(task, workspace, *, board):
+            assert board is None
             launched.append((task, Path(workspace)))
             return 999999  # no model or worker process
         result = kbd.dispatch_once(conn, spawn_fn=spawn)
