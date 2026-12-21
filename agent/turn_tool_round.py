@@ -188,9 +188,11 @@ def run_tool_round(
 
     # compression.prepare_ahead (default on): when this response put the session near the trigger,
     # write the next compaction summary while the tools run. No-op otherwise; never raises.
-    # Skip once this turn's convergence guard has paused elective compaction so we don't burn an
-    # unused background summary pass.
-    _maybe_prepare_tool_batch(agent, messages, turn_compaction_guard)
+    from agent.kanban_stop import _tool_call_name
+    peer_call = any(_tool_call_name(tc) == "swarm_board" for tc in assistant_message.tool_calls or ())
+    if not peer_call:
+        _maybe_prepare_tool_batch(agent, messages, turn_compaction_guard)
+    batch_start = len(messages) - 1
 
     from agent.tool_attempts import record_tool_attempts
     _first_result = len(messages)
@@ -229,6 +231,16 @@ def run_tool_round(
                     agent.stream_delta_callback(final_response)
                     agent.stream_delta_callback(None)
         return _verdict("break")
+
+    if peer_call:
+        from agent.kanban_stop import peer_parked, peer_worker
+        if peer_worker() and peer_parked(messages[batch_start:]):
+            # The tool already released this claim. Never spend another model turn
+            # (or start compaction) just to restate the public handoff.
+            final_response = "Peer handoff recorded."
+            append_message(messages, {"role": "assistant", "content": final_response})
+            agent._session_messages = messages
+            return _verdict("break")
 
     # Reset per-turn retry counters so one truncation can't poison the turn.
     truncated_tool_call_retries = 0

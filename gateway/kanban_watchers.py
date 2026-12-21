@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_cli.kanban_dispatch import peer_signal
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
     _kanban_dispatch_allowed,
@@ -51,13 +52,15 @@ class GatewayKanbanWatchersMixin:
         self._kanban_dispatcher_lock_handle = None
         _release_singleton_lock(handle)
 
-    async def _sleep_between_ticks(self, interval: float) -> None:
+    async def _sleep_between_ticks(self, interval: float, *, peer_epoch=None) -> None:
         """Sleep *interval* (floored to 1s) in 1s slices so stop() never waits a full interval."""
         interval = max(interval, 1.0)
         slept = 0.0
         while slept < interval and self._running:
             await asyncio.sleep(min(1.0, interval - slept))
             slept += 1.0
+            if peer_epoch is not None and peer_signal.generation() != peer_epoch:
+                break
 
     async def _kanban_notifier_watcher(self, interval: float = 5.0) -> None:
         """Poll ``kanban_notify_subs`` and deliver terminal events to users.
@@ -285,6 +288,8 @@ class GatewayKanbanWatchersMixin:
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
         while self._running:
             try:
+                # Snapshot before scanning, so a handoff during a tick also interrupts the wait.
+                peer_epoch = peer_signal.generation()
                 # Reap zombies before per-board work so a board DB failure
                 # cannot block cleanup of unrelated workers.
                 from hermes_cli import kanban_db_dispatch as _kbd
@@ -332,6 +337,6 @@ class GatewayKanbanWatchersMixin:
             except Exception:
                 logger.exception("kanban dispatcher: unexpected watcher error")
 
-            await self._sleep_between_ticks(interval)
+            await self._sleep_between_ticks(interval, peer_epoch=peer_epoch)
 
         self._release_kanban_dispatcher_lock()

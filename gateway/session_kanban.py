@@ -58,6 +58,8 @@ def build_kanban_policy(connection, params, config):
                                  (task.id, task.current_run_id)).fetchone()
             if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
                 raise AuthorityRefusal('stale_kanban_claim')
+            from hermes_cli.kanban_peers import verify_dispatch_pin
+            peer = verify_dispatch_pin(conn, task)
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
@@ -66,6 +68,9 @@ def build_kanban_policy(connection, params, config):
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
     private = {}
+    if peer:
+        # A verifier must not silently fall back to the builder's family.
+        config = dict(config, fallback_model=[], fallback_providers=[], model_aliases={})
     policy = kanban_launch_policy(task, cwd, config, private)
     worker_plane_meta = getattr(authority, 'kanban_worker_plane_meta', None)
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
@@ -75,6 +80,8 @@ def build_kanban_policy(connection, params, config):
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
     if isinstance(worker_plane_meta, dict) and worker_plane_meta:
         context['worker_plane_meta'] = dict(worker_plane_meta)
+    if peer:
+        context["peer_pin"] = [task.provider_override, task.model_override]
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
@@ -212,6 +219,10 @@ def bind_worker_context(frame):
     for key, value in (('HERMES_KANBAN_BRANCH', context['branch']), ('HERMES_TENANT', context['tenant'])):
         if value:
             env[key] = value
+    if context.get("peer_pin"):
+        env["HERMES_KANBAN_PEER_TASK"] = context["task_id"]
+    else:
+        os.environ.pop("HERMES_KANBAN_PEER_TASK", None)
     if context['goal_mode']:
         env['HERMES_KANBAN_GOAL_MODE'] = '1'
     from hermes_cli.kanban_db_dispatch import _worker_terminal_timeout_env
@@ -322,6 +333,16 @@ def _worker_workspace(frame):
         clear_session_vars(tokens)
 
 
+def _enforce_peer_route(agent, pin):
+    provider, model = pin
+    # Vertex clients can bind the canonical publisher prefix separately.
+    names = {model, model.removeprefix("google/")} if provider == "vertex" else {model}
+    if (agent.provider != provider or agent.model not in names or getattr(agent, "_fallback_activated", False)):
+        raise ValueError("peer runtime route differs from the assigned model")
+    agent._fallback_chain = []
+    agent._fallback_model = None
+
+
 def _run_worker_turns(agent, frame, history):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
@@ -345,6 +366,8 @@ def _run_worker_turns(agent, frame, history):
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output, steer, error = 1, '', None, None
     try:
+        if context.get("peer_pin"):
+            _enforce_peer_route(agent, context["peer_pin"])
         result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)
         if isinstance(result, dict):

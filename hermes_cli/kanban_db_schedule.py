@@ -193,6 +193,7 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None, until: object = None,
+    allow_nested: bool = False,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable).
 
@@ -205,7 +206,7 @@ def schedule_task(
     from hermes_cli import kanban_db as _kb
 
     deadline = resolve_deadline(reason, until)
-    with _kb.write_txn(conn):
+    with _kb.write_txn(conn, allow_nested=allow_nested):
         prior_status = _kb._task_status(conn, task_id)
         source_status = "ready"
         if prior_status == "running":
