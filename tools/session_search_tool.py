@@ -501,6 +501,13 @@ def _in_scope(persistence, scope: Optional[SenderScope], session_id: Optional[st
     return meta is not None and scope.admits(meta.source, meta.user_id, meta.chat_id, meta.chat_type)
 
 
+def _visible_lineage_root(persistence, scope: Optional[SenderScope], session_id: str, root: str) -> str:
+    """Keep the real root for dedup and live-context checks, not as an unchecked metadata source."""
+    if root != session_id and not _in_scope(persistence, scope, root):
+        return session_id
+    return root
+
+
 def _title_match_result(persistence, query: str, current_lineage_root: Optional[str],
                         scope: Optional[SenderScope] = None) -> Optional[dict[str, Any]]:
     """Discovery-shaped result when the query matches a session title, else None."""
@@ -515,7 +522,8 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
     if current_lineage_root and lineage_root == current_lineage_root and not _session_left_live_context(persistence, session_id):
         return None
     # Title-hit metadata also comes from the matched session, not the lineage root (#103184).
-    session_meta = _quiet(lambda: persistence.sessions.get(session_id) or persistence.sessions.get(lineage_root), None,
+    visible_root = _visible_lineage_root(persistence, scope, session_id, lineage_root)
+    session_meta = _quiet(lambda: persistence.sessions.get(session_id) or persistence.sessions.get(visible_root), None,
                           "get_session failed for title match %s", session_id)
     if session_meta is not None and session_meta.source in _HIDDEN_SESSION_SOURCES:
         return None
@@ -531,7 +539,7 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
         return [_shape_message(m, anchor_id=anchor, max_content_len=max_content_len, derived=True)
                 for m in (rows or fallback)]
     return {**_discovery_entry(
-        lineage_root, session_id=session_id,
+        visible_root, session_id=session_id,
         when=_format_timestamp(session_meta.started_at if session_meta else None),
         source=session_meta.source if session_meta else "unknown",
         model=(session_meta and session_meta.model) or "unknown",
@@ -598,9 +606,11 @@ def _derived_snippet(fts_snippet: Any, anchor: Optional[MessageRecord]) -> str:
     return ("..." if start else "") + window + ("..." if end < len(text) else "")
 
 
-def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: str) -> Optional[dict[str, Any]]:
+def _hydrate_hit(persistence, lineage_root: str, hit: SearchHit, result_detail: str,
+                 scope: Optional[SenderScope] = None) -> Optional[dict[str, Any]]:
     """Discovery result from a surviving FTS row; None (dropped) if the view can't load."""
     hit_sid, msg_id = hit.session_id or lineage_root, hit.message_id
+    lineage_root = _visible_lineage_root(persistence, scope, hit_sid, lineage_root)
     try:
         view = persistence.messages.read_anchored_view(hit_sid, msg_id, window=5, bookend=3)
     except Exception as e:
@@ -691,7 +701,8 @@ def _collect_discover_candidates(
     # query, so it is the one place the window is re-checked in Python.
     if title_result:
         title_sid, title_root = title_result["session_id"], title_result.get("_lineage_root") or title_result["session_id"]
-        title_meta = _get_session_meta(persistence, title_root) or _get_session_meta(persistence, title_sid)
+        visible_root = title_result.get("parent_session_id") or title_sid
+        title_meta = _get_session_meta(persistence, visible_root) or _get_session_meta(persistence, title_sid)
         title_started = _coerce_started_ts(title_meta.started_at if title_meta else None)
         if {title_sid, title_root} & excluded_roots or not _in_time_window(title_started, after_ts, before_ts):
             title_result = None
@@ -792,7 +803,8 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
         if hit is None:
             continue
         # Adaptive: only the top-ranked result is fully hydrated.
-        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or not results else "compact")
+        entry = _hydrate_hit(persistence, lineage_root, hit, "full" if detail == "full" or not results else "compact",
+                             scope=scope)
         if entry is not None:
             results.append(entry)
     for entry in results:
@@ -902,7 +914,7 @@ def _search_session(persistence, session_id: str, query: str, role_filter: Optio
             continue
         hits.append(r)
     results = [entry for i, r in enumerate(hits) if (entry := _hydrate_hit(
-        persistence, scope[0], r, "full" if detail == "full" or i == 0 else "compact")) is not None]
+        persistence, scope[0], r, "full" if detail == "full" or i == 0 else "compact", scope=recall_scope)) is not None]
     for entry in results:
         entry["link"] = _session_link(entry["session_id"], profile)
     extra: dict[str, Any] = {"session_id": session_id}
@@ -1479,8 +1491,8 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                     return tool_error(format_session_db_unavailable(), success=False)
             scope = _sender_recall_scope(config, persistence, current_session_id)
         if scope is not None:
-            if named in _TEAM_SCOPES:
-                return tool_error(f"profile '{named}': not available from this chat", success=False)
+            # Explicit team aliases were normalized to None above. Like the default
+            # team scope, narrow them to the sender's own store; never open peers.
             if profile and str(profile).strip():
                 return tool_error(f"profile '{profile}': not available from this chat", success=False)
             team = False
