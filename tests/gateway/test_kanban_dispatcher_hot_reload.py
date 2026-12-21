@@ -21,10 +21,11 @@ def live_board(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
     kanban = {}
     monkeypatch.setattr(config, "load_config_readonly", lambda: {"kanban": kanban})
+    monkeypatch.setattr(config, "read_raw_config", lambda: config.load_config_readonly())
     monkeypatch.setattr(kbd, "derive_default_max_in_progress", lambda: 8)
     monkeypatch.setattr(kbd, "detect_crashed_workers", lambda conn, **kwargs: [])
     pids = count(100_000)
-    spawn = partial(kbd.dispatch_once, spawn_fn=lambda task, workspace: next(pids))
+    spawn = partial(kbd.dispatch_once, spawn_fn=lambda task, workspace, *, board: next(pids))
     monkeypatch.setattr(kbd, "dispatch_once", spawn)
     dispatcher = watchers._KanbanDispatcher(kb, watchers._resolve_dispatcher_settings(kanban, kb))
     kb.init_db()
@@ -76,6 +77,18 @@ def test_live_interval_and_non_cap_setting_reach_dispatch(live_board, monkeypatc
     dispatcher.tick_once()
     assert limits == [kb.DEFAULT_FAILURE_LIMIT, 7]
     assert dispatcher.settings.interval == 9
+    kanban.update(max_spawn=0, dispatch_stale_timeout_seconds=42)
+    dispatcher.tick_once()
+    for key, invalid in [("failure_limit", False), ("failure_limit", "bad"),
+                         ("dispatch_stale_timeout_seconds", "bad"), ("reconcile_orphans", "false"),
+                         ("dispatch_interval_seconds", []), ("dispatch_interval_seconds", False)]:
+        previous = kanban.copy()
+        kanban.update({"max_spawn": 4, key: invalid})
+        dispatcher.tick_once()
+        assert limits[-1] == 7 and dispatcher.settings.stale_timeout_seconds == 42
+        assert dispatcher.settings.interval == 9 and dispatcher.settings.max_spawn == 0
+        kanban.clear()
+        kanban.update(previous)
 
 
 def test_memory_probe_recovers_without_config_edit(live_board, monkeypatch, caplog):
@@ -100,9 +113,33 @@ def test_quoted_max_spawn_applies_and_invalid_edit_keeps_it(live_board, caplog, 
     dispatcher, kanban, conn = live_board
     for index in range(6):
         kb.create_task(conn, title=f"worker {index}", assignee="default")
+    if invalid == 0:
+        # A zero limit must also prevent the first spawn on an empty board.
+        assert watchers._resolve_dispatcher_settings({"max_spawn": 0}, kb).max_spawn == 0
+        kanban["max_spawn"] = 0
+        [(_, stopped)] = dispatcher.tick_once()
+        assert not stopped.spawned and stopped.capacity_held == ("max_spawn", 0, 0)
+        assert "max_spawn=0 (source: config, running 0)" in watchers._stuck_warning(
+            6, [stopped], dispatcher.max_in_progress_source,
+        )
+        kanban.update(max_spawn=4, max_in_progress="bad")
+        [(_, held)] = dispatcher.tick_once()
+        assert not held.spawned and dispatcher.settings.max_spawn == 0
+        del kanban["max_in_progress"]
     kanban["max_spawn"] = "4"
     [(_, result)] = dispatcher.tick_once()
     assert len(result.spawned) == 4
+
+    if invalid == 0:
+        # max_spawn: 0 is a valid live pause (not invalid); verify pause before exercising invalid -1.
+        kanban["max_spawn"] = 0
+        [(_, paused)] = dispatcher.tick_once()
+        assert not paused.spawned and paused.capacity_held == ("max_spawn", 4, 0)
+        assert dispatcher.settings.max_spawn == 0
+        kanban["max_spawn"] = "4"
+        [(_, restored)] = dispatcher.tick_once()
+        assert not restored.spawned and restored.capacity_held == ("max_spawn", 4, 4)
+        invalid = -1
 
     kanban["max_spawn"] = invalid
     for _ in range(2):

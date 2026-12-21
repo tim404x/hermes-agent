@@ -8,13 +8,16 @@ the singleton lock and the health telemetry; everything that only needs the
 from __future__ import annotations
 
 import contextlib
+import math
 import sqlite3
 import time
-from dataclasses import asdict, dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Optional
 
-from gateway.kanban_watchers_common import _board_slugs, _cap_int, _positive_int_setting, logger
+from gateway.kanban_watchers_common import _board_slugs, logger
+from hermes_cli.kanban_dispatch.results import DispatchResult, describe_suppression
 
 
 def _kbc():
@@ -31,15 +34,10 @@ _CORRUPT_DB_MARKERS = ("file is not a database", "database disk image is malform
 
 @dataclass
 class _DispatcherSettings:
-    """``kanban.*`` dispatch settings, resolved at boot.
-
-    The concurrency caps (``max_spawn``, ``max_in_progress``,
-    ``max_in_progress_per_profile``) are re-read every tick by
-    :meth:`_KanbanDispatcher.refresh_caps`; everything else needs a restart.
-    """
+    """Live ``kanban.*`` dispatch settings. Only ``dispatch_in_gateway`` is boot-only."""
 
     interval: float
-    max_spawn: Any
+    max_spawn: Optional[int]
     max_in_progress: Optional[int]
     failure_limit: int
     stale_timeout_seconds: int
@@ -48,26 +46,51 @@ class _DispatcherSettings:
     max_in_progress_per_profile: Optional[int]
 
 
-def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
-    """Parse and log the dispatcher settings in their established order."""
+def _dispatch_interval(kanban_cfg: dict, fallback: float) -> float:
+    raw = kanban_cfg.get("dispatch_interval_seconds")
     try:
-        interval = float(kanban_cfg.get("dispatch_interval_seconds", 60) or 60)
-    except (ValueError, TypeError):
-        logger.warning("kanban dispatcher: invalid dispatch_interval_seconds=%r, using default 60",
-                       kanban_cfg.get("dispatch_interval_seconds"))
-        interval = 60.0
-    interval = max(interval, 1.0)  # sanity floor — tighter than this is a footgun
+        interval = float(raw or 60)
+        if math.isfinite(interval):
+            return max(interval, 1.0)
+    except (ValueError, TypeError, OverflowError):
+        pass
+    logger.warning("kanban dispatcher: invalid dispatch_interval_seconds=%r; using %g", raw, fallback)
+    return fallback
 
-    max_spawn = kanban_cfg.get("max_spawn")
-    if max_spawn is not None:
-        logger.info("kanban dispatcher: max_spawn=%s", max_spawn)
+
+def _cap_setting(kanban_cfg, key, *, log, fallback=None):
+    try:
+        value = _parse_cap(key, kanban_cfg.get(key))
+    except _UntrustedCapRead as exc:
+        logger.warning("kanban dispatcher: invalid %s; ignoring", exc)
+        return fallback
+    if log and value is not None:
+        logger.info("kanban dispatcher: %s=%d", key, value)
+    return value
+
+
+def _resolve_dispatcher_settings(
+    kanban_cfg: dict, kb: Any, *, log: bool = True, previous: Optional[_DispatcherSettings] = None,
+) -> _DispatcherSettings:
+    """Resolve one snapshot; refreshes omit boot INFO logs, not validation warnings."""
+    interval = _dispatch_interval(kanban_cfg, previous.interval if previous else 60.0)
+    max_spawn = _cap_setting(kanban_cfg, "max_spawn", log=log, fallback=previous.max_spawn if previous else None)
 
     # Cap simultaneously running tasks so slow workers don't pile up and time
     # out. Explicit config wins; otherwise a memory-derived default (unbounded
     # fan-out swap-thrashes small hosts), or None where total memory can't be read.
-    max_in_progress = _positive_int_setting(kanban_cfg, "max_in_progress")
-    effective_max_in_progress = _kbd().resolve_max_in_progress(max_in_progress)
-    if max_in_progress is None and effective_max_in_progress is not None:
+    raw_max_in_progress = kanban_cfg.get("max_in_progress")
+    max_in_progress = _cap_setting(
+        kanban_cfg, "max_in_progress", log=log,
+        fallback=previous.max_in_progress if previous else None,
+    )
+    if max_in_progress is not None:
+        effective_max_in_progress = max_in_progress
+    elif raw_max_in_progress is not None and previous is not None:
+        effective_max_in_progress = previous.max_in_progress
+    else:
+        effective_max_in_progress = _kbd().resolve_max_in_progress(None)
+    if log and raw_max_in_progress is None and effective_max_in_progress is not None:
         logger.info(
             "kanban dispatcher: kanban.max_in_progress unset; using "
             "memory-derived default max_in_progress=%d "
@@ -78,7 +101,7 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
     raw_failure_limit = kanban_cfg.get("failure_limit", kb.DEFAULT_FAILURE_LIMIT)
     try:
         failure_limit = int(raw_failure_limit)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         logger.warning("kanban dispatcher: invalid kanban.failure_limit=%r; using default %d",
                        raw_failure_limit, kb.DEFAULT_FAILURE_LIMIT)
         failure_limit = kb.DEFAULT_FAILURE_LIMIT
@@ -91,7 +114,7 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
     raw_stale = kanban_cfg.get("dispatch_stale_timeout_seconds", 0)
     try:
         stale_timeout_seconds = int(raw_stale or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         logger.warning("kanban dispatcher: invalid kanban.dispatch_stale_timeout_seconds=%r; "
                        "disabling stale detection", raw_stale)
         stale_timeout_seconds = 0
@@ -102,7 +125,7 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
     # (#27145). Empty string (the schema default) means "no fallback, keep skipping" — backward-compatible
     # with existing installs.
     default_assignee = (kanban_cfg.get("default_assignee") or "").strip() or None
-    if default_assignee:
+    if log and default_assignee:
         logger.info("kanban dispatcher: default_assignee=%r (unassigned ready tasks "
                     "will route to this profile)", default_assignee)
 
@@ -118,7 +141,10 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         default_assignee=default_assignee,
         # Per-profile concurrency cap: no single profile's local model / API
         # quota / browser pool gets overwhelmed by a fan-out.
-        max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        max_in_progress_per_profile=_cap_setting(
+            kanban_cfg, "max_in_progress_per_profile", log=log,
+            fallback=previous.max_in_progress_per_profile if previous else None,
+        ),
     )
 
 
@@ -126,38 +152,34 @@ class _UntrustedCapRead(Exception):
     """This tick's config read cannot replace the live caps; the message names why."""
 
 
-def _spawn_cap(raw: Any) -> Optional[int]:
-    # bool is an int subclass, and ``max_spawn: yes`` is a typo, not a cap of 1.
-    if raw is None or (isinstance(raw, int) and not isinstance(raw, bool)):
-        return raw
-    raise _UntrustedCapRead(f"kanban.max_spawn={raw!r} is not an integer")
+_CAP_KEYS = ("max_spawn", "max_in_progress", "max_in_progress_per_profile")
 
 
-def _positive_cap(key: str, raw: Any) -> Optional[int]:
-    value = _cap_int(raw)
-    if raw is not None and value is None:
-        raise _UntrustedCapRead(f"kanban.{key}={raw!r} is not an integer >= 1")
-    return value
+def _parse_cap(key: str, raw: Any) -> Optional[int]:
+    if raw is None:
+        return None
+    minimum = 0 if key == "max_spawn" else 1  # zero pauses spawning
+    if isinstance(raw, (int, str)) and not isinstance(raw, bool):
+        try:
+            value = int(raw)
+            if value >= minimum:
+                return value
+        except (ValueError, OverflowError):
+            pass
+    raise _UntrustedCapRead(f"kanban.{key}={raw!r} is not an integer >= {minimum}")
 
 
-_LIVE_CAP_PARSERS = {
-    "max_spawn": _spawn_cap,
-    "max_in_progress": lambda raw: _kbd().resolve_max_in_progress(_positive_cap("max_in_progress", raw)),
-    "max_in_progress_per_profile": lambda raw: _positive_cap("max_in_progress_per_profile", raw),
-}
-
-
-def _live_caps(load_config) -> dict:
-    """The three caps from a fresh config read; raises ``_UntrustedCapRead`` instead of guessing."""
+def _read_trusted_kanban_config(load_config) -> dict:
+    """Read and validate the ``kanban`` section; raises ``_UntrustedCapRead`` on races or bad files."""
     from hermes_cli.config import get_config_path, read_raw_config
-    from hermes_cli.config_backend import config_cache_version_or_none
+    from hermes_cli.config_backend import ConfigBackendUnavailable, config_cache_version_or_none
     from hermes_cli.config_read_errors import FailedConfigRead
     path = get_config_path()
     try:
         before = config_cache_version_or_none(path)
         raw, cfg = read_raw_config(), load_config()
         after = config_cache_version_or_none(path)
-    except Exception as exc:  # health: allow BLE001 -- load_config can raise OSError/YAML/decode mid-write; the last good caps must keep serving
+    except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- load_config can raise OSError/YAML/decode mid-write; the last good caps must keep serving
         raise _UntrustedCapRead(f"cannot load config: {exc}") from exc
     # Two reads: a save landing between them pairs one file's checks with another file's caps.
     # The signature catches a save that changed the bytes or the timestamps.
@@ -165,8 +187,10 @@ def _live_caps(load_config) -> dict:
         raise _UntrustedCapRead("config.yaml changed during the read")
     if isinstance(cfg, FailedConfigRead) or isinstance(raw, FailedConfigRead):
         raise _UntrustedCapRead("config.yaml could not be read")
-    if not raw:
+    if not raw or not isinstance(raw, dict):
         raise _UntrustedCapRead("config.yaml is empty")
+    if not isinstance(cfg, dict):
+        raise _UntrustedCapRead("config is not a mapping")
     kanban_cfg = cfg.get("kanban")
     # The loader ignores a bare ``kanban:`` (a file cut off mid-save), so check the file itself.
     if not isinstance(kanban_cfg, dict) or ("kanban" in raw and not isinstance(raw["kanban"], dict)):
@@ -179,11 +203,11 @@ def _live_caps(load_config) -> dict:
     managed_kanban = (load_managed_config() or {}).get("kanban")
     managed_keys = managed_kanban.keys() if isinstance(managed_kanban, dict) else ()
     raw_kanban = raw.get("kanban") or {}
-    dropped = [key for key in _LIVE_CAP_PARSERS if key not in managed_keys
+    dropped = [key for key in _CAP_KEYS if key not in managed_keys
                and raw_kanban.get(key) is not None and kanban_cfg.get(key) is None]
     if dropped:
         raise _UntrustedCapRead(f"the load lost kanban.{dropped[0]} that config.yaml sets (a save interleaved it)")
-    return {key: parse(kanban_cfg.get(key)) for key, parse in _LIVE_CAP_PARSERS.items()}
+    return kanban_cfg
 
 
 class _KanbanDispatcher:
@@ -197,39 +221,99 @@ class _KanbanDispatcher:
 
     CORRUPT_BOARD_RETRY_AFTER_SECONDS = 300
 
-    def __init__(self, kb: Any, settings: _DispatcherSettings) -> None:
+    def __init__(self, kb: Any, settings: _DispatcherSettings, *,
+                 kanban_cfg: Optional[dict] = None, refresh_on_tick: bool = True) -> None:
+        self._refresh_on_tick = refresh_on_tick
         self.kb = kb
         self.settings = settings
+        self._applied_kanban = deepcopy(kanban_cfg) if kanban_cfg is not None else None
+        self._max_in_progress_configured = _kbd().configured_max_in_progress(kanban_cfg or {}) is not None
         self.disabled_corrupt_boards: dict[str, tuple[tuple[str, int | None, int | None], float]] = {}
         self._cap_read_warned = False
 
-    def refresh_caps(self, load_config) -> None:
-        """Re-read the concurrency caps so a config edit applies on the next tick.
+    @property
+    def max_in_progress_source(self) -> str:
+        if self.settings.max_in_progress is None:
+            return "uncapped"
+        return "config" if self._max_in_progress_configured else "memory-default"
 
-        A frozen boot snapshot meant editing ``kanban.max_in_progress`` needed a
-        gateway restart, and a restart strands in-flight workers. A removed key
-        returns to its boot meaning (``max_spawn`` unset, the memory-derived
-        ``max_in_progress`` default, no per-profile cap). A read that cannot be
-        trusted keeps every current cap: an unreadable or empty file (an editor
-        mid-save truncates before it writes, and the loader's defaults would
-        lift a ``max_spawn: 0`` pause), a ``kanban`` section that is not a
-        mapping, or a cap that is not a valid number (a string ``max_spawn``
-        made every tick raise). Warned once per bad stretch, not per tick.
-        """
+    def refresh_caps(self, load_config) -> None:
+        """The gateway refreshes once before fan-out, including for tick overrides."""
+        self.refresh_settings(load_config)
+
+    def refresh_settings(self, load_config=None) -> None:
+        """Apply one validated snapshot. A partially valid cap edit must not lift a pause."""
+        from hermes_cli.config import load_config_readonly
+        from hermes_cli.config_backend import ConfigBackendUnavailable
+
         try:
-            live = _live_caps(load_config)
-        except _UntrustedCapRead as exc:
+            kanban = _read_trusted_kanban_config(load_config or load_config_readonly)
+            for key in _CAP_KEYS:
+                _parse_cap(key, kanban.get(key))
+            # Validate non-cap inputs before committing *any* part of an edit.
+            for key, minimum in (("failure_limit", 1), ("dispatch_stale_timeout_seconds", 0)):
+                raw = kanban.get(key, minimum)
+                if isinstance(raw, (int, str)) and not isinstance(raw, bool):
+                    try:
+                        if int(raw) >= minimum:
+                            continue
+                    except ValueError:
+                        pass
+                raise _UntrustedCapRead(f"invalid kanban.{key}={raw!r}")
+            seconds = kanban.get("dispatch_interval_seconds", 60)
+            try:
+                valid = (not isinstance(seconds, bool) and math.isfinite(float(seconds))
+                         and float(seconds) > 0)
+            except (ValueError, TypeError, OverflowError):
+                valid = False
+            if not valid:
+                raise _UntrustedCapRead(f"invalid dispatch_interval_seconds={seconds!r}")
+            if not isinstance(kanban.get("reconcile_orphans", True), bool):
+                raise _UntrustedCapRead("invalid kanban.reconcile_orphans")
+            if not isinstance(kanban.get("default_assignee"), (str, type(None))):
+                raise _UntrustedCapRead("kanban.default_assignee is not a profile name")
+        except (_UntrustedCapRead, ConfigBackendUnavailable) as exc:
             if not self._cap_read_warned:
-                logger.warning("kanban dispatcher: cap re-read skipped (%s); keeping the current caps", exc)
+                logger.warning("kanban dispatcher: settings refresh skipped (%s); keeping current settings", exc)
                 self._cap_read_warned = True
             return
         self._cap_read_warned = False
-        for key, value in live.items():
-            old = getattr(self.settings, key)
-            if value != old:
+
+        snapshot = self._applied_kanban
+        if (
+            snapshot is not None
+            and kanban == snapshot
+            and all(type(kanban.get(k)) is type(snapshot.get(k)) for k in kanban)
+        ):
+            if self.max_in_progress_source == "config":
+                return
+            cap = _kbd().resolve_max_in_progress(None)
+            if cap == self.settings.max_in_progress:
+                return
+            settings = replace(self.settings, max_in_progress=cap)
+        else:
+            snapshot = deepcopy(kanban)
+            settings = _resolve_dispatcher_settings(snapshot, self.kb, log=False, previous=self.settings)
+            raw_mip = snapshot.get("max_in_progress")
+            if raw_mip is None:
+                self._max_in_progress_configured = False
+            elif _kbd().configured_max_in_progress(snapshot) is not None:
+                self._max_in_progress_configured = True
+
+        for setting in fields(settings):
+            previous, value = getattr(self.settings, setting.name), getattr(settings, setting.name)
+            if value == previous:
+                continue
+            if load_config is not None and setting.name in _CAP_KEYS:
                 logger.info("kanban dispatcher: %s %s -> %s (config changed; applies without a restart)",
-                            key, old, value)
-                setattr(self.settings, key, value)
+                            setting.name, previous, value)
+            else:
+                logger.info(
+                    "kanban dispatcher: %s changed %s -> %s (config edit applied live)", setting.name,
+                    "unset" if previous is None else previous, "unset" if value is None else value,
+                )
+            setattr(self.settings, setting.name, value)
+        self._applied_kanban = snapshot
 
     def _board_slugs(self) -> list:
         return _board_slugs(self.kb)
@@ -271,6 +355,11 @@ class _KanbanDispatcher:
         return True
 
     def tick_once_for_board(self, slug: str) -> Optional[object]:
+        """Run a standalone tick for one board, including live settings."""
+        self.refresh_settings()
+        return self._dispatch_board(slug)
+
+    def _dispatch_board(self, slug: str) -> Optional[object]:
         """Run one dispatch_once for a specific board.
 
         The per-board DB is opened explicitly so boards never share a
@@ -314,7 +403,9 @@ class _KanbanDispatcher:
 
     def tick_once(self) -> list[tuple[str, Optional[object]]]:
         """Run one dispatch_once per board. Returns (slug, result) pairs."""
-        return [(slug, self.tick_once_for_board(slug)) for slug in self._board_slugs()]
+        if self._refresh_on_tick:
+            self.refresh_settings()
+        return [(slug, self._dispatch_board(slug)) for slug in self._board_slugs()]
 
     def ready_nonempty(self) -> bool:
         """Is there a ready+assigned+unclaimed task on ANY board the dispatcher would spawn for?
@@ -333,7 +424,9 @@ class _KanbanDispatcher:
                 conn = None
                 try:
                     conn = _kbc().connect(board=slug)
-                    if kbd.has_spawnable_ready(conn) or (_review_probe and kbd.has_spawnable_review(conn)):
+                    if kbd.has_spawnable_ready(conn, self.settings.default_assignee) or (
+                        _review_probe and kbd.has_spawnable_review(conn)
+                    ):
                         return True
                 except Exception:
                     continue
@@ -422,6 +515,25 @@ def _default_profile_secret_scope():
         yield
     finally:
         reset_secret_scope(token)
+
+
+def _stuck_warning(
+    bad_ticks: int, results: list[Optional[DispatchResult]], max_in_progress_source: str,
+    per_profile_limit: Optional[int] = None,
+) -> str:
+    def binding_cap(name: str, running: int, limit: int) -> str:
+        source = max_in_progress_source if name == "max_in_progress" else "config"
+        return (f"Binding cap: {name}={limit} (source: {source}, running {running}). "
+                f"Raise kanban.{name} in config.yaml (applies live)")
+
+    reason = describe_suppression(results, format_capacity=binding_cap)
+    if per_profile_limit is not None and any(res and res.skipped_per_profile_capped for res in results):
+        reason += f". Binding cap: max_in_progress_per_profile={per_profile_limit} (source: config, applies live)"
+    detail = f"{reason}." if reason else (
+        "Check profile health (venv, PATH, credentials) and `hermes kanban list --status ready`."
+    )
+    return (f"kanban dispatcher stuck: ready queue non-empty for {bad_ticks} consecutive ticks "
+            f"but 0 workers spawned. {detail}")
 
 
 def _log_spawn_results(results: Optional[list]) -> bool:

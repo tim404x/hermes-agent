@@ -31,12 +31,32 @@ from gateway.kanban_watchers_dispatcher import (
     _KanbanDispatcher,
     _log_spawn_results,
     _resolve_dispatcher_settings,
+    _stuck_warning,
 )
+from hermes_cli.config_backend import ConfigBackendUnavailable
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
 _GC_INTERVAL_SECONDS = 3600.0
 _HEALTH_WINDOW = 6
+
+
+def _safe_auto_decompose_config(load_config) -> dict:
+    """Fail safe for auto-decompose when config is malformed, failed-read, or backend-down."""
+    from hermes_cli.config_read_errors import FailedConfigRead
+
+    try:
+        cfg = load_config()
+    except ConfigBackendUnavailable:
+        logger.debug("kanban auto-decompose: config unavailable; disabled this tick", exc_info=True)
+        return {"kanban": {"auto_decompose": False}}
+    if isinstance(cfg, FailedConfigRead):
+        logger.debug("kanban auto-decompose: config read failed (%s); disabled this tick", cfg.read_error)
+        return {"kanban": {"auto_decompose": False}}
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("kanban"), dict):
+        logger.debug("kanban auto-decompose: kanban section is not a mapping; disabled this tick")
+        return {"kanban": {"auto_decompose": False}}
+    return cfg
 
 
 class GatewayKanbanWatchersMixin:
@@ -209,9 +229,8 @@ class GatewayKanbanWatchersMixin:
     def _kanban_dispatcher_boot(self) -> Optional[tuple]:
         """Resolve config, kanban_db and the singleton lock; None when the dispatcher must not run.
 
-        Config is read once at boot (restart to apply), except the auto-decompose
-        toggle and the concurrency caps, which are re-read every tick. The env var is an escape hatch to
-        disable without editing YAML.
+        The enable switch and singleton lock are boot-only. Dispatch limits,
+        sleep interval and auto-decomposition are live.
         """
         try:
             from hermes_cli.config import load_config as _load_config
@@ -268,31 +287,29 @@ class GatewayKanbanWatchersMixin:
             return
         _load_config, _kb, kanban_cfg = boot
         settings = _resolve_dispatcher_settings(kanban_cfg, _kb)
-        interval = settings.interval
 
         # Initial delay so adapters are wired before workers spawn (matches the notifier).
         await asyncio.sleep(5)
 
         # Health telemetry (mirrors `_cmd_daemon`): warn when the ready queue
-        # is non-empty but spawns are 0 for N consecutive ticks — usually a
-        # broken PATH, missing venv, or credential loss.
+        # is non-empty but spawns are 0 for N consecutive ticks.
         bad_ticks = 0
         last_warn_at = 0
         results: Optional[list] = None
-        dispatcher = _KanbanDispatcher(_kb, settings)
+        dispatcher = _KanbanDispatcher(_kb, settings, kanban_cfg=kanban_cfg, refresh_on_tick=False)
 
-        logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
+        logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", settings.interval)
         while self._running:
+            # Snapshot before scanning, so a handoff during a tick also interrupts the wait.
+            peer_epoch = peer_signal.generation()
             try:
-                # Snapshot before scanning, so a handoff during a tick also interrupts the wait.
-                peer_epoch = peer_signal.generation()
                 # Reap zombies before per-board work so a board DB failure
                 # cannot block cleanup of unrelated workers.
                 from hermes_cli import kanban_db_dispatch as _kbd
                 pids = await _to_thread_process_service(_kbd.reap_worker_zombies)
                 if pids:
                     logger.info("kanban dispatcher: reaped %d zombie worker(s), pids=%s", len(pids), pids)
-            except Exception:
+            except (Exception, ConfigBackendUnavailable):
                 logger.exception("kanban dispatcher: zombie reaper failed")
 
             try:
@@ -303,7 +320,9 @@ class GatewayKanbanWatchersMixin:
                 else:
                     # Re-read the auto-decompose toggle live so disabling it
                     # takes effect on the next tick, not on restart.
-                    _ad_enabled, _ad_per_tick = _resolve_auto_decompose_settings(_load_config)
+                    _ad_enabled, _ad_per_tick = _resolve_auto_decompose_settings(
+                        lambda: _safe_auto_decompose_config(_load_config)
+                    )
                     # Same agreement for the concurrency caps — an edit to
                     # kanban.max_in_progress must apply without a restart, which
                     # is what strands in-flight workers.
@@ -317,22 +336,20 @@ class GatewayKanbanWatchersMixin:
                     bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
                 now = int(time.time())
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
-                    held = _kbd.describe_suppression(res for _slug, res in (results or []))
-                    logger.warning(
-                        "kanban dispatcher stuck: ready queue non-empty for "
-                        "%d consecutive ticks but 0 workers spawned.%s Check "
-                        "profile health (venv, PATH, credentials) and "
-                        "`hermes kanban list --status ready`.",
-                        bad_ticks, f" Last tick held back: {held}." if held else "",
-                    )
+                    logger.warning(_stuck_warning(
+                        bad_ticks,
+                        [res for _slug, res in (results or [])],
+                        dispatcher.max_in_progress_source,
+                        dispatcher.settings.max_in_progress_per_profile,
+                    ))
                     last_warn_at = now
             except asyncio.CancelledError:
                 logger.debug("kanban dispatcher: cancelled")
                 self._release_kanban_dispatcher_lock()
                 raise
-            except Exception:
+            except (Exception, ConfigBackendUnavailable):
                 logger.exception("kanban dispatcher: unexpected watcher error")
 
-            await self._sleep_between_ticks(interval, peer_epoch=peer_epoch)
+            await self._sleep_between_ticks(dispatcher.settings.interval, peer_epoch=peer_epoch)
 
         self._release_kanban_dispatcher_lock()
