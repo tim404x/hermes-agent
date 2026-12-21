@@ -34,7 +34,8 @@ _CREATE_SQL = (
 
 
 def _has_index(conn) -> bool:
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (UID_INDEX,)).fetchone() is not None
+    from persistence.sqlite.conversation._store.uid_projection import has_uid_index
+    return has_uid_index(conn)
 
 
 def _covered_from(conn) -> int:

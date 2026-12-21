@@ -63,6 +63,10 @@ class SQLiteSessionSearch:
             # The transcript reads' side tables are filled here too, on the post-readiness tick, never at open.
             from persistence.sqlite.conversation._store.uid_rows import backfill_uid_rows
             backfill_uid_rows(holder)
+            # Initialize the transcript uid index only while empty; populated legacy stores
+            # keep the grouped fallback until an explicit drained maintenance pass.
+            from persistence.sqlite.conversation._store.uid_projection import ensure_uid_index
+            ensure_uid_index(holder)
             from persistence.sqlite.conversation._store.rare_rows import backfill_rare_rows
             backfill_rare_rows(holder)
             from persistence.sqlite.conversation._store.reply_hold_rows import backfill_reply_holds

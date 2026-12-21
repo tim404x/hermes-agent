@@ -163,6 +163,10 @@ class StoreAdmin(Protocol):
         """What the optimize-storage notice reads, on one read-only connection that never creates or migrates the file: ``drift`` (as :meth:`fts_layout_drift`), ``legacy_inline`` (whether the index still stores message text inline) and ``interrupted`` (whether an optimize or its trash tables were left unfinished). Read errors raise the typed store errors."""
         ...
 
+    def build_uid_index(self, *, force: bool = False) -> dict[str, Any]:
+        """Build ``idx_messages_session_any_uid`` on a drained store (every foreign and in-process holder stopped). Refuses with ``StoreContention`` while any holder is present or an active opener races the zero-timeout exclusive lock (``force`` waives only an incomplete foreign-holder scan, never a confirmed holder), refuses quarantined or replaced stores, rejects incompatible same-named indexes, runs transactional DDL with rollback on failure, and verifies the canonical index definition after commit; returns ``{ok, built, already_present, index}``."""
+        ...
+
     def vacuum(self) -> int:
         """Rewrite the file to reclaim free pages; returns the number of search indexes optimized first."""
         ...
