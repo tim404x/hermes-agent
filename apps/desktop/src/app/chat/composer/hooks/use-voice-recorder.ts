@@ -373,22 +373,17 @@ export function useVoiceRecorder({
       await dictation.opening
       dictation.opening = undefined
 
-      if (dictationRef.current !== dictation || !ownerConfirmed()) {
+      // Supersession already retired this take and invalidated the mic generation.
+      // The shared handle may now belong to another take; never cancel it twice.
+      if (dictationRef.current !== dictation) {
+        return
+      }
+
+      if (!ownerConfirmed()) {
         dictation.revoked = true
-
-        if (dictationRef.current === dictation) {
-          handle.cancel()
-          finish(dictation)
-          setVoiceStatus('idle')
-        } else {
-          // Only tear down the shared mic handle when no replacement take owns it.
-          if (!dictationRef.current) {
-            handle.cancel()
-          }
-
-          void dictation.live?.().then(session => session?.cancel())
-          releaseLeaseOnce(dictation)
-        }
+        handle.cancel()
+        finish(dictation)
+        setVoiceStatus('idle')
 
         return
       }
