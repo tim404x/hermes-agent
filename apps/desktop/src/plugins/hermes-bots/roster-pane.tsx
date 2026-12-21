@@ -125,7 +125,12 @@ function rosterWithSelectedOwner(roster: RosterRow[], sources: GatewaySource[], 
  *  first selection when there is none. PRESENTATION ONLY: it never opens,
  *  prepares, activates, or creates anything — an unreachable owner keeps its
  *  selection rather than falling back onto some other gateway's bot. */
-function reconcileRosterSelection(roster: RosterRow[], sources: GatewaySource[], metaByName: Record<string, BotMeta>) {
+export function reconcileRosterSelection(
+  roster: RosterRow[],
+  sources: GatewaySource[],
+  metaByName: Record<string, BotMeta>,
+  sourcesAuthoritative = true
+) {
   if (!$rosterHydrated.get() || !$selectedRosterHydrated.get()) {
     return
   }
@@ -133,7 +138,7 @@ function reconcileRosterSelection(roster: RosterRow[], sources: GatewaySource[],
   const key = $selectedRosterKey.get()
 
   if (key) {
-    if (selectedRosterBot(roster, key) || ghostRosterOwner(key, sources)) {
+    if (!sourcesAuthoritative || selectedRosterBot(roster, key) || ghostRosterOwner(key, sources)) {
       return
     }
 
@@ -141,7 +146,9 @@ function reconcileRosterSelection(roster: RosterRow[], sources: GatewaySource[],
   }
 
   const first = (Array.isArray(roster) ? roster : []).find(
-    bot => !isBotHidden(bot, metaByName) && botSourceStatus(annotateBotSource(bot, sources)).available
+    bot =>
+      !isBotHidden(bot, metaByName) &&
+      botSourceStatus(sourcesAuthoritative ? annotateBotSource(bot, sources) : bot).available
   )
 
   if (first) {
@@ -221,7 +228,7 @@ function useReconcileRosterOwner(
     $rosterHydrated.set(true)
 
     if (selectionHydrated) {
-      reconcileRosterSelection(roster, sourceSnapshot, allMeta)
+      reconcileRosterSelection(roster, sourceSnapshot, allMeta, data?.sourcesAuthoritative !== false)
       const selected = selectedRosterBot(roster, $selectedRosterKey.get())
 
       if ($botsPaneVisible.get() && !$groupChatWorkspace.get() && selected) {
