@@ -196,7 +196,11 @@ export function prewarmVoiceLive(owner: null | OwnerScope, history: () => LiveHi
 
   if (isLiveEngineMode(mode) && status?.available) {
     // Warmed for the owner resolved now: the shape a call pins and its session takes the grant with.
-    LIVE_ENGINES[mode].prewarm?.(resolveOwnerNow(owner ?? undefined), history())
+    // An ambient composer passes `{ connectionId: null, profile: null }` (neither half pinned); resolve
+    // from the active ambient scope (`undefined`) rather than pinning `connectionId: null` as an
+    // untagged legacy connection, while preserving explicit `{ connectionId: null, profile: '<name>' }`.
+    const scope = owner && owner.connectionId == null && owner.profile == null ? undefined : (owner ?? undefined)
+    LIVE_ENGINES[mode].prewarm?.(resolveOwnerNow(scope), history())
   }
 }
 
