@@ -210,7 +210,7 @@ def _profile_author() -> str:
 
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
-    "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
+    "init", "create", "swarm", "peer-create", "peer-swap", "assign", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
     "schedule", "unblock", "untriage", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
@@ -453,6 +453,38 @@ def _cmd_create(args: argparse.Namespace) -> int:
         )
     else:
         _warn_assignee_resolution(raw_assignee, stored_assignee, assignee_installed)
+    return 0
+
+
+def _unique_members(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key in peer manifest")
+    return result
+
+
+def _cmd_peer(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_peers
+    from hermes_cli.kanban_dispatch import peer_signal
+
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        return _err("Operator only. Peer workers must use swarm_board.", 2)
+    with kbc.connect_closing() as conn:
+        if args.kanban_action == "peer-create":
+            try:
+                members = json.loads(Path(args.members).read_text(encoding="utf-8"),
+                                     object_pairs_hook=_unique_members)
+            except OSError as exc:
+                return _err(f"cannot read peer manifest: {exc}", 2)
+            if not isinstance(members, dict) or not all(isinstance(m, dict) for m in members.values()):
+                return _err("Expected a JSON object mapping roles to member objects", 2)
+            result = kanban_peers.create(conn, goal=args.goal, project_id=args.project, members=members,
+                                         max_hops=args.max_hops, idle_seconds=args.idle_seconds,
+                                         board=args.board, tenant=args.tenant)
+            peer_signal.notify()
+        else:
+            result = kanban_peers.swap(conn, args.coordinator, to=args.role, provider=args.provider, model=args.model)
+    _print_json(result)
     return 0
 
 
@@ -1493,6 +1525,7 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
 
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
+    "peer-create": _cmd_peer, "peer-swap": _cmd_peer,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
     "assign": _cmd_assign, "set-model": _cmd_set_model,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
