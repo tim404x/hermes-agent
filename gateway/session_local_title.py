@@ -409,13 +409,16 @@ def _publish_bound_local(authority, actor, local: _PreparedLocalTarget):
         adapter = local_adapter(authority)
         if not isinstance(adapter, LocalSessionAdapter) or adapter.authority is not authority:
             raise AuthorityRefusal('runtime_draining')
-        if (not adapter.authorize_source(live.source)
-                or live.source.to_dict() != source.to_dict()
-                or adapter.policies.get(source.chat_id) != policy):
+        if not adapter.authorize_source(live.source) or live.source.to_dict() != source.to_dict():
             raise AuthorityRefusal('storage_unavailable')
         if _route_snapshot(session_store, route) != local.route_snapshot:
             return None
-        return ref
+        if adapter.policies.get(source.chat_id) == policy:
+            return ref
+        # Policy differs from receipt on an already-restored live route: let publish_local_session
+        # repair the missed publication (or raise LocalPolicyPending if a refresh/move is active)
+        # without passing route_proof as a stale startup off-loop snapshot.
+        return publish_local_session(authority, owner_id, prepared)
     if not session_store._lock.acquire(blocking=False):
         return None
     try:
