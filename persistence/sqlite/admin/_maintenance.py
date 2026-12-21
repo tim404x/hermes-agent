@@ -7,18 +7,27 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import logging
+import os
 import sqlite3
+import stat
 import threading
 import time
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import Any, Callable, Optional
 
-from persistence import StoreContention, StoreReplaced
 from persistence.sqlite._state.common import fts_rebuild_admission, stat_db_file_identity
-from persistence.sqlite._state.holders import foreign_state_db_holders, in_process_state_db_holders, read_only_db_uri
-from persistence.sqlite._state.repair import _release_auto_maintenance_lock, _try_acquire_auto_maintenance_lock
+from persistence import PermanentStoreError, StoreContention, StoreQuarantined, StoreReplaced
+from persistence.sqlite._state.health import STORAGE_CORRUPT, storage_corrupt_reason, storage_state
+from persistence.sqlite._state.holders import (
+    describe_holder_pid, foreign_state_db_holders, in_process_state_db_holders, read_only_db_uri,
+)
+from persistence.sqlite._state.repair import (
+    _close_unpinned, _reapply_durability_barriers, _release_auto_maintenance_lock, _try_acquire_auto_maintenance_lock,
+)
 from persistence.sqlite._state.write import track_writer_mutex
+from storage_errors import is_sqlite_lock_error
 
 from .._backend import translated
 from .._holder import StoreHolder
@@ -36,6 +45,7 @@ from ..conversation._store.search import (
     _TRIGRAM_BOUNDARY_SWEEP_SQL, _TRIGRAM_CHUNK_INSERT_SQL, _VACUUM_TICK_S, _backfill_progress, _BackfillProgress,
     fts_rebuild_status,
 )
+from ..conversation._store.uid_projection import UID_INDEX, UID_INDEX_SQL, has_uid_index, uid_index_state
 from . import _reconcile
 from ._base import AdminFile
 
@@ -90,6 +100,36 @@ def _optimize_fts(holder: StoreHolder) -> int:
             except sqlite3.DatabaseError as exc:  # SQLITE_CORRUPT is not an OperationalError
                 logger.warning("FTS optimize failed for %s: %s", tbl, exc)
     return optimized
+
+
+@contextlib.contextmanager
+def _exclusive_existing_rw_guard(db_path: Path):
+    """Open an EXISTING *db_path* (``mode=rw``, never creating a new file) with ``timeout=0.0`` and
+    hold ``PRAGMA locking_mode=EXCLUSIVE`` across a rolled-back ``BEGIN EXCLUSIVE``; yields
+    ``(conn, None)`` or ``(None, exc)`` on refusal."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = connect_tracked(
+            f"{db_path.as_uri()}?mode=rw",
+            uri=True,
+            timeout=0.0,
+            isolation_level=None,
+            tracking_path=db_path,
+        )
+        _reapply_durability_barriers(conn)
+        for statement in ("PRAGMA locking_mode=EXCLUSIVE", "BEGIN EXCLUSIVE", "ROLLBACK"):
+            conn.execute(statement)
+    except (sqlite3.Error, OSError) as exc:
+        if conn is not None:
+            _close_unpinned(conn)
+        yield None, exc
+        return
+    try:
+        yield conn, None
+    finally:
+        _close_unpinned(conn)
 
 
 def _try_checkpoint(holder: StoreHolder, mode: str, fail_msg: str) -> None:
@@ -869,3 +909,146 @@ class MaintenanceAdmin(AdminFile):
         self._require_writable("reconcile_drift_for_browse")
         with translated():
             return _reconcile.reconcile_drift_for_browse(self.db_path)
+
+    def build_uid_index(self, *, force: bool = False) -> dict[str, Any]:
+        """Build ``idx_messages_session_any_uid`` on a drained store (every foreign and in-process holder
+        stopped).
+
+        Automatic gateway housekeeping initializes the index only while ``messages`` is empty so live history
+        never stalls foreground message, route, or Kanban writes behind unbounded index DDL. Populated legacy
+        stores keep the grouped read fallback until an operator runs this drained maintenance route.
+
+        Refuses with ``StoreQuarantined`` on a latched-corrupt store, ``StoreContention`` while any foreign
+        process or in-process store/connection holds the file or a WAL sidecar or if an active opener races
+        the zero-timeout exclusive lock (``force`` waives only an incomplete foreign-holder scan, never a
+        confirmed holder), ``StoreReplaced`` if the target inode changes before mutation, and
+        ``PermanentStoreError`` if an incompatible same-named index exists or schema prerequisites are missing.
+        Opens existing files with ``mode=rw`` (never creates), runs ``CREATE INDEX`` inside an explicit
+        transaction with rollback on failure, and verifies the canonical index definition on a fresh tracked
+        read-only connection after releasing exclusive ownership. Returns ``{ok, built, already_present, index}``.
+        """
+        self._require_writable("build_uid_index")
+        raw_path = self.db_path
+        if not raw_path.is_file():
+            raise PermanentStoreError(f"No database at {raw_path} (nothing to index).")
+        try:
+            db_path = raw_path.resolve(strict=True)
+            before_stat = os.stat(db_path)
+        except OSError as exc:
+            raise PermanentStoreError(f"Cannot inspect {raw_path}: {exc}") from exc
+        if not stat.S_ISREG(before_stat.st_mode):
+            raise PermanentStoreError(f"No regular database file at {raw_path} (nothing to index).")
+
+        if storage_state(db_path) == STORAGE_CORRUPT or storage_state(raw_path) == STORAGE_CORRUPT:
+            reason = storage_corrupt_reason(db_path) or storage_corrupt_reason(raw_path) or "structural corruption latched"
+            raise StoreQuarantined(
+                f"Refusing to build {UID_INDEX} on quarantined store {db_path}: {reason}."
+            )
+
+        foreign_holders = foreign_state_db_holders(db_path)
+        if force:
+            foreign_holders = [holder for holder in foreign_holders if holder[0] > 0]
+        in_process_holders = list(in_process_state_db_holders(db_path))
+        with contextlib.suppress(ImportError):
+            from hermes_cli.sqlite_safe_read import has_live_connection
+
+            if has_live_connection(db_path) and not in_process_holders:
+                in_process_holders.append((os.getpid(), f"tracked live connection to {db_path}"))
+        holders = foreign_holders + in_process_holders
+        if holders:
+            lines = [
+                f"Refusing to build {UID_INDEX} on {db_path}: live holders still have it open "
+                "(building an index over live history stalls foreground writes). Stop them and re-run:"
+            ]
+            lines += [
+                f"    pid {pid} — {describe_holder_pid(pid) if pid > 0 else 'scan'}: {target_path}"
+                for pid, target_path in holders
+            ]
+            if any(pid <= 0 for pid, _ in holders) and not force:
+                lines.append(
+                    "If you have already stopped every Hermes process yourself and the foreign-holder scan "
+                    "itself failed, re-run with --force."
+                )
+            raise StoreContention("\n".join(lines))
+
+        with translated():
+            with _exclusive_existing_rw_guard(db_path) as (conn, guard_error):
+                if conn is None:
+                    if guard_error is not None and is_sqlite_lock_error(guard_error):
+                        raise StoreContention(
+                            f"Refusing to build {UID_INDEX} on {db_path}: could not acquire exclusive "
+                            f"ownership ({guard_error}); another opener appeared, nothing was changed."
+                        ) from guard_error
+                    if guard_error is not None:
+                        raise guard_error
+                    raise PermanentStoreError(f"Could not open {db_path} exclusively to build {UID_INDEX}.")
+
+                try:
+                    current_stat = os.stat(raw_path)
+                    resolved_stat = os.stat(db_path)
+                except OSError as exc:
+                    raise StoreReplaced(
+                        f"Refusing to build {UID_INDEX}: {raw_path} vanished before DDL ({exc})."
+                    ) from exc
+                expected_id = (before_stat.st_dev, before_stat.st_ino)
+                if (current_stat.st_dev, current_stat.st_ino) != expected_id or (
+                    resolved_stat.st_dev, resolved_stat.st_ino
+                ) != expected_id:
+                    raise StoreReplaced(
+                        f"Refusing to build {UID_INDEX}: {raw_path} was replaced or retargeted during open."
+                    )
+
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+                if not columns:
+                    raise PermanentStoreError(
+                        f"Cannot build {UID_INDEX} on {db_path}: table 'messages' does not exist."
+                    )
+                missing_cols = sorted({"session_id", "message_uid"} - columns)
+                if missing_cols:
+                    raise PermanentStoreError(
+                        f"Cannot build {UID_INDEX} on {db_path}: table 'messages' is missing required "
+                        f"column(s): {', '.join(missing_cols)}."
+                    )
+
+                state = uid_index_state(conn)
+                if state == "incompatible":
+                    raise PermanentStoreError(
+                        f"Cannot build {UID_INDEX} on {db_path}: an index with that name already exists "
+                        "with an incompatible table, key order, or partial-index predicate."
+                    )
+                if state == "valid":
+                    return {"ok": True, "built": False, "already_present": True, "index": UID_INDEX}
+
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(UID_INDEX_SQL)
+                    if uid_index_state(conn) != "valid":
+                        raise PermanentStoreError(
+                            f"{UID_INDEX} failed canonical definition verification after CREATE INDEX."
+                        )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute("ROLLBACK")
+                    raise
+
+                # Best-effort passive WAL checkpoint while still holding exclusive ownership.
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+
+            from hermes_cli.sqlite_safe_read import connect_tracked
+
+            verify_conn = connect_tracked(
+                read_only_db_uri(db_path), uri=True, timeout=0.0, tracking_path=db_path
+            )
+            try:
+                verified = has_uid_index(verify_conn)
+            finally:
+                verify_conn.close()
+            if not verified:
+                raise PermanentStoreError(
+                    f"{UID_INDEX} was not visible or valid on {db_path} after commit."
+                )
+
+        return {"ok": True, "built": True, "already_present": False, "index": UID_INDEX}

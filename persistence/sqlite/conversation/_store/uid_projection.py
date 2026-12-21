@@ -19,7 +19,9 @@ shows) are the SQL reads' half; :class:`UidGroups` is the in-memory half; both a
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
@@ -181,31 +183,96 @@ UID_INDEX_SQL = f"CREATE INDEX IF NOT EXISTS {UID_INDEX} ON messages(session_id,
 
 
 def create_uid_index_if_empty(cursor) -> bool:
-    """A fresh schema needs no backfill. Never index existing history during launch. True on a fresh schema."""
-    if cursor.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None:
-        return False
-    cursor.execute(UID_INDEX_SQL)
-    return True
+    """A fresh schema needs no backfill. Never index existing history during launch."""
+    if not _uid_index_empty_eligible(cursor):
+        return cursor.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is None
+    conn = getattr(cursor, "connection", None)
+    if conn is not None and not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            empty = _uid_index_empty_eligible(cursor)
+            if empty:
+                cursor.execute(UID_INDEX_SQL)
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+            raise
+        return empty
+    if _uid_index_empty_eligible(cursor):
+        cursor.execute(UID_INDEX_SQL)
+        return True
+    return False
+
+
+def _uid_index_empty_eligible(conn) -> bool:
+    """True only when ``idx_messages_session_any_uid`` is absent and ``messages`` has zero rows."""
+    return uid_index_state(conn) == "absent" and conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is None
 
 
 def ensure_uid_index(holder: Any) -> bool:
-    """Build ``idx_messages_session_any_uid`` once, off the launch path (a housekeeping tick after the gateway
-    is ready: on a large state.db it takes seconds). Until it exists the reads take the grouped fallback.
-    True when it was built now."""
+    """Automatic housekeeping may initialize an empty store, never backfill live history.
+
+    A populated legacy store keeps its grouped read fallback until an explicit drained
+    maintenance pass (``hermes sessions build-uid-index`` / ``StoreAdmin.build_uid_index``).
+    Rechecks eligibility inside the write transaction in case a foreground append won the race.
+    """
     if getattr(holder, "read_only", False):
         return False
-    try:
-        if holder._read_retrying_ioerr(has_uid_index):
-            return False
-        holder._execute_write(lambda conn: conn.execute(UID_INDEX_SQL))
-    except Exception:  # health: allow BLE001 -- a busy or damaged store keeps the fallback; the next tick retries
-        logger.debug("deferred uid index build skipped", exc_info=True)
+    quarantine = getattr(holder, "_quarantine_reason", None)
+    if callable(quarantine) and quarantine() is not None:
         return False
-    return True
+
+    def create(conn) -> bool:
+        if not _uid_index_empty_eligible(conn):
+            return False
+        conn.execute(UID_INDEX_SQL)
+        return True
+
+    try:
+        if not holder._read_retrying_ioerr(_uid_index_empty_eligible):
+            return False
+        return bool(holder._execute_write(create))
+    except Exception:  # health: allow BLE001 -- keep grouped reads when the store is busy or unavailable
+        logger.debug("deferred uid index check skipped", exc_info=True)
+        return False
+
+
+def uid_index_state(conn) -> str:
+    """Classify ``idx_messages_session_any_uid`` as ``"valid"``, ``"absent"``, or ``"incompatible"``.
+
+    Validates table (``messages``), key column order (``session_id, message_uid``), and that SQLite's
+    planner accepts ``INDEXED BY`` for ``WHERE session_id = ? AND message_uid IS NOT NULL AND message_uid = ?``
+    so a same-named index with a narrower predicate (e.g. ``WHERE active = 1``) never disables the grouped
+    fallback or breaks forced-index lookups.
+    """
+    row = conn.execute(
+        "SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = ?", (UID_INDEX,)
+    ).fetchone()
+    if row is None:
+        return "absent"
+    if row[0] != "messages":
+        return "incompatible"
+    cols = [
+        info[2]
+        for info in sorted(conn.execute(f"PRAGMA index_info({UID_INDEX})").fetchall(), key=lambda r: r[0])
+    ]
+    if cols != ["session_id", "message_uid"]:
+        return "incompatible"
+    try:
+        conn.execute(
+            f"EXPLAIN QUERY PLAN SELECT 1 FROM messages INDEXED BY {UID_INDEX} "
+            "WHERE session_id = ? AND message_uid IS NOT NULL AND message_uid = ?",
+            ("", ""),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return "incompatible"
+    return "valid"
 
 
 def has_uid_index(conn) -> bool:
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (UID_INDEX,)).fetchone() is not None
+    return uid_index_state(conn) == "valid"
 
 
 def slot_sql(alias: str) -> str:

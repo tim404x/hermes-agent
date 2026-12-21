@@ -593,7 +593,7 @@ def create_state_meta_value_indexes(cursor: sqlite3.Cursor) -> None:
     """Create the state_meta indexes that read ``value``; both writable schema paths call this after _reconcile_columns."""
     for sql in (LOCAL_LINEAGE_INDEX_SQL, LOCAL_POLICY_TARGET_INDEX_SQL, LOCAL_RECEIPT_TARGET_INDEX_SQL):
         cursor.execute(sql)
-    # Existing history is indexed on the post-readiness housekeeping tick, never at launch.
+    # Existing history keeps the grouped fallback until drained maintenance (hermes sessions build-uid-index).
     from persistence.sqlite.conversation._store.uid_projection import create_uid_index_if_empty
     from persistence.sqlite.conversation._store.rare_rows import create_rare_rows
     if create_uid_index_if_empty(cursor):

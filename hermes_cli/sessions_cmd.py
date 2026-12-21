@@ -1471,6 +1471,11 @@ def _cmd_set_journal_mode(args):
     return cmd_set_journal_mode(args)
 
 
+def _cmd_build_uid_index(args):
+    from hermes_cli.sessions_cmd_uid_index import cmd_build_uid_index
+    return cmd_build_uid_index(args)
+
+
 def _cmd_discard(args):
     from hermes_cli.sessions_discard import cmd_discard
     return cmd_discard(args)
@@ -1485,6 +1490,7 @@ _PRE_DB_HANDLERS = {
     "repair": _cmd_repair, "recover": _cmd_recover, "import": _cmd_import,
     "repair-profiles": _cmd_repair_profiles,  # opens every profile's store itself
     "set-journal-mode": _cmd_set_journal_mode,  # offline: must not open the store it converts
+    "build-uid-index": _cmd_build_uid_index,  # offline: must not open a live writer on the store it indexes
     "discard": _cmd_discard,  # a gateway control (prompt.resolve_unknown), never a direct store write
     "adopt": _cmd_adopt,  # native resumes on the owner; reads its own store read-only
 }
