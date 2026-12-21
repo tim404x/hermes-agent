@@ -672,10 +672,49 @@ async function frontedReplyVisible(bot: RosterRow, chat: CanonicalSession, openi
 
 // session.list proves identity but carries no last_active. A reply can
 // finish between polls, so sample before reopening the transcript.
+function observeFrontedRead(
+  bot: RosterRow,
+  generation: number,
+  key: string,
+  turn: { polled: boolean; revision: number; root: string } | undefined,
+  opened: { openedId: string; registryId: string },
+  observedPromise: Promise<Awaited<ReturnType<typeof readThrough>> | undefined>
+) {
+  const stillCurrent = () => generation === getBotOpenGeneration() && !$groupChatWorkspace.get()
+  void observedPromise
+    .then(async observed => {
+      if (
+        !stillCurrent() ||
+        !observed ||
+        observed.turn === 'unknown' ||
+        !isActivitySessionFocused(bot, observed.chat) ||
+        observed.tip !== opened.openedId
+      ) {
+        return
+      }
+
+      if (observed.turn) {
+        observePending(key, { tip: observed.tip })
+      } else {
+        if (observed.chat.message_count) {
+          const visible = await frontedReplyVisible(bot, observed.chat, stillCurrent)
+          if (!visible || liveTurns.get(key) !== turn) {
+            return
+          }
+        }
+        observeCanonical(key, observed.chat)
+        if (turn && turn === liveTurns.get(key) && turn.root === opened.registryId) {
+          turn.polled = true
+        }
+      }
+    })
+    .catch(() => undefined)
+}
+
 async function openAndObserve(
   bot: RosterRow,
   generation: number,
-  intent: BotChatOpenIntent | 'fronted',
+  intent: BotChatOpenIntent,
   guard?: BotOpenNavigationGuard
 ) {
   const openingStillCurrent = guard?.isCurrent ?? (() => generation === getBotOpenGeneration())
@@ -686,29 +725,21 @@ async function openAndObserve(
     return null
   }
 
-  const opened = await openBotCanonicalChat(
-    bot,
-    intent === 'fronted'
-      ? { allowSessionId: guard?.allowSessionId, background: true, openingStillCurrent }
-      : { allowSessionId: guard?.allowSessionId, intent, openingStillCurrent }
-  )
+  const opened = await openBotCanonicalChat(bot, {
+    allowSessionId: guard?.allowSessionId,
+    intent,
+    openingStillCurrent
+  })
   if (
     opened &&
     openingStillCurrent() &&
     observed &&
     observed.turn !== 'unknown' &&
-    (intent !== 'fronted' || isActivitySessionFocused(bot, observed.chat)) &&
     observed.tip === opened.openedId
   ) {
     if (observed.turn) {
       observePending(key, { tip: observed.tip })
     } else {
-      if (intent === 'fronted' && observed.chat.message_count) {
-        const visible = await frontedReplyVisible(bot, observed.chat, openingStillCurrent)
-        if (!visible || liveTurns.get(key) !== turn) {
-          return opened
-        }
-      }
       observeCanonical(key, observed.chat)
       if (turn && turn === liveTurns.get(key) && turn.root === opened.registryId) {
         turn.polled = true
@@ -986,19 +1017,29 @@ function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false, clickConte
 
   // Only a user open can read through a newer snapshot. An automatic
   // refresh may be a no-op if another tab takes focus during the request.
+  // Dispatch readThrough on the same tick BEFORE reopening the transcript
+  // without blocking confirmation-hold release or rotated-tip replacement
+  // behind profiles.list or waitForBotChatReply.
   const generation = clickContext?.generation ?? getBotOpenGeneration()
   const guard = createBotOpenNavigationGuard(generation, canonicalIds)
   const openingStillCurrent = guard.isCurrent
-  const refresh = allowWhileBusy
-    ? openAndObserve(bot, generation, 'fronted', guard)
-    : openBotCanonicalChat(bot, {
-        allowSessionId: guard.allowSessionId,
-        background: true,
-        openingStillCurrent
-      })
+  const frontedKey = allowWhileBusy ? botUnreadKey(bot) : null
+  const frontedTurn = frontedKey ? liveTurns.get(frontedKey) : undefined
+  const frontedObservedPromise = allowWhileBusy
+    ? readThrough(bot, Boolean(frontedTurn && !frontedTurn.polled)).catch(() => undefined)
+    : null
+  const refresh = openBotCanonicalChat(bot, {
+    allowSessionId: guard.allowSessionId,
+    background: true,
+    openingStillCurrent
+  })
 
   return refresh
     .then(async refreshed => {
+      if (refreshed && frontedObservedPromise && frontedKey && openingStillCurrent()) {
+        observeFrontedRead(bot, generation, frontedKey, frontedTurn, refreshed, frontedObservedPromise)
+      }
+
       if (!refreshed || !clickContext) {
         return refreshed ?? null
       }
@@ -1472,6 +1513,22 @@ export async function openRosterBot(
     const paintedId = paintedCandidateId
     const navGuard = createBotOpenNavigationGuard(generation, [canonicalHint.id, paintedId])
     const openingStillCurrent = navGuard.isCurrent
+    const paintUnreadKey = botUnreadKey(bot)
+    const paintLiveTurn = liveTurns.get(paintUnreadKey)
+    const paintWatermarkBefore = rosterWatermarks.get(paintUnreadKey)
+    let paintObservedReady = false
+    let paintObserved: Awaited<ReturnType<typeof readThrough>> | undefined
+    const paintObservedPromise = readThrough(bot, Boolean(paintLiveTurn && !paintLiveTurn.polled))
+      .then(result => {
+        paintObservedReady = true
+        paintObserved = result
+        return result
+      })
+      .catch(() => {
+        paintObservedReady = true
+        paintObserved = undefined
+        return undefined
+      })
 
     type ConfirmationVerdict =
       | { reason?: string; status: 'failed'; superseded?: boolean }
@@ -1577,6 +1634,43 @@ export async function openRosterBot(
         openedRegistryId: validated.registryId,
         openedSessionId: validated.openedId
       })
+
+      const applyPaintFirstObservation = (
+        observed: Awaited<ReturnType<typeof readThrough>> | undefined
+      ) => {
+        if (!observed || observed.turn === 'unknown' || observed.tip !== validated.openedId) {
+          return
+        }
+
+        if (observed.turn) {
+          observePending(paintUnreadKey, { tip: observed.tip })
+        } else {
+          observeCanonical(paintUnreadKey, observed.chat)
+
+          if (
+            paintLiveTurn &&
+            paintLiveTurn === liveTurns.get(paintUnreadKey) &&
+            paintLiveTurn.root === validated.registryId
+          ) {
+            paintLiveTurn.polled = true
+          }
+        }
+      }
+
+      if (paintObservedReady) {
+        applyPaintFirstObservation(paintObserved)
+      } else {
+        void paintObservedPromise.then(observed => {
+          if (
+            generation === getBotOpenGeneration() &&
+            !$groupChatWorkspace.get() &&
+            rosterWatermarks.get(paintUnreadKey) === paintWatermarkBefore &&
+            liveTurns.get(paintUnreadKey) === paintLiveTurn
+          ) {
+            applyPaintFirstObservation(observed)
+          }
+        })
+      }
 
       return true
     } catch (error) {
