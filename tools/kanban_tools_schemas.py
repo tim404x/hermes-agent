@@ -210,6 +210,28 @@ KANBAN_BLOCK_SCHEMA = _schema(
     ["reason"],
 )
 
+SWARM_BOARD_SCHEMA = {
+    "name": "swarm_board",
+    "description": (
+        "Only for peer-board workers. Read the public log first. Use the returned seen cursor for "
+        "handoff, verified or escalate: each parks you and wakes one peer; stop immediately on success. "
+        "Use note for progress without a wake. Only the coordinator can swap a sleeping peer's model."
+    ),
+    "parameters": {
+        "type": "object", "additionalProperties": False,
+        "properties": {
+            "action": {"type": "string", "enum": ["read", "note", "handoff", "verified", "escalate", "swap"]},
+            "seen": _prop("integer", "Cursor from your last read; reread on conflict."),
+            "to": _prop("string", "One exact @role. Use @coordinator for verified or escalate."),
+            "message": _prop("string", "Public handoff or progress. No private data."),
+            "revision": _prop("string", "Full commit SHA for review or verification."),
+            "provider": _prop("string", "Provider for swap."), "model": _prop("string", "Model for swap."),
+        },
+        "required": ["action"],
+    },
+}
+
+
 KANBAN_SCHEDULE_SCHEMA = _schema(
     "kanban_schedule",
     (

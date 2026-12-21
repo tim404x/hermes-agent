@@ -32,7 +32,8 @@ from tools.kanban_tools_schemas import (
     KANBAN_ATTACH_URL_SCHEMA, KANBAN_ATTACHMENTS_SCHEMA, KANBAN_BLOCK_SCHEMA, KANBAN_COMMENT_SCHEMA,
     KANBAN_COMPLETE_SCHEMA, KANBAN_CREATE_SCHEMA, KANBAN_HEARTBEAT_SCHEMA, KANBAN_LINK_SCHEMA,
     KANBAN_LIST_DEFAULT_LIMIT, KANBAN_LIST_MAX_LIMIT, KANBAN_LIST_SCHEMA, KANBAN_REQUEST_CHANGES_SCHEMA,
-    KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA)
+    KANBAN_REQUEST_REVIEW_SCHEMA, KANBAN_SCHEDULE_SCHEMA, KANBAN_SHOW_SCHEMA, KANBAN_UNBLOCK_SCHEMA,
+    SWARM_BOARD_SCHEMA)
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,12 @@ def _check_kanban_mode() -> bool:
 
 
 @no_cache_check_fn
+def _check_peer_worker() -> bool:
+    from agent.kanban_stop import peer_worker
+    return peer_worker()
+
+
+@no_cache_check_fn
 def _check_kanban_orchestrator_mode() -> bool:
     """Board-routing tools (kanban_list, kanban_unblock): hidden from task workers."""
     return _visible(to_env_worker=False)
@@ -114,7 +121,7 @@ def _check_kanban_orchestrator_mode() -> bool:
 # would silently skip the run-ownership CAS in kanban_db. Non-lifecycle tools
 # (heartbeat / attach / attach_url) do not terminate a run and are not gated.
 _RUN_LIFECYCLE_TOOLS = frozenset({
-    "kanban_complete", "kanban_block", "kanban_schedule",
+    "kanban_complete", "kanban_block", "kanban_schedule", "swarm_board",
     "kanban_request_review", "kanban_request_changes",
 })
 
@@ -171,6 +178,20 @@ def _kanban_handler(tool_name: str) -> Callable:
                 _check(not unknown,
                        f"{tool_name}: unknown parameter(s): {', '.join(unknown)}. "
                        f"Valid parameters: {', '.join(sorted(properties))}. Nothing changed.")
+                # A peer must not bypass the atomic park/wake or fork a second
+                # conversation on another card. Enforce this even on direct MCP calls.
+                if os.getenv("HERMES_KANBAN_PEER_TASK") and _check_peer_worker():
+                    if tool_name in ("kanban_complete", "kanban_block"):
+                        tid = _worker_guard(tool_name, args)
+                        with _board(None) as (_, conn):
+                            coordinator = conn.execute(
+                                "SELECT 1 FROM kanban_peer_groups WHERE coordinator_id=? AND active_role='@coordinator'",
+                                (tid,),
+                            ).fetchone()
+                        _check(coordinator, "Only the active @coordinator can close or block; use swarm_board.")
+                    else:
+                        _check(tool_name in ("swarm_board", "kanban_heartbeat", "kanban_show"),
+                               "Coordinate through swarm_board only; do not mutate peer cards directly.")
                 return fn(args, **kw)
             except _Reject as e:
                 return e.args[0]
@@ -1193,6 +1214,24 @@ def _handle_block(args: dict, **kw) -> str:
         return _ok_landed(kb, conn, tid, "blocked", **extra)
 
 
+@_kanban_handler("swarm_board")
+def _handle_swarm_board(args: dict, **kw) -> str:
+    from hermes_cli import kanban_peers
+    from hermes_cli.kanban_dispatch import peer_signal
+
+    tid = _worker_guard("swarm_board", args)
+    run = _worker_run_id(tid)
+    _check(run is not None, "swarm_board needs the current dispatcher claim")
+    _check(isinstance(args.get("action"), str), "action is required")
+    with _board(None) as (_, conn):
+        result = kanban_peers.act(conn, tid, run, **args)
+    if args["action"] in ("handoff", "verified", "escalate"):
+        if result["action"] != "yield":
+            peer_signal.notify()
+        result["peer_parked"] = True
+    return _ok(**result)
+
+
 @_kanban_handler("kanban_schedule")
 def _handle_schedule(args: dict, **kw) -> str:
     """Park the current task until its deadline or an orchestrator unblock."""
@@ -1690,6 +1729,7 @@ def _handle_link(args: dict, **kw) -> str:
 # kanban_list / kanban_unblock route the board and are hidden from task workers.
 _ORCHESTRATOR_TOOLS = frozenset({"kanban_list", "kanban_unblock"})
 _TOOLS = (
+    ("swarm_board", SWARM_BOARD_SCHEMA, _handle_swarm_board, "📋"),
     ("kanban_show", KANBAN_SHOW_SCHEMA, _handle_show, "📋"),
     ("kanban_list", KANBAN_LIST_SCHEMA, _handle_list, "📋"),
     ("kanban_complete", KANBAN_COMPLETE_SCHEMA, _handle_complete, "✔"),
@@ -1708,6 +1748,8 @@ _TOOLS = (
 
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
+    if _name == "swarm_board":
+        _gate = _check_peer_worker
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
                       check_fn=_gate, compat_args=_UNDECLARED_ARGS.get(_name, ()),
                       # _kanban_handler rejects unknown keys before anything else and each handler

@@ -223,6 +223,18 @@ _SPECS = [
         *_ADMISSION,
         _json_flag(help="Emit JSON output"),
     ], help="Create a new task"),
+    _cmd("peer-create", [
+        _arg("goal", help="Outcome and acceptance criteria for all peers"),
+        _arg("--members", required=True, metavar="FILE", help="JSON map of @roles to profile/provider/model/files"),
+        _arg("--project", required=True, help="Registered Git project ID for isolated worktrees"),
+        _arg("--max-hops", type=int, default=10),
+        _arg("--idle-seconds", type=int, default=900),
+        _TENANT,
+    ], help="Create a direct peer board; prints role-to-card IDs as JSON"),
+    _cmd("peer-swap", [
+        _arg("coordinator", help="Coordinator task ID"), _arg("role", help="Sleeping @role"),
+        _arg("--provider", required=True), _arg("--model", required=True),
+    ], help="Change a parked peer's model for the next claim"),
     _cmd("swarm", [
         _arg("goal", help="Swarm goal / final outcome"),
         _arg("--worker", action="append", default=[], metavar="PROFILE:TITLE[:SKILL,SKILL]",
