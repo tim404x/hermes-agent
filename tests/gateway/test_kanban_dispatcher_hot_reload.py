@@ -195,7 +195,7 @@ def test_watcher_keeps_dispatching_and_sleeps_at_live_interval(live_board, monke
     runner._running = True
     intervals = []
 
-    async def sleep_between_ticks(interval):
+    async def sleep_between_ticks(interval, *, peer_epoch):
         nonlocal current
         intervals.append(interval)
         current = next(snapshots, None)

@@ -2065,9 +2065,21 @@ def _dispatch_lane_task(
     if claimed is None:
         return False
     try:
+        from hermes_cli import kanban_peers as _kbp
+        peer = _kbp.verify_dispatch_pin(conn, claimed)
+    except Exception as exc:
+        if _record_task_failure(
+            conn, claimed.id, f"peer_pin: {exc}",
+            outcome="spawn_failed", failure_limit=1, release_claim=True, end_run=True,
+        ):
+            result.auto_blocked.append(claimed.id)
+        return False
+    try:
         resolved_branch_name = None
         if claimed.workspace_kind == "worktree":
             workspace, resolved_branch_name = _kbw._resolve_worktree_workspace(claimed, board=board)
+            if peer:
+                _kbp.verify_checkout(conn, claimed, workspace)
         else:
             workspace = _kbw.resolve_workspace(claimed, board=board)
     except Exception as exc:
@@ -2297,6 +2309,12 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    if not dry_run:
+        try:
+            from hermes_cli import kanban_peers as _kbp
+            _kbp.monitor(conn)
+        except Exception:
+            logging.getLogger(__name__).exception("Cannot run kanban peer monitor")
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
         default_assignee=default_assignee,
@@ -2813,7 +2831,10 @@ def run_daemon(
                 with contextlib.suppress(ValueError, OSError):
                     signal.signal(sig, _handle)
 
+    from hermes_cli.kanban_dispatch import peer_signal
+
     while not stop_event.is_set():
+        epoch = peer_signal.generation()
         try:
             # Re-resolved every tick (config load is mtime-cached) so operator
             # edits apply without a restart.
@@ -2833,7 +2854,11 @@ def run_daemon(
             # Don't let any single tick kill the daemon.
             import traceback
             traceback.print_exc()
-        stop_event.wait(timeout=interval)
+        remaining = interval
+        while remaining > 0 and not stop_event.wait(timeout=min(remaining, 1.0)):
+            if peer_signal.generation() != epoch:
+                break
+            remaining -= 1.0
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
