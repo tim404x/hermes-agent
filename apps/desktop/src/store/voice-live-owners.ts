@@ -1,7 +1,7 @@
 import { backendScopeKey } from '@hermes/shared'
 import { atom } from 'nanostores'
 
-import { type OwnerScope, type ResolvedOwner, resolveOwnerNow } from '@/api/client'
+import { $apiRequestScope, type OwnerScope, type ResolvedOwner } from '@/api/client'
 import type { VoiceLiveStatus } from '@/lib/voice-live'
 import { activeGatewayConnectionId, activeGatewayProfileKey } from '@/store/gateway'
 
@@ -21,10 +21,21 @@ export function voiceLiveOwnerKey(owner?: null | OwnerScope): null | string {
   return profile ? backendScopeKey(owner?.connectionId?.trim() || activeGatewayConnectionId(), profile) : null
 }
 
+/** Fill missing voice-owner halves (`null` or `undefined`) from the ambient request scope so
+ *  ambient and profile-only voice action hosts track the active connection/profile consistently. */
+function resolveVoiceOwner(owner?: null | OwnerScope): ResolvedOwner {
+  const ambient = $apiRequestScope.get()
+
+  return {
+    connectionId: owner?.connectionId || ambient.connectionId || null,
+    profile: owner?.profile || ambient.profile || null
+  }
+}
+
 /** The agent an owner names right now, never ambient: missing halves are the ones an untagged
- *  request would carry now (`resolveOwnerNow`). */
+ *  request would carry now. */
 function resolvedVoiceOwnerKey(owner?: null | OwnerScope): string {
-  const { connectionId, profile } = resolveOwnerNow(owner ?? undefined)
+  const { connectionId, profile } = resolveVoiceOwner(owner)
 
   return backendScopeKey(connectionId, profile)
 }
@@ -48,7 +59,7 @@ export interface VoiceOwnerSnapshot {
 /** Pin `host`'s owner now (a call's owner is pinned when the call starts). */
 export function snapshotVoiceOwner(host: VoiceActionHost): VoiceOwnerSnapshot {
   const owner = host.owner()
-  const resolved = resolveOwnerNow(owner ?? undefined)
+  const resolved = resolveVoiceOwner(owner)
 
   return { key: backendScopeKey(resolved.connectionId, resolved.profile), owner, resolved }
 }
