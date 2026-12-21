@@ -24,7 +24,7 @@ def test_peer_claim_to_worker_binding(env_board, tmp_path, monkeypatch):
     config = {"platform_toolsets": {"cli": ["terminal", "file"]}, "fallback_model": "wrong-family"}
     for role in ("@builder", "@verifier", "@coordinator"):
         launched = []
-        dispatch.dispatch_once(conn, spawn_fn=lambda task, path: (launched.append(task) or 999999))
+        dispatch.dispatch_once(conn, spawn_fn=lambda task, path, *, board: (launched.append(task) or 999999))
         task, = launched
         assert task.id == ids[role]
         params = dict(board="default", task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
