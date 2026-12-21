@@ -1576,6 +1576,9 @@ def _assistant_content_for_storage(agent, assistant_message):
     if isinstance(content, str) and content:
         content = agent._strip_think_blocks(content).strip()
         if content:
+            from agent.synthetic_turn_scrubber import strip_fabricated_harness_turns
+            content = strip_fabricated_harness_turns(content)
+        if content:
             from agent.redact_phone_policy import redact_assistant_reply
             content = redact_assistant_reply(content)
     return content

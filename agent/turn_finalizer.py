@@ -898,7 +898,8 @@ def finalize_turn(
     # envelope encodes — on every provider (Ollama, NVIDIA NIM, …). Scrub once here, where model text leaves
     # the conversation loop, so every delivery surface receives valid Unicode.
     if isinstance(final_response, str):
-        final_response = _sanitize_surrogates(final_response)
+        from agent.synthetic_turn_scrubber import strip_fabricated_harness_turns
+        final_response = strip_fabricated_harness_turns(_sanitize_surrogates(final_response))
 
     result = {
         "final_response": final_response,

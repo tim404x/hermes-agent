@@ -179,6 +179,7 @@ class StreamDeliveryMixin:
         """
         think_scrubber = getattr(self, "_stream_think_scrubber", None)
         ctx_scrubber = getattr(self, "_stream_context_scrubber", None)
+        harness_scrubber = getattr(self, "_stream_harness_scrubber", None)
         # Inline <think> text is forwarded to the reasoning pane only while no native reasoning delta
         # arrived for this model response (#89647).
         self._native_reasoning_streamed = False
@@ -190,6 +191,8 @@ class StreamDeliveryMixin:
         def deliver(tail: str) -> None:
             # Recorded only once shown (as ``_fire_stream_delta``): a held tail must not become an
             # interrupted turn's untransformed partial final. A still-held handoff head keeps its tail.
+            if tail and harness_scrubber is not None:
+                tail = harness_scrubber.feed(tail)
             tail = _feed_handoff_hold(self, tail)
             if tail and self._deliver_to_stream_callbacks(tail):
                 self._record_streamed_assistant_text(tail)
@@ -208,6 +211,11 @@ class StreamDeliveryMixin:
             deliver(ctx_scrubber.feed(think_tail) if think_tail and ctx_scrubber is not None else think_tail)
         if ctx_scrubber is not None:
             deliver(ctx_scrubber.flush())
+        if harness_scrubber is not None:
+            harness_tail = _feed_handoff_hold(self, harness_scrubber.flush())
+            if harness_tail and self._deliver_to_stream_callbacks(harness_tail):
+                self._record_streamed_assistant_text(harness_tail)
+            harness_scrubber.reset()
         # A hold the finished reply never settled (a tool-call response) is dropped: its text reaches
         # the display as that response's interim message instead.
         if (hold := _handoff_hold(self)) is not None:
@@ -466,7 +474,11 @@ class StreamDeliveryMixin:
             hidden = think_scrubber.last_hidden if think_scrubber is not None else ""
             if hidden and not getattr(self, "_native_reasoning_streamed", False):
                 self._fire_reasoning_delta(hidden, inline=True)
-            text = _feed_handoff_hold(self, scrubber.feed(text) if scrubber is not None else sanitize_context(text))
+            text = scrubber.feed(text) if scrubber is not None else sanitize_context(text)
+            harness_scrubber = getattr(self, "_stream_harness_scrubber", None)
+            if harness_scrubber is not None:
+                text = harness_scrubber.feed(text)
+            text = _feed_handoff_hold(self, text)
             # Only strip leading newlines on the first delta — mid-stream "\n" is legitimate markdown.
             # Check the parts list, not the joined property (joining per token copies the whole reply).
             if not prepended_break and not getattr(self, "_streamed_assistant_text_parts", None):
