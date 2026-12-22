@@ -14,6 +14,7 @@ from session_rules.turns import (
 )
 from agent.history_commentary import COMMENTARY_WITHHELD, commentary_items, visible_commentary
 from agent.stream_diag import note_first_output
+from agent.synthetic_turn_scrubber import StreamingHarnessTurnScrubber
 
 # Model-only compaction frames a reply must never open with: the handoff and the merged carrier's header.
 ECHOED_FRAMES = (_HANDOFF_MARKER_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER)
@@ -106,10 +107,24 @@ def _feed_handoff_hold(agent: Any, text: str) -> str:
     return hold.feed(text) if hold is not None and text else text
 
 
+def _flush_stream_scrubbers(agent: Any) -> str:
+    """Drain in pipeline order: each benign partial tag still passes through
+    every downstream guard before it can reach the callbacks or recovery."""
+    tail = ""
+    for name in ("_stream_think_scrubber", "_stream_context_scrubber", "_stream_harness_scrubber"):
+        scrubber = getattr(agent, name, None)
+        if scrubber is not None:
+            tail = (scrubber.feed(tail) if tail else "") + scrubber.flush()
+    return tail
+
+
 def settle_handoff_hold(agent: Any, *, deliver: bool) -> None:
     """Deliver (a real reply) or drop (an echoed handoff) the text the hold kept back."""
+    # The last text response has no next request to flush a held literal.
+    harness = getattr(agent, "_stream_harness_scrubber", None)
+    tail = _flush_stream_scrubbers(agent) if isinstance(harness, StreamingHarnessTurnScrubber) else ""
     hold = _handoff_hold(agent)
-    text = hold.release() if hold is not None else ""
+    text = (hold.release() if hold is not None else "") + tail
     if not (deliver and text) or agent._stream_writer_superseded():
         return
     if not getattr(agent, "_streamed_assistant_text_parts", None):
@@ -171,14 +186,12 @@ class StreamDeliveryMixin:
         except Exception:
             logger.debug("%s plugin hook enqueue failed", label or event, exc_info=True)
 
-    def _reset_stream_delivery_tracking(self) -> None:
+    def _reset_stream_delivery_tracking(self, *, discard: bool = False) -> None:
         """Reset tracking for text delivered during the current model response.
 
-        Flushes the think scrubber's benign tail first, routed through the context scrubber (a span
-        straddling the boundary must still be caught), then the context scrubber's own tail.
+        Drain benign tails in pipeline order, unless a dead attempt was never
+        visible. In that case discard all pending bytes before retrying.
         """
-        think_scrubber = getattr(self, "_stream_think_scrubber", None)
-        ctx_scrubber = getattr(self, "_stream_context_scrubber", None)
         harness_scrubber = getattr(self, "_stream_harness_scrubber", None)
         # Inline <think> text is forwarded to the reasoning pane only while no native reasoning delta
         # arrived for this model response (#89647).
@@ -188,33 +201,10 @@ class StreamDeliveryMixin:
         # Next stream re-reads plugins.stream_reasoning_deltas (config edits land per request).
         self._stream_reasoning_hooks_enabled = None
 
-        def deliver(tail: str) -> None:
-            # Recorded only once shown (as ``_fire_stream_delta``): a held tail must not become an
-            # interrupted turn's untransformed partial final. A still-held handoff head keeps its tail.
-            if tail and harness_scrubber is not None:
-                tail = harness_scrubber.feed(tail)
-            tail = _feed_handoff_hold(self, tail)
-            if tail and self._deliver_to_stream_callbacks(tail):
-                self._record_streamed_assistant_text(tail)
-
-        # Flush any benign partial-tag tail held by the think scrubber first (#17924): an innocent '<' at
-        # the end of the stream that turned out not to be a tag prefix should reach the UI. Then flush the
-        # context scrubber. Order matters — the think scrubber's output feeds into the context scrubber's
-        # state.
-        # Suppress reasoning/thinking blocks via the stateful scrubber (#17924). Earlier versions ran
-        # _strip_think_blocks per-delta here, which destroyed downstream state machines when a tag was split
-        # across deltas (e.g. MiniMax-M2.7 sends '<think>' and its content as separate deltas — regex case 2
-        # erased the first delta, so the CLI/gateway state machine never saw the open tag and leaked the
-        # reasoning content as regular response text).
-        if think_scrubber is not None:
-            think_tail = think_scrubber.flush()
-            deliver(ctx_scrubber.feed(think_tail) if think_tail and ctx_scrubber is not None else think_tail)
-        if ctx_scrubber is not None:
-            deliver(ctx_scrubber.flush())
+        tail = _feed_handoff_hold(self, _flush_stream_scrubbers(self))
+        if not discard and tail and self._deliver_to_stream_callbacks(tail):
+            self._record_streamed_assistant_text(tail)
         if harness_scrubber is not None:
-            harness_tail = _feed_handoff_hold(self, harness_scrubber.flush())
-            if harness_tail and self._deliver_to_stream_callbacks(harness_tail):
-                self._record_streamed_assistant_text(harness_tail)
             harness_scrubber.reset()
         # A hold the finished reply never settled (a tool-call response) is dropped: its text reaches
         # the display as that response's interim message instead.
@@ -395,6 +385,8 @@ class StreamDeliveryMixin:
         # A new attempt replaces the old one's response: text the old attempt's hold kept back dies with it.
         if (hold := _handoff_hold(self)) is not None:
             hold.reset()
+        if (harness := getattr(self, "_stream_harness_scrubber", None)) is not None:
+            harness.reset()
         with self._stream_writer_lock:
             self._stream_writer_token = token = self._stream_writer_token + 1
         self._stream_writer_tls.token = token
@@ -476,13 +468,17 @@ class StreamDeliveryMixin:
                 self._fire_reasoning_delta(hidden, inline=True)
             text = scrubber.feed(text) if scrubber is not None else sanitize_context(text)
             harness_scrubber = getattr(self, "_stream_harness_scrubber", None)
-            if harness_scrubber is not None:
-                text = harness_scrubber.feed(text)
-            text = _feed_handoff_hold(self, text)
-            # Only strip leading newlines on the first delta — mid-stream "\n" is legitimate markdown.
-            # Check the parts list, not the joined property (joining per token copies the whole reply).
-            if not prepended_break and not getattr(self, "_streamed_assistant_text_parts", None):
-                text = text.lstrip("\n")
+            parts = harness_scrubber.feed_delta(text) if harness_scrubber is not None else [text]
+            for part in parts:
+                visible = _feed_handoff_hold(self, part)
+                # Only strip leading newlines on the first delta. Never join the reply per token.
+                if not prepended_break and not getattr(self, "_streamed_assistant_text_parts", None):
+                    visible = visible.lstrip("\n")
+                self._deliver_visible_delta(visible)
+            return
+        self._deliver_visible_delta(text)
+
+    def _deliver_visible_delta(self, text: str) -> None:
         if not text:
             return
         note_first_output(self, "text")  # after the think/context scrubbers: hidden text never counts

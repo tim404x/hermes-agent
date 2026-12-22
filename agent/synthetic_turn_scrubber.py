@@ -18,6 +18,7 @@ fenced code examples untouched.
 
 from __future__ import annotations
 
+from collections import deque
 import logging
 import re
 
@@ -50,10 +51,23 @@ _ROLE_WORDS: tuple[str, ...] = ("user", "model", "assistant", "system")
 _FENCE_LINE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 
 
-def _is_harness_envelope_line(line: str) -> bool:
-    """True when ``line`` (without trailing newline) opens a Hermes harness envelope."""
+def _is_harness_envelope_line(line: str, *, complete: bool = True) -> bool:
+    """A bare compaction marker may introduce an explanation, not a handoff.
+
+    Wait for its line ending; the existing handoff classifier owns paraphrased
+    replies that *start* like a summary (#132934).
+    """
     stripped = line.lstrip(" \t")
-    return any(stripped.startswith(prefix) for prefix in _HARNESS_ENVELOPE_PREFIXES)
+    for prefix in _HARNESS_ENVELOPE_PREFIXES:
+        if not stripped.startswith(prefix):
+            continue
+        if prefix.startswith("[CONTEXT COMPACTION"):
+            rest = stripped[len(prefix):]
+            return rest.startswith(" Earlier turns were compacted") or (
+                complete and strip_terminal_controls(stripped).rstrip() == prefix
+            )
+        return True
+    return False
 
 
 def _could_be_harness_envelope_prefix(partial_line: str) -> bool:
@@ -83,6 +97,10 @@ def _update_fence_state(line: str, fence_char: str, fence_len: int) -> tuple[str
     marker = m.group(1)
     ch, length = marker[0], len(marker)
     if not fence_char:
+        # A backtick in a backtick fence's info string makes it an inline
+        # span, not a fence that hides every later line (CommonMark 4.5).
+        if ch == "`" and "`" in line[m.end():]:
+            return fence_char, fence_len
         return ch, length
     if ch == fence_char and length >= fence_len and not line[m.end():].strip():
         return "", 0
@@ -97,7 +115,7 @@ def strip_fabricated_harness_turns(text: str) -> str:
     standalone ``user``/``model``/``assistant``/``system`` role line) appears,
     everything from that boundary onward is removed.
     """
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str) or "[" not in text:
         return text
 
     lines = text.splitlines(keepends=True)
@@ -141,6 +159,101 @@ def strip_fabricated_harness_turns(text: str) -> str:
     return kept
 
 
+class StreamingControlTokenScrubber:
+    """Delay a possible *terminal* Gemini artifact, never arbitrary XML.
+
+    A following word, punctuation or closing backtick proves the bytes were
+    literal. A whitespace-separated mention in prose is literal too. Strip
+    only glued tails or control-only lines; don't change EOS-only replies.
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._held: list[str] = []
+        self._partial = ""
+        self._has_ctrl = False
+        self._line: list[str] = []
+        self._fence = ("", 0)
+
+    def _accept(self, ch: str) -> bool:
+        # A bounded prefix even for a very long sequence of ASCII digits.
+        if not self._partial:
+            if ch.isspace():
+                return bool(self._held)
+            if ch != "<":
+                return False
+        if self._partial in ("<ctrl", "<ctrl0") and "0" <= ch <= "9":
+            self._partial = "<ctrl0"
+            return True
+        candidate = self._partial + ch
+        if candidate in ("<ctrl0>", "<|eos|>"):
+            self._has_ctrl |= candidate == "<ctrl0>"
+            self._partial = ""
+            return True
+        if "<ctrl".startswith(candidate) or "<|eos|>".startswith(candidate):
+            self._partial = candidate
+            return True
+        return False
+
+    def _track(self, visible: str) -> str:
+        # Only committed bytes update Markdown state. In particular a token
+        # glued to a closing fence is *outside* the example.
+        lines = visible.split("\n")
+        for line in lines[:-1]:
+            self._line.append(line)
+            self._fence = _update_fence_state("".join(self._line), *self._fence)
+            self._line.clear()
+        if lines[-1]:
+            self._line.append(lines[-1])
+        return visible
+
+    def feed(self, text: str) -> str:
+        if not self._held and "<" not in text:
+            return self._track(text)
+        out = []
+        for ch in text:
+            if self._accept(ch):
+                self._held.append(ch)
+                continue
+            if self._held:
+                out.extend(self._held)
+                self._held.clear()
+                self._has_ctrl = False
+                self._partial = ""
+            if ch == "<":  # a fresh prefix after a near miss
+                self._partial = ch
+                self._held.append(ch)
+            else:
+                out.append(ch)
+        return self._track("".join(out))
+
+    def flush(self) -> str:
+        tail = "".join(self._held)
+        if self._has_ctrl and not self._partial:
+            line = "".join(self._line)
+            in_code, _ = _update_fence_state(line, *self._fence)
+            if not in_code and (not line.strip() or not line[-1].isspace()):
+                tail = ""
+        self.reset()
+        return tail
+
+
+def scrub_assistant_output(text: str) -> str:
+    """Use the same ordering as the live stream: cut fake turns first."""
+    return strip_terminal_controls(strip_fabricated_harness_turns(text))
+
+
+def strip_terminal_controls(text: str) -> str:
+    """Same literal-aware suffix policy for storage and chat/MEDIA callers."""
+    if not isinstance(text, str) or "<ctrl" not in text or not text.rstrip().endswith(">"):
+        return text
+    guard = StreamingControlTokenScrubber()
+    visible = guard.feed(text) + guard.flush()
+    return visible.rstrip() if visible != text else text
+
+
 class StreamingHarnessTurnScrubber:
     """Stateful streaming scrubber that halts emission if the model fabricates a harness turn.
 
@@ -155,12 +268,31 @@ class StreamingHarnessTurnScrubber:
         self.reset()
 
     def reset(self) -> None:
+        self._controls = StreamingControlTokenScrubber()
+        self._delta_sizes: deque[int] = deque()
         self._truncated: bool = False
         self._fence_char: str = ""
         self._fence_len: int = 0
         self._line_buf: str = ""
         self._line_released: bool = False
         self._pending_prefix: str = ""  # held standalone role line (+ trailing blanks)
+
+    def feed_delta(self, text: str) -> list[str]:
+        """Replay held prefixes on their original callback boundaries when benign."""
+        if not text or self._truncated:
+            return []
+        self._delta_sizes.append(len(text))
+        visible = self.feed(text)
+        pieces = []
+        offset = 0
+        while offset < len(visible):
+            size = self._delta_sizes.popleft()
+            end = min(offset + size, len(visible))
+            pieces.append(visible[offset:end])
+            if end < offset + size:
+                self._delta_sizes.appendleft(offset + size - end)
+            offset = end
+        return pieces
 
     @property
     def truncated(self) -> bool:
@@ -182,9 +314,13 @@ class StreamingHarnessTurnScrubber:
                 chunk = text[i : nl + 1]
                 i = nl + 1
                 self._process_line_end(chunk, out)
-        return "".join(out)
+        return self._controls.feed("".join(out))
 
     def flush(self) -> str:
+        self._delta_sizes.clear()
+        return self._controls.feed(self._flush_harness()) + self._controls.flush()
+
+    def _flush_harness(self) -> str:
         """Emit any benign held tail at end-of-stream; discard if truncated."""
         if self._truncated:
             self._pending_prefix = ""
@@ -206,7 +342,11 @@ class StreamingHarnessTurnScrubber:
 
     def _process_partial(self, chunk: str, out: list[str]) -> None:
         if self._line_released:
-            self._line_buf += chunk
+            # Only a possible fence needs its complete line. Don't repeatedly
+            # copy an entire long paragraph for every streamed token.
+            head = self._line_buf[:4].lstrip(" \t")
+            if not head or head.startswith(("`", "~")):
+                self._line_buf += chunk
             out.append(chunk)
             return
 
@@ -220,7 +360,7 @@ class StreamingHarnessTurnScrubber:
             return
 
         line_no_cr = self._line_buf.rstrip("\r")
-        if _is_harness_envelope_line(line_no_cr):
+        if _is_harness_envelope_line(line_no_cr, complete=False):
             self._truncated = True
             self._pending_prefix = ""
             self._line_buf = ""
@@ -229,7 +369,7 @@ class StreamingHarnessTurnScrubber:
         if _could_be_harness_envelope_prefix(line_no_cr):
             return
 
-        if not self._pending_prefix and _could_be_role_header_prefix(line_no_cr):
+        if _could_be_role_header_prefix(line_no_cr):
             return
 
         # Definitely NOT a role header and NOT a harness envelope: release everything held.
@@ -272,7 +412,9 @@ class StreamingHarnessTurnScrubber:
             self._pending_prefix = ""
             return
 
-        if not self._pending_prefix and _ROLE_HEADER_RE.match(line_no_nl):
+        if _ROLE_HEADER_RE.match(line_no_nl):
+            if self._pending_prefix:
+                out.append(self._pending_prefix)
             # Hold this standalone role line (e.g. "user\n") until the next line arrives.
             self._pending_prefix = full_line
             return

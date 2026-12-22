@@ -15,6 +15,7 @@ from agent.message_metadata import append_message
 from agent.reasoning_promotion import answer_in_reasoning_capability
 from agent.repetition_guard import STOP_PATH_MIN_CHARS, is_runaway_repetition
 from agent.stream_delivery import publish_held_final_row, settle_handoff_hold
+from agent.synthetic_turn_scrubber import scrub_assistant_output, strip_terminal_controls
 from agent.turn_failure_copy import stamp_failure
 from agent.turn_empty_response import (
     MACHINERY_NO_REPLY_ROW, NOTIFICATION_NO_REPLY_EXIT, housekeeping_reply_line, notice_final_text,
@@ -209,8 +210,13 @@ def finish_text_response(
         )
 
     _promoted = _promoted_reasoning_answer(agent, assistant_message, finish_reason, messages, api_call_count)
+    # Classify control-only and silence-marker responses before deciding
+    # whether to retry. The handoff classifier still needs the actual header.
+    candidate = _promoted or assistant_message.content or ""
+    if not truncated_response_parts:
+        candidate = strip_terminal_controls(candidate)
     final_response, inferred_silence = notice_final_text(
-        agent, assistant_message, _promoted or assistant_message.content or "", response, finish_reason,
+        agent, assistant_message, candidate, response, finish_reason,
         unfinished=bool(truncated_response_parts or length_continue_retries or _pending_verification_response),
     )
     # Unmute: _mute_post_response from a housekeeping tool turn must not silence
@@ -221,6 +227,8 @@ def finish_text_response(
         return _verdict("continue")
     if _echo == "empty":
         final_response = ""
+    elif not truncated_response_parts:
+        final_response = scrub_assistant_output(final_response)
 
     # Think-block-only / empty content: recovery path.
     if not agent._has_content_after_think_block(final_response):
@@ -346,8 +354,7 @@ def finish_text_response(
     if _joined:
         truncated_response_parts, length_continue_retries = [], 0
 
-    from agent.synthetic_turn_scrubber import strip_fabricated_harness_turns
-    final_response = strip_fabricated_harness_turns(agent._strip_think_blocks(final_response).strip())
+    final_response = scrub_assistant_output(agent._strip_think_blocks(final_response).strip())
 
     # A provider may end a degenerate loop normally with finish_reason="stop" instead of
     # exhausting its output cap (#100716). Check every completed visible text response before

@@ -21,6 +21,7 @@ from session_rules.recovery import trailing_tool_run_has_receipt
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
+from agent.synthetic_turn_scrubber import scrub_assistant_output
 from agent.review_signals import build_review_signals, skill_review_due
 from agent.served_model import result_model_fields
 
@@ -826,10 +827,13 @@ def finalize_turn(
         # earlier seam transformed; the normal text turn already did this before its flush and
         # gets the recorded outcome back. Either way the tail close below writes the text the
         # user will see, never the raw model text (#44239).
-        if final_response and not interrupted:
+        if final_response:
             _raw = final_response
-            final_response, _, _ = apply_llm_output_transform(agent, final_response, turn_id=turn_id, logger=logger)
-            _store_rewrite_on_tail(agent, messages, _raw, final_response)
+            final_response = scrub_assistant_output(final_response)
+            if final_response and not interrupted:
+                final_response, _, _ = apply_llm_output_transform(agent, final_response, turn_id=turn_id, logger=logger)
+            if not interrupted or final_response != _raw:
+                _store_rewrite_on_tail(agent, messages, _raw, final_response)
         _close_transcript_tail(agent, messages, final_response, interrupted, _recovered_from_stream)
         if not interrupted and not failed and not vetoed:
             _micro_compact_after_turn(agent, messages, final_response, logger, effective_task_id)
@@ -899,8 +903,7 @@ def finalize_turn(
     # envelope encodes — on every provider (Ollama, NVIDIA NIM, …). Scrub once here, where model text leaves
     # the conversation loop, so every delivery surface receives valid Unicode.
     if isinstance(final_response, str):
-        from agent.synthetic_turn_scrubber import strip_fabricated_harness_turns
-        final_response = strip_fabricated_harness_turns(_sanitize_surrogates(final_response))
+        final_response = scrub_assistant_output(_sanitize_surrogates(final_response))
 
     result = {
         "final_response": final_response,

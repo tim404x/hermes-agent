@@ -94,7 +94,9 @@ class StreamingWaitMonitor:
             logging.getLogger("agent.chat_completion_helpers").warning(
                 "Stream died after deltas but before any visible text was delivered (0 chars, "
                 "no tool call in flight); treating as an undelivered stream failure: %s", exc)
-            self._quiet(self.agent._reset_stream_delivery_tracking)
+            # No callback saw this attempt. A pending role or token prefix
+            # is part of the failed attempt, not a benign end-of-reply tail.
+            self._quiet(lambda: self.agent._reset_stream_delivery_tracking(discard=True))
             self.deltas_were_sent["yes"] = False
             self.first_delta_fired["done"] = False
         return tool_in_flight

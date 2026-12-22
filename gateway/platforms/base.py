@@ -426,6 +426,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Any, Callable, Awaitable
 
 if (_checkout_root := str(Path(__file__).resolve().parents[2])) not in sys.path:
     sys.path.append(_checkout_root)  # append, never prepend: never shadow same-named installed packages
+from agent.synthetic_turn_scrubber import strip_terminal_controls
 from gateway.config import Platform, PlatformConfig
 from gateway.platform_registry import registered_trait as _registered_trait
 from gateway.platforms.helpers import (
@@ -1251,26 +1252,27 @@ def _has_media_directives(text: str) -> bool:
     return "MEDIA:" in text or "[[audio_as_voice]]" in text or "[[as_document]]" in text
 
 
-# A provider can leak its exact end-of-sequence control token glued to the last MEDIA path
-# (``MEDIA:/x.png<|eos|>``). Neither tag regex accepts ``<`` as a path terminator — deliberately,
-# since widening the delimiter set re-opens the glue classes #68773/#88038 — so the attachment was
-# silently dropped (#111046). The one exact token is recognised here, at the seam every scan shares
-# (extraction, display strip, stream cleanup), and only when it terminates the whole response.
+# Keep '<' out of the path delimiters (#68773/#88038). Only exact
+# provider sentinels at the very end are a boundary (#111046).
 _TERMINAL_SENTINEL = "<|eos|>"
 
 
 def _terminal_sentinel_start(text: str) -> int:
-    """Offset where the run of exact ``<|eos|>`` tokens closing ``text`` (trailing whitespace
-    ignored) begins, else -1; the run ends at ``len(text.rstrip())``."""
+    """Start of a terminal sentinel run, ignoring trailing whitespace, or -1."""
+    # Shared by chat cleanup, the API server and MEDIA scans. Never drop
+    # examples the assistant guard preserved just because a tag came earlier.
+    cleaned = strip_terminal_controls(text)
+    if cleaned != text:
+        return len(cleaned)
     end = start = len(text.rstrip())
-    while start >= len(_TERMINAL_SENTINEL) and text[start - len(_TERMINAL_SENTINEL):start] == _TERMINAL_SENTINEL:
+    while text.endswith(_TERMINAL_SENTINEL, 0, start):
         start -= len(_TERMINAL_SENTINEL)
     return start if start < end else -1
 
 
 def _mask_media_scan_text(text: str) -> str:
     """Offset-preserving mask of protected spans (code, quotes, JSON string values) and of a
-    terminal ``<|eos|>`` sentinel, so a tag glued to it ends on whitespace like any other.
+    terminal sentinel run, so a tag glued to it ends on whitespace like any other.
     BasePlatformAdapter is defined later in this module; resolved at call time."""
     A = BasePlatformAdapter
     masked = A._mask_json_string_media(A._mask_protected_spans(text))
@@ -1282,7 +1284,7 @@ def _mask_media_scan_text(text: str) -> str:
 
 def _deliverable_tag_spans(text: str) -> list:
     """Spans to delete from ``text``: its deliverable MEDIA tags (located on the masked copy)
-    plus a terminal ``<|eos|>`` sentinel, which is a control token and never user content."""
+    plus any terminal provider sentinels."""
     spans = _real_media_tag_spans(_mask_media_scan_text(text))
     start = _terminal_sentinel_start(text)
     if spans and start >= 0:

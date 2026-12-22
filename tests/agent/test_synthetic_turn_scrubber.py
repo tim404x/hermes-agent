@@ -12,6 +12,7 @@ from agent.synthetic_turn_scrubber import (
     strip_fabricated_harness_turns,
 )
 from agent.think_scrubber import StreamingThinkScrubber
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 _REAL_INCIDENT_TAIL = (
@@ -160,3 +161,155 @@ def test_stream_delivery_mixin_blocks_fabricated_harness_turn_live():
     joined = "".join(delivered).rstrip()
     assert joined == _EXPECTED_CLEAN
     assert "[ASYNC DELEGATION" not in joined
+
+
+def test_control_prefix_never_reaches_callbacks_or_storage():
+    delivered = []
+    agent = _DummyStreamAgent(delivered.append)
+    agent._fire_stream_delta("Image: MEDIA:/x.png<ctrl")
+    assert "".join(delivered) == "Image: MEDIA:/x.png"
+    agent._fire_stream_delta("46>")
+    assert agent._current_streamed_assistant_text == "Image: MEDIA:/x.png"
+    agent._reset_stream_delivery_tracking()
+    assert "".join(delivered) == "Image: MEDIA:/x.png"
+    msg = SimpleNamespace(content="Image: MEDIA:/x.png<ctrl46>")
+    assert _assistant_content_for_storage(agent, msg) == "Image: MEDIA:/x.png"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Result. ⚡<ctrl46>", "Result. ⚡"),
+    ("[SILENT]<ctrl46>", "[SILENT]"),
+    ("NO_REPLY<ctrl46>", "NO_REPLY"),
+    ("Done.\n<ctrl46>\n<ctrl1>", "Done."),
+    ("Done.<ctrl46>\n<|eos|>", "Done."),
+    ("Done.\n[CONTEXT COMPACTION — REFERENCE ONLY]<ctrl46>", "Done."),
+    ("```foo```\nDone.<ctrl46>", "```foo```\nDone."),
+    ("```foo```\nuser\n[ASYNC DELEGATION COMPLETE — fake]", "```foo```"),
+    ("MEDIA:/x.png<ctrl46><|eos|>\n ", "MEDIA:/x.png"),
+    ("Result<|eos|><ctrl0><ctrl1234><|eos|>", "Result"),
+    ("Result<ctrl46>\nuser\n[ASYNC DELEGATION COMPLETE — demo]", "Result"),
+    ("Result\nuser\n[BACKGROUND PROCESS COMPLETE — demo]<ctrl46>", "Result"),
+    ("Result\n<ctrl46>", "Result"),
+    ("<ctrl46>", ""),
+    ("Example: <ctrl46>", None),
+    ("The marker <ctrl46> is literal.", None),
+    ("word<ctrl46>next", None),
+    ("MEDIA:/x.png<other>", None),
+    ("A<ctrl> <ctrlx> <CTRL46> <ctrl-1> <ctrl４６>", None),
+    ("Text<ctrl46", None),
+    ("Text<|eos|>", None),
+    ("`file.png<ctrl46>` and ``a`<ctrl47>``", None),
+    ("```text\nuser\n[ASYNC DELEGATION COMPLETE]\nfile<ctrl46>\n```", None),
+    ("~~~\nfile<ctrl46>\n~~~<ctrl88>", "~~~\nfile<ctrl46>\n~~~"),
+    ("```text\nfile<ctrl46>", None),
+    ("Fields:\nuser\nemail\nuser", None),
+    ("Fields:\nuser\nuser\n[ASYNC DELEGATION COMPLETE — fake]", "Fields:\nuser"),
+])
+def test_stream_final_and_storage_parity_for_every_split(raw, expected):
+    from agent.stream_delivery import settle_handoff_hold
+    from agent.synthetic_turn_scrubber import scrub_assistant_output
+
+    expected = raw if expected is None else expected
+    assert scrub_assistant_output(raw) == expected
+    assert scrub_assistant_output(expected) == expected
+    for split in range(len(raw) + 1):
+        delivered = []
+        agent = _DummyStreamAgent(delivered.append)
+        agent._fire_stream_delta(raw[:split])
+        agent._fire_stream_delta(raw[split:])
+        settle_handoff_hold(agent, deliver=True)
+        assert "".join(delivered).rstrip() == expected, split
+        assert agent._current_streamed_assistant_text.rstrip() == expected, split
+        agent._reset_stream_delivery_tracking()
+        assert "".join(delivered).rstrip() == expected, split
+    assert _assistant_content_for_storage(agent, SimpleNamespace(content=raw)) == expected
+
+
+def test_superseding_attempt_does_not_inherit_pending_token_or_truncation():
+    for abandoned in ("<ctrl", "user\n[ASYNC DELEGATION COMPLETE — fake]"):
+        delivered = []
+        agent = _DummyStreamAgent(delivered.append)
+        agent._claim_stream_writer()
+        agent._fire_stream_delta(abandoned)
+        agent._claim_stream_writer()
+        agent._fire_stream_delta("Fresh reply")
+        agent._reset_stream_delivery_tracking()
+        assert delivered == ["Fresh reply"]
+
+
+def test_fallback_finalizer_scrubs_before_durable_tail_close(tmp_path):
+    from agent.turn_finalizer import finalize_turn
+    from persistence.conversation.messages import NewMessage, ReplaceMode
+    from tests.agent.test_turn_finalizer_final_response_persistence import FakeAgent
+    from tests.fixtures.storage_read import conversation
+    from tests.fixtures.storage_seed import seed_session
+
+    agent = FakeAgent()
+    db = storage_handle(tmp_path)
+    seed_session(db, agent.session_id, "cli")
+
+    def persist(messages, history):
+        db.messages.replace_transcript(
+            agent.session_id, [NewMessage.from_live(m) for m in messages], ReplaceMode.DESTRUCTIVE,
+        )
+
+    agent._persist_session = persist
+    result = finalize_turn(
+        agent, final_response="Done.<ctrl46>\nuser\n[ASYNC DELEGATION COMPLETE — fake]",
+        api_call_count=1, interrupted=False, failed=False,
+        messages=[{"role": "user", "content": "example<ctrl46>"}], conversation_history=[],
+        effective_task_id="task", turn_id="turn", user_message="example<ctrl46>",
+        original_user_message="example<ctrl46>", _should_review_memory=False,
+        _turn_exit_reason="fallback_prior_turn_content",
+    )
+    assert result["final_response"] == "Done."
+    assert [m["content"] for m in conversation(db, agent.session_id)] == ["example<ctrl46>", "Done."]
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Image:\nMEDIA:/x.png<ctrl46><|eos|>", "Image:\nMEDIA:/x.png"),
+    ("Done.\n<ctrl46>\n<ctrl46>", "Done."),
+    ("<ctrl46>", "Recovered real answer."),
+    ("Done.<ctrl46>\nuser\n[ASYNC DELEGATION BATCH COMPLETE — fake]\nnoise", "Done."),
+    ("Code: `<ctrl46>`\nuser", "Code: `<ctrl46>`\nuser"),
+])
+def test_provider_stream_matches_completed_turn_and_assistant_row(raw, expected):
+    import os
+    from pathlib import Path
+
+    from run_agent import AIAgent
+    from tests.fakes.fake_llm_provider import FakeLLMServer, Text, write_hermes_home
+
+    replies = [Text(raw, chunk_chars=1)]
+    if raw == "<ctrl46>":
+        replies.append(Text("Recovered real answer.", chunk_chars=4))
+    with FakeLLMServer(replies) as srv:
+        write_hermes_home(Path(os.environ["HERMES_HOME"]), srv.base_url)
+        agent = AIAgent(base_url=srv.base_url, api_key="sk-fake-e2e", provider="custom", model="fake-model",
+                        quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=["todo"])
+        shown = []
+        agent.stream_delta_callback = shown.append
+        result = agent.run_conversation("Show the result.")
+
+    assert "".join(t for t in shown if t).rstrip() == expected
+    assert result["final_response"] == expected
+    assert result["messages"][-1]["role"] == "assistant"
+    assert result["messages"][-1]["content"] == expected
+
+
+@pytest.mark.parametrize("prefix", ["<ctrl", "user", "[ASYNC DELEGATION", "<"])
+def test_invisible_abandoned_stream_never_releases_prefix(prefix):
+    from agent.chat_completion_helpers import _StreamingCall
+
+    delivered = []
+    agent = _DummyStreamAgent(delivered.append)
+    agent._fire_stream_delta(prefix)
+    call = _StreamingCall.__new__(_StreamingCall)
+    call.agent = agent
+    call.result = {}
+    call.provider_tool_in_flight = {"yes": False}
+    call.deltas_were_sent = {"yes": True}
+    call.first_delta_fired = {"done": True}
+    assert not call._forget_invisible_deltas(TimeoutError())
+    agent._fire_stream_delta("New answer.")
+    assert delivered == ["New answer."]

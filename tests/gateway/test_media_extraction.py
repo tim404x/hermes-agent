@@ -379,5 +379,42 @@ caption
 
 
 
+@pytest.mark.parametrize("suffix", [
+    "<ctrl46>", "<ctrl0><ctrl123>", "<|eos|><ctrl46>", "<ctrl46><|eos|>",
+    "<ctrl1><|eos|><ctrl46><|eos|>  \n",
+])
+def test_terminal_ctrl_media_boundary(suffix):
+    from gateway.platforms.base import BasePlatformAdapter as Adapter
+
+    text = "Image:\nMEDIA:/x.png" + suffix
+    assert Adapter.extract_media(text) == ([("/x.png", False)], "Image:")
+    assert Adapter.strip_media_directives_for_display(text) == "Image:"
+
+
+@pytest.mark.parametrize("text", [
+    "MEDIA:/x.png<other>", "MEDIA:/x.png<ctrl>", "MEDIA:/x.png<ctrl-1>",
+    "MEDIA:/x.png<CTRL46>", "MEDIA:/x.png<ctrl４６>", "MEDIA:/x.png<ctrl46> more",
+    "MEDIA:/x.png<other><ctrl46>", "`MEDIA:/x.png<ctrl46>`",
+    "```text\nMEDIA:/x.png<ctrl46>\n```",
+])
+def test_only_exact_terminal_ctrl_is_a_media_boundary(text):
+    from gateway.platforms.base import BasePlatformAdapter as Adapter
+
+    assert Adapter.extract_media(text) == ([], text)
+    assert Adapter.strip_media_directives_for_display(text) == text
+
+
+@pytest.mark.parametrize("literal", ["Example: <ctrl46>", "```text\nfile<ctrl46>", "`file<ctrl46>`"])
+def test_chat_and_media_cleanup_preserve_ctrl_examples(literal):
+    from gateway.config import Platform
+    from gateway.platforms.base import BasePlatformAdapter as Adapter
+    from gateway.run import _sanitize_gateway_final_response
+
+    assert _sanitize_gateway_final_response(Platform.TELEGRAM, literal) == literal
+    text = "MEDIA:/x.png\n" + literal
+    assert Adapter.extract_media(text) == ([("/x.png", False)], literal)
+    assert Adapter.strip_media_directives_for_display(text).strip() == literal
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
