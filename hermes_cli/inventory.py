@@ -28,6 +28,7 @@ class ConfigContext:
     custom_providers: list = field(repr=False)
     excluded_providers: Optional[list] = None
     session_route: Optional[SessionUsageRoute] = field(default=None, repr=False)
+    allowed_models: Optional[dict] = None
 
     def allow_nous_plan(self) -> bool:
         route = self.session_route
@@ -61,12 +62,15 @@ def load_picker_context(*, config: dict | None = None) -> ConfigContext:
         current_base_url = str(model_cfg.get("base_url", "") or "")
     else:  # config.model can be a bare string in older configs
         current_model, current_provider, current_base_url = (str(model_cfg) if model_cfg else ""), "", ""
-    excluded = cfg.get("model_catalog", {}).get("excluded_providers") or []
+    catalog_cfg = cfg.get("model_catalog") if isinstance(cfg.get("model_catalog"), dict) else {}
+    excluded = catalog_cfg.get("excluded_providers") or []
+    allowed = catalog_cfg.get("allowed_models")
     return ConfigContext(
         current_provider=current_provider, current_model=current_model, current_base_url=current_base_url,
         user_providers=stringify_provider_map(cfg.get("providers")),
         custom_providers=get_compatible_custom_providers(cfg),
         excluded_providers=excluded if isinstance(excluded, list) else [],
+        allowed_models=allowed if isinstance(allowed, dict) else None,
     )
 
 
@@ -116,6 +120,7 @@ def build_models_payload(
     refresh: bool = False, probe_custom_providers: bool = True, probe_current_custom_provider: bool = False,
     for_picker: bool = False, max_models: int | None = None, non_blocking_catalogs: bool = False,
     fast_custom_probe: bool | None = None, strip_aggregator_overlaps: bool = True,
+    apply_allowed_models: bool = True,
     incomplete_catalogs: set[str] | None = None,
 ) -> dict:
     """Build the ``{providers, model, provider}`` shape every consumer needs. ``explicit_only`` keeps
@@ -128,6 +133,7 @@ def build_models_payload(
     the coupling, ``False`` retains the full 5s budget (#103843)."""
     from hermes_cli.model_switch import list_authenticated_providers
 
+    effective_allowed_models = ctx.allowed_models if apply_allowed_models else None
     rows = list_authenticated_providers(
         current_provider=ctx.current_provider, current_base_url=ctx.current_base_url,
         current_model=ctx.current_model, user_providers=ctx.user_providers,
@@ -135,13 +141,15 @@ def build_models_payload(
         max_models=max_models, refresh=refresh, probe_custom_providers=probe_custom_providers,
         probe_current_custom_provider=probe_current_custom_provider, for_picker=for_picker,
         excluded_providers=ctx.excluded_providers or [],
+        **({"allowed_models": effective_allowed_models} if effective_allowed_models else {}),
         non_blocking_catalogs=non_blocking_catalogs, fast_custom_probe=fast_custom_probe,
         **({"incomplete_catalogs": incomplete_catalogs} if incomplete_catalogs is not None else {}),
     )
 
     rows, local_row = inject_local_runtime_row(rows, ctx)
 
-    moa_row = _moa_provider_row(ctx.current_provider)
+    excluded_norm = {str(p).strip().lower() for p in (ctx.excluded_providers or []) if p}
+    moa_row = None if "moa" in excluded_norm else _moa_provider_row(ctx.current_provider)
     if moa_row is not None:
         rows = [moa_row] + _without_slug(rows, "moa")
 
@@ -163,6 +171,9 @@ def build_models_payload(
 
     if include_unconfigured:
         rows = list(rows) + _without_slug(_append_unconfigured_rows(rows, ctx), "moa")
+    if effective_allowed_models:
+        from hermes_cli.model_switch_providers import _apply_picker_allowed_models
+        _apply_picker_allowed_models(rows, effective_allowed_models)
     if picker_hints:
         _apply_picker_hints(rows)
     if canonical_order:
@@ -628,7 +639,7 @@ def build_aux_picker_rows(
         ctx = replace(ctx, current_base_url="")
     rows = build_models_payload(
         ctx, for_picker=True, probe_custom_providers=False, probe_current_custom_provider=True,
-        max_models=max_models,
+        max_models=max_models, apply_allowed_models=False,
     )["providers"]
     return _without_slug(rows, "moa")
 
@@ -1338,13 +1349,15 @@ def _prewarm_pricing_async(
         return thread
 
 
-def _moa_provider_row(current_provider: str = "") -> dict | None:
+def _moa_provider_row(current_provider: str = "", *, excluded_providers: list | None = None) -> dict | None:
     """The virtual ``moa`` row shared by the CLI inventory and gateway picker; ``None`` without presets.
 
     Strictly opt-in (#63353): the row only appears when the user's raw config.yaml explicitly
     enables at least one MoA preset. The synthesized ``default`` preset from
     ``normalize_moa_config({})`` — which every user gets via DEFAULT_CONFIG defaults — must not
     be treated as a user choice."""
+    if "moa" in {str(p).strip().lower() for p in (excluded_providers or []) if p}:
+        return None
     if not _raw_config_has_enabled_moa_preset():
         return None
 
