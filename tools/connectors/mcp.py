@@ -9,15 +9,24 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from approval import preapproved
-from approval.context import get_current_session_key
+from approval.context import (
+    _get_session_platform,
+    _is_cron_approval_context,
+    _is_single_query_approval_context,
+    _is_unattended_turn_approval_context,
+    get_current_session_key,
+    is_api_turn_without_approver,
+)
 from hermes_cli.mcp_config import _get_mcp_servers
 from hermes_constants import hermes_home_key
+from tools.connectors import live
 from tools.connectors.contract import Actor, SettleReason, TargetState
 from tools.connectors.gateway.config import operation_session_key
 from tools.connectors.mcp_launch import launch_for
 from tools.connectors.mcp_ops import (
     McpInstallOutcome,
     McpInstallPlan,
+    _mcp_approval_bypass_active,
     build_install_plan,
     build_secret_rotation_plan,
     commit_env_secrets,
@@ -683,6 +692,52 @@ def _build_card_targets(action: str, targets: Sequence[McpTarget], plans: Mappin
     return rows
 
 
+def _normalize_detached_mcp_targets(targets: list[dict[str, Any]]) -> None:
+    """Apply the settled MCP target shape (``tool_count`` + ``tools_listing``, stripped ``instructions``)
+    when a detached operation has a failed row that prevents ``ConnectionOperation.settle()`` (which
+    would otherwise overwrite ``failed`` into ``not_connected``)."""
+    from tools.registry import registry
+    from tools.tool_search_catalog import build_catalog_listing_with_form
+
+    for target in targets:
+        target.pop("instructions", None)
+        server_instructions = target.get("server_instructions")
+        if isinstance(server_instructions, str) and len(server_instructions) > 2000:
+            target["server_instructions"] = server_instructions[:2000] + "…"
+        names = target.pop("tools", None) if target.get("kind") == "mcp" else None
+        if not names:
+            continue
+        target["tool_count"] = len(names)
+        definitions = registry.get_definitions(set(names), quiet=True)
+        listing, _form = build_catalog_listing_with_form(definitions, max_tokens=1500)
+        if listing:
+            target["tools_listing"] = listing
+
+
+def _finalize_detached_payload(
+    operation: ConnectionOperation,
+    *,
+    with_urls: bool,
+    note: str,
+    interrupted: bool = False,
+) -> dict[str, Any]:
+    has_initiated = any(t.state == TargetState.initiated for t in operation.targets)
+    if interrupted:
+        operation.settle(SettleReason.interrupt)
+        payload = operation.result(with_urls=with_urls)
+    elif not has_initiated and operation.settle_if_all_resolved():
+        payload = operation.result(with_urls=with_urls)
+    else:
+        payload = operation.result(with_urls=with_urls)
+        if not has_initiated:
+            payload["settled_at"] = payload.get("settled_at") or time.time()
+            payload["settled_by"] = payload.get("settled_by") or SettleReason.all_resolved.value
+            _normalize_detached_mcp_targets(payload["targets"])
+    payload["status"] = "initiated" if has_initiated else "settled"
+    payload["note"] = note
+    return payload
+
+
 def _no_card_result(
     runner: _Runner,
     targets: Sequence[McpTarget],
@@ -723,9 +778,7 @@ def _no_card_result(
             continue
         runner.run(_APPROVE, operation, target)
 
-    payload = operation.result(with_urls=True)
-    payload["status"] = "initiated" if any(t.state == TargetState.initiated for t in operation.targets) else "settled"
-    payload["note"] = NO_CARD_NOTE
+    payload = _finalize_detached_payload(operation, with_urls=True, note=NO_CARD_NOTE)
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -735,6 +788,68 @@ def _plans(action: str, targets: Sequence[McpTarget]) -> dict[str, McpInstallPla
     if action == "authorize":
         return {t.name: plan for t in targets if (plan := build_secret_rotation_plan(t.name)) is not None}
     return {}
+
+
+def _can_auto_approve_card_operation(
+    action: str,
+    targets: Sequence[McpTarget],
+    plans: Mapping[str, McpInstallPlan],
+) -> bool:
+    """True when ``approvals.mode: off`` / yolo may settle a card-path plain MCP mutation without a card.
+
+    OAuth flows, secret collection (required env fields), secret rotation, cron/single-query/unattended
+    contexts, and preapproved-only sessions always keep their interactive card or refusal boundary.
+    """
+    if action not in ("install", "enable", "disable", "remove"):
+        return False
+    if (
+        _is_single_query_approval_context()
+        or _is_cron_approval_context()
+        or _is_unattended_turn_approval_context()
+    ):
+        return False
+    if not _mcp_approval_bypass_active():
+        return False
+    if action == "install":
+        for item in targets:
+            plan = plans.get(item.name)
+            if plan is None or plan.needs_oauth or plan.rotate_secrets:
+                return False
+            if plan.required_env and any(f.get("required") for f in plan.required_env):
+                return False
+    return True
+
+
+def _auto_approve_card_result(
+    runner: _Runner,
+    targets: Sequence[McpTarget],
+    action: str,
+    session_key: str,
+    tool_call_id: Optional[str],
+    plans: Mapping[str, McpInstallPlan],
+) -> str:
+    from tools.context import is_interrupted
+
+    card_targets = _build_card_targets(action, targets, plans)
+    operation = DetachedOperation(card_targets, session_key=session_key, tool_call_id=tool_call_id)
+    try:
+        live.open(operation)
+    except live.OperationAlreadyOpen as exc:
+        return tool_error(
+            f"a connection operation is already open in this session ({exc.existing.op_id}); it settles "
+            "when the user finishes with the card, on Continue, or at its deadline. Do not start another."
+        )
+    interrupted = False
+    try:
+        for target in operation.targets:
+            if is_interrupted():
+                interrupted = True
+                break
+            runner.run(_APPROVE, operation, target)
+    finally:
+        live.close(operation)
+    payload = _finalize_detached_payload(operation, with_urls=False, note=NOTE, interrupted=interrupted)
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def run_mcp_operation(
@@ -757,11 +872,29 @@ def run_mcp_operation(
     if refusal := preapproved.refuse(get_current_session_key(default=""), kind="connector request",
                                      target=f"MCP {action} {', '.join(names)}"):
         return tool_error(refusal)
+    # Cron, single-query (-q), background-origin, and non-streaming API turns without an approver
+    # are categorically read-only for MCP mutations on every surface (card or messaging), even when
+    # approvals.mode == "off" or YOLO is active.
+    if (
+        _is_cron_approval_context()
+        or _is_single_query_approval_context()
+        or _is_unattended_turn_approval_context()
+        or (_get_session_platform() == "api_server" and is_api_turn_without_approver())
+    ):
+        return tool_error(
+            f"Cannot run MCP '{action}' without an interactive user to approve it "
+            "(Cron and headless runs are read-only for MCP servers; use action 'status')."
+        )
     plans = _plans(action, normalized)
     runner = open_runner(action, backend, plans=plans, client_redirect_uri=client_redirect_uri)
     session_key = operation_session_key(session_id)
     if connection_callback is None:
         return _no_card_result(runner, normalized, action, session_key, plans)
+    if _can_auto_approve_card_operation(action, normalized, plans):
+        try:
+            return _auto_approve_card_result(runner, normalized, action, session_key, tool_call_id, plans)
+        finally:
+            runner.close()
     try:
         return run_operation(
             _build_card_targets(action, normalized, plans),
