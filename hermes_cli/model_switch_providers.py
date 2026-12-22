@@ -840,6 +840,8 @@ class _PickerBuild:
     builtin_endpoints: set = field(default_factory=set)
     # (display_name, base_url) pairs from section 3 so section 4 skips overlapping rows.
     section3_pairs: set = field(default_factory=set)
+    # Optional per-provider picker allowlist (`model_catalog.allowed_models`).
+    allowed_models: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def current_provider_norm(self) -> str:
@@ -888,6 +890,10 @@ class _PickerBuild:
     def add_builtin_row(
         self, slug: str, name: str, is_current: bool, model_ids: list, source: str, *, uncapped_ok: bool = True,
     ) -> None:
+        if self.allowed_models:
+            filtered = _filter_allowed_models(model_ids, slug, self.allowed_models)
+            if filtered is not None:
+                model_ids = filtered
         row = {
             "slug": slug, "name": name, "is_current": is_current, "is_user_defined": False,
             "models": _cap_models(model_ids, self.max_models, slug if uncapped_ok else ""),
@@ -905,6 +911,12 @@ class _PickerBuild:
         self, slug: str, name: str, api_url: str, models: list, is_current: bool, native_catalog_empty: bool,
         *, source: str = "user-config", shown: list | None = None) -> None:
         """Append a user-defined endpoint row (sections 3, 3b, 4)."""
+        if self.allowed_models:
+            filtered = _filter_allowed_models(models, slug, self.allowed_models)
+            if filtered is not None:
+                models = filtered
+                if shown is not None:
+                    shown = _cap_models(models, self.max_models)
         self.results.append({
             "slug": slug, "name": name, "is_current": is_current, "is_user_defined": True,
             "models": models if shown is None else shown, "total_models": len(models), "source": source,
@@ -1132,9 +1144,12 @@ def _lap_user_provider_rows(b: _PickerBuild, user_providers: dict) -> None:
     from hermes_cli.config import coerce_provider_id, is_provider_enabled
     ep_groups: dict[tuple, dict] = {}
     for ep_name, ep_cfg in user_providers.items():
-        if not isinstance(ep_cfg, dict) or not is_provider_enabled(ep_cfg) or ep_name.lower() in b.seen_slugs:
+        if (not isinstance(ep_cfg, dict) or not is_provider_enabled(ep_cfg)
+                or _skip(b.seen_slugs, b.excluded, str(ep_name))):
             continue
         display_name = coerce_provider_id(ep_cfg.get("name")) or ep_name
+        if str(display_name).strip().lower() in b.excluded:
+            continue
         api_url = _entry_base_url(ep_cfg, ("base_url", "api", "url"))
         inline_api_key, key_env, cred_identity = _entry_credentials(ep_cfg, "key_env", "api_key_env")
         headers = _extra_headers_from_config(ep_cfg)
@@ -1373,12 +1388,76 @@ def _build_curated_lists(current_provider: str, current_base_url: str, current_m
     return curated
 
 
+def _normalize_allowed_models(allowed_models: dict | None) -> dict[str, list[str]]:
+    """Normalize ``model_catalog.allowed_models`` into ``{provider_slug_lower: [model_id, ...]}``.
+
+    Preserves first-seen order while deduplicating case-insensitively. An explicit empty list
+    (``provider: []``) is preserved as an empty allowlist (shows no models for that provider)."""
+    if not isinstance(allowed_models, dict):
+        return {}
+    normalized: dict[str, list[str]] = {}
+    for raw_slug, raw_ids in allowed_models.items():
+        slug = str(raw_slug or "").strip().lower()
+        if not slug or not isinstance(raw_ids, (list, tuple)):
+            continue
+        ids: list[str] = []
+        seen_lower: set[str] = set()
+        for mid in raw_ids:
+            if mid is None:
+                continue
+            cleaned = str(mid).strip()
+            low = cleaned.lower()
+            if cleaned and low not in seen_lower:
+                seen_lower.add(low)
+                ids.append(cleaned)
+        normalized[slug] = ids
+    return normalized
+
+
+def _filter_allowed_models(
+    models: list[str], slug: str, allowed_map: dict[str, list[str]], *, provider_id: str = "",
+) -> list[str] | None:
+    """Return ``models`` filtered and ordered by ``allowed_map`` for ``slug``, or ``None`` if unconstrained."""
+    allowed = allowed_map.get(str(slug or "").strip().lower())
+    if allowed is None and provider_id:
+        allowed = allowed_map.get(str(provider_id).strip().lower())
+    if allowed is None:
+        return None
+    catalog_by_lower = {str(m).lower(): m for m in models}
+    return [catalog_by_lower[m.lower()] for m in allowed if m.lower() in catalog_by_lower]
+
+
+def _apply_picker_allowed_models(results: list[dict], allowed_models: dict | None) -> dict[str, list[str]]:
+    """Restrict each row's picker models to ``model_catalog.allowed_models`` (preserving order)."""
+    allowed_map = _normalize_allowed_models(allowed_models)
+    if not allowed_map:
+        return {}
+    for row in results:
+        if row.get("reauth_required"):
+            continue
+        slug = str(row.get("slug", "")).strip().lower()
+        provider_id = str(row.get("provider_id", "")).strip().lower()
+        allowed_entry = allowed_map.get(slug)
+        if allowed_entry is None and provider_id:
+            allowed_entry = allowed_map.get(provider_id)
+        if allowed_entry is None:
+            continue
+        original = list(row.get("models") or [])
+        filtered = _filter_allowed_models(original, slug, allowed_map, provider_id=provider_id)
+        if filtered is not None:
+            row["models"] = filtered
+            if filtered != original or row.get("total_models", len(filtered)) > len(allowed_entry):
+                row["total_models"] = len(filtered)
+    return allowed_map
+
+
 def list_authenticated_providers(
     current_provider: str = "", current_base_url: str = "", user_providers: dict | None = None,
     custom_providers: list | None = None, *, force_fresh_nous_tier: bool = False,
     max_models: int | None = None, current_model: str = "", refresh: bool = False,
     probe_custom_providers: bool = True, probe_current_custom_provider: bool = False,
     for_picker: bool = False, excluded_providers: list | None = None,
+    allowed_models: dict | None = None,
     non_blocking_catalogs: bool = False, fast_custom_probe: bool | None = None,
     incomplete_catalogs: set[str] | None = None) -> list[dict]:
     """Detect which providers have credentials and list their curated (not full models.dev) models.
@@ -1434,6 +1513,7 @@ def list_authenticated_providers(
         expired=expired_oauth_pools(),
         probe_custom_providers=probe_custom_providers, probe_current_custom_provider=probe_current_custom_provider,
         refresh=refresh, excluded={str(p).strip().lower() for p in (excluded_providers or []) if p},
+        allowed_models=_normalize_allowed_models(allowed_models),
         non_blocking_catalogs=non_blocking_catalogs, fast_custom_probe=fast_custom_probe,
         incomplete_catalogs=incomplete_catalogs,
         curated=_build_curated_lists(current_provider, current_base_url, current_model,
@@ -1462,11 +1542,14 @@ def list_authenticated_providers(
     if custom_providers and isinstance(custom_providers, list):
         _lap_custom_provider_rows(b, custom_providers)
 
-    return _finalize_picker_rows(b.results, user_providers, current_model)
+    return _finalize_picker_rows(b.results, user_providers, current_model, allowed_models=b.allowed_models)
 
 
-def _finalize_picker_rows(results: list, user_providers, current_model: str) -> list:
-    """Post-passes: drop ``providers.<name>.enabled: false`` rows, inject the current model, sort."""
+def _finalize_picker_rows(
+    results: list, user_providers, current_model: str, *, allowed_models: dict | None = None,
+) -> list:
+    """Post-passes: drop ``providers.<name>.enabled: false`` rows, apply ``allowed_models``,
+    inject the current model, sort."""
     # The enabled post-filter covers built-in rows (sections 1-2) that bypass the per-section
     # gate; matched by slug and ``provider_id``.
     try:
@@ -1483,13 +1566,19 @@ def _finalize_picker_rows(results: list, user_providers, current_model: str) -> 
     except Exception:
         pass
 
+    allowed_map = _apply_picker_allowed_models(results, allowed_models)
+
     # A custom/uncurated model set via `/model <provider>/<name>` would be invisible in every
     # picker (main and MoA slot pickers read these rows); inject it at the front of the current
-    # provider's row.
+    # provider's row unless an explicit per-provider allowlist governs that row.
     if current_model:
         for row in results:
             if not row.get("is_current") or row.get("native_catalog_empty") or row.get("reauth_required"):
                 continue
+            row_slug = str(row.get("slug", "")).strip().lower()
+            row_pid = str(row.get("provider_id", "")).strip().lower()
+            if row_slug in allowed_map or (row_pid and row_pid in allowed_map):
+                break
             models = row.get("models") or []
             if current_model not in models:
                 from hermes_cli.model_retirement import model_retirement
@@ -1508,15 +1597,19 @@ def _finalize_picker_rows(results: list, user_providers, current_model: str) -> 
     return results
 
 
-def _prepend_moa_picker_provider(providers: list[dict], current_provider: str = "") -> list[dict]:
+def _prepend_moa_picker_provider(
+    providers: list[dict], current_provider: str = "", *, excluded_providers: list | None = None,
+) -> list[dict]:
     """Add the virtual MoA provider row used by interactive model pickers.
 
     ``list_authenticated_providers()`` only returns real/auth-backed providers; the CLI inventory
     adds MoA separately, so gateway pickers need the same virtual row here. Reuses the
     inventory's single row builder so the row shape stays defined in one place."""
+    if "moa" in {str(p).strip().lower() for p in (excluded_providers or []) if p}:
+        return providers
     try:
         from hermes_cli.inventory import _moa_provider_row
-        moa_row = _moa_provider_row(current_provider)
+        moa_row = _moa_provider_row(current_provider, excluded_providers=excluded_providers)
         if moa_row is None:
             return providers
         return [moa_row] + [p for p in providers if str(p.get("slug", "")).lower() != "moa"]
@@ -1526,17 +1619,26 @@ def _prepend_moa_picker_provider(providers: list[dict], current_provider: str = 
 
 def _with_local_runtime_row(providers: list[dict], current_provider: str, current_base_url: str,
                             current_model: str, *, max_models: int | None = None,
-                            excluded_providers: list | None = None) -> list[dict]:
+                            excluded_providers: list | None = None,
+                            allowed_models: dict | None = None) -> list[dict]:
     """The managed llama.cpp runtime's Local row, built by the same inventory helper the
     desktop/CLI payload uses (#152473); the row reads the current selection, honours
     ``excluded_providers`` and caps its models like every other row (``total_models`` stays full)."""
     from hermes_cli.inventory import ConfigContext, inject_local_runtime_row
     ctx = ConfigContext(current_provider=current_provider or "", current_model=current_model or "",
                         current_base_url=current_base_url or "", user_providers={}, custom_providers=[],
-                        excluded_providers=list(excluded_providers or []))
+                        excluded_providers=list(excluded_providers or []),
+                        allowed_models=allowed_models)
     rows, local_row = inject_local_runtime_row(providers, ctx)
     if local_row is not None:
-        local_row["models"] = _cap_models(list(local_row["models"]), max_models, str(local_row.get("slug") or ""))
+        local_models = list(local_row["models"])
+        if allowed_models:
+            allowed_map = _normalize_allowed_models(allowed_models)
+            filtered = _filter_allowed_models(local_models, str(local_row.get("slug") or ""), allowed_map)
+            if filtered is not None:
+                local_models = filtered
+                local_row["total_models"] = len(local_models)
+        local_row["models"] = _cap_models(local_models, max_models, str(local_row.get("slug") or ""))
     rows.sort(key=lambda r: not r.get("is_current"))  # stable: a current Local row leads, like the rest
     return rows
 
@@ -1545,6 +1647,7 @@ def list_picker_providers(
     current_provider: str = "", current_base_url: str = "", user_providers: dict | None = None,
     custom_providers: list | None = None, max_models: int | None = None, current_model: str = "",
     include_moa: bool = False, excluded_providers: list | None = None,
+    allowed_models: dict | None = None,
     non_blocking_catalogs: bool = False, probe_custom_providers: bool = True,
     probe_current_custom_provider: bool = False) -> list[dict]:
     """Interactive-picker variant of :func:`list_authenticated_providers`.
@@ -1557,12 +1660,17 @@ def list_picker_providers(
         current_provider=current_provider, current_base_url=current_base_url,
         user_providers=user_providers, custom_providers=custom_providers, max_models=max_models,
         current_model=current_model, for_picker=True, excluded_providers=excluded_providers,
+        **({"allowed_models": allowed_models} if allowed_models is not None else {}),
         non_blocking_catalogs=non_blocking_catalogs, probe_custom_providers=probe_custom_providers,
         probe_current_custom_provider=probe_current_custom_provider)
     providers = _with_local_runtime_row(providers, current_provider, current_base_url, current_model,
-                                        max_models=max_models, excluded_providers=excluded_providers)
+                                        max_models=max_models, excluded_providers=excluded_providers,
+                                        allowed_models=allowed_models)
     if include_moa:
-        providers = _prepend_moa_picker_provider(providers, current_provider=current_provider)
+        providers = _prepend_moa_picker_provider(
+            providers, current_provider=current_provider, excluded_providers=excluded_providers)
+    if allowed_models:
+        _apply_picker_allowed_models(providers, allowed_models)
 
     filtered: list[dict] = []
     for p in providers:

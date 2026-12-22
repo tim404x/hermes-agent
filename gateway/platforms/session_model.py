@@ -102,6 +102,11 @@ class _SessionModelSettingsMixin:
                 return None
             settings, cfg = resolved
             catalog_cfg = cfg.get("model_catalog")
+            allowed_models = (
+                deepcopy(catalog_cfg.get("allowed_models"))
+                if isinstance(catalog_cfg, dict) and isinstance(catalog_cfg.get("allowed_models"), dict)
+                else None
+            )
             rows = list_picker_providers(
                 current_provider=settings["provider"], current_base_url=settings["base_url"],
                 current_model=settings["model"], user_providers=deepcopy(cfg.get("providers")),
@@ -109,6 +114,7 @@ class _SessionModelSettingsMixin:
                 include_moa=include_moa,
                 excluded_providers=deepcopy(catalog_cfg.get("excluded_providers"))
                 if isinstance(catalog_cfg, dict) else None,
+                **({"allowed_models": allowed_models} if allowed_models else {}),
                 probe_custom_providers=False, probe_current_custom_provider=False,
                 non_blocking_catalogs=True,  # as /model: a prefetch pool would drop the profile scope
             )
