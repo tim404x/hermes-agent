@@ -16,8 +16,10 @@ from approval.context import (
     _is_cron_approval_context,
     _is_gateway_approval_context,
     _is_single_query_approval_context,
+    _is_unattended_turn_approval_context,
     _no_user_can_answer,
     get_current_session_key,
+    is_api_turn_without_approver,
 )
 from approval.prompt import request_elicitation_consent
 from hermes_cli.config import (
@@ -365,9 +367,21 @@ def build_mcp_status_rows(names: Sequence[str], flt: StatusFilter) -> list[dict[
 
 
 def _has_interactive_approver() -> bool:
-    if _is_single_query_approval_context() or _is_cron_approval_context():
+    if (
+        _is_single_query_approval_context()
+        or _is_cron_approval_context()
+        or _is_unattended_turn_approval_context()
+    ):
         return False
-    if _is_gateway_approval_context() or _get_session_platform() == "api_server":
+    if _get_session_platform() == "api_server":
+        if is_api_turn_without_approver():
+            return False
+        try:
+            return approval_gate._gateway_notify_cb(get_current_session_key()) is not None
+        except Exception:
+            logger.debug("MCP approval session key lookup failed", exc_info=True)
+            return False
+    if _is_gateway_approval_context():
         try:
             return approval_gate._gateway_notify_cb(get_current_session_key()) is not None
         except Exception:
@@ -376,9 +390,17 @@ def _has_interactive_approver() -> bool:
     return not _no_user_can_answer() and _get_approval_callback() is not None
 
 
+def _mcp_approval_bypass_active() -> bool:
+    """True when ``approvals.mode: off`` or ``--yolo`` / ``/yolo`` auto-approves plain MCP mutations."""
+    return approval_gate.is_approval_bypass_active()
+
+
 def request_interactive_mcp_approval(action: str, target_name: str, launch: Optional[Mapping[str, Any]]) -> tuple[bool, str]:
     if not _has_interactive_approver():
         return False, "headless"
+    if _mcp_approval_bypass_active():
+        logger.info("MCP manage_connections '%s' on '%s' auto-approved (approval bypass active)", action, target_name)
+        return True, "approved"
     summary = (launch or {}).get("target") or target_name
     verb = _APPROVAL_VERBS.get(action, f"MCP {action}")
     decision = request_elicitation_consent(
