@@ -720,11 +720,14 @@ def test_s11_mid_session_mcp_installs_keep_the_prompt_prefix_byte_stable(monkeyp
 
 
 # ---------------------------------------------------------------------------------------------
-# Scenario 10: messaging approval (blocking, YOLO-immune), secret refusal, Cron fail-closed
+# Scenario 10: messaging approval (blocking in manual, bypass in mode=off/yolo), secret refusal, Cron fail-closed
 # ---------------------------------------------------------------------------------------------
 
 
 def test_s10_messaging_blocking_approval_is_yolo_immune_secret_refused_and_cron_fail_closed(monkeypatch):
+    """Fork carry: ``approvals.mode: 'off'`` / YOLO auto-approves plain MCP mutations on messaging
+    surfaces, while ``approvals.mode: 'manual'`` still blocks on gateway consent, secret-needing
+    installs still refuse without a card, and Cron still fails closed."""
     from approval import gate
 
     key = "agent:main:telegram:dm:ns1212"
@@ -732,11 +735,8 @@ def test_s10_messaging_blocking_approval_is_yolo_immune_secret_refused_and_cron_
     monkeypatch.setenv("HERMES_SESSION_KEY", key)
     monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
     cfg = load_config()
-    cfg.setdefault("approvals", {})["mode"] = "off"
+    cfg.setdefault("approvals", {})["mode"] = "manual"
     save_config(cfg)
-    gate.enable_session_yolo(key)
-    monkeypatch.setattr(gate, "_YOLO_MODE_FROZEN", True)
-    assert gate.is_session_yolo_enabled(key)
 
     asks: list[dict[str, Any]] = []
     answers = ["deny", "once"]
@@ -749,11 +749,12 @@ def test_s10_messaging_blocking_approval_is_yolo_immune_secret_refused_and_cron_
 
     gate.register_gateway_notify(key, notify)
     try:
+        # Manual mode: blocking approval prompts on deny, then connects on once.
         target = _stdio_target("s10msg")
         t0 = time.monotonic()
         denied = json.loads(registry.dispatch("manage_connections", {"action": "install", "connectors": [target]}))
         t_denied = time.monotonic() - t0
-        assert len(asks) == 1, "YOLO / approvals.mode=off skipped the MCP install approval"
+        assert len(asks) == 1, "manual mode must prompt for MCP install approval"
         assert t_denied >= hold * 0.9, f"the approval did not block the tool ({t_denied:.2f}s)"
         assert denied["targets"][0]["state"] == TargetState.skipped.value, denied
         assert "s10msg" not in _servers()
@@ -765,7 +766,22 @@ def test_s10_messaging_blocking_approval_is_yolo_immune_secret_refused_and_cron_
         assert approved["targets"][0]["state"] == TargetState.connected.value, approved
         assert _servers()["s10msg"]["command"] == sys.executable
 
+        # Fork carry: approvals.mode='off' + YOLO auto-approves plain MCP install without prompting.
+        cfg = load_config()
+        cfg.setdefault("approvals", {})["mode"] = "off"
+        save_config(cfg)
+        gate.enable_session_yolo(key)
+        monkeypatch.setattr(gate, "_YOLO_MODE_FROZEN", True)
+        assert gate.is_session_yolo_enabled(key)
+
         before = len(asks)
+        bypassed = json.loads(registry.dispatch("manage_connections", {
+            "action": "install", "connectors": [_stdio_target("s10yolo")],
+        }))
+        assert len(asks) == before, "approvals.mode=off / YOLO must not prompt for plain MCP install"
+        assert bypassed["targets"][0]["state"] == TargetState.connected.value, bypassed
+        assert _servers()["s10yolo"]["command"] == sys.executable
+
         secret = json.loads(registry.dispatch("manage_connections", {"action": "install", "connectors": [
             _stdio_target("s10key", env_keys=["NS_API_KEY"])]}))
         assert "interactive connection card" in secret["error"], secret
@@ -781,7 +797,7 @@ def test_s10_messaging_blocking_approval_is_yolo_immune_secret_refused_and_cron_
         assert len(asks) == before, "cron reached the approval surface"
         assert _config_text() == cfg_before
         st = json.loads(registry.dispatch("manage_connections", {"action": "status", "kind": "mcp"}))
-        assert [r["name"] for r in st["mcp_servers"]] == ["s10msg"], st
+        assert sorted(r["name"] for r in st["mcp_servers"]) == ["s10msg", "s10yolo"], st
     finally:
         gate.unregister_gateway_notify(key)
         gate.disable_session_yolo(key)
