@@ -20,7 +20,8 @@ def trial_pick_provider(params: dict, config: dict) -> str | None:
     try:
         catalog = build_models_payload(load_picker_context(config=config), explicit_only=True,
                                        probe_custom_providers=False, non_blocking_catalogs=True,
-                                       strip_aggregator_overlaps=False, incomplete_catalogs=incomplete)
+                                       strip_aggregator_overlaps=False, apply_allowed_models=False,
+                                       incomplete_catalogs=incomplete)
     except Exception:  # health: allow BLE001 -- an unavailable catalog must not block session creation
         import logging
         logging.getLogger(__name__).debug('Launch model catalog unavailable', exc_info=True)
