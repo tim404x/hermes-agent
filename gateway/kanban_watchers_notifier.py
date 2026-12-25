@@ -145,7 +145,7 @@ MAX_SEND_FAILURES = 12
 _LOCAL_PATH_RE = re.compile(r"(?<![\w:/])(?:/(?:Users|home|private|tmp|var|etc|workspace)/[^\s,;]+|" r"[A-Za-z]:\\[^\s,;]+)")
 
 
-def _safe_review_reason(value: Any, limit: int = 160) -> str:
+def _safe_review_reason(value: Any, limit: int = 1000) -> str:
     """Return a mobile-friendly review reason safe for external delivery."""
     from agent.redact import redact_sensitive_text
 
@@ -398,9 +398,10 @@ class _Collector:
         if _adapter_for_subscription(self.runner, Platform(platform), sub, owner_profile or self.notifier_profile) is None:
             _warn_anchorless_thread_sub_once(sub, platform)
             return None
+        claimed_leases: dict[str, int] = {}
         old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
             conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
-            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
+            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS, claimed_leases=claimed_leases,
         )
         if not events:
             return None
@@ -420,7 +421,7 @@ class _Collector:
         return {
             "sub": sub, "old_cursor": old_cursor, "cursor": cursor,
             "events": events, "task": task, "board": slug,
-            "pinged_completion_ids": pinged_cids,
+            "pinged_completion_ids": pinged_cids, "claimed_leases": claimed_leases,
         }
 
     def collect_board(self, slug: str) -> None:
@@ -498,16 +499,26 @@ def _clip(ev: Any, key: str, msg_key: str, limit: int) -> str:
 _NL = "\n{}"
 
 
-def _first_line(text: str, limit: int) -> str:
+def _first_line(text: str, limit: int = 600) -> str:
     lines = text.strip().splitlines()
     raw = lines[0] if lines else text
     return _clip_words(raw, limit)
 
 
-def _format_handoff_quote(text: str, limit: int = 280) -> str:
+def _format_handoff_quote(text: str, limit: int = 3200) -> str:
     """Format a user-facing handoff snippet as a clean separated paragraph (no blockquote box)."""
     clipped = _clip_words(text, limit)
     return f"\n\n{clipped}" if clipped else ""
+
+
+def _highlight_verdict(text: str) -> str:
+    """Make leading NEGATIVE verdicts stand out clearly in mobile notifications."""
+    stripped = text.lstrip()
+    if stripped.upper().startswith("NEGATIVE") and (
+        len(stripped) == 8 or not stripped[8].isalnum()
+    ):
+        return f"**NEGATIVE** 🔴{stripped[8:]}"
+    return text
 
 
 def _fmt_completed(ev, n) -> tuple:
@@ -517,11 +528,11 @@ def _fmt_completed(ev, n) -> tuple:
     payload_summary = _payload(ev, "summary")
     if payload_summary:
         raw = str(payload_summary)
-        wake_handoff = _first_line(raw, 200)
-        handoff = _format_handoff_quote(raw, 280)
+        wake_handoff = _first_line(raw)
+        handoff = _format_handoff_quote(_highlight_verdict(raw))
     elif n.task and n.task.result:
-        wake_handoff = _first_line(n.task.result, 160)
-        handoff = _format_handoff_quote(n.task.result, 240)
+        wake_handoff = _first_line(n.task.result)
+        handoff = _format_handoff_quote(_highlight_verdict(n.task.result))
     return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
 
@@ -533,8 +544,8 @@ def _fmt_review_requested(ev, n) -> tuple:
     summary = _payload(ev, "summary")
     if summary:
         summary = str(summary)
-        handoff = _format_handoff_quote(summary, 280)
-        wake_handoff = _first_line(summary, 200)
+        handoff = _format_handoff_quote(_highlight_verdict(summary))
+        wake_handoff = _first_line(summary)
     return t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
 
@@ -567,8 +578,8 @@ def _fmt_block_loop_detected(ev, n) -> tuple:
     msg = t(
         "gateway.kanban.ping.triage", head=n.head,
         why=t("gateway.kanban.ping.triage_decision" if decision else "gateway.kanban.ping.triage_attention"),
-        recurrences=_clip(ev, "recurrences", "gateway.kanban.ping.triage_recurrences", 200),
-        reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160),
+        recurrences=_clip(ev, "recurrences", "gateway.kanban.ping.triage_recurrences", 400),
+        reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 1200),
     )
     return msg, None, None
 
@@ -579,7 +590,7 @@ def _fmt_gave_up(ev, n) -> tuple:
     failures = _payload(ev, "failures")
     count = (t("gateway.kanban.ping.failed_n_times", count=int(failures)) if failures
              else t("gateway.kanban.ping.kept_failing"))
-    last = _clip(ev, "error", "gateway.kanban.ping.last_error", 160)
+    last = _clip(ev, "error", "gateway.kanban.ping.last_error", 1200)
     return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id), None, None
 
 
@@ -596,7 +607,7 @@ def _fmt_timed_out(ev, n) -> tuple:
 _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
     "completed": _fmt_completed,
     "blocked": lambda ev, n: (
-        t("gateway.kanban.ping.blocked", head=n.head, reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 160)),
+        t("gateway.kanban.ping.blocked", head=n.head, reason=_clip(ev, "reason", "gateway.kanban.ping.reason_suffix", 1200)),
         None, None,
     ),
     "gave_up": _fmt_gave_up,
@@ -631,7 +642,7 @@ class _KanbanNotification:
         self.platform_str = (sub["platform"] or "").lower()
         self.task_id = sub["task_id"]
         self.sub_profile = sub.get("notifier_profile") or ""
-        self.title = _clip_words(task.title if task else sub["task_id"], 120)
+        self.title = _clip_words(task.title if task else sub["task_id"], 300)
         self.board_tag = (
             t("gateway.kanban.ping.board_tag", board=self.board_slug)
             if (self.board_slug and self.board_slug != "default")
@@ -728,6 +739,13 @@ class _KanbanNotification:
             self.runner._kanban_rewind, self.sub, self.d["cursor"], self.d.get("old_cursor", 0), self.board_slug,
         )
 
+    async def _abort_before_send(self) -> None:
+        await _to_thread_process_service(partial(
+            self.runner._kanban_sub_op, self.board_slug, "rewind_notify_cursor", self.sub,
+            claimed_cursor=self.d["cursor"], old_cursor=self.d.get("old_cursor", 0),
+            release_leases=self.d.get("claimed_leases"),
+        ))
+
     async def advance(self) -> None:
         await _to_thread_process_service(self.runner._kanban_advance, self.sub, self.d["cursor"], self.board_slug)
 
@@ -745,9 +763,15 @@ class _KanbanNotification:
         cids = self._batch_completion_ids()
         if cids:
             await self._outbox_op("record_outbox_delivery_failure", cids, self.task_id, error=str(exc))
-        if not cids and fails >= MAX_SEND_FAILURES:
+        if drop_fmt and fails >= MAX_SEND_FAILURES:
             logger.warning(drop_fmt, self.task_id, self.platform_str, fails)
-            await self.unsub()
+            # A dead destination stops polling, but its unacknowledged receipt
+            # stays pending and can resume on re-subscription. Archive cleanup
+            # still uses only_if_settled=True; never fabricate an ACK here.
+            await _to_thread_process_service(partial(
+                self.runner._kanban_sub_op, self.board_slug, "remove_notify_sub", self.sub,
+                only_if_settled=False,
+            ))
             self.clear_failures()
         else:
             await self.rewind()
@@ -970,7 +994,6 @@ class _KanbanNotification:
                     ))
                 if cid and self.outputs[cid] and self._should_upload_passive_artifacts():
                     await self.runner._send_pinned_kanban_files(self.adapter, self.sub['chat_id'], self._send_metadata(), self.outputs[cid])
-                self.clear_failures()
             except Exception as exc:
                 await self.delivery_failed(
                     "kanban notifier: send failed for %s on %s (attempt %d/%d): %s", (self.task_id, self.platform_str),
@@ -993,7 +1016,7 @@ class _KanbanNotification:
         if adapter is None:
             logger.debug("kanban notifier: adapter %s disconnected before delivery for %s; rewinding claim",
                          self.platform_str, self.task_id)
-            await self.rewind()
+            await self._abort_before_send()
             return
         self.adapter = adapter
         from gateway.wake import adapter_supports_push
@@ -1009,7 +1032,7 @@ class _KanbanNotification:
             # deleted one counts as a failure so its subscription is eventually dropped.
             from hermes_cli.profiles import profile_exists
             if profile_exists(self.sub_profile):
-                await self.rewind()
+                await self._abort_before_send()
             else:
                 await self.delivery_failed(
                     "kanban notifier: profile of %s on %s is not served (attempt %d/%d): %s",
@@ -1068,7 +1091,6 @@ class _KanbanNotification:
             try:
                 for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
                     await self.wake()
-                self.clear_failures()
             except WakeNotAccepted as _wk_na:
                 # Startup / full queue is not a dead destination. Keep the durable
                 # subscription alive regardless of how long admission takes.
@@ -1092,8 +1114,7 @@ class _KanbanNotification:
             await self._outbox_op("mark_outbox_delivered", cids, self.task_id, verified_stats=signatures)
         else:
             await self.advance()
-        if not is_push:
-            self.clear_failures()
+        self.clear_failures()
         # Unsubscribe only on archive; ``done`` is reversible.
         if self.task and self.task.status == "archived":
             await self.unsub()
