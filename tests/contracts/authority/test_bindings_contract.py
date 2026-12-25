@@ -473,6 +473,7 @@ def test_local_binding_status_valid_absent_retired_and_orphan(backend, scope_a):
     raw_receipt = store.state_meta.get(receipt_key)
     if raw_receipt is None:
         # In-memory reference stores receipts under authority_state meta with RECEIPT_PREFIX ('binding:').
+        from tests.contracts._reference._authority import authority_state
         from tests.contracts._reference.authority.bindings_lineage import RECEIPT_PREFIX
         ref_key = f"{RECEIPT_PREFIX}{bad_binding.session_id}"
         auth_meta = authority_state(backend, scope_a).snapshot["meta"]
