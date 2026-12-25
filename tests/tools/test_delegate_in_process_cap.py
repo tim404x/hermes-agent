@@ -58,7 +58,7 @@ def _batch(parent, n, run_child):
     tasks = [{"goal": f"g{i}"} for i in range(n)]
     kids = [_agent(depth=getattr(parent, "_delegate_depth", 0) + 1) for _ in range(n)]
     return SimpleNamespace(parent_agent=parent, task_list=tasks, children=[(i, tasks[i], c) for i, c in enumerate(kids)],
-                           live_deleg_id=None, max_children=n, unit_id=None, live_paths=[], run_child=run_child)
+                           live_deleg_id=None, max_children=n, unit_id=None, live_paths=[], run_child=run_child, waves=None)
 
 
 def _entry(i):
@@ -148,7 +148,7 @@ def test_a_queued_child_is_refused_after_the_wait_bound_with_a_reason_and_never_
 
     tasks = [{"goal": "g0"}, {"goal": "g1"}]
     batch = SimpleNamespace(parent_agent=parent, task_list=tasks, children=[(0, tasks[0], kids[0]), (1, tasks[1], kids[1])],
-                            live_deleg_id=None, max_children=2, unit_id=None, live_paths=[], run_child=run_child)
+                            live_deleg_id=None, max_children=2, unit_id=None, live_paths=[], run_child=run_child, waves=None)
     results: list = []
     runner = threading.Thread(target=lambda: _run_batch_children(batch, results, honor_parent_interrupt=True), daemon=True)
     runner.start()
@@ -178,7 +178,7 @@ def test_a_child_queued_for_a_slot_is_released_when_the_parent_stops():
 
     tasks = [{"goal": "g0"}, {"goal": "g1"}]
     batch = SimpleNamespace(parent_agent=parent, task_list=tasks, children=[(0, tasks[0], kids[0]), (1, tasks[1], kids[1])],
-                            live_deleg_id=None, max_children=2, unit_id=None, live_paths=[], run_child=run_child)
+                            live_deleg_id=None, max_children=2, unit_id=None, live_paths=[], run_child=run_child, waves=None)
     _run_batch_children(batch, [], honor_parent_interrupt=True)
     wait_until(lambda: len(closed) == 1, timeout=10)
     assert len(ran) == 1 and closed[0] != ran[0]  # the queued child never started
@@ -242,10 +242,10 @@ def test_a_background_unit_queued_for_a_slot_is_not_read_as_stalled():
     t = threading.Thread(target=lambda: pool.admit(queued, 1, 0, lambda: False), daemon=True)
     t.start()
     wait_until(lambda: getattr(queued, "_delegate_process_slot_waiting", None) == 1000, timeout=5)
-    before = _batch_progress_token([queued])
+    before = _batch_progress_token([(0, queued)])
     clock.now = 1460.0
     wait_until(lambda: getattr(queued, "_delegate_process_slot_waiting", None) == 1460, timeout=5)
-    assert _batch_progress_token([queued]) != before
+    assert _batch_progress_token([(0, queued)]) != before
     pool.release(holder)
     t.join(timeout=5)
     assert getattr(queued, "_delegate_process_slot_waiting", None) is None and pool.running() == 1

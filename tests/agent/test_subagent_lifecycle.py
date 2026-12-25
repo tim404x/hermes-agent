@@ -46,7 +46,16 @@ class FakeChild:
 
 
 @pytest.fixture
-def lifecycle(monkeypatch):
+def _loaded_stop_hooks():
+    # A cold subagent_stop discovers every installed plugin. Keep that I/O outside
+    # the short child waits; still deliver real hooks during finalization.
+    from hermes_cli.plugins import _delivery_manager
+
+    _delivery_manager()
+
+
+@pytest.fixture
+def lifecycle(monkeypatch, _loaded_stop_hooks):
     parent = SimpleNamespace(session_id="parent-1", enabled_toolsets=["file"])
     counter = iter(range(1000))
 
@@ -187,7 +196,7 @@ def test_agent_turn_binds_and_clears_lifecycle_parent(monkeypatch):
 
 
 @pytest.fixture
-def steer_lifecycle(monkeypatch):
+def steer_lifecycle(monkeypatch, _loaded_stop_hooks):
     from agent.subagent_lifecycle import _REGISTRY
     from agent.subagents.registry import _register_subagent, _unregister_subagent
 
