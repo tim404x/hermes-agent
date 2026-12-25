@@ -201,3 +201,27 @@ def test_wake_only_failure_cap_drops_subscription(tmp_path, monkeypatch):
     assert runner._kanban_sub_fail_counts == {}, (
         "counter entry must clear when the subscription is dropped"
     )
+
+
+def test_capped_notify_wake_retains_receipt_for_resubscription(tmp_path, monkeypatch):
+    from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES
+
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "resume.db"))
+    kb.init_db()
+    tid = _make_completed_task("notify+wake")
+    runner = _make_runner(FailingWakeAdapter())
+    runner._kanban_sub_fail_counts[(tid, "telegram", "chat-1", "")] = MAX_SEND_FAILURES - 1
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+    assert not _subs(tid)
+    with kbc.connect() as conn:
+        row = conn.execute(
+            "SELECT d.delivered, d.ping_sent, d.lease_until, o.status FROM kanban_result_deliveries d "
+            "JOIN kanban_result_outbox o USING(completion_id) WHERE d.task_id=?", (tid,)
+        ).fetchone()
+        assert tuple(row) == (0, 1, 0, "pending")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1", delivery_mode="notify+wake")
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    assert not adapter.sent and len(adapter.handled) == 1
+    with kbc.connect() as conn:
+        assert conn.execute("SELECT delivered FROM kanban_result_deliveries WHERE task_id=?", (tid,)).fetchone()[0] == 1
