@@ -676,6 +676,10 @@ async def test_async_owner_scope_and_agentless_stats_use_scoped_read_executor(tm
                 resolve=_resolve,
                 agent=lambda _ref: None,
                 sessions={},
+                persistence=SimpleNamespace(
+                    lineage=SimpleNamespace(tip=lambda sid: sid),
+                    sessions=SimpleNamespace(get=lambda _sid: None),
+                ),
             ),
         )
         with use_read_executor(dedicated):
