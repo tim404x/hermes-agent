@@ -1015,7 +1015,9 @@ class InterruptControlMixin:
             self._pending_redirect = None
             voices = vars(self).pop("_pending_redirect_voices", None) or []
             chunks = vars(self).pop("_pending_redirect_chunks", None)
-            vars(self).pop("_pending_redirect_parts", None)
+            prior_parts = vars(self).pop("_pending_redirect_parts", None)
+            if not chunks and text and prior_parts:
+                chunks = [(bool(vars(self).get("_pending_redirect_steer_only")), prior_parts)]
             steer_parts = vars(self).pop("_pending_redirect_steer_parts", None)
             all_parts = [part for _, cparts in (chunks or ()) for part in cparts]
             if unapplied and all_parts:
@@ -1025,7 +1027,7 @@ class InterruptControlMixin:
                 self._redirect_last_drain_voices = [part.voice for part in kept]
                 steer_parts = None
             else:
-                self._redirect_last_drain_voices = voices
+                self._redirect_last_drain_voices = voices or [part.voice for part in all_parts]
             # Read once by _apply_active_turn_redirect: deliver as a steer row.
             self._applied_redirect_steer_only = bool(vars(self).pop("_pending_redirect_steer_only", False) and text)
             ticket_parts = [] if unapplied else (all_parts or list(steer_parts or ()))
@@ -1045,7 +1047,9 @@ class InterruptControlMixin:
             text = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
             self._pending_redirect = None
             chunks = vars(self).pop("_pending_redirect_chunks", None)
-            vars(self).pop("_pending_redirect_parts", None)
+            prior_parts = vars(self).pop("_pending_redirect_parts", None)
+            if not chunks and text and prior_parts:
+                chunks = [(bool(vars(self).get("_pending_redirect_steer_only")), prior_parts)]
             voices = vars(self).pop("_pending_redirect_voices", None) or []
             vars(self).pop("_pending_redirect_steer_parts", None)
             vars(self).pop("_pending_redirect_steer_only", None)
@@ -1144,7 +1148,7 @@ class InterruptControlMixin:
                         for is_steer, cparts in chunks:
                             if is_steer:
                                 updated = [
-                                    SteerPart(None, part.text, part.voice) if part.ticket == ticket else part
+                                    part._replace(ticket=None) if part.ticket == ticket else part
                                     for part in cparts
                                 ]
                                 if updated != cparts:
