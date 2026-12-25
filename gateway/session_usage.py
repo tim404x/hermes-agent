@@ -490,6 +490,6 @@ async def stats(connection, ref, params):
         warm_until = await read_to_thread(stored_warm_until, connection.authority, ref)
         if warm_until is not None:
             result["prompt_cache_warm_until"] = warm_until
-        if (miss := await asyncio.to_thread(held_cache_miss, connection.authority, ref)) is not None:
+        if (miss := await read_to_thread(held_cache_miss, connection.authority, ref)) is not None:
             result["prompt_cache_miss"] = miss
     return result

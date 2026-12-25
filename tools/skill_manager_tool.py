@@ -17,7 +17,6 @@ import logging
 import os
 import re
 import shutil
-import threading
 from collections import Counter
 from itertools import chain
 from pathlib import Path
@@ -259,21 +258,6 @@ _batch_skill_cache: _ctxvars.ContextVar[Optional[dict[str, Optional[dict[str, An
 _defer_prompt_cache_clear: _ctxvars.ContextVar[bool] = _ctxvars.ContextVar(
     "skill_manage_defer_prompt_cache_clear", default=False,
 )
-_yaml_tls = threading.local()
-_FRONTMATTER_NAME_RE = re.compile(r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", re.DOTALL)
-_SIMPLE_NAME_LINE_RE = re.compile(r"^name\s*:\s*([^\r\n]+?)[ \t]*$", re.MULTILINE)
-_SAFE_UNQUOTED_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_YAML_NON_STR_KEYWORDS = frozenset({"true", "false", "yes", "no", "on", "off", "null", "y", "n", "~"})
-
-
-def _get_tls_ruamel_loader():
-    """Return a cached per-thread safe ``ruamel.yaml.YAML(typ='safe')`` parser."""
-    loader = getattr(_yaml_tls, "safe_yaml", None)
-    if loader is None:
-        from ruamel.yaml import YAML
-        loader = YAML(typ="safe")
-        _yaml_tls.safe_yaml = loader
-    return loader
 
 
 def _invalidate_batch_skill_cache(name: Optional[str] = None) -> None:
@@ -313,43 +297,7 @@ def _read_frontmatter_name(skill_md: Path, wanted: Optional[str] = None) -> Opti
 
 
 def _frontmatter_name(content: str) -> Optional[str]:
-    m = _FRONTMATTER_NAME_RE.match(content)
-    if not m:
-        return None
-    fm_block = m.group(1)
-    # Strict fast-path: only accept unambiguous single-line unquoted identifiers or
-    # simple quoted strings containing no escapes, inner quotes, or `#`.
-    nm = _SIMPLE_NAME_LINE_RE.search(fm_block)
-    if nm:
-        raw_val = nm.group(1).strip()
-        if raw_val and "#" not in raw_val:
-            if (
-                _SAFE_UNQUOTED_NAME_RE.match(raw_val)
-                and raw_val.lower() not in _YAML_NON_STR_KEYWORDS
-                and not raw_val.replace(".", "", 1).isdigit()
-            ):
-                return raw_val[:MAX_NAME_LENGTH]
-            if (
-                len(raw_val) >= 2
-                and raw_val[0] == raw_val[-1]
-                and raw_val[0] in ("'", '"')
-                and "\\" not in raw_val
-                and raw_val[0] not in raw_val[1:-1]
-            ):
-                return raw_val[1:-1][:MAX_NAME_LENGTH]
-    try:
-        parsed = _get_tls_ruamel_loader().load(fm_block)
-        if isinstance(parsed, dict) and isinstance(parsed.get("name"), str):
-            return parsed["name"][:MAX_NAME_LENGTH]
-        return None
-    except Exception:
-        try:
-            from agent.skill_utils import parse_frontmatter
-            frontmatter, _ = parse_frontmatter(content)
-        except Exception:
-            logger.debug("frontmatter parse failed for skill %s", "header", exc_info=True)
-            return None
-    name = frontmatter.get("name")
+    name = _parse_frontmatter(content[:4000])[0].get("name")
     if isinstance(name, str):
         return name[:MAX_NAME_LENGTH]
     return None
