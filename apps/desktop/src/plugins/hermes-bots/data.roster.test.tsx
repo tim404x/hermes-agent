@@ -33,6 +33,7 @@ import {
   botMentionTag,
   botSourceStatus,
   cachedUnionRoster,
+  migrateBotMeta,
   primeRoster,
   ROSTER_KEY,
   useRoster
@@ -1095,5 +1096,221 @@ describe('remote active gateway keeps explicit connection ownership when union f
       'local:default:local',
       'local:local-only:local'
     ])
+  })
+})
+
+describe('malformed union.sources payloads never hang unionRead', () => {
+  it.each([
+    ['sources: [null]', { agents: [], sources: [null] }],
+    ['sources: {}', { agents: [], sources: {} }],
+    ['sources: [{}]', { agents: [], sources: [{}] }],
+    ['sources: [{ connectionId: "" }]', { agents: [], sources: [{ connectionId: '' }] }],
+    ['agents: [null], sources: [null]', { agents: [null], sources: [null] }],
+    [
+      'sources throwing getter',
+      Object.defineProperty({ agents: [] }, 'sources', {
+        enumerable: true,
+        get() {
+          throw new Error('corrupted sources getter')
+        }
+      })
+    ]
+  ])('settles cleanly without false sourceMissing for malformed %s', async (_label, payload) => {
+    hostMock.state.connectionId.get.mockReturnValue('remote-b')
+    hostMock.request.mockResolvedValue({ profiles: [{ name: 'default' }] })
+    hostMock.agents.mockResolvedValue(payload)
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    )
+
+    const { result } = renderHook(() => useRoster(), { wrapper })
+
+    await waitFor(() => expect(result.current.isSuccess && !result.current.isFetching).toBe(true), { timeout: 500 })
+    const row = result.current.data?.profiles?.[0]
+    expect(row?.name).toBe('default')
+    expect(row?.sourceMissing).not.toBe(true)
+    // Malformed `union.sources` must stay absent on the published snapshot so `$lastSources`
+    // is preserved and downstream pane selection cannot falsely mark rows missing.
+    expect(result.current.data?.sources).toBeUndefined()
+  })
+
+  it('omits partial union.sources on the published snapshot so downstream pane re-annotation never marks sibling rows missing', async () => {
+    hostMock.state.connectionId.get.mockReturnValue('local')
+    hostMock.request.mockResolvedValue({ profiles: [{ name: 'default' }] })
+    hostMock.requestProfile.mockResolvedValue({ profiles: [{ name: 'lab' }] })
+    hostMock.agents.mockResolvedValue({
+      agents: [
+        { connectionId: 'local', connectionKind: 'local', handle: 'default', profile: 'default' },
+        { connectionId: 'peer', connectionKind: 'remote', handle: 'lab', profile: 'lab' }
+      ],
+      sources: [null, { connectionId: 'peer', kind: 'remote', reachable: true }]
+    })
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    )
+
+    const { result } = renderHook(() => useRoster(), { wrapper })
+    await waitFor(() => expect(result.current.isSuccess && !result.current.isFetching).toBe(true), { timeout: 500 })
+
+    expect(result.current.data?.sources).toBeUndefined()
+    expect(result.current.data?.sourcesAuthoritative).toBe(false)
+    const localRow = result.current.data?.profiles?.find(row => row.name === 'default')
+    const peerRow = result.current.data?.profiles?.find(row => row.name === 'lab')
+    expect(localRow).toBeDefined()
+    expect(peerRow).toBeDefined()
+    const authoritative = result.current.data?.sourcesAuthoritative !== false
+    // Even if the pane falls back to a previously remembered local-only `$lastSources`,
+    // `sourcesAuthoritative: false` prevents falsely marking the reachable peer missing.
+    const rememberedLocalOnly = [{ connectionId: 'local', kind: 'local' as const, reachable: true }]
+    expect(annotateBotSource(peerRow!, rememberedLocalOnly, { authoritative }).sourceMissing).not.toBe(true)
+    expect(botSourceStatus(annotateBotSource(peerRow!, rememberedLocalOnly, { authoritative })).available).toBe(true)
+    expect(annotateBotSource(localRow!, result.current.data?.sources, { authoritative }).sourceMissing).not.toBe(true)
+  })
+
+  it('ignores null/non-object entries in union.sources while keeping valid sibling sources and avoiding false sourceMissing or drops', async () => {
+    hostMock.requestProfile.mockResolvedValue({ profiles: [{ name: 'lab' }] })
+    $lastRoster.set([
+      {
+        connectionId: 'retained-peer',
+        connectionKind: 'ssh',
+        name: 'omega',
+        remoteSource: true,
+        sourceScoped: true
+      }
+    ])
+    const rows = await mergedRoster(
+      { profiles: [{ name: 'default' }] },
+      {
+        agents: [
+          { connectionId: 'local', connectionKind: 'local', handle: 'default', profile: 'default' },
+          { connectionId: 'peer', connectionKind: 'remote', handle: 'lab', profile: 'lab' }
+        ],
+        sources: [null as never, 'bad' as never, {} as never, { connectionId: 'peer', kind: 'remote', reachable: true }]
+      }
+    )
+
+    const peerRow = rows.find(row => row.name === 'lab')
+    expect(peerRow?.connectionId).toBe('peer')
+    expect(peerRow?.sourceReachable).toBe(true)
+    expect(peerRow?.sourceMissing).toBe(false)
+
+    // Incomplete source inventory must NOT mark unscathed local/retained rows as missing or drop them.
+    const localRow = rows.find(row => row.name === 'default')
+    expect(localRow?.sourceMissing).not.toBe(true)
+    expect(rows.some(row => row.name === 'omega' && row.connectionId === 'retained-peer')).toBe(true)
+  })
+
+  it('fails closed in migrateBotMeta when union.sources has malformed entries, throws, or contradicts agents', async () => {
+    const cases: Array<[string, unknown]> = [
+      [
+        'incomplete sources [local, null]',
+        {
+          agents: [
+            { connectionId: 'local', connectionKind: 'local', handle: 'default', profile: 'default' },
+            { connectionId: 'peer', connectionKind: 'remote', handle: 'peer-default', profile: 'default' }
+          ],
+          sources: [{ connectionId: 'local', kind: 'local', reachable: true }, null]
+        }
+      ],
+      [
+        'single local source contradicted by remote agent',
+        {
+          agents: [
+            { connectionId: 'local', connectionKind: 'local', handle: 'default', profile: 'default' },
+            { connectionId: 'peer', connectionKind: 'remote', handle: 'peer-default', profile: 'default' }
+          ],
+          sources: [{ connectionId: 'local', kind: 'local', reachable: true }]
+        }
+      ],
+      [
+        'single local source contradicted by null agent entry',
+        {
+          agents: [{ connectionId: 'local', connectionKind: 'local', handle: 'default', profile: 'default' }, null],
+          sources: [{ connectionId: 'local', kind: 'local', reachable: true }]
+        }
+      ],
+      [
+        'explicit sources: null',
+        {
+          agents: [{ connectionId: 'local', connectionKind: 'local', handle: 'default', profile: 'default' }],
+          sources: null
+        }
+      ],
+      [
+        'explicit agents: null',
+        {
+          agents: null,
+          sources: [{ connectionId: 'local', kind: 'local', reachable: true }]
+        }
+      ],
+      [
+        'single local source contradicted by mismatched connectionId agent',
+        {
+          agents: [{ connectionId: 'peer', connectionKind: 'local', handle: 'default', profile: 'default' }],
+          sources: [{ connectionId: 'local', kind: 'local', reachable: true }]
+        }
+      ],
+      [
+        'throwing sources getter',
+        Object.defineProperty({ agents: [] }, 'sources', {
+          enumerable: true,
+          get() {
+            throw new Error('corrupted getter')
+          }
+        })
+      ]
+    ]
+
+    for (const [_label, payload] of cases) {
+      const store = new Map<string, unknown>([['bot-meta', { default: { title: 'Legacy' } }]])
+      const storage = {
+        get: vi.fn(async (key: string) => store.get(key)),
+        remove: vi.fn(async (key: string) => {
+          store.delete(key)
+        }),
+        set: vi.fn(async (key: string, value: unknown) => {
+          store.set(key, value)
+        })
+      }
+
+      hostMock.agents.mockClear()
+      hostMock.agents.mockResolvedValueOnce(payload)
+
+      await expect(migrateBotMeta(storage)).resolves.toBe(false)
+      expect(hostMock.agents).toHaveBeenCalledTimes(1)
+      expect(storage.set).not.toHaveBeenCalled()
+      expect(store.get('bot-meta-v2-migrated')).toBeUndefined()
+    }
+
+    // Contradictory local-mode profile route (`other::default`) must not commit under sole `local` source.
+    const routeStore = new Map<string, unknown>([['bot-meta', { default: { title: 'Legacy' } }]])
+    const routeStorage = {
+      get: vi.fn(async (key: string) => routeStore.get(key)),
+      remove: vi.fn(async (key: string) => {
+        routeStore.delete(key)
+      }),
+      set: vi.fn(async (key: string, value: unknown) => {
+        routeStore.set(key, value)
+      })
+    }
+    hostMock.agents.mockClear()
+    hostMock.agents.mockResolvedValueOnce({
+      agents: [{ connectionId: 'local', connectionKind: 'local', handle: 'default', profile: 'default' }],
+      sources: [{ connectionId: 'local', kind: 'local', reachable: true }]
+    })
+    const prevProfileRoutes = hostMock.profileRoutes
+    hostMock.profileRoutes = vi.fn(async () => [{ connectionId: 'other', mode: 'local', profile: 'default' }])
+    try {
+      await expect(migrateBotMeta(routeStorage)).resolves.toBe(false)
+      expect(hostMock.agents).toHaveBeenCalledTimes(1)
+      expect(routeStorage.set).not.toHaveBeenCalled()
+      expect(routeStore.get('bot-meta-v2-migrated')).toBeUndefined()
+    } finally {
+      hostMock.profileRoutes = prevProfileRoutes
+    }
   })
 })

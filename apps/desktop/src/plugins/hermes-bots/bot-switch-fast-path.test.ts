@@ -1077,6 +1077,599 @@ describe('paint-first in-place bot switch fast-path', () => {
     }
   })
 
+  it('does not advance unread watermark when late paint-first readThrough settles after a side-chat focus shift without a generation bump', async () => {
+    const flushAsync = () => new Promise<void>(resolve => setTimeout(resolve, 0))
+    const remoteBot: RosterRow = {
+      ...BOT,
+      canonical_session: {
+        id: 'bot-root-1',
+        last_active: 100,
+        message_count: 2,
+        preview: 'Old reply',
+        resolved_id: 'bot-tip-1',
+        title: 'Bot Chat'
+      },
+      remoteSource: true,
+      sourceReachable: true
+    }
+    $lastRoster.set([remoteBot])
+    seedFreshCurrentConnectionRoster([remoteBot])
+    const stop = bindRosterReads()
+
+    try {
+      trackInboundActivity([{ ...remoteBot, rosterRevision: advanceRosterRevision() }])
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(2)
+      expect(markSessionUnreadFinished).not.toHaveBeenCalled()
+
+      // Seed matching Neo owner hints on BOTH the canonical Bot Chat and the side chat so
+      // `focusedSessionOwner` matches throughout and ONLY `navGuard`'s monotonic focus check
+      // (`openingStillCurrent()`) blocks the late watermark advance.
+      setSessionOwnerHint('bot-tip-1', {
+        connectionId: 'vps',
+        mode: 'remote',
+        profile: 'neo',
+        targetProfile: 'neo'
+      })
+      setSessionOwnerHint('side-chat-initial', {
+        connectionId: 'vps',
+        mode: 'remote',
+        profile: 'neo',
+        targetProfile: 'neo'
+      })
+
+      // Start focused on an existing side chat, focus target on open, then return to that same side chat
+      // and bounce back to bot-tip-1 without a generation bump.
+      setSelectedStoredSessionId('side-chat-initial')
+      const profilesGate = deferred<Record<string, unknown>>()
+      let profilesCalls = 0
+      host.openSession = vi.fn(async (id: string) => {
+        setSelectedStoredSessionId(id)
+      }) as never
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          profilesCalls += 1
+          return profilesGate.promise
+        }
+
+        if (method === 'session.list') {
+          return {
+            sessions: [{ id: 'bot-root-1', message_count: 2, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+          }
+        }
+
+        return {}
+      }) as never
+
+      // session.list confirms quickly while profiles.list readThrough is still pending.
+      await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+      expect(profilesCalls).toBe(1)
+
+      // User shifts focus back to the prior side chat WITHOUT bumping bot-open generation before readThrough settles.
+      setSelectedStoredSessionId('side-chat-initial')
+      // Even if focus later returns to the bot's tab without a new openRosterBot generation bump,
+      // the navigation guard must remain monotonically invalidated.
+      setSelectedStoredSessionId('bot-tip-1')
+
+      profilesGate.resolve({
+        profiles: [
+          {
+            name: 'neo',
+            canonical_session: {
+              id: 'bot-root-1',
+              last_active: 200,
+              message_count: 4,
+              resolved_id: 'bot-tip-1',
+              title: 'Bot Chat'
+            }
+          }
+        ]
+      })
+
+      await flushAsync()
+
+      // Watermark MUST remain at 2 so the unseen reply (count: 4) is NOT wiped.
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(2)
+
+      setSelectedStoredSessionId('side-chat-initial')
+      markSessionUnreadFinished.mockClear()
+      trackInboundActivity([
+        {
+          ...remoteBot,
+          canonical_session: {
+            id: 'bot-root-1',
+            last_active: 200,
+            message_count: 4,
+            preview: 'Unseen reply',
+            resolved_id: 'bot-tip-1',
+            title: 'Bot Chat'
+          },
+          rosterRevision: advanceRosterRevision()
+        }
+      ])
+
+      expect(markSessionUnreadFinished).toHaveBeenCalledTimes(1)
+    } finally {
+      stop()
+    }
+  })
+
+  it('reconciles late paint-first readThrough only while target focus, hash, claim, and confirmed tip remain intact', async () => {
+    const flushAsync = () => new Promise<void>(resolve => setTimeout(resolve, 0))
+    const remoteBot: RosterRow = {
+      ...BOT,
+      canonical_session: {
+        id: 'bot-root-1',
+        last_active: 100,
+        message_count: 2,
+        preview: 'Old reply',
+        resolved_id: 'bot-tip-1',
+        title: 'Bot Chat'
+      },
+      remoteSource: true,
+      sourceReachable: true
+    }
+    $lastRoster.set([remoteBot])
+    seedFreshCurrentConnectionRoster([remoteBot])
+    const stop = bindRosterReads()
+    const origHash = window.location.hash
+
+    try {
+      trackInboundActivity([{ ...remoteBot, rosterRevision: advanceRosterRevision() }])
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(2)
+
+      // Positive control: matching owner + target focus stays intact while late readThrough settles.
+      setSessionOwnerHint('bot-tip-1', {
+        connectionId: 'vps',
+        mode: 'remote',
+        profile: 'neo',
+        targetProfile: 'neo'
+      })
+      const profilesGate1 = deferred<Record<string, unknown>>()
+      host.openSession = vi.fn(async (id: string) => {
+        setSelectedStoredSessionId(id)
+      }) as never
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          return profilesGate1.promise
+        }
+
+        if (method === 'session.list') {
+          return {
+            sessions: [{ id: 'bot-root-1', message_count: 2, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+          }
+        }
+
+        return {}
+      }) as never
+
+      await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+
+      profilesGate1.resolve({
+        profiles: [
+          {
+            name: 'neo',
+            canonical_session: {
+              id: 'bot-root-1',
+              last_active: 200,
+              message_count: 4,
+              resolved_id: 'bot-tip-1',
+              title: 'Bot Chat'
+            }
+          }
+        ]
+      })
+
+      await flushAsync()
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(4)
+
+      // Negative control 1: hash route navigation away without a generation bump blocks late observation.
+      const profilesGate2 = deferred<Record<string, unknown>>()
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          return profilesGate2.promise
+        }
+
+        if (method === 'session.list') {
+          return {
+            sessions: [{ id: 'bot-root-1', message_count: 4, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+          }
+        }
+
+        return {}
+      }) as never
+
+      await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+      window.location.hash = '#/settings'
+      window.dispatchEvent(new HashChangeEvent('hashchange'))
+
+      profilesGate2.resolve({
+        profiles: [
+          {
+            name: 'neo',
+            canonical_session: {
+              id: 'bot-root-1',
+              last_active: 300,
+              message_count: 6,
+              resolved_id: 'bot-tip-1',
+              title: 'Bot Chat'
+            }
+          }
+        ]
+      })
+
+      await flushAsync()
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(4)
+
+      // Negative control 2: $openBotChat claim dropped and restored as a new object without a generation bump.
+      window.location.hash = origHash
+      const profilesGate3 = deferred<Record<string, unknown>>()
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          return profilesGate3.promise
+        }
+
+        if (method === 'session.list') {
+          return {
+            sessions: [{ id: 'bot-root-1', message_count: 4, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+          }
+        }
+
+        return {}
+      }) as never
+
+      await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+      const previousClaim = $openBotChat.get()!
+      $openBotChat.set(null)
+      $openBotChat.set({ ...previousClaim })
+
+      profilesGate3.resolve({
+        profiles: [
+          {
+            name: 'neo',
+            canonical_session: {
+              id: 'bot-root-1',
+              last_active: 350,
+              message_count: 7,
+              resolved_id: 'bot-tip-1',
+              title: 'Bot Chat'
+            }
+          }
+        ]
+      })
+
+      await flushAsync()
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(4)
+
+      // Negative control 3: unchanged unrelated initial focus (openSession never moved focus to target).
+      setSelectedStoredSessionId('unrelated-side-chat')
+      const profilesGate4 = deferred<Record<string, unknown>>()
+      host.openSession = vi.fn(async () => undefined) as never
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          return profilesGate4.promise
+        }
+
+        if (method === 'session.list') {
+          return {
+            sessions: [{ id: 'bot-root-1', message_count: 4, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+          }
+        }
+
+        return {}
+      }) as never
+
+      await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+      profilesGate4.resolve({
+        profiles: [
+          {
+            name: 'neo',
+            canonical_session: {
+              id: 'bot-root-1',
+              last_active: 380,
+              message_count: 8,
+              resolved_id: 'bot-tip-1',
+              title: 'Bot Chat'
+            }
+          }
+        ]
+      })
+
+      await flushAsync()
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(4)
+
+      // Negative control 4: redirected lineage tip (bot-tip-1 -> bot-tip-2) retires stale preview id bot-tip-1.
+      // Seed matching Neo owner hints on BOTH ids and bounce back to bot-tip-2 after visiting stale bot-tip-1
+      // so ONLY `navGuard.restrictAllowedIds` latching `navigatedAway = true` blocks the late observation.
+      setSessionOwnerHint('bot-tip-1', {
+        connectionId: 'vps',
+        mode: 'remote',
+        profile: 'neo',
+        targetProfile: 'neo'
+      })
+      setSessionOwnerHint('bot-tip-2', {
+        connectionId: 'vps',
+        mode: 'remote',
+        profile: 'neo',
+        targetProfile: 'neo'
+      })
+      setSelectedStoredSessionId(null)
+      const profilesGate5 = deferred<Record<string, unknown>>()
+      host.openSession = vi.fn(async (id: string) => {
+        setSelectedStoredSessionId(id)
+      }) as never
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          return profilesGate5.promise
+        }
+
+        if (method === 'session.list') {
+          return {
+            sessions: [{ id: 'bot-root-1', message_count: 4, resolved_id: 'bot-tip-2', title: 'Bot Chat' }]
+          }
+        }
+
+        return {}
+      }) as never
+
+      await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+      // Focus visits the retired provisional preview id, then bounces back to confirmed bot-tip-2.
+      setSelectedStoredSessionId('bot-tip-1')
+      setSelectedStoredSessionId('bot-tip-2')
+
+      profilesGate5.resolve({
+        profiles: [
+          {
+            name: 'neo',
+            canonical_session: {
+              id: 'bot-root-1',
+              last_active: 400,
+              message_count: 9,
+              resolved_id: 'bot-tip-2',
+              title: 'Bot Chat'
+            }
+          }
+        ]
+      })
+
+      await flushAsync()
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.tip).toBe('bot-tip-1')
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(4)
+
+      // Negative control 4b: target focus cleared to null (e.g. tab close / new draft without hash change)
+      // before late readThrough settles must monotonically invalidate the guard.
+      setSelectedStoredSessionId(null)
+      const profilesGate5b = deferred<Record<string, unknown>>()
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          return profilesGate5b.promise
+        }
+
+        if (method === 'session.list') {
+          return {
+            sessions: [{ id: 'bot-root-1', message_count: 4, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+          }
+        }
+
+        return {}
+      }) as never
+
+      await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+      setSelectedStoredSessionId(null)
+
+      profilesGate5b.resolve({
+        profiles: [
+          {
+            name: 'neo',
+            canonical_session: {
+              id: 'bot-root-1',
+              last_active: 420,
+              message_count: 9,
+              resolved_id: 'bot-tip-1',
+              title: 'Bot Chat'
+            }
+          }
+        ]
+      })
+
+      await flushAsync()
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(4)
+
+      // Negative control 4c: deferred observation with no focused session (openSession never moved focus from null,
+      // OR initial side-chat focus cleared to null) must fail closed.
+      for (const startFocus of [null, 'side-chat-cleared']) {
+        setSelectedStoredSessionId(startFocus)
+        const profilesGate5c = deferred<Record<string, unknown>>()
+        host.openSession = vi.fn(async () => undefined) as never
+        host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+          if (method === 'profiles.list') {
+            return profilesGate5c.promise
+          }
+
+          if (method === 'session.list') {
+            return {
+              sessions: [{ id: 'bot-root-1', message_count: 4, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+            }
+          }
+
+          return {}
+        }) as never
+
+        await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+        if (startFocus) {
+          setSelectedStoredSessionId(null)
+        }
+
+        profilesGate5c.resolve({
+          profiles: [
+            {
+              name: 'neo',
+              canonical_session: {
+                id: 'bot-root-1',
+                last_active: 430,
+                message_count: 10,
+                resolved_id: 'bot-tip-1',
+                title: 'Bot Chat'
+              }
+            }
+          ]
+        })
+
+        await flushAsync()
+        expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(4)
+      }
+      _resetSessionOwnerHintsForTests()
+      setSessionOwnerHint('bot-tip-1', {
+        connectionId: 'vps',
+        mode: 'remote',
+        profile: 'neo',
+        targetProfile: 'neo'
+      })
+      const profilesGate6 = deferred<Record<string, unknown>>()
+      host.openSession = vi.fn(async (id: string) => {
+        setSelectedStoredSessionId(id)
+      }) as never
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          return profilesGate6.promise
+        }
+
+        if (method === 'session.list') {
+          return {
+            sessions: [{ id: 'bot-root-1', message_count: 4, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+          }
+        }
+
+        return {}
+      }) as never
+
+      await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+      // Ambiguous owner (two competing owner hints for the same stored session id -> focusedSessionOwner becomes null),
+      // then restored back to neo: monotonic ownerLost must remain latched.
+      setSessionOwnerHint('bot-tip-1', {
+        connectionId: 'vps',
+        mode: 'remote',
+        profile: 'atlas',
+        targetProfile: 'atlas'
+      })
+      _resetSessionOwnerHintsForTests()
+      setSessionOwnerHint('bot-tip-1', {
+        connectionId: 'vps',
+        mode: 'remote',
+        profile: 'neo',
+        targetProfile: 'neo'
+      })
+
+      profilesGate6.resolve({
+        profiles: [
+          {
+            name: 'neo',
+            canonical_session: {
+              id: 'bot-root-1',
+              last_active: 450,
+              message_count: 10,
+              resolved_id: 'bot-tip-1',
+              title: 'Bot Chat'
+            }
+          }
+        ]
+      })
+
+      await flushAsync()
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(4)
+
+      // Negative control 6: unresolved owner (no hint -> focusedSessionOwner === null while session id is focused) fails closed.
+      _resetSessionOwnerHintsForTests()
+      const profilesGate7 = deferred<Record<string, unknown>>()
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          return profilesGate7.promise
+        }
+
+        if (method === 'session.list') {
+          return {
+            sessions: [{ id: 'bot-root-1', message_count: 4, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+          }
+        }
+
+        return {}
+      }) as never
+
+      await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+      profilesGate7.resolve({
+        profiles: [
+          {
+            name: 'neo',
+            canonical_session: {
+              id: 'bot-root-1',
+              last_active: 460,
+              message_count: 11,
+              resolved_id: 'bot-tip-1',
+              title: 'Bot Chat'
+            }
+          }
+        ]
+      })
+
+      await flushAsync()
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(4)
+
+      // Positive control 2 (blank draft hash-before-selection race): target hash commits while
+      // `focusedStoredSessionId` is still null during confirmation; open must NOT falsely supersede,
+      // and once React selects the target before late readThrough settles, watermark advances cleanly.
+      window.location.hash = origHash
+      setSelectedStoredSessionId(null)
+      setSessionOwnerHint('bot-tip-1', {
+        connectionId: 'vps',
+        mode: 'remote',
+        profile: 'neo',
+        targetProfile: 'neo'
+      })
+      const profilesGateHashRace = deferred<Record<string, unknown>>()
+      host.openSession = vi.fn(async (id: string) => {
+        window.location.hash = `#/${id}`
+        window.dispatchEvent(new HashChangeEvent('hashchange'))
+        // Intentionally leave focusedStoredSessionId === null until after confirmation returns.
+      }) as never
+      host.requestProfile = vi.fn(async (_route: unknown, method: string) => {
+        if (method === 'profiles.list') {
+          return profilesGateHashRace.promise
+        }
+
+        if (method === 'session.list') {
+          return {
+            sessions: [{ id: 'bot-root-1', message_count: 4, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
+          }
+        }
+
+        return {}
+      }) as never
+
+      await expect(openRosterBot(remoteBot, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
+      // React now commits stored-session selection before late readThrough settles.
+      setSelectedStoredSessionId('bot-tip-1')
+      profilesGateHashRace.resolve({
+        profiles: [
+          {
+            name: 'neo',
+            canonical_session: {
+              id: 'bot-root-1',
+              last_active: 500,
+              message_count: 12,
+              resolved_id: 'bot-tip-1',
+              title: 'Bot Chat'
+            }
+          }
+        ]
+      })
+
+      await flushAsync()
+      expect(rosterWatermarks.get('vps::neo')?.canonical?.count).toBe(12)
+    } finally {
+      window.location.hash = origHash
+      stop()
+    }
+  })
+
   it('fronted tile clears a latched failed hold immediately on session.list confirmation even while profiles.list readThrough is still pending', async () => {
     const failedGate = deferred<SessionOpenConfirmationVerdict>()
     holdSubmitsUntilConfirmed('bot-tip-1', failedGate.promise, BOT_HOLD_SCOPE)
@@ -1162,4 +1755,51 @@ describe('5s roster poll deduplication', () => {
     const snapshot = await run
     expect(Array.isArray(snapshot.profiles)).toBe(true)
   })
+
+  it.each([
+    ['sources: [null]', { agents: [], primaryConnectionId: 'local', sources: [null] }],
+    ['sources: {}', { agents: [], primaryConnectionId: 'local', sources: {} }],
+    ['sources: [{}]', { agents: [], primaryConnectionId: 'local', sources: [{}] }],
+    ['sources: [{ reachable: true }]', { agents: [], primaryConnectionId: 'local', sources: [{ reachable: true }] }],
+    ['array union', []],
+    ['primitive union', 'bad']
+  ])(
+    'settles cleanly without hanging unionRead or poisoning inflightRosterSnapshots when host.agents returns malformed %s',
+    async (_label, malformed) => {
+      host.profileRoutes = undefined as never
+      host.agents = vi.fn(async () => malformed) as never
+      host.request = vi.fn(async () => ({ profiles: [{ name: 'default' }] })) as never
+      host.requestProfile = vi.fn(async () => ({ profiles: [{ name: 'default' }] })) as never
+
+      const activeConnectionId = host.state.connectionId.get()
+      const options = rosterQueryOptions(activeConnectionId)
+
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const outcome = await Promise.race([
+        options.queryFn().then(snapshot => ({ snapshot, status: 'settled' as const })),
+        new Promise<{ status: 'pending' }>(resolve => {
+          timer = setTimeout(() => resolve({ status: 'pending' }), 500)
+        })
+      ]).finally(() => {
+        clearTimeout(timer)
+      })
+
+      expect(outcome.status).toBe('settled')
+      if (outcome.status === 'settled') {
+        expect(outcome.snapshot.profiles?.map(row => row.name)).toEqual(['default'])
+        expect(outcome.snapshot.sources).toBeUndefined()
+      }
+
+      // A follow-up valid poll on the same key must succeed cleanly (no poisoned in-flight cache).
+      host.agents = vi.fn(async () => ({
+        agents: [{ connectionId: activeConnectionId || 'local', connectionKind: 'local', handle: 'default', profile: 'default' }],
+        primaryConnectionId: activeConnectionId || 'local',
+        sources: [{ connectionId: activeConnectionId || 'local', kind: 'local', reachable: true }]
+      })) as never
+
+      const recovered = await options.queryFn()
+      expect(recovered.profiles?.map(row => row.name)).toEqual(['default'])
+      expect(recovered.sources?.map(source => source.connectionId)).toEqual([activeConnectionId || 'local'])
+    }
+  )
 })
