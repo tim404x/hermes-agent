@@ -187,4 +187,21 @@ describe("another gateway's project git", () => {
       JSON.stringify(['gateway-lane', 'studio', 'research', '/code/app/.worktrees/feat'])
     ])
   })
+
+  it('does not refetch equivalent repo paths but does switch when the path changes', async () => {
+    const { api } = installBridge()
+    let renders = 0
+    const { result, rerender } = renderHook(({ path }) => {
+      if (++renders > 12) throw new Error('repeated worktree render for unchanged paths')
+      return useRepoWorktreeMap([path], true, studioApp)
+    }, { initialProps: { path: '/code/app' } })
+    await waitFor(() => expect(result.current[0]['/code/app']).toHaveLength(1))
+    rerender({ path: '/code/app' })
+    expect(api).toHaveBeenCalledTimes(1)
+    rerender({ path: '/code/other' })
+    await waitFor(() => expect(result.current[0]['/code/other']).toHaveLength(1))
+    expect(api).toHaveBeenCalledTimes(2)
+    expect(api.mock.calls.at(-1)?.[0]).toMatchObject({ ...STUDIO, path: '/api/git/worktrees?path=%2Fcode%2Fother' })
+  })
+
 })
