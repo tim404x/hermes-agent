@@ -738,27 +738,53 @@ export async function migrateBotMeta(storage: BotMetaStorage | undefined = getPl
     return false
   }
 
-  let union
   let routes
+  let soleLocal = false
+  let soleSourceId = ''
+  let localAgents: UnionAgentRow[] = []
 
   try {
-    union = await host.agents()
+    const union = await host.agents()
     routes = typeof host.profileRoutes === 'function' ? await host.profileRoutes() : []
+
+    if (union && typeof union === 'object' && !Array.isArray(union)) {
+      const { complete, valid: sources } = inspectUnionSources(union.sources)
+      const rawAgents: unknown = union.agents
+      const agentsComplete = rawAgents === undefined || Array.isArray(rawAgents)
+      const agents: unknown[] = Array.isArray(rawAgents) ? rawAgents : []
+      localAgents = agents.filter(
+        (agent): agent is UnionAgentRow =>
+          Boolean(agent && typeof agent === 'object' && (agent as UnionAgentRow).connectionKind === 'local')
+      )
+
+      const allAgentsLocal = agents.every(agent =>
+        Boolean(agent && typeof agent === 'object' && (agent as UnionAgentRow).connectionKind === 'local')
+      )
+      soleSourceId = sources.length === 1 ? sources[0].connectionId.trim() : ''
+      const agentsMatchSoleSource =
+        !soleSourceId ||
+        agents.every(
+          agent =>
+            Boolean(agent && typeof agent === 'object') &&
+            String((agent as UnionAgentRow).connectionId || '').trim() === soleSourceId
+        )
+
+      // Migration must fail closed on incomplete/malformed or contradictory topology:
+      // never collapse `[localSource, null]`, explicit `sources: null`/`agents: null`,
+      // or `[localSource]` paired with remote/null/mismatched-connection agents
+      // into a sole-local proof.
+      soleLocal =
+        complete &&
+        agentsComplete &&
+        allAgentsLocal &&
+        agentsMatchSoleSource &&
+        (sources.length === 1 ? sources[0].kind === 'local' : sources.length === 0 && localAgents.length > 0)
+    }
   } catch {
     hydrateBotMeta(v1)
 
     return false
   }
-
-  const sources = Array.isArray(union?.sources) ? union.sources : []
-  const localAgents = (union?.agents || []).filter(agent => agent?.connectionKind === 'local')
-
-  const soleLocal =
-    sources.length === 1
-      ? sources[0]?.kind === 'local'
-      : sources.length === 0 &&
-        localAgents.length > 0 &&
-        (union?.agents || []).every(agent => agent?.connectionKind === 'local')
 
   if (!soleLocal) {
     hydrateBotMeta(v1)
@@ -785,9 +811,9 @@ export async function migrateBotMeta(storage: BotMetaStorage | undefined = getPl
           : null
       })()
 
-    if (!route?.connectionId) {
-      // A missing route makes the topology proof unusable for this key. Keep
-      // the v1 record intact rather than guessing a local/remote projection.
+    if (!route?.connectionId || (soleSourceId && String(route.connectionId).trim() !== soleSourceId)) {
+      // A missing or contradictory route makes the topology proof unusable for
+      // this key. Keep the v1 record intact rather than guessing a projection.
       hydrateBotMeta(v1)
 
       return false
@@ -859,6 +885,9 @@ interface RosterSnapshot {
   primaryConnectionId?: string
   profiles?: RosterRow[]
   sources?: GatewaySource[]
+  /** False when the union payload's source inventory was malformed, partial, or
+   *  failed so remembered `$lastSources` fallback never marks unscathed bots missing. */
+  sourcesAuthoritative?: boolean
 }
 
 /** One row of the desktop-wide union agent roster (`host.agents`). */
@@ -889,6 +918,33 @@ interface UnionRoster {
   sources?: GatewaySource[]
 }
 
+/** Narrow an arbitrary SDK `sources` field to non-null plain objects carrying a
+ *  non-empty `connectionId` so malformed bridge payloads (`sources: {}`,
+ *  `sources: [null]`, `sources: [{}]`) never throw, hang callers, or masquerade
+ *  as an authoritative source registry. */
+function inspectUnionSources(sources: unknown): { complete: boolean; valid: GatewaySource[] } {
+  if (sources === undefined) {
+    return { complete: true, valid: [] }
+  }
+
+  if (!Array.isArray(sources)) {
+    return { complete: false, valid: [] }
+  }
+
+  const valid = sources.filter(
+    (source): source is GatewaySource =>
+      Boolean(
+        source &&
+          typeof source === 'object' &&
+          !Array.isArray(source) &&
+          typeof (source as { connectionId?: unknown }).connectionId === 'string' &&
+          (source as { connectionId: string }).connectionId.trim().length > 0
+      )
+  )
+
+  return { complete: valid.length === sources.length, valid }
+}
+
 /** The rich rows come from the AMBIENT socket and are stamped with
  *  `activeConnectionId`; when the install that answered is not that
  *  connection's install, every title on the active source is another
@@ -901,7 +957,7 @@ function traceRosterSnapshot(
 ): void {
   const answered = String((local as { install_id?: string } | null | undefined)?.install_id || '')
   const active = activeConnectionId || 'local'
-  const expected = String(sources.find(source => source.connectionId === active)?.installId || '')
+  const expected = String(sources.find(source => source?.connectionId === active)?.installId || '')
   const flag = answered && expected && answered !== expected ? 'MISROUTED ' : ''
   const shown = rows.map(row => `${row.connectionId ?? '-'}/${row.name}=${JSON.stringify(row.display_name ?? '')}`)
 
@@ -1026,24 +1082,35 @@ async function fetchRosterSnapshotUncached(
   const unionRead =
     typeof host.agents === 'function'
       ? new Promise<UnionRoster | null>(resolve => {
-          try {
-            Promise.resolve(host.agents()).then(
-              union => {
-                fleetPending = Boolean(
-                  union?.sources?.some(
-                    source => source.connectionId !== activeConnectionId && source.reachable && !source.error
-                  )
-                )
-                resolve((union ?? null) as UnionRoster | null)
-              },
-              () => {
-                fleetPending = false
-                resolve(null)
-              }
-            )
-          } catch {
+          const fail = () => {
             fleetPending = false
             resolve(null)
+          }
+
+          try {
+            Promise.resolve(host.agents())
+              .then(union => {
+                try {
+                  if (!union || typeof union !== 'object' || Array.isArray(union)) {
+                    fail()
+
+                    return
+                  }
+
+                  const { valid: sources } = inspectUnionSources(union.sources)
+                  const normalizedActive =
+                    typeof activeConnectionId === 'string' ? activeConnectionId.trim() : activeConnectionId
+                  fleetPending = sources.some(
+                    source => source.connectionId.trim() !== normalizedActive && source.reachable && !source.error
+                  )
+                  resolve(union as UnionRoster)
+                } catch {
+                  fail()
+                }
+              }, fail)
+              .catch(fail)
+          } catch {
+            fail()
           }
         })
       : null
@@ -1082,17 +1149,23 @@ async function fetchRosterSnapshotUncached(
 
       const previous: RosterRow[] = $lastRoster.get().filter(row => !row?.ghost)
       const merged = mergeMultiSourceRoster(local, union, activeConnectionId, previous)
-      const sources = Array.isArray(union?.sources) ? union.sources : []
+      const { complete: sourcesComplete, valid: sources } = inspectUnionSources(union?.sources)
       traceRosterSnapshot(local, sources, activeConnectionId, merged?.profiles || [])
-      const annotated = (merged?.profiles || []).map(row => annotateBotSource(row, sources))
+      const annotated = (merged?.profiles || []).map(row =>
+        annotateBotSource(row, sources, { authoritative: sourcesComplete })
+      )
       // A relayed pop-out keeps the inventory but leaves other machines' background reads to the opener.
       const profiles = isRelayedBrowserSecondaryWindow() ? annotated : await hydrateRemoteRoster(annotated, checkOwner)
       await reconcileBotMeta(profiles, issuedAt, checkOwner)
 
+      // Omit `sources` and mark `sourcesAuthoritative: false` when the union
+      // payload's source inventory is malformed or partial so `$lastSources` is
+      // preserved and downstream pane selection never treats either a stripped
+      // array or a stale remembered registry as authoritative.
       return {
         ...merged,
         profiles,
-        sources,
+        ...(sourcesComplete ? { sources, sourcesAuthoritative: true } : { sources: undefined, sourcesAuthoritative: false }),
         fetchedAt: issuedAt
       }
     } catch {
@@ -1114,6 +1187,7 @@ async function fetchRosterSnapshotUncached(
       return {
         ...merged,
         profiles,
+        sourcesAuthoritative: false,
         fetchedAt: issuedAt
       }
     }
@@ -1558,18 +1632,15 @@ export function mergeMultiSourceRoster(
     const present = new Set(profiles.map(row => `${row.connectionId || ''}::${row.name}`))
     const unionSourceIds = new Set(agents.map(agent => String(agent?.connectionId || '').trim()).filter(Boolean))
 
+    const { complete: sourcesComplete, valid: unionSources } = inspectUnionSources(union?.sources)
     const omitted = new Set(
-      (Array.isArray(union?.sources) ? union.sources : [])
-        .filter(source => source?.error === 'connect-on-demand' || source?.reachable === false)
-        .map(source => String(source.connectionId || '').trim())
+      unionSources
+        .filter(source => source.error === 'connect-on-demand' || source.reachable === false)
+        .map(source => source.connectionId.trim())
         .filter(Boolean)
     )
 
-    const registered = new Set(
-      (Array.isArray(union?.sources) ? union.sources : [])
-        .map(source => String(source?.connectionId || '').trim())
-        .filter(Boolean)
-    )
+    const registered = new Set(unionSources.map(source => source.connectionId.trim()).filter(Boolean))
 
     for (const row of previous) {
       const connectionId = String(row?.connectionId || '').trim()
@@ -1580,7 +1651,7 @@ export function mergeMultiSourceRoster(
         continue
       }
 
-      if (registered.size > 0 && !registered.has(connectionId)) {
+      if (sourcesComplete && registered.size > 0 && !registered.has(connectionId)) {
         continue
       }
 
@@ -1949,27 +2020,30 @@ export function persistBotMetaSnapshot(value: Record<string, BotMeta>, scoped = 
 
 export function sourceByConnection(sources: GatewaySource[] | null | undefined): Map<string, GatewaySource> {
   return new Map(
-    (Array.isArray(sources) ? sources : [])
-      .filter(source => source?.connectionId)
-      .map(source => [String(source.connectionId), source])
+    inspectUnionSources(sources).valid.map(source => [source.connectionId.trim(), source])
   )
 }
 
 /** Copy current source health onto a row without changing its owner. A row
  *  its source lists but does not serve stays unreachable while the source is
  *  up: the pane re-annotates rows before seating a first selection. */
-export function annotateBotSource(bot: RosterRow, sources: GatewaySource[] | null | undefined): RosterRow {
+export function annotateBotSource(
+  bot: RosterRow,
+  sources: GatewaySource[] | null | undefined,
+  { authoritative = true }: { authoritative?: boolean } = {}
+): RosterRow {
   const id = String(bot?.connectionId || '').trim()
 
   if (!id) {
     return bot
   }
 
-  const list = Array.isArray(sources) ? sources : []
-  const source = sourceByConnection(list).get(id)
+  const { complete, valid } = inspectUnionSources(sources)
+  const byConnection = sourceByConnection(valid)
+  const source = byConnection.get(id)
 
   if (!source) {
-    return list.length && bot?.sourceScoped
+    return authoritative && complete && byConnection.size && bot?.sourceScoped
       ? {
           ...bot,
           sourceMissing: true,
