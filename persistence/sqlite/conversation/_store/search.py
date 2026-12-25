@@ -64,6 +64,7 @@ _FTS5_SPECIAL_RE = re.compile(f"[{re.escape(_FTS5_SPECIAL_CHARS)}]")
 
 
 _FTS_OPERATORS = frozenset({"AND", "OR", "NOT"})
+_LIKE_SKIP_TOKENS = _FTS_OPERATORS | {"NEAR"}
 
 
 _LIKE_TOKEN_RE = re.compile(r'"[^"]+"|\S+')
