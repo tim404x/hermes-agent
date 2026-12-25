@@ -400,6 +400,7 @@ def claim_unseen_events_for_sub(
     chat_id: str,
     thread_id: Optional[str] = None,
     kinds: Optional[Iterable[str]] = None,
+    claimed_leases: Optional[dict[str, int]] = None,
 ) -> tuple[int, int, list[Event]]:
     """Atomically claim unseen events for one subscription.
 
@@ -423,23 +424,27 @@ def claim_unseen_events_for_sub(
         if new_cursor != old_cursor:
             _cas_cursor(conn, key, new_cursor, old_cursor)
         if not kinds or 'completed' in kinds:
-            events = _lease_result_events(conn, key, events)
+            events = _lease_result_events(conn, key, events, claimed_leases)
         return old_cursor, new_cursor, events
 
 
-def _lease_result_events(conn: sqlite3.Connection, key: tuple, unseen: list) -> list:
+def _lease_result_events(
+    conn: sqlite3.Connection, key: tuple, unseen: list, claimed_leases: Optional[dict[str, int]] = None,
+) -> list:
     """Legacy events keep their cursor; unacknowledged receipts survive cursor advancement."""
     now = int(time.time())
     events = [event for event in unseen if not (
         event.kind == 'completed' and (event.payload or {}).get('completion_id'))]
     eligible = _SUB_KEY_WHERE + ' AND delivered=0 AND lease_until<=?'
     due = conn.execute(
-        'SELECT e.* FROM task_events e JOIN kanban_result_outbox o ON e.id=o.completed_event_id '
+        'SELECT e.*, o.completion_id FROM task_events e JOIN kanban_result_outbox o ON e.id=o.completed_event_id '
         'WHERE o.completion_id IN (SELECT completion_id FROM kanban_result_deliveries ' + eligible + ')',
         (*key, now),
     ).fetchall()
     if due:
         conn.execute('UPDATE kanban_result_deliveries SET lease_until=? ' + eligible, (now + 300, *key, now))
+        if claimed_leases is not None:
+            claimed_leases.update((row["completion_id"], now + 300) for row in due)
         events.extend(_kb.Event.from_row(row) for row in due)
     return sorted(events, key=lambda event: event.id)
 
@@ -490,12 +495,21 @@ def rewind_notify_cursor(
     thread_id: Optional[str] = None,
     claimed_cursor: int,
     old_cursor: int,
+    release_leases: Optional[Mapping[str, int]] = None,
 ) -> bool:
     """Undo a claim when delivery fails. The CAS guard only rewinds if no later
     notifier advanced the row, so retries never clobber newer progress.
     """
     with _kb.write_txn(conn):
-        cur = _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), old_cursor, claimed_cursor)
+        key = _sub_key(task_id, platform, chat_id, thread_id)
+        # A clean abort before sending is not a failed attempt. Never release a
+        # successor's lease after our own expired, or touch another destination.
+        for cid, expiry in (release_leases or {}).items():
+            conn.execute(
+                "UPDATE kanban_result_deliveries SET lease_until=0 " + _SUB_KEY_WHERE
+                + " AND completion_id=? AND lease_until=? AND delivered=0", (*key, cid, expiry),
+            )
+        cur = _cas_cursor(conn, key, old_cursor, claimed_cursor)
     return cur.rowcount > 0
 
 
