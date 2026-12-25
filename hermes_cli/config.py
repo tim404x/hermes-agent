@@ -2076,6 +2076,60 @@ def _commented_sections_for_save(normalized: dict[str, Any]) -> Optional[str]:
     return "".join(parts) or None
 
 
+def _managed_team_profile_warning(config_path: Path) -> Optional[str]:
+    """Return a warning when writing directly to a team/build.py-managed profiles/<bot>/config.yaml.
+
+    Standalone non-managed profiles (no team/build.py + team/bots.json, default/main config.yaml,
+    unlisted profiles, or deleted entries) return None so normal profiles stay quiet.
+    """
+    try:
+        resolved = config_path.resolve()
+    except OSError:
+        resolved = config_path
+    if resolved.name != "config.yaml":
+        return None
+    profile_dir = resolved.parent
+    profiles_dir = profile_dir.parent
+    if profiles_dir.name != "profiles":
+        return None
+    root_dir = profiles_dir.parent
+    team_dir = root_dir / "team"
+    build_script = team_dir / "build.py"
+    bots_file = team_dir / "bots.json"
+    if not (build_script.is_file() and bots_file.is_file()):
+        return None
+    try:
+        data = json.loads(bots_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    bots = data.get("bots")
+    if not isinstance(bots, dict):
+        return None
+    profile_name = profile_dir.name
+    if not profile_name or profile_name == "default":
+        return None
+    for bot_id, meta in bots.items():
+        if not isinstance(bot_id, str) or not isinstance(meta, dict):
+            continue
+        if meta.get("deleted") is True:
+            continue
+        entry_profile = str(meta.get("profile") or bot_id).strip()
+        if entry_profile == profile_name:
+            override_path = team_dir / "overrides" / f"{bot_id}.yaml"
+            return (
+                f"⚠ Warning: {config_path} is managed by {build_script} and will be overwritten on the next sync. "
+                f"Persist bot-scoped settings in {override_path} and run `{build_script}` (then `--check`)."
+            )
+    return None
+
+
+def _warn_if_managed_team_profile(config_path: Path) -> Optional[str]:
+    warning = _managed_team_profile_warning(config_path)
+    if warning:
+        print(warning, file=sys.stderr)
+    return warning
+
+
 def save_config(
     config: dict[str, Any], *, strip_defaults: bool = True,
     preserve_keys: Optional[set[tuple[str, ...]]] = None, merge_existing: bool = False, edit_base: Optional[dict] = None):
@@ -2123,6 +2177,7 @@ def save_config(
             _LAST_EXPANDED_CONFIG_BY_PATH[str(config_path)] = copy.deepcopy(current_normalized)
     from hermes_cli.observability.shared_metrics_disabled import record_config_saved
     record_config_saved(_raw_for_paths, current_normalized)
+    _warn_if_managed_team_profile(config_path)
 
 
 def load_env() -> dict[str, str]:
@@ -3019,6 +3074,7 @@ def set_config_value(key: str, value: str, force: bool = False):
         reset_language_cache()
 
     print(f"✓ Set {key} = {masked_display_value(key, value)} in {config_destination(config_path)}")
+    _warn_if_managed_team_profile(config_path)
     if _route_notice:
         print(_route_notice)
     if not is_known and not force:
