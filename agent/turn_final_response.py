@@ -435,7 +435,7 @@ def finish_text_response(
         return _verdict("continue")
 
     final_response = _commit_final_text(agent, final_msg, final_response, messages, conversation_history,
-                                       promoted=_promoted, joined=_joined)
+                                       promoted=_promoted, joined=_joined, inferred_silence=inferred_silence)
     _turn_exit_reason = f"text_response(finish_reason={finish_reason})"
     if inferred_silence and final_response == MACHINERY_NO_REPLY_ROW:
         final_response, _turn_exit_reason = "", NOTIFICATION_NO_REPLY_EXIT
@@ -445,7 +445,7 @@ def finish_text_response(
 
 
 def _commit_final_text(agent: Any, final_msg: dict, final_response: str, messages: list, conversation_history: Any,
-                       *, promoted: Any, joined: bool) -> str:
+                       *, promoted: Any, joined: bool, inferred_silence: bool = False) -> str:
     """Transform and persist the stop candidate that actually passed the gates."""
     # Plugins rewrite the reply BEFORE it is appended and flushed: SQLite treats a non-blank
     # assistant row as settled, so a transform after this write would reach the user but never
@@ -462,6 +462,9 @@ def _commit_final_text(agent: Any, final_msg: dict, final_response: str, message
             final_msg["api_content"] = final_response
         else:
             final_msg["content"] = final_response
+    # Only hide a machinery no-reply that survived output transforms unchanged.
+    if inferred_silence and final_response == MACHINERY_NO_REPLY_ROW:
+        final_msg["display_kind"] = "hidden"
     publish_held_final_row(agent, final_msg, final_response, joined)
 
     append_message(messages, final_msg)
