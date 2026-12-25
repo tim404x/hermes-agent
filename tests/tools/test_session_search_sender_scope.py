@@ -126,3 +126,50 @@ def test_browse_hides_an_out_of_scope_compression_root_title(db):
     payload = json.loads(session_search(limit=10, db=db, current_session_id="bob_now", persistence=db))
     titles = {r["session_id"]: r.get("title") for r in payload["results"]}
     assert "bob_tip" in titles and titles["bob_tip"] != "alice launch codename"
+
+
+def test_sender_scope_survives_title_and_or_retry_even_when_team_enabled(db, monkeypatch):
+    _set_config(SENDER + "session_search:\n  default_scope: all\n  allow_cross_profile_reads: true\n")
+    _bind_live_turn(monkeypatch, "222")
+    monkeypatch.setattr(session_search_tool, "_team_stores", lambda *_: pytest.fail("opened another profile"))
+    seed_session(db, "alice_only", "telegram", user_id="111", title="budget embargo", **GROUP)
+    seed_messages(db, "alice_only", {"role": "user", "content": "budget embargo confidential"})
+    for profile in (None, "all"):
+        raw = session_search(query="budget embargo", profile=profile, sort="newest", limit=10,
+                             current_session_id="bob_now", persistence=db)
+        assert json.loads(raw)["relaxed_from"] == "budget embargo"
+        assert _found(raw) == {"bob_group"}
+        assert "confidential" not in raw
+
+
+def test_sender_scope_survives_deep_tool_search_across_mixed_lineage(db):
+    _set_config(SENDER)
+    tool = {"role": "tool", "tool_name": "terminal", "content": "x" * 9000 + " tailword"}
+    seed_session(db, "other_root", "telegram", user_id="111", **GROUP)
+    seed_messages(db, "other_root", tool)
+    db.sessions.end("other_root", "compression")
+    seed_session(db, "own_tip", "telegram", user_id="222", parent_session_id="other_root", **GROUP)
+    seed_messages(db, "own_tip", tool)
+    assert set(db.lineage.lineage("own_tip")) == {"other_root", "own_tip"}
+    raw = session_search(query="tailword", role_filter="tool", session_id="own_tip", limit=10,
+                         current_session_id="bob_now", persistence=db)
+    assert _found(raw) == {"own_tip"}
+    assert json.loads(raw)["count"] == 1
+    assert "other_root" not in raw
+
+
+@pytest.mark.parametrize("root_user", ["111", "222"])
+@pytest.mark.parametrize("query, role", [("tip title", "session_title"), ("tipword", "user")])
+def test_sender_scope_only_shows_admitted_parents_in_discovery(db, root_user, query, role):
+    _set_config(SENDER)
+    seed_session(db, "chain_root", "telegram", user_id=root_user, end_reason="compression", **GROUP)
+    seed_session(db, "chain_tip", "telegram", user_id="222", parent_session_id="chain_root", title="tip title", **GROUP)
+    seed_messages(db, "chain_tip", {"role": "user", "content": "tipword"})
+    raw = session_search(query=query, current_session_id="bob_now", persistence=db)
+    result, = json.loads(raw)["results"]
+    assert result["session_id"] == "chain_tip"
+    assert result["matched_role"] == role
+    if root_user == "222":
+        assert result["parent_session_id"] == "chain_root"
+    else:
+        assert "chain_root" not in raw
