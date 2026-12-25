@@ -1,4 +1,4 @@
-"""1Password Login items as a vault backend (``op`` CLI).
+"""1Password Login and explicitly bound payment items as a vault backend (``op`` CLI).
 
 Unlock: ``op signin --raw`` with the master password on stdin (desktop-app
 integration or account-level auth) mints an ``OP_SESSION_<account>`` token.
@@ -11,6 +11,7 @@ accounts reject an item read without a vault query).
 from __future__ import annotations
 
 import json
+import re
 import logging
 import os
 import subprocess
@@ -39,6 +40,7 @@ class OnePasswordLoginBackend(LoginBackend):
         from agent.secret_scope import get_secret
         env_name = str(self.cfg.get("service_account_token_env") or "OP_SERVICE_ACCOUNT_TOKEN")
         self._service_token = get_secret(env_name, "") or ""
+        self._cards = {}
         self._item_vaults: dict[str, str] = {}  # item id -> vault id from the latest ``item list``
 
     # ── auth ────────────────────────────────────────────────────────────────
@@ -125,7 +127,75 @@ class OnePasswordLoginBackend(LoginBackend):
                 origin=origins[0], created_at=str(item.get("created_at") or ""),
                 identifier_type="username" if username else None, identifier=username,
                 allowed_origins=_web_origins(origins)))
+        self._cards = {}
+        binding = self.cfg.get("payment_binding")
+        if isinstance(binding, dict):
+            out.extend(self._bound_card(binding))
         return out
+
+    def _bound_card(self, binding):
+        vault, title, origin = (binding.get(k) for k in ("vault_id", "title", "origin"))
+        uid = binding.get("item_id")
+        if not (isinstance(vault, str) and re.fullmatch("[a-z2-7]{26}", vault)
+                and isinstance(uid, str) and re.fullmatch("[a-z2-7]{26}", uid) and uid not in self._item_vaults
+                and isinstance(title, str) and title and isinstance(origin, str)
+                and re.fullmatch(r"https://[a-z0-9.-]+", origin) and normalize_origin(origin) == origin):
+            return []
+        try:
+            rows = json.loads(self._run("item", "list", "--categories",
+                                        "Credit Card", "--format", "json", "--cache=false"))
+        except (RuntimeError, ValueError):
+            logger.warning("Payment metadata unavailable")
+            return []
+        if not isinstance(rows, list):
+            return []
+        # Do not skip malformed rows: they could conceal a second candidate.
+        match = None
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("vault"), dict):
+                return []
+            row_vault = row["vault"].get("id")
+            row_id, row_title = row.get("id"), row.get("title")
+            if not all(isinstance(value, str) and re.fullmatch("[a-z2-7]{26}", value)
+                       for value in (row_vault, row_id)):
+                return []
+            if row.get("category") != "CREDIT_CARD" or not isinstance(row_title, str) or not row_title:
+                return []
+            same_label = row_vault == vault and row_title == title
+            same_id = row_id == uid
+            if same_label != same_id:
+                return []
+            if same_id:
+                if match is not None:
+                    return []
+                match = row
+        if match is None:
+            return []
+        handle = self.prefix + "card:" + uid
+        self._cards[handle] = (uid, vault, title)
+        return [VaultItemMeta(id=handle, kind="payment", label=title, origin=origin,
+                              created_at=str(match.get("created_at") or ""), allowed_origins=(origin,))]
+
+    def resolve_secret(self, handle):
+        # Only reached from the native confirmed checkout, after its metadata recheck.
+        if not self.is_unlocked():
+            raise UnlockRequired(self)
+        if handle not in self._cards:
+            raise RuntimeError("Unlisted payment item")
+        uid, vault, title = self._cards.pop(handle)
+        try:
+            item = json.loads(self._run("item", "get", uid, "--vault", vault, "--format", "json",
+                                        "--reveal", "--cache=false"))
+            if (item["id"], item["vault"]["id"], item["title"], item["category"]) != (uid, vault, title, "CREDIT_CARD"):
+                raise ValueError
+            card = _card_fields(item["fields"])
+            if not all(card.get(k) for k in ("card_number", "cvc", "exp_month", "exp_year")):
+                raise ValueError
+            return card
+        except UnlockRequired:
+            raise
+        except Exception:
+            raise RuntimeError("Cannot resolve bound payment item") from None
 
     def get_meta(self, handle: str) -> Optional[VaultItemMeta]:
         return next((m for m in self.list_items() if m.id == handle), None)
@@ -178,3 +248,24 @@ def _all_origins(urls: list[str]) -> list[str]:
         if origin not in out:
             out.append(origin)
     return out
+
+_CARD_FIELDS = {
+    "cardholder_name": ("cardholder", "cardholder name"),
+    "card_number": ("ccnum", "number", "card number"),
+    "exp_month": ("expiry_month", "expiry month"),
+    "exp_year": ("expiry_year", "expiry year"),
+    "cvc": ("cvv", "cvc", "verification number"),
+}
+
+
+def _card_fields(fields: list[dict]) -> dict[str, str]:
+    populated = [f for f in fields if isinstance(f, dict) and f.get("value")]
+    values = {str(f["label"]).lower(): str(f["value"]).strip() for f in populated if f.get("label")}
+    values.update({str(f["id"]).lower(): str(f["value"]).strip() for f in populated if f.get("id")})
+    card = {key: next((values[a] for a in aliases if values.get(a)), "") for key, aliases in _CARD_FIELDS.items()}
+    # 1Password's built-in MONTH_YEAR field is serialized as YYYYMM (some CLI versions use YYYY-MM).
+    expiry = values.get("expiry") or values.get("expiry_date") or values.get("expiry date") or ""
+    if match := re.fullmatch(r"([0-9]{4})-?(0[1-9]|1[0-2])", expiry):
+        card["exp_month"] = card["exp_month"] or match[2]
+        card["exp_year"] = card["exp_year"] or match[1]
+    return {key: value for key, value in card.items() if value}
