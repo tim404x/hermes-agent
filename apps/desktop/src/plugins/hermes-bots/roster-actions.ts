@@ -101,6 +101,29 @@ function ackBotCanonicalIds(bot: RosterRow, ids: readonly (null | string | undef
   }
 }
 
+function isOwnerFocusedOnBot(
+  bot: RosterRow,
+  focusedOwner: { connectionId?: null | string; profile?: null | string } | null | undefined
+): boolean {
+  const ownerProfile = String(focusedOwner?.profile || '').trim()
+  const ownerConnectionId = String(focusedOwner?.connectionId || '').trim()
+
+  if (!ownerProfile || !ownerConnectionId) {
+    return false
+  }
+
+  const activeConnectionId = String(host.state.connectionId?.get?.() || 'local').trim() || 'local'
+  const botConnectionId = String(
+    bot.route?.connectionId || bot.connectionId || (bot.remoteSource ? '' : activeConnectionId)
+  ).trim()
+
+  if (!botConnectionId || ownerConnectionId !== botConnectionId) {
+    return false
+  }
+
+  return ownerProfile === botUnreadProfile(bot) || ownerProfile === bot.name
+}
+
 /** True when the session whose activity moved is already focused on screen
  *  under the same owning connection and profile (fails closed when the
  *  focused owner is absent or ambiguous). */
@@ -119,24 +142,7 @@ function isActivitySessionFocused(bot: RosterRow, activity: ReturnType<typeof bo
     return false
   }
 
-  const focusedOwner = host.state.focusedSessionOwner?.get?.()
-  const ownerProfile = String(focusedOwner?.profile || '').trim()
-  const ownerConnectionId = String(focusedOwner?.connectionId || '').trim()
-
-  if (!ownerProfile || !ownerConnectionId) {
-    return false
-  }
-
-  const activeConnectionId = String(host.state.connectionId?.get?.() || 'local').trim() || 'local'
-  const botConnectionId = String(
-    bot.route?.connectionId || bot.connectionId || (bot.remoteSource ? '' : activeConnectionId)
-  ).trim()
-
-  if (!botConnectionId || ownerConnectionId !== botConnectionId) {
-    return false
-  }
-
-  return ownerProfile === botUnreadProfile(bot) || ownerProfile === bot.name
+  return isOwnerFocusedOnBot(bot, host.state.focusedSessionOwner?.get?.())
 }
 
 // A live finish can be read and left before the roster sees idle. Order
@@ -678,9 +684,33 @@ function observeFrontedRead(
   key: string,
   turn: { polled: boolean; revision: number; root: string } | undefined,
   opened: { openedId: string; registryId: string },
-  observedPromise: Promise<Awaited<ReturnType<typeof readThrough>> | undefined>
+  observedPromise: Promise<Awaited<ReturnType<typeof readThrough>> | undefined>,
+  { requireClaim = false }: { requireClaim?: boolean } = {}
 ) {
-  const stillCurrent = () => generation === getBotOpenGeneration() && !$groupChatWorkspace.get()
+  const openBefore = $openBotChat.get()
+  if (requireClaim && !openBefore) {
+    return
+  }
+
+  const frontedGuard = createBotOpenNavigationGuard(generation, [opened.registryId, opened.openedId])
+  let claimLost = false
+  const stopClaim = $openBotChat.listen(next => {
+    if (openBefore && next !== openBefore) {
+      claimLost = true
+    }
+  })
+  let ownerLost = false
+  const stopOwner = host.state.focusedSessionOwner?.listen?.(next => {
+    const currentFocused = String(host.state.focusedStoredSessionId?.get?.() ?? '').trim()
+    if (currentFocused && !isOwnerFocusedOnBot(bot, next)) {
+      ownerLost = true
+    }
+  })
+  const stillCurrent = () =>
+    !claimLost &&
+    !ownerLost &&
+    frontedGuard.isCurrent() &&
+    (!openBefore || $openBotChat.get() === openBefore)
   void observedPromise
     .then(async observed => {
       if (
@@ -709,6 +739,11 @@ function observeFrontedRead(
       }
     })
     .catch(() => undefined)
+    .finally(() => {
+      stopOwner?.()
+      stopClaim()
+      frontedGuard.dispose()
+    })
 }
 
 async function openAndObserve(
@@ -807,6 +842,7 @@ interface BotOpenNavigationGuard {
   allowSessionId: (id: null | string | undefined) => void
   dispose: () => void
   isCurrent: () => boolean
+  restrictAllowedIds: (ids: readonly (null | string | undefined)[]) => void
 }
 
 const RESERVED_HASH_ROUTES = new Set([
@@ -877,17 +913,23 @@ function createBotOpenNavigationGuard(
   )
   const initialFocused = String(host.state.focusedStoredSessionId?.get?.() ?? '').trim()
   const initialHash = typeof window !== 'undefined' ? window.location.hash : ''
-  let sawTargetFocus = Boolean(initialFocused && allowedIds.has(initialFocused))
+  let sawStoredFocus = Boolean(initialFocused && allowedIds.has(initialFocused))
+  let sawTargetFocus = sawStoredFocus
   let navigatedAway = false
 
   const unsubFocus = host.state.focusedStoredSessionId?.listen?.(next => {
     const clean = String(next ?? '').trim()
 
     if (!clean) {
+      if (sawStoredFocus || Boolean(initialFocused)) {
+        navigatedAway = true
+      }
+
       return
     }
 
     if (allowedIds.has(clean)) {
+      sawStoredFocus = true
       sawTargetFocus = true
     } else {
       navigatedAway = true
@@ -925,6 +967,10 @@ function createBotOpenNavigationGuard(
 
     const currentFocused = String(host.state.focusedStoredSessionId?.get?.() ?? '').trim()
 
+    if (!currentFocused && sawStoredFocus) {
+      return false
+    }
+
     if (currentFocused && !allowedIds.has(currentFocused) && (sawTargetFocus || currentFocused !== initialFocused)) {
       return false
     }
@@ -957,7 +1003,15 @@ function createBotOpenNavigationGuard(
         window.removeEventListener('hashchange', onHashChange)
       }
     },
-    isCurrent
+    isCurrent,
+    restrictAllowedIds: ids => {
+      allowedIds.clear()
+      for (const id of ids) {
+        if (typeof id === 'string' && id.trim()) {
+          allowedIds.add(id.trim())
+        }
+      }
+    }
   }
 }
 
@@ -1036,12 +1090,16 @@ function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false, clickConte
 
   return refresh
     .then(async refreshed => {
-      if (refreshed && frontedObservedPromise && frontedKey && openingStillCurrent()) {
-        observeFrontedRead(bot, generation, frontedKey, frontedTurn, refreshed, frontedObservedPromise)
+      if (!refreshed) {
+        return null
       }
 
-      if (!refreshed || !clickContext) {
-        return refreshed ?? null
+      if (!clickContext) {
+        if (frontedObservedPromise && frontedKey && openingStillCurrent()) {
+          observeFrontedRead(bot, generation, frontedKey, frontedTurn, refreshed, frontedObservedPromise)
+        }
+
+        return refreshed
       }
 
       const holdScope = confirmationScopeForBot(bot, generation)
@@ -1058,6 +1116,12 @@ function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false, clickConte
             ...clickContext.claim,
             openedRegistryId: refreshed.registryId,
             openedSessionId: refreshed.openedId
+          })
+        }
+
+        if (frontedObservedPromise && frontedKey && openingStillCurrent()) {
+          observeFrontedRead(bot, generation, frontedKey, frontedTurn, refreshed, frontedObservedPromise, {
+            requireClaim: true
           })
         }
 
@@ -1513,6 +1577,7 @@ export async function openRosterBot(
     const paintedId = paintedCandidateId
     const navGuard = createBotOpenNavigationGuard(generation, [canonicalHint.id, paintedId])
     const openingStillCurrent = navGuard.isCurrent
+    let keepNavGuardUntilObserved = false
     const paintUnreadKey = botUnreadKey(bot)
     const paintLiveTurn = liveTurns.get(paintUnreadKey)
     const paintWatermarkBefore = rosterWatermarks.get(paintUnreadKey)
@@ -1629,11 +1694,46 @@ export async function openRosterBot(
       }
 
       ackBotChatUnread(bot, validated.openedId, validated.registryId)
-      $openBotChat.set({
+      const openClaim = {
         ...claim,
         openedRegistryId: validated.registryId,
         openedSessionId: validated.openedId
-      })
+      }
+      $openBotChat.set(openClaim)
+      // Once registry confirmation lands (especially after a lineage redirect),
+      // retire any stale provisional preview id so focus returning to the old
+      // preview cannot look like current target focus.
+      navGuard.restrictAllowedIds([validated.registryId, validated.openedId])
+
+      const confirmedIds = new Set(
+        [validated.registryId, validated.openedId]
+          .map(id => (typeof id === 'string' ? id.trim() : ''))
+          .filter(Boolean)
+      )
+
+      const lateFocusStillMatchesTarget = (
+        observedChat: CanonicalSession,
+        { requirePositiveFocus = false }: { requirePositiveFocus?: boolean } = {}
+      ): boolean => {
+        const hasFocusAtom = Boolean(host.state.focusedStoredSessionId?.get)
+        const currentFocused = String(host.state.focusedStoredSessionId?.get?.() ?? '').trim()
+
+        if (requirePositiveFocus && hasFocusAtom && !currentFocused) {
+          return false
+        }
+
+        if (currentFocused && !confirmedIds.has(currentFocused)) {
+          return false
+        }
+
+        // When a stored session is focused and the SDK provides `focusedSessionOwner`,
+        // fail closed if ownership is unresolved/ambiguous (`null`) or belongs to another bot.
+        if (currentFocused && host.state.focusedSessionOwner && !isActivitySessionFocused(bot, observedChat)) {
+          return false
+        }
+
+        return true
+      }
 
       const applyPaintFirstObservation = (
         observed: Awaited<ReturnType<typeof readThrough>> | undefined
@@ -1658,18 +1758,55 @@ export async function openRosterBot(
       }
 
       if (paintObservedReady) {
-        applyPaintFirstObservation(paintObserved)
+        if (
+          openingStillCurrent() &&
+          $openBotChat.get() === openClaim &&
+          rosterWatermarks.get(paintUnreadKey) === paintWatermarkBefore &&
+          liveTurns.get(paintUnreadKey) === paintLiveTurn &&
+          (!paintObserved || lateFocusStillMatchesTarget(paintObserved.chat))
+        ) {
+          applyPaintFirstObservation(paintObserved)
+        }
       } else {
-        void paintObservedPromise.then(observed => {
-          if (
-            generation === getBotOpenGeneration() &&
-            !$groupChatWorkspace.get() &&
-            rosterWatermarks.get(paintUnreadKey) === paintWatermarkBefore &&
-            liveTurns.get(paintUnreadKey) === paintLiveTurn
-          ) {
-            applyPaintFirstObservation(observed)
+        // Keep the navigation guard, exact-claim listener, and owner listener armed
+        // until the deferred readThrough settles so any side-chat focus shift, hash
+        // navigation, stale preview focus, owner bounce/ambiguity, or $openBotChat
+        // release/reclaim without a generation bump monotonically prevents wiping
+        // an unseen reply.
+        keepNavGuardUntilObserved = true
+        let claimLost = false
+        const stopClaim = $openBotChat.listen(next => {
+          if (next !== openClaim) {
+            claimLost = true
           }
         })
+        let ownerLost = false
+        const stopOwner = host.state.focusedSessionOwner?.listen?.(next => {
+          const currentFocused = String(host.state.focusedStoredSessionId?.get?.() ?? '').trim()
+          if (currentFocused && !isOwnerFocusedOnBot(bot, next)) {
+            ownerLost = true
+          }
+        })
+        void paintObservedPromise
+          .then(observed => {
+            if (
+              !claimLost &&
+              !ownerLost &&
+              openingStillCurrent() &&
+              $openBotChat.get() === openClaim &&
+              rosterWatermarks.get(paintUnreadKey) === paintWatermarkBefore &&
+              liveTurns.get(paintUnreadKey) === paintLiveTurn &&
+              (!observed || lateFocusStillMatchesTarget(observed.chat, { requirePositiveFocus: true }))
+            ) {
+              applyPaintFirstObservation(observed)
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            stopOwner?.()
+            stopClaim()
+            navGuard.dispose()
+          })
       }
 
       return true
@@ -1696,7 +1833,9 @@ export async function openRosterBot(
 
       return false
     } finally {
-      navGuard.dispose()
+      if (!keepNavGuardUntilObserved) {
+        navGuard.dispose()
+      }
     }
   }
 
