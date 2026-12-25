@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { LOCAL_CONNECTION_ID } from '@hermes/shared'
-import { act, cleanup, render, renderHook, screen } from '@testing-library/react'
+import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { atom } from 'nanostores'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -525,7 +525,8 @@ describe('Desktop profile-isolation contracts (inert local fixtures)', () => {
           </ComposerScopeProvider>
         )
       })
-      await new Promise(resolve => setTimeout(resolve, 10))
+      // Playback resolves asynchronously; a fixed delay can expire before React commits.
+      await waitFor(() => expect(legacy.result.current.src).not.toBe(''))
       expect(legacy.result.current.src).toBe('hermes-media://remote/%2Ftmp%2Flegacy-hook.mp3?profile=beta')
     })
   })
