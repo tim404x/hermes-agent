@@ -266,3 +266,35 @@ def test_pinned_profile_without_this_platform_delivers_via_primary(tmp_path, mon
     assert len(warnings) == 1 and warnings[0].levelno == logging.WARNING
     assert "--notifier-profile yuki" in warnings[0].getMessage()
     assert unseen(stamped)
+
+
+def test_disconnect_releases_only_the_claimed_lease(tmp_path, monkeypatch):
+    runner = setup_runner(tmp_path, monkeypatch)
+    task = completion()
+    rows = collect(runner)
+    assert not collect(runner), "a live claimant still owns the delivery"
+    adapter = runner.adapters.pop(Platform.DISCORD)
+    asyncio.run(deliver(runner, rows))
+    runner.adapters[Platform.DISCORD] = adapter
+    with kbc.connect() as conn:
+        state = conn.execute(
+            "SELECT attempts, lease_until, delivered FROM kanban_result_deliveries WHERE task_id=?", (task,)
+        ).fetchone()
+        assert tuple(state) == (0, 0, 0)
+    retry = collect(runner)
+    assert [row["task"].id for row in retry] == [task]
+    asyncio.run(deliver(runner, retry))
+    assert len(adapter.handled) == len(adapter.sent) == 1
+    assert not collect(runner)
+
+
+def test_stale_clean_rewind_cannot_release_a_successor_lease(tmp_path, monkeypatch):
+    runner = setup_runner(tmp_path, monkeypatch)
+    task = completion()
+    rows = collect(runner)
+    with kbc.connect() as conn:
+        conn.execute("UPDATE kanban_result_deliveries SET lease_until=lease_until+1 WHERE task_id=?", (task,))
+    adapter = runner.adapters.pop(Platform.DISCORD)
+    asyncio.run(deliver(runner, rows))
+    runner.adapters[Platform.DISCORD] = adapter
+    assert not collect(runner)

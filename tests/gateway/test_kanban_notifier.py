@@ -133,7 +133,7 @@ def test_active_named_profile_subscription_is_delivered(tmp_path, monkeypatch):
     assert len(adapter.sent) == 1
     message = adapter.sent[0]["text"]
     assert tid in message
-    assert "blocked" in message
+    assert "**KANBAN | Blocked**" in message
 
 
 def test_non_dispatch_gateway_claims_only_its_profile_subscriptions(
@@ -266,7 +266,7 @@ def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
 
     # First crash delivered.
     assert len(adapter.sent) == 1
-    assert "stopped unexpectedly" in adapter.sent[0]["text"].lower()
+    assert "worker exited unexpectedly" in adapter.sent[0]["text"].lower()
 
     # Subscription survives — the cursor advanced past event #1, but the
     # row is still there.
@@ -294,7 +294,7 @@ def test_notifier_redelivers_same_kind_on_dispatch_cycle(tmp_path, monkeypatch):
         f"Second crashed event should also notify; got {len(adapter.sent)} "
         f"deliveries (texts: {[d['text'] for d in adapter.sent]})"
     )
-    assert "stopped unexpectedly" in adapter.sent[1]["text"].lower()
+    assert "worker exited unexpectedly" in adapter.sent[1]["text"].lower()
 
 
 def test_notifier_subscription_survives_done_reopen_until_archive(
@@ -596,10 +596,10 @@ def test_block_loop_technical_kind_uses_neutral_orchestration_wording():
     ping must not claim a human decision (#111125)."""
     payload = {"reason": "waiting on upstream", "kind": "transient", "recurrences": 2}
     msg = _fmt_block_loop(payload)
-    assert "for orchestration attention" in msg
+    assert "Needs orchestration attention" in msg
     assert "human decision" not in msg
     # Circuit-breaker visibility is preserved.
-    assert "TRIAGE" in msg
+    assert "**KANBAN | Triage**" in msg
     assert "waiting on upstream" in msg
 
 
@@ -613,8 +613,8 @@ def test_block_loop_owner_input_keeps_decision_wording():
         "limit": kb.BLOCK_RECURRENCE_LIMIT,
     }
     msg = _fmt_block_loop(payload)
-    assert "needs a human decision" in msg
-    assert "for orchestration attention" not in msg
+    assert "Needs a human decision" in msg
+    assert "orchestration attention" not in msg
     assert "Which API key should this use?" in msg
 
 
