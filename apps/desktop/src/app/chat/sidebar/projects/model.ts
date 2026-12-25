@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import type { HermesGitWorktree } from '@/global'
 import type { SessionInfo } from '@/hermes'
@@ -38,13 +38,6 @@ export function useRevealedRows<T>(rows: T[], first: number): { more: number; sh
 
 // Max concurrent `git worktree list` probes when a project spans many repos.
 const WORKTREE_PROBE_CONCURRENCY = 4
-
-const pathListKey = (paths: string[]): string =>
-  paths
-    .map(path => path.trim())
-    .filter(Boolean)
-    .sort((a, b) => a.localeCompare(b))
-    .join('\n')
 
 // Every session in a project, across its repos/worktrees (order-agnostic).
 const projectSessions = (project: SidebarProjectTree): SessionInfo[] =>
@@ -158,7 +151,8 @@ export function useRepoWorktreeMap(
 ): [Record<string, HermesGitWorktree[]>, boolean] {
   const [map, setMap] = useState<Record<string, HermesGitWorktree[]>>({})
   const [loading, setLoading] = useState(false)
-  const key = useMemo(() => pathListKey(repoPaths), [repoPaths])
+  // Use path contents, not the caller's array identity, as the fetch dependency.
+  const pathsJson = JSON.stringify(repoPaths)
   // Refetch when a worktree is added/removed so a new lane shows immediately.
   const refreshToken = useStore($worktreeRefreshToken)
   const owner = project && projectOwnerRoute(project)
@@ -166,12 +160,13 @@ export function useRepoWorktreeMap(
   const ownerProfile = owner?.profile
 
   useEffect(() => {
+    const paths: string[] = JSON.parse(pathsJson)
     const git =
       ownerConnection && ownerProfile
         ? desktopGitFor({ connectionId: ownerConnection, profile: ownerProfile })
         : desktopGit()
 
-    if (!enabled || !repoPaths.length || !git?.worktreeList) {
+    if (!enabled || !paths.length || !git?.worktreeList) {
       setMap({})
       setLoading(false)
 
@@ -182,7 +177,7 @@ export function useRepoWorktreeMap(
 
     setLoading(true)
     // Bounded so a many-repo project doesn't spawn a `git` process per repo at once.
-    void mapPool(repoPaths, WORKTREE_PROBE_CONCURRENCY, async repoPath => {
+    void mapPool(paths, WORKTREE_PROBE_CONCURRENCY, async repoPath => {
       try {
         return [repoPath, await git.worktreeList(repoPath)] as const
       } catch {
@@ -195,7 +190,7 @@ export function useRepoWorktreeMap(
     return () => {
       cancelled = true
     }
-  }, [enabled, key, ownerConnection, ownerProfile, repoPaths, refreshToken])
+  }, [enabled, pathsJson, ownerConnection, ownerProfile, refreshToken])
 
   return [map, loading]
 }
