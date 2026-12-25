@@ -62,15 +62,27 @@ def test_spillover_non_exclusive_overwrite_tightens_preexisting_file(tmp_path):
     spill_dir.mkdir(parents=True)
     os.chmod(spill_dir, 0o755)
     target = spill_dir / "tc_overwrite.txt"
-    target.write_bytes(b"old loose content with a longer tail")
+    existing_body = "old loose content with a longer tail"
+    target.write_bytes(existing_body.encode("utf-8"))
     os.chmod(target, 0o644)
     assert _mode(target) == 0o644
 
+    # Different bytes for a colliding filename preserve the preexisting file and write a private sibling.
     written = _write_to_spillover("new private bytes", target.name)
-    assert written == str(target)
+    assert written is not None
+    written_path = Path(written)
+    assert written_path != target
+    assert written_path.parent == spill_dir
     assert _mode(spill_dir) == 0o700
+    assert _mode(written_path) == 0o600
+    assert written_path.read_bytes() == b"new private bytes"
+    assert target.read_bytes() == existing_body.encode("utf-8")
+
+    # An identical-bytes retry reuses the preexisting file and tightens its mode to 0600.
+    reused = _write_to_spillover(existing_body, target.name)
+    assert reused == str(target)
     assert _mode(target) == 0o600
-    assert target.read_bytes() == b"new private bytes"
+    assert target.read_bytes() == existing_body.encode("utf-8")
 
 
 def test_spillover_failed_fchmod_preserves_existing_bytes(tmp_path):
