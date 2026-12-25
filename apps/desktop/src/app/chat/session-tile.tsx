@@ -393,7 +393,7 @@ function TileChat({
   // scanning the global session lists by bare `storedSessionId` so a colliding
   // row from another gateway cannot hijack tile RPCs, ComposerScope, or history.
   const boundOwnerKey = useStoreSelector($sessionStates, states => {
-    const state = states[runtimeId]
+    const state = runtimeId ? states[runtimeId] : undefined
 
     if (!state || state.storedSessionId !== storedSessionId || !state.owner) {
       return ''
