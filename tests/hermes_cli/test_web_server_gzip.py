@@ -147,7 +147,9 @@ def test_cors_preflight_preserves_existing_status_and_headers(dashboard, monkeyp
     ("gzip;q=0", False),
     ("deflate, gzip; q=0.000", False),
     ("gzip;q=junk", False),
-    ("x-gzip", False),
+    ("x-gzip", True),  # Upstream accepts the legacy alias; RFC 9110 §8.4.1.3.
+    ("x-gzip;q=0", False),
+    ("not-gzip", False),
     ("br, deflate", False),
 ])
 def test_gzip_follows_accept_encoding_q_values(dashboard, accept_encoding, compressed):
