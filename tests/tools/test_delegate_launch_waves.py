@@ -229,7 +229,7 @@ def _run_batch(n: int, provider: _RampLimitedProvider) -> list:
                 "api_calls": 1, "duration_seconds": 0}
 
     batch = SimpleNamespace(parent_agent=parent, task_list=tasks, children=[(i, tasks[i], c) for i, c in enumerate(kids)],
-                            live_deleg_id=None, max_children=n, unit_id=None, live_paths=[], run_child=run_child)
+                            live_deleg_id=None, max_children=n, unit_id=None, live_paths=[], run_child=run_child, waves=None)
     results: list = []
     _run_children_parallel(batch, results, honor_parent_interrupt=True)
     return results
@@ -279,7 +279,7 @@ def test_a_foreground_child_waiting_for_its_wave_is_released_when_the_parent_sto
 
     tasks = [{"goal": "g0"}, {"goal": "g1"}]
     batch = SimpleNamespace(parent_agent=parent, task_list=tasks, children=[(0, tasks[0], kids[0]), (1, tasks[1], kids[1])],
-                            live_deleg_id=None, max_children=2, unit_id=None, live_paths=[], run_child=run_child)
+                            live_deleg_id=None, max_children=2, unit_id=None, live_paths=[], run_child=run_child, waves=None)
     _run_children_parallel(batch, [], honor_parent_interrupt=True)
     wait_until(lambda: len(closed) == 1, timeout=10)
     assert len(ran) == 1 and closed[0] != ran[0]  # whichever child got the wave ran; the other never started
