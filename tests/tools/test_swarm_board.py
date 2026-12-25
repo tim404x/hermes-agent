@@ -203,6 +203,7 @@ def test_mcp_receipt_requires_matching_call_and_success():
 def test_native_round_stops_before_another_inference(cohort, monkeypatch):
     from types import SimpleNamespace
     from agent import turn_tool_round as rounds
+    from agent.turn_compaction_guard import TurnCompactionGuard
     from agent.kanban_stop import worker_guidance
     from run_agent import AIAgent
 
@@ -233,7 +234,8 @@ def test_native_round_stops_before_another_inference(cohort, monkeypatch):
         messages=[], conversation_history=[], api_call_count=1, effective_task_id=ids["@builder"],
         user_message="go", system_message="", active_system_prompt="", compression_attempts=0,
         max_compression_attempts=1, final_response=None, failed=False, _turn_exit_reason=None,
-        truncated_tool_call_retries=0, current_turn_user_idx=0)
+        truncated_tool_call_retries=0, current_turn_user_idx=0,
+        turn_compaction_guard=TurnCompactionGuard())
     assert verdict.action == "break" and not verdict.failed
     assert kb.get_task(conn, ids["@builder"]).status == "scheduled"
     assert kb.get_task(conn, ids["@coordinator"]).status == "ready"
