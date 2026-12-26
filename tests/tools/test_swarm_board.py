@@ -131,7 +131,8 @@ def test_operator_swap_is_for_sleepers_only(cohort, capsys, monkeypatch):
     assert "error" in invoke(action="swap", to="@verifier", provider="vertex", model="google/gemini-4-neon")
 
 
-def test_interrupted_wait_preserves_normal_notifier_and_timer(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_interrupted_wait_preserves_normal_notifier_and_timer(tmp_path, monkeypatch):
     import asyncio
     from gateway.kanban_watchers import GatewayKanbanWatchersMixin
     from hermes_cli.kanban_dispatch import peer_signal
@@ -139,20 +140,27 @@ def test_interrupted_wait_preserves_normal_notifier_and_timer(tmp_path, monkeypa
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
     runner = GatewayKanbanWatchersMixin()
     runner._running = True
-    slices = []
+    loop = asyncio.get_running_loop()
+    clock = loop.time()
+    sleeps = []
 
     async def wait(seconds):
-        slices.append(seconds)
-        if len(slices) == 1:
+        nonlocal clock
+        assert seconds > 0 and len(sleeps) < 5, sleeps
+        sleeps.append(seconds)
+        clock += seconds
+        if len(sleeps) == 1:
             peer_signal.notify()
 
+    monkeypatch.setattr(loop, "time", lambda: clock)
     monkeypatch.setattr(asyncio, "sleep", wait)
-    asyncio.run(runner._sleep_between_ticks(60, peer_epoch=peer_signal.generation()))
-    assert slices == [1.0]
-    asyncio.run(runner._sleep_between_ticks(3))
-    assert len(slices) == 4
-    asyncio.run(runner._sleep_between_ticks(2, peer_epoch=peer_signal.generation()))
-    assert len(slices) == 6
+    await runner._sleep_between_ticks(60, peer_epoch=peer_signal.generation())
+    assert sleeps == [1.0]  # peer change interrupts the long wait
+    await runner._sleep_between_ticks(3)
+    assert sleeps == [1.0, 3.0]  # ordinary notifier uses one cancellable timer
+    await runner._sleep_between_ticks(2, peer_epoch=peer_signal.generation())
+    assert sleeps == [1.0, 3.0, 1.0, 1.0]  # quiet peer wait expires on schedule
+    assert not runner._watcher_naps
 
 
 def test_verify_real_worker_route_and_worktree_on_wake(cohort, monkeypatch):
