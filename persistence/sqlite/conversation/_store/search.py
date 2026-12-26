@@ -258,7 +258,7 @@ def _one_copy_terms(where: list[str], conn) -> list[str]:
     if not (shown := _displayed(where)) and not any(SUPERSEDED_ORIGINAL_SQL in term for term in where):
         return []
     # An undone message's archived copies are no hits either; without the uid index that check would rescan the session per match.
-    return [search_representative_sql(conn, left_live=not shown), *([recall_visible_sql(conn)] if has_uid_index(conn) else [])]
+    return [search_representative_sql(conn, left_live=not shown), *([recall_visible_sql(conn)] if conn is not None and has_uid_index(conn) else [])]
 
 
 _SEARCH_MESSAGE_RESULT_FIELDS = (
