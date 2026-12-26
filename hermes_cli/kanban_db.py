@@ -1983,6 +1983,12 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     return "ready"
 
 
+def release_due_scheduled_count(conn: sqlite3.Connection, now: Optional[int] = None) -> int:
+    """Wake scheduled tasks whose deadlines have passed; return the number released."""
+    with write_txn(conn, allow_nested=True):
+        return wake_due_scheduled(conn, int(time.time()) if now is None else int(now))
+
+
 def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
     """Wake due ``scheduled`` parks, then promote ``todo``/``blocked`` tasks whose
     parents are all done/archived; returns the count. Opens its own IMMEDIATE
@@ -3726,10 +3732,7 @@ def specify_triage_task(
 def untriage_task(
     conn: sqlite3.Connection, task_id: str, *, author: Optional[str] = None, reason: Optional[str] = None,
 ) -> bool:
-    """Restore an intact spec to todo: a human ruled this was not a loop.
-
-    Specify kept the counter, so the next block re-triaged the card in 26 s.
-    """
+    """Release an unchanged spec from triage, reset its block loop, and recheck its parents."""
     with write_txn(conn):
         prior = conn.execute(
             "SELECT block_kind, block_recurrences FROM tasks WHERE id = ? AND status = 'triage'", (task_id,),
@@ -3737,11 +3740,12 @@ def untriage_task(
         if prior is None:
             return False
         conn.execute(
-            "UPDATE tasks SET status='todo', block_recurrences=0, block_kind=NULL WHERE id=? AND status='triage'",
-            (task_id,),
+            "UPDATE tasks SET status = 'todo', block_recurrences = 0, block_kind = NULL "
+            "WHERE id = ? AND status = 'triage'", (task_id,),
         )
         if reason:
             add_comment(conn, task_id, author or "operator", f"UNTRIAGE: {reason}")
+        _append_event(conn, task_id, "specified")
         _append_event(conn, task_id, "untriaged", {
             "prev_block_kind": prior["block_kind"], "prev_block_recurrences": prior["block_recurrences"],
             "reason": reason,

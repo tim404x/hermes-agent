@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING
 from agent.skill_utils import REVIEW_LANE_SKILL
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli._startup_fast import project_root_str
-from hermes_cli.kanban_dispatch.results import DispatchResult, describe_suppression
+from hermes_cli.kanban_dispatch.results import DispatchResult as _DispatchResult, describe_suppression
 from hermes_cli.kanban_worker_env import _worker_terminal_timeout_env
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 
@@ -39,6 +39,12 @@ if TYPE_CHECKING:
 
 
 from hermes_cli.kanban_constants import DEFAULT_FAILURE_LIMIT
+
+# Cooldown after a rate-limited (quota-wall) requeue before re-spawning. Without
+# it the task would re-spawn on the very next tick and bounce off the same quota
+# wall, burning a worker slot every tick for hours. Overridable via
+# ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
+DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes (shared with kanban_db_respawn_guard)
 
 # Keep a little wall-clock budget for the worker to observe a terminal timeout
 # and make a terminal board call (kanban_block/kanban_complete/kanban_request_review)
@@ -51,18 +57,10 @@ KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS = 30
 # (two default dispatch ticks).
 TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
 
-# Cooldown after a rate-limited (quota-wall) requeue before re-spawning. Without
-# it the task would re-spawn on the very next tick and bounce off the same quota
-# wall, burning a worker slot every tick for hours. Overridable via
-# ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``.
-DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes (shared with kanban_db_respawn_guard)
-
-_BaseDispatchResult = DispatchResult
-
 
 @dataclass
-class DispatchResult(_BaseDispatchResult):
-    """Dispatch outcome including receipt-based admissions and refusals."""
+class DispatchResult(_DispatchResult):
+    """Dispatch outcome including tasks adopted or refused during receipt verification."""
 
     adopted: list[str] = field(default_factory=list)
     corrupt_receipts: list[str] = field(default_factory=list)
@@ -1222,8 +1220,9 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             worker_result = managed_run_result(conn, row)
-            dead = _classify_dead_worker(pid, lock, worker_result.get('exit_code'),
-                                         task_id=row["id"], board=board, conn=conn)
+            dead = _classify_dead_worker(
+                pid, lock, worker_result.get('exit_code'), task_id=row["id"], board=board, conn=conn,
+            )
             _mark_infra_loss(conn, row["id"], dead, worker_result, board=board)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
@@ -1541,7 +1540,7 @@ def _set_worker_pid(
     log_offset: Optional[int] = None,
     spawn_metadata: Optional[dict[str, Any]] = None,
 ) -> None:
-    """Publish the claim's launcher PID, fingerprint, launch metadata and optional log offset."""
+    """Set the launcher PID if the claim has no worker; record its fingerprint, launch metadata and log offset on ``spawned``."""
     started_at = (
         (spawn_metadata or {}).get("started_at")
         or _process_fingerprint(int(pid))
@@ -1980,12 +1979,12 @@ def dispatch_once(
     return result
 
 
-def _publish_worker_spawn(conn, claimed, workspace, pid, board):
+def _publish_worker_spawn(conn, claimed, workspace, pid, board, *, log_offset=None):
     if pid:
         spawn_meta = getattr(pid, 'metadata', None)
         _set_worker_pid(
             conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock,
-            spawn_metadata=spawn_meta if isinstance(spawn_meta, dict) else None,
+            log_offset=log_offset, spawn_metadata=spawn_meta if isinstance(spawn_meta, dict) else None,
         )
     _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
 
@@ -2099,14 +2098,11 @@ def _dispatch_lane_task(
         from hermes_cli import kanban_worker_log as _kwl
         pre_log_size = _kwl.worker_log_size(claimed.id, board=board)
         pid = (spawn_fn if spawn_fn is not None else _default_spawn)(claimed, str(workspace), board=board)
-        if pid:
-            log_offset = _kwl.consume_spawn_log_offset(claimed.id, board, fallback=pre_log_size)
-            if log_offset is not None:
-                metadata = getattr(pid, "metadata", None)
-                spawn_metadata = dict(metadata) if isinstance(metadata, dict) else {}
-                spawn_metadata["log_offset"] = int(log_offset)
-                pid = _SpawnedWorkerPid(pid, spawn_metadata)
-        _publish_worker_spawn(conn, claimed, workspace, pid, board)
+        log_offset = _kwl.consume_spawn_log_offset(claimed.id, board, fallback=pre_log_size) if pid else None
+        _publish_worker_spawn(conn, claimed, workspace, pid, board, log_offset=log_offset)
+        # consecutive_failures is deliberately NOT reset here: resetting on
+        # spawn would let a task that keeps timing out loop forever. Cleared
+        # only on successful completion (complete_task).
         result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
         _count_spawn(claimed.assignee)
         return True
@@ -2346,7 +2342,7 @@ def _dispatch_once_locked(
             per_profile_running[prow["assignee"]] = int(prow["n"])
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
-    # backlog. Give spawnable review work first refusal on one slot.
+    # backlog. Give spawnable review work first refusal on one slot, not a guaranteed charge.
     ready_budget = spawn_budget
     if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
         conn, review_rows, board=board,
@@ -2748,13 +2744,14 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
         launch_isolated_worker_service,
         resolve_worker_plane,
     )
+    from hermes_cli.kanban_worker_log import record_spawn_log_offset
     if resolve_worker_plane() == WORKER_PLANE_ISOLATED_SYSTEMD:
         if not profile_home:
             raise RuntimeError(
                 f"isolated_systemd Kanban worker plane requires a resolved profile home for assignee {profile_arg!r}"
             )
-        log_f = _open_worker_log(task, board)
-        log_f.close()
+        with _open_worker_log(task, board) as log_f:
+            record_spawn_log_offset(task.id, board, os.fstat(log_f.fileno()).st_size)
         receipt = launch_isolated_worker_service(
             task=task,
             workspace=workspace,
@@ -2772,7 +2769,6 @@ def _default_spawn(task: Task, workspace: str, *, board: Optional[str] = None) -
     with (_worker_profile_scope(profile_home) if profile_home else contextlib.nullcontext()):
         cmd = _restart_safe_worker_argv(task, cmd)
     log_f = _open_worker_log(task, board)
-    from hermes_cli.kanban_worker_log import record_spawn_log_offset
     record_spawn_log_offset(task.id, board, os.fstat(log_f.fileno()).st_size)
     try:
         proc = subprocess.Popen(
