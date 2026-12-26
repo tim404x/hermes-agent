@@ -203,7 +203,7 @@ def test_mcp_receipt_requires_matching_call_and_success():
 def test_native_round_stops_before_another_inference(cohort, monkeypatch):
     from types import SimpleNamespace
     from agent import turn_tool_round as rounds
-    from agent.turn_compaction_guard import TurnCompactionGuard
+    from agent.compaction.turn_compaction_guard import TurnCompactionGuard
     from agent.kanban_stop import worker_guidance
     from run_agent import AIAgent
 
