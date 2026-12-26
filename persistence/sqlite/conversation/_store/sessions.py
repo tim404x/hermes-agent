@@ -1101,7 +1101,7 @@ _SESSION_METADATA_COLUMNS = (
     "title", "title_source", "parent_session_id", "hidden", "pinned", "archived",
     "auto_archived", "chat_id", "chat_type", "thread_id", "display_name",
     "session_key", "created_source", "profile_name", "transport_profile",
-    "runtime_revision", "runtime_generation", "transcript_revision",
+    "runtime_revision", "runtime_generation", "transcript_revision", "turn_started_at",
     "origin_json", "side_window_json", "cwd", "project_id",
 )
 
