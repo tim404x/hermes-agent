@@ -415,7 +415,7 @@ def test_apply_live_compression_config_is_self_contained():
 
 # apexfix: compression.prepare_ahead applies to a live Desktop/TUI agent on its next turn
 def test_live_prepare_ahead_installs_and_removes_prepared_compaction(monkeypatch):
-    from agent.prepared_compaction import PreparedCompaction
+    from agent.compaction.prepared_compaction import PreparedCompaction
 
     session, compressor = _neutral_session()
     assert getattr(compressor, "prepared_compaction", None) is None
@@ -443,7 +443,7 @@ def test_prepare_ahead_is_a_cache_busting_key():
 
 
 def test_direct_prepare_ahead_with_real_compressor():
-    from agent.prepared_compaction import PreparedCompaction
+    from agent.compaction.prepared_compaction import PreparedCompaction
     from tui_gateway.session_compression import _apply_live_prepare_ahead
 
     _, cc = _neutral_session()

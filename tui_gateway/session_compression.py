@@ -98,7 +98,7 @@ def _apply_live_prepare_ahead(cc: Any, compression: dict) -> None:
     want = is_truthy_value(compression.get("prepare_ahead"), default=True)
     current = getattr(cc, "prepared_compaction", None)
     if want and current is None:
-        from agent.prepared_compaction import PreparedCompaction
+        from agent.compaction.prepared_compaction import PreparedCompaction
         cc.prepared_compaction = PreparedCompaction()
     elif not want and current is not None:
         current.discard("prepare_ahead turned off")

@@ -15,9 +15,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from agent import auxiliary_client as aux
-from agent import prepared_compaction as pc
+from agent.compaction import prepared_compaction as pc
 from agent.context_compressor import ContextCompressor
-from agent.prepared_compaction import PreparedCompaction
+from agent.compaction.prepared_compaction import PreparedCompaction
 
 
 VERTEX_BASE_URL = "https://aiplatform.googleapis.com/v1beta1/projects/test-proj/locations/global/endpoints/openapi"
