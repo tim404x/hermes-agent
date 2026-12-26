@@ -15,9 +15,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from agent import auxiliary_client as aux
-from agent import prepared_compaction as pc
-from agent.context_compressor import ContextCompressor
-from agent.prepared_compaction import PreparedCompaction
+from agent.compaction.modes import prepared as pc
+from agent.compaction.context_compressor import ContextCompressor
+from agent.compaction.modes.prepared import PreparedCompaction
 
 
 VERTEX_BASE_URL = "https://aiplatform.googleapis.com/v1beta1/projects/test-proj/locations/global/endpoints/openapi"
@@ -85,7 +85,7 @@ def test_context_compressor_call_summary_llm_sends_vertex_medium_thinking_level(
 
     with (
         patch.object(aux, "_get_cached_client", return_value=(fake_client, "google/gemini-4-hydrogen")),
-        patch("agent.context_compressor.get_model_context_length", return_value=1_000_000),
+        patch("agent.compaction.context_compressor.get_model_context_length", return_value=1_000_000),
     ):
         cc = ContextCompressor(
             model="google/gemini-4-neon",
@@ -117,7 +117,7 @@ def test_context_compressor_call_summary_llm_sends_vertex_medium_thinking_level(
 
 def test_gemini4_neon_1m_context_300k_cap_and_225k_prepared_compaction_trigger():
     """threshold=0.6 + threshold_tokens_cap=300_000 on 1M context -> 300k trigger, 225k (75%) prepare band."""
-    with patch("agent.context_compressor.get_model_context_length", return_value=1_000_000):
+    with patch("agent.compaction.context_compressor.get_model_context_length", return_value=1_000_000):
         cc = ContextCompressor(
             model="google/gemini-4-neon",
             provider="vertex",

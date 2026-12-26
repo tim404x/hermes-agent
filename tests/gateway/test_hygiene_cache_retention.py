@@ -20,8 +20,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.conversation_compression import CompressionCommitFence
-from agent.prepared_compaction import PreparedCompaction, PreparedSummary, prefix_identities
+from agent.compaction.persistence.locks import CompressionCommitFence
+from agent.compaction.modes.prepared import PreparedCompaction, PreparedSummary, prefix_identities
 from gateway.run import GatewayRunner, HygieneTurnHoldExceeded
 
 
