@@ -73,12 +73,13 @@ def _turn_has_active_user_intervention(agent: Any) -> bool:
 
 
 def is_unaddressed_machinery_turn(
-    agent: Any = None, metadata: dict | None = None, *, display_kind: str | None = None,
+    display_kind: Any = None, metadata: dict | None = None, *, agent: Any = None,
 ) -> bool:
-    """Classify a new wake by kind and metadata, or an active turn by its agent."""
-    if agent is None or isinstance(agent, str):
-        kind = display_kind if agent is None else agent
-        return is_machinery_display_kind(kind) and (metadata or {}).get("reply_expected") is not True
+    """Check initial turn metadata, or check a live agent for active human intervention too."""
+    if agent is None:
+        if display_kind is None or isinstance(display_kind, str):
+            return is_machinery_display_kind(display_kind) and (metadata or {}).get("reply_expected") is not True
+        agent = display_kind
     return (
         is_machinery_display_kind(getattr(agent, "_turn_display_kind", None))
         and not getattr(agent, "_turn_reply_expected", False)
