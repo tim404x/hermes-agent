@@ -24,13 +24,34 @@ def _get_scope(path: str = "/x", method: str = "GET") -> dict:
 def test_dashboard_gates_keep_their_order_and_only_the_boundary_layer_owns_a_task():
     stack = web_server.app.user_middleware
     owns_task = [m.kwargs["dispatch"].__name__ for m in stack if issubclass(m.cls, BaseHTTPMiddleware)]
-    assert owns_task == ["_dashboard_health_middleware"]
-    names = [m.kwargs["dispatch"].__name__ if "dispatch" in m.kwargs else m.cls.__name__ for m in stack]
-    assert names == [  # outermost first
-        "_LocalOriginCORSMiddleware", "_dashboard_health_middleware", "_token_auth_seam", "auth_middleware",
-        "_dashboard_auth_gate", "PluginApiWebSocketGate", "_plugin_api_runtime_gate", "host_header_middleware",
-        "_requested_profile_secrets", "_NegotiatedGZipMiddleware", "ChatFileUploadLimitMiddleware",
+    # Fork #102 uses a pure ASGI boundary instead of Starlette's buffering wrapper.
+    assert owns_task == []
+    assert [m.cls.__name__ for m in stack] == [
+        "_LocalOriginCORSMiddleware", "DashboardGZipMiddleware", "_DashboardHealthMiddleware",
+        "_TokenAuthSeamMiddleware", "_SessionTokenAuthMiddleware", "_DashboardAuthGateMiddleware",
+        "PluginApiWebSocketGate", "_PluginApiRuntimeGateMiddleware", "_HostHeaderMiddleware",
+        "_RequestedProfileSecretsMiddleware", "ChatFileUploadLimitMiddleware", "StatusWriteInvalidation",
         "AuthBodyLimitMiddleware"]
+
+    async def check_boundary():
+        marker = ContextVar("route", default="server")
+        owner = asyncio.current_task()
+        observed = []
+
+        async def route(scope, receive, send):
+            assert asyncio.current_task() is not owner
+            marker.set("route")
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        async def observe(message):
+            observed.append((message["type"], marker.get()))
+
+        await stack[2].cls(route)(_get_scope(), None, observe)
+        assert marker.get() == "server"
+        assert observed == [("http.response.start", "server"), ("http.response.body", "server")]
+
+    asyncio.run(check_boundary())
 
 
 def test_body_read_by_a_gate_still_reaches_the_handler():
