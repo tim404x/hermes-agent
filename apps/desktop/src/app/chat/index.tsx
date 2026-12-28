@@ -302,7 +302,7 @@ export function ChatRuntimeBoundary({
   // Outranks the ambient `(connectionId, activeProfile)` hint so a chat created
   // or resumed on gateway B while gateway A stays in front keeps routing to B.
   const boundOwnerKey = useStoreSelector($sessionStates, states => {
-    if (parentScope.profile || !runtimeId || !storedId) {
+    if (parentScope.ownerUnresolved || !runtimeId || !storedId) {
       return ''
     }
 
@@ -313,8 +313,11 @@ export function ChatRuntimeBoundary({
     }
 
     if (typeof state.owner === 'string') {
-      return `\n${state.owner}\n\n`
+      // A bare resumed profile beats a tile guess, but never an explicit opened route.
+      return routeOwner ? '' : `\n${state.owner}\n\n`
     }
+
+    if (parentScope.profile) return ''
 
     const conn = state.owner.connectionId.trim()
     const target = (state.owner.targetProfile || state.owner.profile).trim()
@@ -383,7 +386,8 @@ export function ChatRuntimeBoundary({
     {
       connectionId: ownerConnection,
       displayProfile: ownerDisplayProfile,
-      profile: ownerProfile
+      profile: ownerProfile,
+      profileOnly: Boolean(boundProfile && !boundConnection)
     },
     connection ? connectionId : undefined
   )

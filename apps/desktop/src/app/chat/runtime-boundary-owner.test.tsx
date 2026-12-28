@@ -384,7 +384,8 @@ describe('ChatRuntimeBoundary session owner scope', () => {
       expect(scope()).toMatchObject({ connection: 'studio', profile: 'alpha', profileonly: 'false' })
       cleanup()
 
-      mountUndo('beta', { scope: { ...MAIN_COMPOSER_SCOPE, connectionId: 'studio', profile: 'alpha', target: 'tile:t1' } })
+      mountUndo('beta', { scope: { ...MAIN_COMPOSER_SCOPE, connectionId: 'studio', displayProfile: 'studio-alias', profile: 'alpha', target: 'tile:t1' } })
+      expect(scope().displayProfile).toBe('')
       expect(scope()).toMatchObject({ connection: 'local', profile: 'beta', profileonly: 'true' })
     })
 
