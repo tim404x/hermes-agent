@@ -201,3 +201,18 @@ test('stale late SSH probe after connection re-point does NOT overwrite profiles
   assert.deepEqual(sshRosterCache.get('mac-mini'), ['default', 'host-b-bot'])
   assert.equal(connectionInstallIds.get('mac-mini')?.id, 'install-host-b')
 })
+test('supersession during identity lookup leaves no cached success blocking a retry', async () => {
+  const told: string[] = []
+  await readSshInventory('spark', {
+    isCurrent: startSshRead('spark'),
+    profiles: async () => ['old'],
+    installId: async () => {
+      startSshRead('spark')
+      return 'old-id'
+    },
+    announce: () => told.push('changed')
+  })
+  assert.equal(shouldRetrySshInventory(sshRosterCache.has('spark'), 1, 61_000, 60_000), true)
+  assert.equal(connectionInstallIds.has('spark'), false)
+  assert.deepEqual(told, [])
+})

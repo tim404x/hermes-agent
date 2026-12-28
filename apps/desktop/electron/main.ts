@@ -13537,6 +13537,10 @@ const sshProfileInventory = createSshProfileInventory({
       : null
   },
   notes: machineNotes,
+  generation: () => rosterEnumerationCache.getGeneration(),
+  currentConnection: id => readDesktopConnectionsRegistry().connections.find((entry: RegistryConnection) => entry.id === id),
+  // Expire cached and in-flight placeholders without fencing unrelated SSH probes.
+  expireRoster: () => { rosterEnumerationRevision += 1 },
   announceRoster: announceAgentRosterChanged,
   announceConnection: connectionId => broadcastConnectionsChanged({ connectionId, reason: 'saved' }),
   log: sshRememberLog

@@ -5,6 +5,7 @@ import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { evictConnectionCaches, sshRosterCache } from './connection-caches'
+import { createRosterEnumerationCache } from './roster-enumeration-cache'
 import { createMachineNotes } from './machine-notes'
 import { createSshProfileInventory } from './ssh-profile-inventory'
 
@@ -37,11 +38,21 @@ function rig(presence: () => string, connectedProfiles: () => null | Promise<unk
   const notes = createMachineNotes(root)
   const announceConnection = vi.fn()
   const announceRoster = vi.fn()
+  let revision = 0
+  const registry = { connections: [box] }
+  const cache = createRosterEnumerationCache(async () => [{ error: 'connect-on-demand', profiles: sshRosterCache.get(box.id) ?? ['default'] }], { revision: () => String(revision) })
+  const current = { connection: box }
 
   return {
     announceConnection,
     announceRoster,
+    cache,
+    current,
+    enumerate: () => cache.run(registry),
     inventory: createSshProfileInventory({
+      currentConnection: () => current.connection,
+      generation: () => cache.getGeneration(),
+      expireRoster: () => { revision += 1 },
       announceConnection,
       announceRoster,
       connectedProfiles,
@@ -111,4 +122,21 @@ it('an agent created on a connected ssh machine is listed on the next read, over
   expect(refused).toHaveBeenCalledTimes(1)
   expect(sshRosterCache.get('box')).toEqual(['default', 'coder', 'ruby'])
   expect(openSession).toHaveBeenCalledTimes(1)
+})
+it('an immediate roster listener sees the new agents rather than the cached placeholder', async () => {
+  const { announceRoster, inventory, enumerate } = rig(() => 'HERMES_PRESENT\n')
+  expect((await enumerate())[0].profiles).toEqual(['default'])
+  announceRoster.mockImplementation(() => enumerate())
+  await inventory.probe(box)
+  expect((await announceRoster.mock.results[0].value)[0].profiles).toEqual(['default', 'coder'])
+})
+
+it.each(['target', 'generation'])('rejects a probe after a %s change without an eviction', async reason => {
+  const { announceRoster, inventory, cache, current } = rig(() => 'HERMES_PRESENT\n')
+  const pending = inventory.probe(box)
+  if (reason === 'target') current.connection = { ...box, host: 'other.lan' }
+  else cache.invalidate()
+  await pending
+  expect(sshRosterCache.has(box.id)).toBe(false)
+  expect(announceRoster).not.toHaveBeenCalled()
 })
