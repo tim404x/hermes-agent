@@ -1608,7 +1608,8 @@ def task_graph_context(conn: sqlite3.Connection, task_id: str) -> dict:
 # --- Comments & events ---
 
 def add_comment(
-    conn: sqlite3.Connection, task_id: str, author: str, body: str, *, kind: str = DEFAULT_COMMENT_KIND
+    conn: sqlite3.Connection, task_id: str, author: str, body: str, *, kind: str = DEFAULT_COMMENT_KIND,
+    operator_input: bool = False,
 ) -> int:
     if not body or not body.strip():
         raise ValueError("comment body is required")
@@ -1624,7 +1625,10 @@ def add_comment(
         cur = conn.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at, kind) VALUES (?, ?, ?, ?, ?)",
             (task_id, author.strip(), body, int(time.time()), norm_kind))
-        _append_event(conn, task_id, "commented", {"author": author, "len": len(body), "kind": norm_kind})
+        payload = {"author": author, "len": len(body), "kind": norm_kind}
+        if operator_input and norm_kind == "steer":
+            payload["resume_through_comment_id"] = cur.lastrowid
+        _append_event(conn, task_id, "commented", payload)
         return int(cur.lastrowid or 0)
 
 
@@ -1798,6 +1802,14 @@ def _append_event(
     run_id: Optional[int] = None,
 ) -> None:
     """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped)."""
+    # Capture continuation intent under the same write lock. A timer firing
+    # later must not clear a new PR reported *during* the park.
+    if kind == "scheduled" or (kind == "unblocked" and not (payload or {}).get("auto")):
+        through = conn.execute(
+            "SELECT MAX(id) FROM task_comments WHERE task_id = ?", (task_id,),
+        ).fetchone()[0]
+        if through is not None:
+            payload = {**(payload or {}), "resume_through_comment_id": through}
     conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
         "VALUES (?, ?, ?, ?, ?)", (task_id, run_id, kind, _json_or_null(payload), int(time.time())),

@@ -493,6 +493,70 @@ def test_active_pr_guard_lifts_for_profile_handed_the_card_after_the_pr(
         assert kbd.check_respawn_guard(conn, closer_id) == "active_pr"
 
 
+@pytest.mark.parametrize("author,kind", [("dev", "steer"), ("operator", "steer"), ("peer", "note")])
+def test_active_pr_ignores_references(kanban_home, author, kind):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="inspect sibling", assignee="dev")
+        kb.add_comment(conn, tid, author, "See https://github.com/example/repo/pull/42", kind=kind)
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+@pytest.mark.parametrize("resume", ["steer", "unblock", "scheduled", "release"])
+def test_active_pr_continuation_only_covers_prior_comments(kanban_home, monkeypatch, resume):
+    import time
+
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    url = "https://github.com/example/repo/pull/44"
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="follow up", assignee="dev")
+        run = kb.claim_task(conn, tid)
+        kb.add_comment(conn, tid, "dev", f"Opened draft PR {url}")
+        kb.add_comment(conn, tid, "peer", "Check progress", kind="steer")
+        kb.add_comment(conn, tid, "dev", "Still working", kind="steer")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        if resume == "steer":
+            kb.add_comment(conn, tid, "review lead", "Continue on the same draft",
+                           kind="steer", operator_input=True)
+        elif resume == "unblock":
+            assert kb.block_task(conn, tid, reason="waiting for merge", expected_run_id=run.current_run_id)
+            kb.add_comment(conn, tid, "dev", f"Verified merge of {url}")
+            assert kb.unblock_task(conn, tid)
+        else:
+            assert kb.schedule_task(conn, tid, until=now, expected_run_id=run.current_run_id)
+            if resume == "scheduled":
+                with kb.write_txn(conn):
+                    assert kb.wake_due_scheduled(conn, now) == 1
+            else:
+                assert kb.release_due_scheduled(conn, now) == [tid]
+        assert kbd.check_respawn_guard(conn, tid) is None
+        kb.add_comment(conn, tid, "dev", "Opened https://github.com/example/repo/pull/45")
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+        assert kbd.check_respawn_guard(conn, tid, lane="review") is None
+
+
+def test_active_pr_survives_different_automatic_default(kanban_home, monkeypatch):
+    import hermes_cli.profiles as profiles
+
+    monkeypatch.setattr(profiles, "profile_exists", lambda name: True)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="open PR", assignee="dev")
+        kb.add_comment(conn, tid, "dev", "Opened https://github.com/example/repo/pull/44")
+        assert kb.assign_task(conn, tid, None)
+        res = kbd.dispatch_once(conn, default_assignee="other", spawn_fn=lambda *_: pytest.fail("duplicate"))
+        assert tid in res.auto_assigned_default
+        assert dict(res.respawn_guarded).get(tid) == "active_pr"
+
+
+def test_active_pr_reported_during_park_survives_timer(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="park", assignee="dev")
+        assert kb.schedule_task(conn, tid, until=2000000000)
+        kb.add_comment(conn, tid, "dev", "Opened https://github.com/example/repo/pull/46")
+        assert kb.release_due_scheduled(conn, 2000000000) == [tid]
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+
 def test_active_pr_guard_holds_through_same_profile_reassign_and_unassign(
     kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

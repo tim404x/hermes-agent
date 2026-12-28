@@ -886,7 +886,8 @@ def _cmd_comment(args: argparse.Namespace) -> int:
     kind = getattr(args, "kind", kb.DEFAULT_COMMENT_KIND) or kb.DEFAULT_COMMENT_KIND
     try:
         with kbc.connect_closing() as conn:
-            kb.add_comment(conn, args.task_id, author, body, kind=kind)
+            kb.add_comment(conn, args.task_id, author, body, kind=kind,
+                           operator_input=not os.environ.get("HERMES_KANBAN_TASK"))
     except ValueError as exc:
         return _err(f"kanban: {exc}", 2)
     print(f"Comment added to {args.task_id}")

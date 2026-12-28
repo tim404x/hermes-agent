@@ -63,14 +63,13 @@ def check_respawn_guard(
     stamp is the operator's "retry"; the breaker still trips eventually), then
     for the ready lane only ``"recent_success"`` (completed run within the window, unless
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
-    (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
-    handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
+    (recent worker PR without a later handoff or explicit continuation).
+    The review lane skips the last two: they are the *inputs* to a review
     handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
     passes own those.
     """
     row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
+        "SELECT last_failure_error, assignee FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -142,23 +141,51 @@ def check_respawn_guard(
             conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed', 'reopened')")):
         return "recent_success"
 
-    # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
-    #    Exception: a handoff AFTER the newest PR comment (operator reassign,
-    #    reviewer changes_requested, review reopen) names the profile that must
-    #    now work on THAT PR — a closer or the implementer finishing it, not a
-    #    duplicate implementation (#111910). A crash/reclaim is not a handoff,
-    #    so the worker that opened the PR is still not re-spawned against it.
-    pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                          cols=", body", unreadable=now)  # duplicate-PR risk: fail closed
-                if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")]
-    if pr_times:
-        # Strictly after: a same-second tie stays guarded (fail closed).
-        if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
-                conn, "task_events", task_id, max(pr_times),
-                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
-            return None
-        return "active_pr"
+    # 4. A peer's citation isn't evidence the assignee opened a PR. Keep
+    # ambiguous ownership (unassigned card or generic worker) fail-closed.
+    owner = row["assignee"]
+    resumed = 0
+    prs = []
+    for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+                            cols=", id, author, kind, body", unreadable=now):
+        if c["kind"] == "steer":
+            # Legacy operator labels. Named UI/CLI operators now carry an
+            # explicit boundary, independent of their display name.
+            if c["author"] in ("operator", "user") and c["author"] != owner:
+                resumed = max(resumed, c["id"])
+        elif _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or ""):
+            prs.append((t, c["id"], c["author"]))
+    if not prs:
+        return None
 
+    # Comments and events have independent IDs and second-resolution clocks.
+    # Prefer the transactional comment boundary; legacy events and handoffs
+    # must be strictly later. Crashes and reclaims are not continuations.
+    handoff = 0
+    owners = {owner, "worker", None, ""}
+    for t, e in _rows_since(
+            conn, "task_events", task_id, min(prs)[0],
+            "AND kind IN ('assigned', 'changes_requested', 'review_reopened', 'scheduled', 'unblocked', 'commented')",
+            cols=", kind, payload"):
+        data = _kb._json_dict(e["payload"])
+        if e["kind"] == "assigned" and isinstance(data.get("from"), str):
+            # Unassign + automatic default assignment is not a handoff.
+            owners.add(data["from"])
+        if e["kind"] in ("scheduled", "unblocked", "commented"):
+            if data.get("auto") or (e["kind"] == "commented" and data.get("kind") != "steer"):
+                continue
+            through = data.get("resume_through_comment_id")
+            if type(through) is int:
+                resumed = max(resumed, through)
+                continue
+            if e["kind"] == "commented":
+                continue  # Unmarked peer steer, not an operator continuation.
+        elif not _is_handoff_event(e["kind"], e["payload"]):
+            continue
+        handoff = max(handoff, t)
+    if any(cid > resumed and t >= handoff and (not owner or author in owners)
+           for t, cid, author in prs):
+        return "active_pr"
     return None
 
 
