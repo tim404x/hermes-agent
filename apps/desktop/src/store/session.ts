@@ -1208,6 +1208,12 @@ export const $sessionResumeRequest = atom<SessionResumeRequest | null>(null)
 const SESSION_OWNER_HINT_LIMIT = 256
 const SESSION_OWNER_HINTS_KEY = 'hermes.desktop.sessionOwnerHints.v1'
 const sessionOwnerHints = new Map<string, { id: string; route: SessionOwnerRoute }>()
+export type SessionOwnerHintMutation =
+  | { evictedSameSession?: boolean; kind: 'set'; sessionId: string }
+  | { kind: 'forget_connection'; connectionId: string }
+  | { kind: 'forget_session'; sessionId: string }
+  | { kind: 'clear' }
+export const $lastSessionOwnerHintMutation = atom<SessionOwnerHintMutation | null>(null)
 export const $sessionOwnerHintsVersion = atom(0)
 
 function sessionOwnerHintKey(sessionId: string, route: Pick<SessionOwnerRoute, 'connectionId' | 'profile'>): string {
@@ -1231,17 +1237,18 @@ function persistSessionOwnerHints(): void {
   $sessionOwnerHintsVersion.set($sessionOwnerHintsVersion.get() + 1)
 }
 
-function rememberSessionOwnerHint(sessionId: string, route: SessionOwnerRoute): boolean {
+function rememberSessionOwnerHint(sessionId: string, route: SessionOwnerRoute): { added: boolean; evictedSameSession: boolean } {
   const id = sessionId.trim()
   const normalized = normalizeOwnerRoute(route)
 
   if (!id || !normalized.connectionId) {
-    return false
+    return { added: false, evictedSameSession: false }
   }
 
   const key = sessionOwnerHintKey(id, normalized)
   sessionOwnerHints.delete(key)
   sessionOwnerHints.set(key, { id, route: normalized })
+  let evictedSameSession = false
 
   while (sessionOwnerHints.size > SESSION_OWNER_HINT_LIMIT) {
     const oldest = sessionOwnerHints.keys().next().value
@@ -1250,10 +1257,14 @@ function rememberSessionOwnerHint(sessionId: string, route: SessionOwnerRoute): 
       break
     }
 
+    if (sessionOwnerHints.get(oldest)?.id === id) {
+      evictedSameSession = true
+    }
+
     sessionOwnerHints.delete(oldest)
   }
 
-  return true
+  return { added: true, evictedSameSession }
 }
 
 /** Load persisted hints (oldest first, so LRU order survives). Malformed or
@@ -1296,7 +1307,14 @@ export function hydrateSessionOwnerHints(): void {
 hydrateSessionOwnerHints()
 
 export function setSessionOwnerHint(sessionId: string, route: SessionOwnerRoute): void {
-  if (rememberSessionOwnerHint(sessionId, route)) {
+  const result = rememberSessionOwnerHint(sessionId, route)
+
+  if (result.added) {
+    $lastSessionOwnerHintMutation.set({
+      evictedSameSession: result.evictedSameSession,
+      kind: 'set',
+      sessionId: sessionId.trim()
+    })
     persistSessionOwnerHints()
   }
 }
@@ -1321,6 +1339,7 @@ export function forgetSessionOwnerHintsForConnection(connectionId: string): void
   }
 
   if (changed) {
+    $lastSessionOwnerHintMutation.set({ connectionId: id, kind: 'forget_connection' })
     persistSessionOwnerHints()
   }
 }
@@ -1345,6 +1364,7 @@ export function forgetSessionOwnerHintsForSession(sessionId: string): void {
   }
 
   if (changed) {
+    $lastSessionOwnerHintMutation.set({ kind: 'forget_session', sessionId: id })
     persistSessionOwnerHints()
   }
 }
@@ -1373,6 +1393,7 @@ export function _resetSessionOwnerHintsForTests({ storage = false }: { storage?:
     writeJson(SESSION_OWNER_HINTS_KEY, null)
   }
 
+  $lastSessionOwnerHintMutation.set({ kind: 'clear' })
   $sessionOwnerHintsVersion.set($sessionOwnerHintsVersion.get() + 1)
 }
 
@@ -1614,14 +1635,16 @@ export const setSelectedStoredSessionId = (next: Updater<string | null>) => {
   const id = $selectedStoredSessionId.get()
 
   if (id) {
-    const hint = getSessionOwnerHint(id)
+    const hints = getSessionOwnerHints(id)
+    const ambiguousHints = hints.length > 1
+    const hint = hints.length === 1 ? hints[0] : undefined
     const conn = $connection.get()
 
     const holdScope = hint
       ? {
           connectionId: hint.connectionId,
           profile: hint.profile,
-          targetProfile: hint.targetProfile || hint.profile
+          targetProfile: hint.targetProfile?.trim() || hint.profile
         }
       : {
           connectionId: (conn?.connectionId ?? '').trim() || (conn?.mode === 'local' ? 'local' : ''),
@@ -1629,17 +1652,42 @@ export const setSelectedStoredSessionId = (next: Updater<string | null>) => {
           targetProfile: conn?.profile || 'default'
         }
 
-    if (!hasSessionOpenConfirmationHold(id, holdScope)) {
+    const matchingRows = hint || ambiguousHints ? [] : ownerLookupSessionRows().filter(row => row.id === id)
+    const listedConnections = new Set(matchingRows.map(row => (row.connection_id ?? '').trim()))
+    const listedRow = listedConnections.size === 1 && matchingRows.length === 1 ? matchingRows[0] : undefined
+
+    const held = ambiguousHints
+      ? hints.some(candidate =>
+          hasSessionOpenConfirmationHold(id, {
+            connectionId: candidate.connectionId,
+            profile: candidate.profile,
+            targetProfile: candidate.targetProfile?.trim() || candidate.profile
+          })
+        )
+      : hasSessionOpenConfirmationHold(id, holdScope) ||
+        Boolean(
+          listedRow &&
+            hasSessionOpenConfirmationHold(id, {
+              connectionId: (listedRow.connection_id ?? '').trim() || holdScope.connectionId,
+              profile: listedRow.profile || 'default',
+              targetProfile: listedRow.profile || 'default'
+            })
+        )
+
+    if (!held) {
       markSessionRead(id)
       // ...and the persisted watermark flag, when the row carried one.
-      // Only pass an explicit owner scope when an owner hint exists; otherwise let
+      // Only pass an explicit owner scope when a unique owner hint exists; otherwise let
       // `clearUnreadOnOpen` derive the owner from the listed row (preserving ambient `undefined`).
-      const openScope = hint ? holdScope : undefined
+      // Multiple owner hints for one bare id are ambiguous: fail closed on the remote PATCH.
+      if (!ambiguousHints) {
+        const openScope = hint ? holdScope : undefined
 
-      if (hasOpenReadHold()) {
-        readOpenedChat(id, openScope)
-      } else {
-        void clearUnreadOnOpen(id, openScope)
+        if (hasOpenReadHold()) {
+          readOpenedChat(id, openScope)
+        } else {
+          void clearUnreadOnOpen(id, openScope)
+        }
       }
     }
   }

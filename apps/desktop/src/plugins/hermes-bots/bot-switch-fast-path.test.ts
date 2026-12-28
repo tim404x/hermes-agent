@@ -292,6 +292,8 @@ describe('paint-first in-place bot switch fast-path', () => {
     await expect(heldSubmit).resolves.toEqual({ sessionId: 'bot-tip-2', status: 'redirected' })
     expect(openedIds).toEqual(['bot-tip-1', 'bot-tip-2'])
     expect(ackStoredSessionId).toHaveBeenCalledWith('bot-tip-2', 'neo')
+    expect(clearUnreadOnOpen).toHaveBeenCalledWith('bot-tip-2', { connectionId: 'vps', profile: 'neo' }, { allowUnlisted: true })
+    expect(clearUnreadOnOpen).not.toHaveBeenCalledWith('bot-tip-1', expect.anything(), expect.anything())
     expect($openBotChat.get()?.openedSessionId).toBe('bot-tip-2')
   })
 
@@ -717,9 +719,11 @@ describe('paint-first in-place bot switch fast-path', () => {
         return {}
       }) as never
 
+      clearUnreadOnOpen.mockClear()
       await expect(openRosterBot(BOT, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
       // Hold was NOT cleared prematurely before registry confirmation!
       expect(hasSessionOpenConfirmationHold('bot-tip-1', BOT_HOLD_SCOPE)).toBe(true)
+      expect(clearUnreadOnOpen).not.toHaveBeenCalled()
 
       // Resolve with empty session.list -> falls back to root-only session.info (writableTipProven: false) -> hold STILL armed!
       refreshGate1.resolve({ sessions: [] })
@@ -727,8 +731,9 @@ describe('paint-first in-place bot switch fast-path', () => {
         await Promise.resolve()
       }
       expect(hasSessionOpenConfirmationHold('bot-tip-1', BOT_HOLD_SCOPE)).toBe(true)
+      expect(clearUnreadOnOpen).not.toHaveBeenCalled()
 
-      // 2b: Authoritative registry confirmation (`session.list` proves writable tip) -> NOW clears the hold!
+      // 2b: Authoritative registry confirmation (`session.list` proves writable tip) -> NOW clears the hold and persists the read!
       const refreshGate2 = deferred<{ sessions: Array<Record<string, unknown>> }>()
       host.requestProfile = vi.fn(async (_route: unknown, method: string) =>
         method === 'session.list' ? refreshGate2.promise : {}
@@ -736,6 +741,7 @@ describe('paint-first in-place bot switch fast-path', () => {
 
       await expect(openRosterBot(BOT, { intent: 'in-place', label: 'Neo' })).resolves.toBe(true)
       expect(hasSessionOpenConfirmationHold('bot-tip-1', BOT_HOLD_SCOPE)).toBe(true)
+      expect(clearUnreadOnOpen).not.toHaveBeenCalled()
 
       refreshGate2.resolve({
         sessions: [{ id: 'bot-root-1', message_count: 10, resolved_id: 'bot-tip-1', title: 'Bot Chat' }]
@@ -744,6 +750,16 @@ describe('paint-first in-place bot switch fast-path', () => {
         await Promise.resolve()
       }
       expect(hasSessionOpenConfirmationHold('bot-tip-1', BOT_HOLD_SCOPE)).toBe(false)
+      expect(clearUnreadOnOpen).toHaveBeenCalledWith(
+        'bot-tip-1',
+        { connectionId: 'vps', profile: 'neo' },
+        { allowUnlisted: true }
+      )
+      expect(clearUnreadOnOpen).toHaveBeenCalledWith(
+        'bot-root-1',
+        { connectionId: 'vps', profile: 'neo' },
+        { allowUnlisted: true }
+      )
     } finally {
       consoleError.mockRestore()
     }
@@ -755,6 +771,39 @@ describe('paint-first in-place bot switch fast-path', () => {
     expect(clearUnreadOnOpen).toHaveBeenCalledWith(
       'shared-id-x',
       { connectionId: 'gw-B', profile: 'neo' },
+      { allowUnlisted: true }
+    )
+  })
+
+  it('refuses SDK markSessionReadConfirmed while a confirmation hold is pending, failed, or latched redirected (including connection-only scopes)', async () => {
+    const gate = deferred<{ sessionId: string; status: 'redirected' }>()
+    holdSubmitsUntilConfirmed('held-preview', gate.promise, { connectionId: 'gw-B', targetProfile: 'neo' })
+
+    host.markSessionReadConfirmed?.('held-preview', { connectionId: 'gw-B', profile: 'neo' })
+    host.markSessionReadConfirmed?.('held-preview', { connectionId: 'gw-B' })
+    expect(clearUnreadOnOpen).not.toHaveBeenCalled()
+
+    gate.resolve({ sessionId: 'new-tip', status: 'redirected' })
+    await Promise.resolve()
+    host.markSessionReadConfirmed?.('held-preview', { connectionId: 'gw-B', profile: 'neo' })
+    host.markSessionReadConfirmed?.('held-preview', { connectionId: 'gw-B' })
+    expect(clearUnreadOnOpen).not.toHaveBeenCalled()
+  })
+
+  it('narrows SDK connection-only markSessionReadConfirmed using a unique unlisted owner hint instead of defaulting to default', () => {
+    setSessionOwnerHint('unlisted-neo-x', {
+      connectionId: 'gw-B',
+      mode: 'remote',
+      profile: 'neo',
+      targetProfile: 'neo'
+    })
+
+    host.markSessionReadConfirmed?.('unlisted-neo-x', { connectionId: 'gw-B' })
+
+    expect(clearUnreadOnOpen).toHaveBeenCalledTimes(1)
+    expect(clearUnreadOnOpen).toHaveBeenCalledWith(
+      'unlisted-neo-x',
+      { connectionId: 'gw-B', profile: 'neo', targetProfile: 'neo' },
       { allowUnlisted: true }
     )
   })
