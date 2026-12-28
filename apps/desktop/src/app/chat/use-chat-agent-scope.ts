@@ -18,7 +18,7 @@ import { useChatOwner } from './use-chat-owner'
 export function useChatAgentScope(
   sessionId: null | string,
   parentScope: ComposerScope,
-  owner: { connectionId?: null | string; displayProfile?: string; profile?: string; targetProfile?: string },
+  owner: { connectionId?: null | string; displayProfile?: string; profile?: string; profileOnly?: boolean; targetProfile?: string },
   activeConnectionId?: string
 ): ComposerScope {
   const connection = useStore($connection)
@@ -79,7 +79,7 @@ export function useChatAgentScope(
   const fallbackAmbiguous = Boolean(needsFallback && displayOwner.ambiguous)
 
   return useMemo(() => {
-    if (parentScope.profile || parentScope.ownerUnresolved || !sessionId) {
+    if ((parentScope.profile && !owner.profileOnly) || parentScope.ownerUnresolved || !sessionId) {
       return parentScope
     }
 
@@ -97,9 +97,9 @@ export function useChatAgentScope(
     return {
       ...parentScope,
       connectionId: resolvedConnectionId === null ? null : resolvedConnectionId || undefined,
-      ...(resolvedDisplayProfile ? { displayProfile: resolvedDisplayProfile } : {}),
+      displayProfile: resolvedDisplayProfile,
       profile: resolvedProfile,
-      profileOnly: explicitProfile ? !explicitConnectionId : displayOwner.profileOnly
+      profileOnly: explicitProfile ? owner.profileOnly || !explicitConnectionId : displayOwner.profileOnly
     }
-  }, [fallbackAmbiguous, explicitConnectionId, explicitProfile, displayOwner.profileOnly, parentScope, resolvedConnectionId, resolvedDisplayProfile, resolvedProfile, sessionId])
+  }, [fallbackAmbiguous, owner.profileOnly, explicitConnectionId, explicitProfile, displayOwner.profileOnly, parentScope, resolvedConnectionId, resolvedDisplayProfile, resolvedProfile, sessionId])
 }

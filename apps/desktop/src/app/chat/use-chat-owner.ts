@@ -151,7 +151,7 @@ function resolveChatOwnerRoute(
   primaryMode: 'local' | 'remote' | null,
   hintsVersion: number,
   messagingServerVersion: number
-): { ambiguous?: boolean; route: SessionOwnerScope; row: SessionInfo | undefined } {
+): { ambiguous?: boolean; profileOnly?: boolean; route: SessionOwnerScope; row: SessionInfo | undefined } {
   if (scopedConnection === undefined) {
     const matchingRows = rows.filter(session => sessionMatchesStoredId(session, sessionId))
     const exactRows = matchingRows.filter(session => session.id === sessionId)
@@ -258,14 +258,12 @@ function resolveChatOwnerRoute(
     }
 
     if (!rowConnection && rowProfile && untaggedPrimaryMatchesConnection(scopedConnection, primaryConnectionId, primaryMode)) {
-      const enriched = enrichSessionOwnerRoute(
-        sessionId,
-        { connectionId: scopedConnection, profile: rowProfile },
-        hintsVersion
-      )
+      const primaryRow = { connectionId: scopedConnection, profile: rowProfile }
+      const enriched = enrichSessionOwnerRoute(sessionId, primaryRow, hintsVersion)
 
       return {
-        route: enriched?.targetProfile ? enriched : { connectionId: scopedConnection, profile: rowProfile },
+        profileOnly: enriched === primaryRow,
+        route: enriched?.targetProfile ? enriched : primaryRow,
         row
       }
     }
@@ -412,5 +410,5 @@ export function useChatOwner(sessionId: null | string, scopeConnectionId?: strin
           : (primary.connectionId ?? undefined)
         : (draft?.connectionId ?? undefined)
 
-  return { ...(ambiguous ? { ambiguous: true } : {}), row, profile: ownerProfile, targetProfile, connectionId, profileOnly: typeof route === 'string' }
+  return { ...(ambiguous ? { ambiguous: true } : {}), row, profile: ownerProfile, targetProfile, connectionId, profileOnly: resolved.profileOnly ?? (typeof route === 'string') }
 }
