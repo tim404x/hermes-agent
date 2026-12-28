@@ -198,7 +198,7 @@ async def test_a_failed_read_reply_does_not_cancel_the_running_control(rig):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["session.transcript", "session.account_usage", "model.options", "profiles.list", "session.list"])
+@pytest.mark.parametrize("method", ["session.transcript", "session.account_usage", "session.context_breakdown", "model.options"])
 async def test_a_slow_stored_read_never_holds_an_interrupt(rig, method):
     """A picker paging a long stored transcript must not queue the socket's interrupt behind it (#150091).
     The picker's on-demand usage read (``model.options`` + ``picker_usage``) must not hold a model switch."""
@@ -271,13 +271,13 @@ async def test_a_control_read_finishes_before_the_pause_sent_after_it(rig, lanes
 async def test_concurrent_read_limit_is_four_and_runs_safe_reads_in_parallel(rig):
     assert ws_mod._WS_CONCURRENT_READ_LIMIT == 4
     assert "model.options" not in ws_mod._WS_CONCURRENT_READ_METHODS
-    assert {"profiles.list", "session.list"} <= ws_mod._WS_CONCURRENT_READ_METHODS
+    assert {"session.context_breakdown", "session.transcript", "session.account_usage"} <= ws_mod._WS_CONCURRENT_READ_METHODS
     sock, gates, log = rig
     release = asyncio.Event()
-    for method in ("profiles.list", "session.list"):
+    for method in ("session.transcript", "session.context_breakdown"):
         gates[method] = release
     task = asyncio.create_task(ws_mod.handle_ws(sock))
-    methods = ["profiles.list", "session.list", "profiles.list", "session.list"]
+    methods = ["session.transcript", "session.context_breakdown", "session.transcript", "session.context_breakdown"]
     for idx, method in enumerate(methods):
         sock.inbound.put_nowait(rpc(idx, method))
     try:
@@ -404,7 +404,7 @@ async def test_profile_targeted_concurrent_read_respects_hold_for_profile_start(
 
     task = asyncio.create_task(ws_mod.handle_ws(sock))
     # Send a profile-targeted concurrent read while "new-bot" is still starting, plus a plain default-profile interrupt.
-    sock.inbound.put_nowait({"jsonrpc": "2.0", "id": "held-list", "method": "session.list", "params": {"profile": "new-bot"}})
+    sock.inbound.put_nowait({"jsonrpc": "2.0", "id": "held-list", "method": "session.transcript", "params": {"profile": "new-bot"}})
     sock.inbound.put_nowait(rpc("interrupt", "session.interrupt"))
 
     # Default-profile interrupt completes immediately; held-list MUST wait for profile_started!
@@ -417,7 +417,7 @@ async def test_profile_targeted_concurrent_read_respects_hold_for_profile_start(
     # Verify read_admission did not leak: a full batch of reads still runs cleanly.
     total_reads = ws_mod._WS_CONCURRENT_READ_LIMIT + ws_mod._WS_WAITING_READ_LIMIT + 2
     for idx in range(total_reads):
-        sock.inbound.put_nowait(rpc(f"after-{idx}", "session.list"))
+        sock.inbound.put_nowait(rpc(f"after-{idx}", "session.transcript"))
     assert await settle(lambda: f"done:after-{total_reads - 1}" in log), log
 
     sock.inbound.put_nowait(None)
@@ -743,7 +743,7 @@ async def test_interrupt_admits_even_when_concurrent_reads_saturate_read_pool(mo
     task = asyncio.create_task(ws_mod.handle_ws(sock))
     try:
         for i in range(ws_mod._WS_CONCURRENT_READ_LIMIT):
-            sock.inbound.put_nowait(rpc(f"r{i}", "session.list"))
+            sock.inbound.put_nowait(rpc(f"r{i}", "session.transcript"))
         assert await settle(lambda: all_saturated.is_set(), timeout=5.0), log
 
         sock.inbound.put_nowait(rpc("int", "session.interrupt"))
@@ -839,13 +839,13 @@ async def test_held_concurrent_reads_use_read_pool_and_limit_without_touching_de
     try:
         # 1. Saturate all 4 concurrent_read_slots with blocking reads on default profile.
         for i in range(ws_mod._WS_CONCURRENT_READ_LIMIT):
-            sock.inbound.put_nowait(rpc(f"bg-{i}", "session.list"))
+            sock.inbound.put_nowait(rpc(f"bg-{i}", "session.transcript"))
         assert await settle(lambda: all_four_blocked.is_set(), timeout=5.0), log
 
         # 2. Enqueue a held concurrent read targeting "starting-bot", then finish the profile start
         # while all 4 concurrent_read_slots are still occupied!
         sock.inbound.put_nowait(
-            {"jsonrpc": "2.0", "id": "held-read", "method": "session.list", "params": {"profile": "starting-bot"}}
+            {"jsonrpc": "2.0", "id": "held-read", "method": "session.transcript", "params": {"profile": "starting-bot"}}
         )
         await asyncio.sleep(0.05)
         profile_started.set()

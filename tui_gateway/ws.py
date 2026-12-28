@@ -131,7 +131,6 @@ _WS_DISPATCH_QUEUE_MAX = 256
 # legacy adoption, and ``session.control.read``, which can save an expired goal wait) stay serialized.
 _WS_CONCURRENT_READ_METHODS = frozenset({
     "session.context_breakdown", "session.transcript", "session.account_usage",
-    "profiles.list", "session.list",
 })
 # Desktop's post-create burst. These qualify only on the session authority, whose handlers were read
 # as pure projections (gateway/session_ancillary.py, session_config.py, session_discovery.py,

@@ -158,7 +158,6 @@ export function SimplifiedBotChatRow({
     connectionId: agent.connectionId ?? undefined,
     connectionKind: agent.connectionKind,
     connectionLabel: agent.gateway,
-    remoteSource: Boolean(agent.remoteSource),
     targetProfile: agent.targetProfile || agent.profile,
     sourceScoped: Boolean(agent.connectionId)
   }

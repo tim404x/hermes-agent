@@ -86,7 +86,7 @@ def test_telegram_native_image_turn_stores_no_note_and_replays_the_sent_bytes(tm
         history = conversation(db, "tg")
 
     # The next turn is rebuilt from the store; the photo is retained, so image replay re-attaches it.
-    monkeypatch.setattr(image_replay, "_turn_replay_window", lambda _agent: 3)
+    monkeypatch.setattr(image_replay, "_turn_replay_window", lambda _agent: (3, False))
     monkeypatch.setattr(image_replay, "_retained_data_url", lambda ref, _held=None: IMAGE if ref == photo else None)
     replayed = _user_wire(agent, [*history, {"role": "assistant", "content": "A brake caliper."},
                                   {"role": "user", "content": "and a US supplier?"}], 2)
