@@ -931,6 +931,7 @@ interface RefreshOpenBotChatOptions {
     claim: { key: string; unreadKey?: string }
     correlationId: string
     fronted: { registryId: string; storedSessionId: string }
+    frontedHeld?: boolean
     generation: number
     intent: BotChatOpenIntent
     key: string
@@ -1154,18 +1155,25 @@ function scheduleCommittedPaintMark(correlationId: string, sessionId: string, is
 function ackBotChatUnread(
   bot: RosterRow,
   openedSessionId?: null | string,
-  registryId?: null | string
+  registryId?: null | string,
+  options?: { authoritativeOnly?: boolean; excludeSessionId?: null | string }
 ): void {
   // The persisted half of clear-on-open. The transient dot is retired by
   // core's own selection path once the chat lands; this retires every known
   // canonical identity under the bot's owning profile once open/focus succeeds.
-  const ids = [
-    registryId,
-    openedSessionId,
-    botCanonicalSessionId(bot),
-    bot.canonical_session?.id,
-    bot.canonical_session?.resolved_id
-  ]
+  // On a lineage redirect, acknowledge ONLY the authoritative returned ids and
+  // never the superseded provisional preview id.
+  const authoritativeIds = [registryId, openedSessionId]
+  const excluded = options?.excludeSessionId?.trim() || ''
+  const ids = (options?.authoritativeOnly
+    ? authoritativeIds
+    : [
+        ...authoritativeIds,
+        botCanonicalSessionId(bot),
+        bot.canonical_session?.id,
+        bot.canonical_session?.resolved_id
+      ]
+  ).filter(candidate => !excluded || candidate?.trim() !== excluded)
   ackBotCanonicalIds(bot, ids)
 
   const scope = confirmationScopeForBot(bot, getBotOpenGeneration())
@@ -1233,12 +1241,20 @@ function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false, clickConte
 
         host.clearSessionOpenConfirmation?.(refreshed.openedId, holdScope)
 
+        if (refreshed.registryId && refreshed.registryId !== refreshed.openedId) {
+          host.clearSessionOpenConfirmation?.(refreshed.registryId, holdScope)
+        }
+
         if (refreshed.registryId !== clickContext.fronted.registryId) {
           $openBotChat.set({
             ...clickContext.claim,
             openedRegistryId: refreshed.registryId,
             openedSessionId: refreshed.openedId
           })
+        }
+
+        if (clickContext.frontedHeld) {
+          ackBotChatUnread(bot, refreshed.openedId, refreshed.registryId, { authoritativeOnly: true })
         }
 
         if (frontedObservedPromise && frontedKey && openingStillCurrent()) {
@@ -1282,7 +1298,10 @@ function refreshOpenBotChat(bot: RosterRow, { allowWhileBusy = false, clickConte
           openedRegistryId: navigated.registryId,
           openedSessionId: navigated.openedId
         })
-        ackBotChatUnread(bot, navigated.openedId, navigated.registryId)
+        ackBotChatUnread(bot, navigated.openedId, navigated.registryId, {
+          authoritativeOnly: true,
+          excludeSessionId: clickContext.fronted.storedSessionId
+        })
         return navigated
       } catch (error) {
         if (replaceGuard.isCurrent()) {
@@ -1637,9 +1656,20 @@ export async function openRosterBot(
 
     // The canonical chat is on screen: no source activation, no registry
     // round-trip. Retire every known canonical identity under the bot's owning
-    // profile only once fronting succeeds, and record both identities so the
-    // reclaim listener and roster-activity refresh treat it like a registry open.
-    ackBotChatUnread(bot, fronted.storedSessionId, fronted.registryId)
+    // profile only once fronting succeeds, UNLESS any canonical identity still
+    // carries an active/failed/redirected confirmation hold — in that case
+    // `refreshOpenBotChat` acknowledges only after authoritative confirmation.
+    const frontedHeld = [
+      fronted.storedSessionId,
+      fronted.registryId,
+      botCanonicalSessionId(bot),
+      bot.canonical_session?.id,
+      bot.canonical_session?.resolved_id
+    ].some(candidate => Boolean(candidate && host.hasSessionOpenConfirmationHold?.(candidate, holdScope)))
+
+    if (!frontedHeld) {
+      ackBotChatUnread(bot, fronted.storedSessionId, fronted.registryId)
+    }
     $openBotChat.set({ ...claim, openedRegistryId: fronted.registryId, openedSessionId: fronted.storedSessionId })
 
     // Fronting is presentation-only: do NOT clear any active/failed
@@ -1649,7 +1679,7 @@ export async function openRosterBot(
     // pull the latest transcript (#99393) and navigates to any rotated tip.
     void refreshOpenBotChat(bot, {
       allowWhileBusy: true,
-      clickContext: { claim, correlationId, fronted, generation, intent, key, label, meta, startedAt }
+      clickContext: { claim, correlationId, fronted, frontedHeld, generation, intent, key, label, meta, startedAt }
     })
 
     return true
@@ -1815,7 +1845,10 @@ export async function openRosterBot(
         host.bindPerfTraceSession?.(correlationId, validated.openedId, null)
       }
 
-      ackBotChatUnread(bot, validated.openedId, validated.registryId)
+      ackBotChatUnread(bot, validated.openedId, validated.registryId, {
+        authoritativeOnly: validated.redirected,
+        excludeSessionId: validated.redirected ? paintedId : null
+      })
       const openClaim = {
         ...claim,
         openedRegistryId: validated.registryId,

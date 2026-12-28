@@ -98,8 +98,10 @@ import {
   setSessionOwnerHint
 } from '@/store/session'
 import { $focusedStoredSessionId } from '@/store/session-focus'
+import { isReadConfirmationHeldForWrite, resolveConfirmedReadOwner } from '@/store/open-chat-read'
 import {
   clearSessionOpenConfirmation,
+  hasSessionOpenConfirmationHold,
   holdSubmitsUntilConfirmed,
   type SessionOpenConfirmationScope,
   type SessionOpenConfirmationVerdict
@@ -1307,6 +1309,12 @@ export const host = {
     scope?: SessionOpenConfirmationScope | null
   ): (() => void) => holdSubmitsUntilConfirmed(paintedSessionId, confirmation, scope),
 
+  /** Check whether a submit-confirmation hold is active/latched for an exact scoped stored session. */
+  hasSessionOpenConfirmationHold: (
+    storedSessionId?: null | string,
+    scope?: SessionOpenConfirmationScope | null
+  ): boolean => hasSessionOpenConfirmationHold(storedSessionId, scope),
+
   /** Clear any active submit-confirmation hold for an exact scoped stored session. */
   clearSessionOpenConfirmation: (
     storedSessionId?: null | string,
@@ -1324,8 +1332,18 @@ export const host = {
       return
     }
 
+    const resolvedOwner = resolveConfirmedReadOwner(storedSessionId, owner)
+
+    if (resolvedOwner === 'blocked') {
+      return
+    }
+
+    if (isReadConfirmationHeldForWrite(storedSessionId, resolvedOwner)) {
+      return
+    }
+
     markSessionRead(storedSessionId)
-    void clearUnreadOnOpen(storedSessionId, owner, { allowUnlisted: Boolean(owner) })
+    void clearUnreadOnOpen(storedSessionId, resolvedOwner, { allowUnlisted: Boolean(resolvedOwner) })
   },
 
   /** Record a lightweight correlation-ID timing mark (`click` / `paint` /

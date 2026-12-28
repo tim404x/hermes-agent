@@ -38,7 +38,23 @@ interface HoldEntry {
 }
 
 const holdsByScopedKey = new Map<string, HoldEntry>()
+const releaseListeners = new Set<() => void>()
 let nextHoldToken = 0
+
+function notifyConfirmationReleased(): void {
+  for (const listener of releaseListeners) {
+    listener()
+  }
+}
+
+/** Subscribe to confirmed/explicit hold releases so open-chat read tracking can catch up immediately. */
+export function onSessionOpenConfirmationReleased(listener: () => void): () => void {
+  releaseListeners.add(listener)
+
+  return () => {
+    releaseListeners.delete(listener)
+  }
+}
 
 function normalizeConfirmationProfile(profile: null | string | undefined): string {
   const trimmed = (profile ?? '').trim()
@@ -57,7 +73,7 @@ export function sessionOpenConfirmationKey(
   }
 
   const connectionId = (scope?.connectionId ?? '').trim()
-  const targetProfile = normalizeConfirmationProfile(scope?.targetProfile ?? scope?.profile)
+  const targetProfile = normalizeConfirmationProfile(scope?.targetProfile?.trim() || scope?.profile)
 
   return JSON.stringify([connectionId, targetProfile, id])
 }
@@ -93,6 +109,7 @@ export function holdSubmitsUntilConfirmed(
 
         if (verdict.status === 'confirmed') {
           holdsByScopedKey.delete(key)
+          notifyConfirmationReleased()
         }
       }
 
@@ -133,6 +150,34 @@ export function hasSessionOpenConfirmationHold(
   const key = sessionOpenConfirmationKey(storedSessionId, scope)
 
   return Boolean(key && holdsByScopedKey.has(key))
+}
+
+/** True when ANY profile on `connectionId` has an active/latched confirmation hold for `storedSessionId`.
+ *  Used to fail closed when a caller passes a connection-only scope without naming a profile. */
+export function hasAnyConfirmationHoldForConnection(
+  storedSessionId: null | string | undefined,
+  connectionId: null | string | undefined
+): boolean {
+  const id = (storedSessionId ?? '').trim()
+  const conn = (connectionId ?? '').trim()
+
+  if (!id || !conn) {
+    return false
+  }
+
+  for (const key of holdsByScopedKey.keys()) {
+    try {
+      const [heldConn, , heldId] = JSON.parse(key) as [string, string, string]
+
+      if (heldConn === conn && heldId === id) {
+        return true
+      }
+    } catch {
+      // Ignore malformed keys.
+    }
+  }
+
+  return false
 }
 
 /** Non-blocking inspection of a scoped hold's current state: `'pending'` while
@@ -228,4 +273,5 @@ export function clearSessionOpenConfirmation(
   }
 
   holdsByScopedKey.delete(key)
+  notifyConfirmationReleased()
 }

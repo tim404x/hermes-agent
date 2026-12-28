@@ -27,7 +27,8 @@ import { isMessagingSource } from '@/lib/session-source'
 import type { SessionInfo } from '@/types/hermes'
 
 import { nextDeltaFenceTick } from './delta-refresh-watermarks'
-import { ownerLookupSessionRows, sessionMatchesStoredId, setCronSessions, setMessagingSessions, setSessions } from './session'
+import { primaryConnectionForProfile } from './gateway-shared-route'
+import { $connection, ownerLookupSessionRows, sessionMatchesStoredId, setCronSessions, setMessagingSessions, setSessions } from './session'
 
 export const UNREAD_WRITE_GUARD_MS = 10_000
 
@@ -110,14 +111,41 @@ function normalizeOwnerProfile(profile: null | string | undefined): string {
   return (profile ?? '').trim() || 'default'
 }
 
-function rowMatchesOwnerScope(row: SessionInfo, scope: UnreadOwnerScope): boolean {
+function effectiveRowConnectionId(row: SessionInfo): string {
+  const tagged = (row.connection_id ?? '').trim()
+
+  if (tagged) {
+    return tagged
+  }
+
+  const reqConn = (getApiRequestConnection() ?? '').trim()
+
+  if (reqConn) {
+    return reqConn
+  }
+
+  const conn = $connection.get()
+  const connId = (conn?.connectionId ?? '').trim()
+
+  if (connId) {
+    return connId
+  }
+
+  if (conn?.mode === 'local') {
+    return 'local'
+  }
+
+  return primaryConnectionForProfile(normalizeOwnerProfile(row.profile)) ?? ''
+}
+
+export function rowMatchesOwnerScope(row: SessionInfo, scope: UnreadOwnerScope): boolean {
   const scopedConn = (scope.connectionId ?? '').trim()
 
-  if (scopedConn && (row.connection_id ?? '').trim() !== scopedConn) {
+  if (scopedConn && effectiveRowConnectionId(row) !== scopedConn) {
     return false
   }
 
-  const scopedProfile = (scope.targetProfile ?? scope.profile ?? '').trim()
+  const scopedProfile = scope.targetProfile?.trim() || scope.profile?.trim() || ''
 
   return !scopedProfile || normalizeOwnerProfile(row.profile) === normalizeOwnerProfile(scopedProfile)
 }
@@ -125,11 +153,8 @@ function rowMatchesOwnerScope(row: SessionInfo, scope: UnreadOwnerScope): boolea
 function rowFor(storedId: string, owner?: UnreadRowMatcher) {
   // Messaging rows (telegram, …) live outside recents — resolve across every
   // slice or their unread toggle silently no-ops (#126732).
-  const matches = (row: SessionInfo) => {
-    if (row.id !== storedId) {
-      return false
-    }
-
+  const matches = (row: SessionInfo) => row.id === storedId && owned(row)
+  const owned = (row: SessionInfo) => {
     if (typeof owner === 'function') {
       return owner(row)
     }
@@ -191,7 +216,7 @@ export async function markSessionUnread(
   }
 
   const connectionId = ownerScope?.connectionId?.trim() || row?.connection_id?.trim() || undefined
-  const profile = (ownerScope?.targetProfile ?? ownerScope?.profile)?.trim() || row?.profile
+  const profile = ownerScope?.targetProfile?.trim() || ownerScope?.profile?.trim() || row?.profile
   const owner = connectionId || typeof target !== 'string'
     ? { connectionId, profile: normalizeOwnerProfile(profile) }
     : profile
@@ -261,6 +286,21 @@ export async function clearUnreadOnOpen(
   options?: { allowUnlisted?: boolean }
 ): Promise<void> {
   const ownerScope = typeof owner === 'function' ? undefined : owner
+
+  if (owner == null) {
+    const connections = new Set(
+      [
+        ...hiddenChatRows().filter(candidate => sessionMatchesStoredId(candidate, storedId)),
+        ...[...ownerLookupSessionRows(), ...listedRows()].filter(candidate => candidate.id === storedId)
+      ]
+        .map(candidate => effectiveRowConnectionId(candidate))
+    )
+
+    if (connections.size > 1) {
+      return
+    }
+  }
+
   const row = rowFor(storedId, owner)
 
   if (row) {
@@ -325,7 +365,8 @@ export function keepOpenChatRead(isOpen: (row: SessionInfo) => boolean): void {
 
     seen.add(key)
     const behind = (row.unread === true && (row.last_read_at ?? 0) > 0) || neverTracked(row)
-    const write = $unreadWriteGuard.get().get(row.id)
+    const guardEntry = $unreadWriteGuard.get().get(row.id)
+    const write = guardEntry && (!guardEntry.owner || guardEntry.owner === ownerKey(row)) ? guardEntry : undefined
 
     if (behind && !write?.pending && !write?.value && stamped.get(key) !== stampState(row) && isOpen(row)) {
       void stampRead(row)

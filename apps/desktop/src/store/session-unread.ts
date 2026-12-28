@@ -1187,15 +1187,72 @@ export function isOwnedByOpenedChat(row: SessionInfo, id: string, route?: null |
   return owners.every(owner => owner === profileKeyForRow(row))
 }
 
-/** Whether *row* is the chat in front: the focused tab, else the primary selection, of its own profile. */
+function focusedTileOwnerScope(id: string): { connectionId?: string; profile: string } | null {
+  if (!$focusedSessionIsTile.get() || $focusedStoredSessionId.get() !== id) {
+    return null
+  }
+
+  const tile = $sessionTiles.get().find(t => t.storedSessionId === id)
+  const connectionId = (tile?.ownerRoute?.connectionId ?? '').trim() || undefined
+  const profile = (tile?.ownerRoute?.targetProfile || tile?.ownerRoute?.profile || tile?.ownerProfile || '').trim()
+
+  if (!connectionId && !profile) {
+    return null
+  }
+
+  return {
+    ...(connectionId ? { connectionId } : {}),
+    profile: normalizeProfileKey(profile)
+  }
+}
+
+/** False only when the focused tab is *id* and names another owner: a same-id chat of theirs. */
+export function isOwnedByFocusedTile(row: SessionInfo, id: string): boolean {
+  const owner = focusedTileOwnerScope(id)
+
+  if (!owner) {
+    return true
+  }
+
+  if (owner.connectionId && (row.connection_id ?? '').trim() !== owner.connectionId) {
+    return false
+  }
+
+  return owner.profile === profileKeyForRow(row)
+}
+
+/** Whether *row* is the chat in front: the focused tab, else the primary selection, of its own owner. */
 export function isFocusedChat(row: SessionInfo): boolean {
   const id = $focusedStoredSessionId.get()
 
-  return (
-    Boolean(id) &&
-    isSelected(row, id) &&
-    profileKeyForRow(row) === (focusedTileOwner(id!) ?? resolveSelectedOwnerProfile(id!))
-  )
+  if (!id || !isSelected(row, id)) {
+    return false
+  }
+
+  const tileOwner = focusedTileOwnerScope(id)
+
+  if (tileOwner) {
+    return (
+      (!tileOwner.connectionId || (row.connection_id ?? '').trim() === tileOwner.connectionId) &&
+      profileKeyForRow(row) === tileOwner.profile
+    )
+  }
+
+  const hints = getSessionOwnerHints(id)
+
+  if (hints.length > 1) {
+    return false
+  }
+
+  if (hints.length === 1) {
+    const hint = hints[0]
+    const connectionId = hint.connectionId.trim()
+    const targetProfile = normalizeProfileKey(hint.targetProfile?.trim() || hint.profile)
+
+    return (!connectionId || (row.connection_id ?? '').trim() === connectionId) && profileKeyForRow(row) === targetProfile
+  }
+
+  return profileKeyForRow(row) === resolveSelectedOwnerProfile(id)
 }
 
 function onListChange(): void {
