@@ -813,6 +813,7 @@ def _activate_borrowed_dependencies(home: Path) -> None:
 # and would both break pre-import policy binding and leak user .env before ignore_user_config binds.
 _main_module_name = getattr(getattr(sys.modules.get("__main__"), "__spec__", None), "name", None)
 _pm_repair = command_argv(sys.argv[1:])[:2] == ["pm", "repair"]
+_borrowed_home: Path | None = None
 if not _pm_repair and _main_module_name != "agent.managed_worker":
     from hermes_cli.venv_sync import prepare_launch, relaunch_command
 
