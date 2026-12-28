@@ -313,6 +313,12 @@ export function ChatRuntimeBoundary({
     }
 
     if (typeof state.owner === 'string') {
+      // Preserve a primary tile's confirmed alias → backend target mapping.
+      if (parentScope.profile && primaryConnectionId && parentScope.connectionId === primaryConnectionId &&
+          (parentScope.displayProfile === state.owner || parentScope.profile === state.owner)) {
+        return ''
+      }
+
       // A bare resumed profile beats a tile guess, but never an explicit opened route.
       return routeOwner ? '' : `\n${state.owner}\n\n`
     }
