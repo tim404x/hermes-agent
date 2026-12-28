@@ -325,6 +325,9 @@ async def test_kanban_drops_only_a_proven_deleted_chat_and_paces_the_rest(tmp_pa
         await runner._loop_wakeup_fire_one(sid, loop, time.time(), set())
         assert load_loop(sid).status == 'cleared'  # it came due again every interval, forever
         assert await tick() == [None, None]
+        with contextlib.closing(kbc.connect()) as conn:
+            from hermes_cli.kanban_result_receipts import list_pending_outbox
+            assert all(list_pending_outbox(conn, t) for t in task_ids)
         assert 'receipt refused' not in caplog.text
         return
     assert await tick() == [1, 1]
