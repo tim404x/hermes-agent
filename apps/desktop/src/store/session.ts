@@ -39,7 +39,7 @@ import { rememberedWorkspaceCwd, rememberWorkspaceCwd } from './remembered-works
 import { hasSessionOpenConfirmationHold } from './session-open-confirmation'
 import { $removedSessionIds, isSessionRemovalPending, tombstoneRowIds } from './session-removal'
 import type { SessionOwnerRoute, SessionOwnerScope } from './session-request-router'
-import { readOpenedChat } from './session-unread-remote'
+import { clearUnreadOnOpen, hasOpenReadHold, readOpenedChat } from './session-unread-remote'
 
 type Updater<T> = T | ((current: T) => T)
 
@@ -1634,7 +1634,13 @@ export const setSelectedStoredSessionId = (next: Updater<string | null>) => {
       // ...and the persisted watermark flag, when the row carried one.
       // Only pass an explicit owner scope when an owner hint exists; otherwise let
       // `clearUnreadOnOpen` derive the owner from the listed row (preserving ambient `undefined`).
-      readOpenedChat(id, hint ? holdScope : undefined)
+      const openScope = hint ? holdScope : undefined
+
+      if (hasOpenReadHold()) {
+        readOpenedChat(id, openScope)
+      } else {
+        void clearUnreadOnOpen(id, openScope)
+      }
     }
   }
 }
