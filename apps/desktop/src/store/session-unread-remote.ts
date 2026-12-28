@@ -282,16 +282,25 @@ export async function clearUnreadOnOpen(
   }
 }
 
-let onOpen: (storedId: string, ownerScope?: UnreadOwnerScope | null) => void = (storedId, ownerScope) =>
-  void clearUnreadOnOpen(storedId, ownerScope)
+let openReadHook: ((storedId: string, ownerScope?: UnreadOwnerScope | null) => void) | null = null
+
+/** Whether open-chat-read.ts has installed its transcript-visibility gate. */
+export const hasOpenReadHold = (): boolean => openReadHook !== null
 
 /** A chat was selected. Read at once, unless this window waits for its transcript to show. */
-export const readOpenedChat = (storedId: string, ownerScope?: UnreadOwnerScope | null): void =>
-  onOpen(storedId, ownerScope)
+export const readOpenedChat = (storedId: string, ownerScope?: UnreadOwnerScope | null): void => {
+  if (openReadHook) {
+    openReadHook(storedId, ownerScope)
+
+    return
+  }
+
+  void clearUnreadOnOpen(storedId, ownerScope)
+}
 
 /** open-chat-read.ts takes the reads over here: `session` importing it would be a load cycle. */
 export function holdOpenReads(open: (storedId: string, ownerScope?: UnreadOwnerScope | null) => void): void {
-  onOpen = open
+  openReadHook = open
 }
 
 /** The state each row was last stamped at. A refused write, or a page older than the write, brings the
