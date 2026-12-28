@@ -55,26 +55,22 @@ export async function readSshInventory(
     return
   }
 
-  const known = sshRosterCache.get(connectionId)
-
-  // An empty answer is not an inventory: the next probe retries.
-  if (profiles.length > 0) {
-    sshRosterCache.set(connectionId, profiles)
-  }
+  let identity: { id?: string; ts: number } | undefined
 
   try {
     // Backend identity, on the session we already have open: without it an ssh connection has no
     // install id at all, so two addresses for one machine never collapse into one roster row
     // (#88828 wired this for remote/local only, through /api/status).
-    const id = await read.installId()
-
-    if (read.isCurrent()) {
-      connectionInstallIds.set(connectionId, { id, ts: Date.now() })
-    }
+    identity = { id: await read.installId(), ts: Date.now() }
   } finally {
-    // Last, so the roster asked for next has both.
-    if (read.isCurrent() && profiles.length > 0 && known?.join('\n') !== profiles.join('\n')) {
-      read.announce()
+    // Publish together after the final await. Even a temporary success suppresses retries.
+    if (read.isCurrent()) {
+      if (identity) connectionInstallIds.set(connectionId, identity)
+      if (profiles.length > 0) {
+        const known = sshRosterCache.get(connectionId)
+        sshRosterCache.set(connectionId, profiles)
+        if (known?.join('\n') !== profiles.join('\n')) read.announce()
+      }
     }
   }
 }

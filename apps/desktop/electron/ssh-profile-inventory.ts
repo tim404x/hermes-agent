@@ -7,7 +7,9 @@
  * it is then not an agent machine and has no place in the roster.
  */
 import {
+  connectionCacheGeneration,
   connectionInstallIds,
+  sameSshProbeTarget,
   readSshInventory,
   sshInventoryAttemptedAt,
   sshRosterCache,
@@ -36,6 +38,9 @@ export interface SshProfileInventoryDeps {
   /** `/api/profiles` of the machine's backend, only while it is connected; null while it is not. */
   connectedProfiles: (connectionId: string) => null | Promise<unknown>
   notes: Pick<ReturnType<typeof createMachineNotes>, 'notedHermes' | 'of'>
+  generation: () => number
+  currentConnection: (id: string) => RegistryConnection | undefined
+  expireRoster: () => void
   announceRoster: () => void
   /** The machine became, or stopped being, tools-only: every window re-reads the saved machines. */
   announceConnection: (connectionId: string) => void
@@ -56,6 +61,20 @@ export function createSshProfileInventory(deps: SshProfileInventoryDeps) {
   const connectedRetryAt = new Map<string, number>()
   const toolsOnly = (connection: RegistryConnection) => deps.notes.of(connection).agentToolsOnly === true
 
+  function beginRead(connection: RegistryConnection) {
+    const latest = startSshRead(connection.id)
+    const generation = deps.generation()
+    const connectionGeneration = connectionCacheGeneration(connection.id)
+    return () => latest() && generation === deps.generation() &&
+      connectionGeneration === connectionCacheGeneration(connection.id) &&
+      sameSshProbeTarget(connection, deps.currentConnection(connection.id))
+  }
+
+  function announceRoster() {
+    deps.expireRoster()
+    deps.announceRoster()
+  }
+
   async function noteHermes(connection: RegistryConnection, ssh: SshSession, isCurrent: () => boolean) {
     const present = await remoteLifecycle.probeHermesPresence(ssh)
 
@@ -70,8 +89,10 @@ export function createSshProfileInventory(deps: SshProfileInventoryDeps) {
     // first, and no window has heard of that.
     if (toolsOnly(connection)) {
       sshRosterCache.delete(connection.id)
+      deps.expireRoster()
       deps.announceConnection(connection.id)
     } else if (was) {
+      deps.expireRoster()
       deps.announceConnection(connection.id)
     }
   }
@@ -92,7 +113,7 @@ export function createSshProfileInventory(deps: SshProfileInventoryDeps) {
       return
     }
 
-    const isCurrent = startSshRead(connection.id)
+    const isCurrent = beginRead(connection)
     const ssh = deps.openSession({ host: config.host, user: config.user, port: config.port, keyPath: config.keyPath })
 
     try {
@@ -111,7 +132,7 @@ export function createSshProfileInventory(deps: SshProfileInventoryDeps) {
         isCurrent,
         profiles: () => remoteLifecycle.listRemoteHermesProfiles(ssh, platform),
         installId: () => remoteLifecycle.readRemoteInstallId(ssh, platform),
-        announce: deps.announceRoster
+        announce: announceRoster
       })
     } catch (error: any) {
       deps.log(`[ssh] profile inventory failed for ${connection.id}: ${error?.message || error}`)
@@ -133,18 +154,19 @@ export function createSshProfileInventory(deps: SshProfileInventoryDeps) {
       return
     }
 
-    const isCurrent = startSshRead(connection.id)
+    const isCurrent = beginRead(connection)
 
     try {
       const profiles = profileNamesFromApi(await withRosterEnumerationDeadline(answer, CONNECTED_READ_TIMEOUT_MS))
+      if (!isCurrent()) return
       connectedRetryAt.delete(connection.id)
 
-      if (isCurrent() && sshRosterCache.get(connection.id)?.join('\n') !== profiles.join('\n')) {
+      if (sshRosterCache.get(connection.id)?.join('\n') !== profiles.join('\n')) {
         sshRosterCache.set(connection.id, profiles)
-        deps.announceRoster()
+        announceRoster()
       }
     } catch {
-      connectedRetryAt.set(connection.id, Date.now() + RETRY_MS)
+      if (isCurrent()) connectedRetryAt.set(connection.id, Date.now() + RETRY_MS)
     }
   }
 
