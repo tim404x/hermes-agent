@@ -9,6 +9,7 @@ import re
 from collections.abc import Callable
 
 _KEY_RE = re.compile(r"(?:&(?:[Aa][Mm][Pp]|#0*38|#[Xx]0*26);|[?#&])([A-Za-z0-9_.~+%\-]+(?:\[\])+)=")
+_BEARER_PREFIX = re.compile(r"[A-Za-z0-9_%+=-]+")
 # The scalar pattern's value rule: an apostrophe followed by a token character belongs to the value,
 # any other one closes a quoted URL.
 _VALUE_RE = re.compile(r"[^#&;\s\"'<>]*(?:'[A-Za-z0-9_~+%\-][^#&;\s\"'<>]*)*+")
@@ -24,7 +25,10 @@ def mask_array_params(text: str, is_sensitive: Callable[[str, str], bool]) -> st
     while key := _KEY_RE.search(text, pos):
         end = key.end()
         parts.append(text[pos:end])
-        if (value := _VALUE_RE.match(text, end)) and is_sensitive(key.group(1), value.group()):
+        # Probe only the possible bearer prefix. A public value can contain another
+        # ?key[]=, so scanning the entire remaining URL per key would be quadratic.
+        probe = _BEARER_PREFIX.match(text, end)
+        if is_sensitive(key.group(1), probe.group() if probe else "") and (value := _VALUE_RE.match(text, end)):
             parts.append("***")
             end = value.end()
         pos = end

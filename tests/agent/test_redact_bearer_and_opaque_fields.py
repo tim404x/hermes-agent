@@ -20,6 +20,12 @@ from hermes_cli.kanban_db import redact_review_value
 from tools.builtin.files.tool import read_file_tool, search_tool, write_file_tool
 
 
+def test_array_query_policy_keeps_public_values_and_checks_short_bearers():
+    value = "aZ" + secrets.token_urlsafe(24)
+    url = f"https://example.invalid/?token[]=x&t[]={value}&t[]=42&view[]=grid"
+    assert _redact_strict_url_credentials(url) == "https://example.invalid/?token[]=***&t[]=***&t[]=42&view[]=grid"
+
+
 def _warning(text):
     record = logging.LogRecord("tools.terminal", logging.WARNING, __file__, 0,
                                "tool error: %s", (text,), None)
