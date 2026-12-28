@@ -1154,7 +1154,7 @@ class _KanbanNotification:
         # A requested wake is required even when its passive ping already landed.
         if wake_payloads:
             if _wake_backoff(self.runner).waiting(self.sub):
-                await self.rewind()  # another card of this chat was refused earlier in this tick
+                await self._abort_before_send()  # another card of this chat was refused earlier in this tick
                 return
             try:
                 for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
@@ -1166,7 +1166,11 @@ class _KanbanNotification:
                     logger.warning("kanban notifier: dropping subscription %s on %s: its chat was deleted",
                                    self.task_id, self.platform_str)
                     self.clear_failures()
-                    await self.unsub()
+                    # Dead destination, not archive: preserve the unacknowledged receipt.
+                    await _to_thread_process_service(partial(
+                        self.runner._kanban_sub_op, self.board_slug, "remove_notify_sub", self.sub,
+                        only_if_settled=False,
+                    ))
                     return
                 # Startup / full queue is not a dead destination. Keep the durable
                 # subscription alive regardless of how long admission takes.
