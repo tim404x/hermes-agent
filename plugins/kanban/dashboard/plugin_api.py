@@ -1212,6 +1212,7 @@ def add_comment(task_id: str, payload: CommentBody, request: Request, board: Opt
             author=_dashboard_author(request, payload.author),
             body=payload.body,
             kind=payload.kind or kanban_db.DEFAULT_COMMENT_KIND,
+            operator_input=True,
         )
         return {"ok": True}
 
