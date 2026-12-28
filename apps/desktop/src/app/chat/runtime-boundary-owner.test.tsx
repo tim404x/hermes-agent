@@ -389,6 +389,15 @@ describe('ChatRuntimeBoundary session owner scope', () => {
       expect(scope()).toMatchObject({ connection: 'local', profile: 'beta', profileonly: 'true' })
     })
 
+    it('keeps the matching primary tile backend target when resuming its display alias', () => {
+      mountUndo('neo-alias', {
+        scope: { ...MAIN_COMPOSER_SCOPE, connectionId: 'local', displayProfile: 'neo-alias', profile: 'default', target: 'tile:t1' }
+      })
+      expect(screen.getByTestId('scope').dataset).toMatchObject({
+        connection: 'local', displayProfile: 'neo-alias', profile: 'default', profileonly: 'false'
+      })
+    })
+
     it('never uses the owner of another chat still bound to the surface', () => {
       mountUndo('beta')
       act(() => $sessionStates.set({ runtime: { ...createClientSessionState('stored-other'), owner: 'beta' } }))
