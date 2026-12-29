@@ -16,7 +16,7 @@ from unittest.mock import patch
 import pytest
 
 import providers
-from agent.context_compressor import ContextCompressor, SUMMARY_PREFIX
+from agent.compaction.context_compressor import ContextCompressor, SUMMARY_PREFIX
 from tools.schema_sanitizer import sanitize_tool_schemas
 
 _LEAD_SIG = "c3ludGhldGljLWxlYWQtc2ln"
