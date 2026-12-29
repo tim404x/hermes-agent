@@ -11,6 +11,7 @@ import pytest
 
 from agent.prompt_builder import STEER_MARKER_CLOSE, STEER_MARKER_OPEN, steer_user_row
 from session_rules.preview_text import display_preview_text
+from session_rules.turns import SUMMARY_PREFIX, _HISTORICAL_SUMMARY_PREFIXES, _SUMMARY_END_MARKER
 
 _CASES = json.loads((Path(__file__).parents[1] / "fixtures" / "preview_text_cases.json").read_text(encoding="utf-8"))
 _CASES = _CASES["cases"]
@@ -19,6 +20,15 @@ _CASES = _CASES["cases"]
 @pytest.mark.parametrize("case", _CASES, ids=[case["name"] for case in _CASES])
 def test_shared_preview_cases(case):
     assert display_preview_text(case["input"], silence_ok=case.get("silence_ok", False)) == case["expected"]
+
+
+@pytest.mark.parametrize("prefix", (SUMMARY_PREFIX, *_HISTORICAL_SUMMARY_PREFIXES))
+def test_shipped_summary_openers_hide_even_clipped_frames_but_keep_the_following_prompt(prefix):
+    introduction, separator, _ = prefix.partition(". ")
+    assert separator
+    assert display_preview_text(introduction + ".") == ""
+    assert display_preview_text(prefix + "\n\n## Goal\ninternal") == ""
+    assert display_preview_text(prefix + "\n" + _SUMMARY_END_MARKER + "\nnext question") == "next question"
 
 
 def test_shared_cases_use_the_live_steer_marker():

@@ -31,7 +31,7 @@ from typing import Any
 from session_rules.silence import is_intentional_silence_response, strip_trailing_silence_marker
 from session_rules.turns import (
     LEGACY_SUMMARY_PREFIX, SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER, _SUMMARY_END_MARKER, describe_skill_invocation,
-    sanitize_context,
+    _HISTORICAL_SUMMARY_PREFIXES, sanitize_context,
 )
 
 # Both halves of the steer frame (agent.prompt_builder STEER_MARKER_OPEN / STEER_MARKER_CLOSE). The opener's wording
@@ -53,7 +53,11 @@ HARNESS_FRAME_OPENERS = (
 # A compaction carrier is matched by its whole introduction, not the bracketed label: a user asking what
 # "[CONTEXT COMPACTION — REFERENCE ONLY]" means wrote a real message.
 COMPACTION_FRAME_OPENERS = (
-    " ".join(SUMMARY_PREFIX.split("Do NOT answer", 1)[0].split()), LEGACY_SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER,
+    # A stored snippet may stop after the introduction. Match the full first sentence
+    # of each shipped wire format, not instructions that changed between releases.
+    *dict.fromkeys(" ".join(prefix.partition(". ")[0].split()) + "."
+                   for prefix in (SUMMARY_PREFIX, *_HISTORICAL_SUMMARY_PREFIXES)),
+    LEGACY_SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER,
 )
 WHOLE_ROW_FRAME_OPENERS = HARNESS_FRAME_OPENERS + COMPACTION_FRAME_OPENERS
 
