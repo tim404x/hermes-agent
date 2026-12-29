@@ -151,7 +151,11 @@ def test_gemini4_neon_1m_context_300k_cap_and_225k_prepared_compaction_trigger()
     cc.prepared_compaction = PreparedCompaction()
     cc._session_id = "S-neon"
     cc._generate_summary = MagicMock(return_value=cc._with_summary_prefix("Prepared summary."))
-    agent = SimpleNamespace(context_compressor=cc, compression_enabled=True, api_mode="chat_completions")
+    agent = SimpleNamespace(
+        context_compressor=cc, compression_enabled=True, api_mode="chat_completions",
+        platform=None, _delegate_depth=0, _persist_disabled=False,
+        _native_compaction_rejected=False,
+    )
 
     # Below 75% (224_999): blocked.
     cc.last_prompt_tokens = 224_999
