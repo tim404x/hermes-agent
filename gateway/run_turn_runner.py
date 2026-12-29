@@ -1253,7 +1253,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             else:
                 streaks.pop(ctx.session_key, None)
         if isinstance(hard_limit, int) and hard_limit > 0 and len(agent_history) > hard_limit:
-            from gateway.run_turn import bound_model_input_without_hygiene
+            from gateway.run_turn_hygiene import bound_model_input_without_hygiene
             agent_history = bound_model_input_without_hygiene(agent_history, hard_limit)
         # MEDIA paths already in history are excluded from this turn's extraction (compression-safe).
         return agent_history, observed_group_context, _collect_history_media_paths(agent_history)
