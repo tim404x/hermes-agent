@@ -22,7 +22,7 @@ import pytest
 from agent import image_replay
 from agent.ack_first import ACK_FIRST_NOTE, stage_ack_first
 from agent.codex_responses_adapter import _summarize_user_message_for_log
-from agent.context_compressor import _DB_PERSISTED_MARKER
+from agent.compaction.context_compressor import _DB_PERSISTED_MARKER
 from agent.session_persistence import SessionPersistenceMixin, _db_flush_row
 from agent.turn_context import build_api_messages
 from persistence_assembly import open_persistence, profile_scope
