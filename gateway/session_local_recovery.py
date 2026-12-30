@@ -373,6 +373,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
                 bump = getattr(store, '_bump_route_epoch_locked', None)
                 if bump is not None:
                     bump(route)
+    authority.sessions[sid].private_slack_view = bool(policy.private_slack_origin)
     ref = SessionRef(authority.profile_id, sid)
     if adapter.policies.get(chat_id) != policy:
         publish_committed_policy(authority, ref)
