@@ -200,6 +200,8 @@ class LocalSessionPolicy:
     # An ACP session's edit approval (``session.mutate edit_policy``; main's ACP modes): ``ask`` (Default),
     # ``workspace_session`` (Accept Edits) or ``session`` (Don't Ask). Sensitive paths always ask.
     edit_approval_policy: str = 'ask'
+    # Server-only context pointer. LOCAL remains the only route, including after recovery.
+    private_slack_origin: dict[str, str] | None = None
 
     def client_env(self):
         return None if self.client_env_json is None else json.loads(self.client_env_json)
@@ -1260,6 +1262,11 @@ def restore_policy(data):
         if type(policy.safe_mode) is not bool or type(policy.ignore_user_config) is not bool:
             raise _policy_refused('safe_mode' if type(policy.safe_mode) is not bool
                                   else 'ignore_user_config', 'the stored flag is not a boolean')
+        origin = policy.private_slack_origin
+        if origin is not None and (not isinstance(origin, dict) or set(origin) != {'session_id', 'chat_id', 'thread_id'}
+                                   or not all(isinstance(v, str) for v in origin.values())
+                                   or not origin['session_id'] or not origin['chat_id']):
+            raise _policy_refused('private_slack_origin', 'invalid private conversation pointer')
         if not isinstance(policy.skills_prompt, (str, type(None))):
             raise _policy_refused('skills_prompt', 'the stored skills prompt is not a string')
         if type(policy.coding_posture) is not bool:

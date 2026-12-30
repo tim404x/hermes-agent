@@ -348,6 +348,11 @@ async def correct(connection, ref, params, *, verb):
         raise AuthorityRefusal('invalid_params') from None
     spoken = {'voice': voice} if voice else {}
     authorize(connection, ref, params, 'session:control')
+    from gateway.config import Platform
+    if getattr(connection.authority.sessions[ref.session_id].source, 'platform', None) == Platform.SLACK:
+        # No queue fallback into a live native Slack turn, even before an agent is bound.
+        return {'status': 'rejected', 'text': params['text'], 'execution_generation': params['execution_generation'],
+                'authority_epoch': connection.authority.epoch, 'delivered': False}
     # TUI-26: text typed during a running turn in Ink's interrupt/steer busy modes arrives here, not
     # at prompt.submit. A bare stop phrase in a LOCAL voice chat ends the chat and reaches no agent,
     # whatever generation is running.

@@ -399,6 +399,13 @@ def _private_lane_gone(authority, row):
 
 async def _execute_claimed(authority, ref, row):
     raw = authority.take_admission_raw(row['admission_id'])  # every path below ends the row
+    from gateway.config import Platform
+    from gateway.session_operator import is_viewer_input
+    # A pre-upgrade viewer row (including a stale offline client's retry) never enters a
+    # Slack turn, even if no app is watching anymore. Native & automation have typed envelopes.
+    if (getattr(authority.sessions[ref.session_id].source, 'platform', None) == Platform.SLACK
+            and 'native_text_v1' not in row['payload'] and 'local_automation_v1' not in row['payload']):
+        return _private_lane_gone(authority, row)
     from gateway.session_completion_notes import note_if_unviewed
     noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
     if noted is not None:
@@ -451,7 +458,6 @@ async def _execute_claimed(authority, ref, row):
     if provenance is not None:
         from gateway.session_ingress_context import restore_provenance
         home = restore_provenance(authority.runner, event.source, provenance)
-    from gateway.config import Platform
     from gateway.session_api_turn import api_execution, prepare_api_execution
     from gateway.session_results import execution_result
     is_api = live.source.platform == Platform.API_SERVER
@@ -461,8 +467,10 @@ async def _execute_claimed(authority, ref, row):
         # its session must not move it onto the fresh conversation (main's /new cancelled its task).
         event._claimed_owner = (ref.session_id, row['generation'])
     author = event.metadata.get('turn_author')
+    origin = getattr(local_policy, 'private_slack_origin', None)
+    if origin and live.source.platform == Platform.LOCAL and is_viewer_input(row):
+        event._private_slack_reference = (origin['chat_id'], origin['thread_id'])
     author_token = admission_author.set(author if author is not None else row_turn_author(local_policy, row))
-    from gateway.session_operator import is_viewer_input
     viewer_token = viewer_turn.set(live if is_viewer_input(row) else None)
     live_token = admitted_live.set(live)
     # Capture human text before the handler adds turn context. A mixed claim has a separate

@@ -1107,6 +1107,15 @@ class AuthorityConnection:
         # never re-lights DB-derived liveness with no new activity.
         self.authority.authorize(self.actor, ref, 'session:read')
         mounted = self.authority.sessions[ref.session_id].source
+        from gateway.owner_identity import host_owner_subject
+        if (getattr(mounted, 'platform', None) == Platform.SLACK
+                and 'session:operator' in self.actor.capabilities and self.actor.subject == host_owner_subject()
+                and {'session:submit', 'session:create'} <= self.actor.capabilities):
+            # A new audience needs its own transcript, agent cache, FIFO and delivery ledger.
+            # Return the canonical private id just as for a resumed compression ancestor.
+            from gateway.session_operator import private_slack_view
+            ref = await private_slack_view(self.authority, self.actor, ref, mounted)
+            mounted = self.authority.sessions[ref.session_id].source
         replay_from = replay_from if ref.session_id == requested else None
         live_reconnect = reconnect and replay_from is not None
         # Only a local route has a stored creation policy to refresh; a platform lane's turns read the profile.

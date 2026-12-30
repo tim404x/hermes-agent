@@ -116,6 +116,7 @@ class LiveSession:
     handed_off_generation: int | None = None
     # The last claim, and its generation once a stop sent it back to the queue (gateway/session_claim_return.py).
     claim: object = None
+    private_slack_view: bool = False
     returned_generation: int | None = None
     return_task: object = None  # that return's write
     # ``(revision key, payload)`` of the last ``session.context_breakdown``: Desktop re-polls it on
@@ -337,6 +338,9 @@ class SessionAuthority:
                 and not same_owner(source.user_id, actor.subject) and 'session:operator' not in actor.capabilities):
             raise AuthorityRefusal('permission_denied')
         from gateway.session_retirement import touch_restored
+        if getattr(self.sessions[ref.session_id], 'private_slack_view', False) is True:
+            from gateway.session_operator import require_private_owner
+            require_private_owner(actor)
         touch_restored(self, ref.session_id)  # a rename or a read brought a retired one back
 
     def _require_admission_open(self, *, queue_only=False):
@@ -1270,6 +1274,10 @@ class SessionAuthority:
                    **admit_display(request.payload), **admit_cli_turn(request.payload)}
         live = self.sessions[request.ref.session_id]
         source, attachments = live.source, request.payload.get('attachments')
+        from gateway.config import Platform
+        if getattr(source, 'platform', None) == Platform.SLACK:
+            # Native Slack uses admit_native, never this viewer RPC. Stale apps must reopen.
+            raise AuthorityRefusal('permission_denied', detail='Reopen this Slack session for a private app conversation.')
         if _kanban_card is not None:
             payload['kanban_card_v1'] = _kanban_card
         from gateway.owner_identity import same_owner
